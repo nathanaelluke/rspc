@@ -537,13 +537,19 @@ fn soloist_pid(h: &Harness) -> Result<i32> {
     Ok(fs::read_to_string(h.path("state/rspc/soloist/soloist.pid"))?.parse()?)
 }
 fn running(pid: i32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .is_ok_and(|output| {
-            let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            !state.is_empty() && !state.starts_with('Z')
-        })
+    // Linux build sandboxes have no ps, and macOS has no /proc.
+    let state = if cfg!(target_os = "linux") {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| Some(stat.rsplit_once(") ")?.1.to_owned()))
+    } else {
+        std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    };
+    state.is_some_and(|state| !state.trim().is_empty() && !state.trim().starts_with('Z'))
 }
 
 #[test]
