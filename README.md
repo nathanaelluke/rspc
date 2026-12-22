@@ -22,18 +22,37 @@ separately.
 
 ## spotify setup
 
-You need Spotify Premium and your own
-[Soloist API key](https://developer.spotify.com/dashboard/soloist). Save the key
-in `~/.config/rspc/soloist-api-key`, restrict it with `chmod 600`, then run:
+You need Spotify Premium. Run `rspc` and it walks you through signing in once:
 
-```sh
-rspc login
-rspc
-```
+1. Paste your own
+   [Soloist API key](https://developer.spotify.com/dashboard/soloist). Spotify
+   requires every listener to create one, so rspc cannot include it.
+2. Approve rspc on the Spotify page that opens. This covers both the library and
+   playback.
 
-Follow the authorization shown in the terminal. Use `rspc login --repair` to
-repair an expired or revoked audio session. It interrupts playback. Soloist
-builds expire after 90 days, so keep the player package current.
+The key and login are stored only on your computer, in `~/.config/rspc`,
+`~/.cache/rspc` and `~/.local/state/rspc`, and are sent only to Spotify. Press
+Enter at the key prompt to use rspc without Spotify.
+
+| command                | use                                          |
+| ---------------------- | -------------------------------------------- |
+| `rspc login`           | sign in later or finish an interrupted setup |
+| `rspc login --new-key` | replace the Soloist key                      |
+| `rspc login --repair`  | renew an expired or revoked audio session    |
+
+The last two interrupt playback. Soloist builds expire after 90 days, so keep
+the player package current. Use Soloist 1.4 or newer: older versions only accept
+the key on their command line, where other users of the computer can read it.
+
+### unofficial access
+
+Playback uses Soloist, Spotify's own player. Your library, playlists and search
+do not use Spotify's public Web API: rspc reads them through the private
+interfaces of Spotify's apps, using librespot and the client ID of a Spotify app.
+Spotify does not document or support this. It can stop working at any time, it
+may conflict with [Spotify's terms](https://www.spotify.com/legal/end-user-agreement/),
+and Spotify could restrict an account that uses it. Decide whether you accept
+that before signing in.
 
 ## usage
 
@@ -59,9 +78,11 @@ layouts and keybindings use rmpc 0.11's RON format. See the
 [rmpc documentation](https://rmpc.mierak.dev/configuration/). Use `--config` for
 an existing config. Spotify options live under `spotify`.
 
-Caches live in `~/.cache/rspc`. Queue state, pairing and logs are in
-`~/.local/state/rspc`. XDG overrides are supported. Keep keys and pairing state
-private, and inspect logs for paths and library metadata before sharing.
+Caches live in `~/.cache/rspc`. The queue, volume, repeat and shuffle settings,
+pairing and logs are in `~/.local/state/rspc`. Library pages unused for 30 days
+and old logs are removed automatically. XDG overrides are supported. Keep keys
+and pairing state private, and inspect logs for paths and library metadata
+before sharing.
 
 ## development
 
@@ -73,7 +94,7 @@ Release tools live in `crates/xtask`: `check-release --history` scans for
 private data, `licenses` refreshes the third-party notices after dependency
 changes, and `update-soloist --write` refreshes Nix's player checksums. Run them
 with `cargo run --locked -p xtask -- <command>`. Version tags create draft
-releases.
+releases. A weekly run repeats all checks and tests the newest MPD and Soloist.
 
 The frontend derives from [rmpc](https://github.com/mierak/rmpc). Protocol
 libraries come from [librespot](https://github.com/librespot-org/librespot). See

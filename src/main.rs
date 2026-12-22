@@ -4,7 +4,7 @@ use rspc::paths::{ensure_private_dir, xdg};
 use std::{
     ffi::OsString,
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -61,7 +61,8 @@ enum Commands {
     Pair,
     /// Stop the background engine and its playback.
     Stop,
-    /// Sign in once for the Spotify library, profiles and audio playback.
+    /// Sign in to Spotify for library access and playback. Opening rspc for the
+    /// first time does the same.
     Login {
         /// Authorize only the catalog, without setting up the audio player.
         #[arg(long)]
@@ -69,6 +70,9 @@ enum Commands {
         /// Restart the player and renew its authorization; stops playback.
         #[arg(long, conflicts_with = "catalog")]
         repair: bool,
+        /// Enter a different Soloist API key; stops playback.
+        #[arg(long, conflicts_with = "catalog")]
+        new_key: bool,
     },
 }
 
@@ -313,17 +317,14 @@ async fn main() -> Result<()> {
         Some(Commands::Pair) => pair(&args, &paths).await,
         Some(Commands::Login {
             catalog: false,
-            repair: false,
-        }) => login(&args, &paths).await,
-        Some(Commands::Login {
-            catalog: false,
-            repair: true,
+            repair,
+            new_key,
         }) => {
             anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
-            if daemon_identity(&paths.socket).await.is_some() {
+            if repair && daemon_identity(&paths.socket).await.is_some() {
                 stop(&paths).await?;
             }
-            login(&args, &paths).await
+            login(&args, &paths, new_key, false).await.map(|_| ())
         }
         Some(Commands::Doctor) => {
             print!("{}", request(&paths.socket, "rspc_diagnostics").await?);
@@ -339,10 +340,11 @@ async fn main() -> Result<()> {
                 daemon_identity(&paths.socket).await.is_none(),
                 "Stop the daemon with `rspc stop` before changing the Spotify login."
             );
-            rspc::catalog_login().await
+            rspc::setup::catalog().await
         }
         None => {
             let frontend = frontend(&args)?;
+            first_launch(&args, &paths).await?;
             start_daemon(&args, &paths).await?;
             let status = tokio::process::Command::new(frontend)
                 .arg("--config")
@@ -391,7 +393,25 @@ async fn pair(args: &Args, paths: &Paths) -> Result<()> {
     bail!("Soloist is still waiting for pairing; select rspc in Spotify and run rspc doctor.")
 }
 
-async fn login(args: &Args, paths: &Paths) -> Result<()> {
+/// Offer the Spotify sign-in before the interface opens, so that a new user
+/// only has to run `rspc`. Scripts, demos and finished setups are unaffected.
+async fn first_launch(args: &Args, paths: &Paths) -> Result<()> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if args.demo || !args.frontend_args.is_empty() || !interactive || !rspc::setup::needed() {
+        return Ok(());
+    }
+    if let Err(error) = login(args, paths, false, true).await {
+        // Local music must stay reachable while Spotify is not.
+        println!("\nSpotify sign-in did not finish: {error:#}");
+        print!("Press Enter to open rspc anyway, or Ctrl-C to quit. ");
+        std::io::stdout().flush()?;
+        std::io::stdin().read_line(&mut String::new())?;
+    }
+    Ok(())
+}
+
+/// Returns false if the user chose to continue without Spotify.
+async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Result<bool> {
     anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
     if daemon_identity(&paths.socket).await.is_some() {
         anyhow::ensure!(
@@ -401,11 +421,20 @@ async fn login(args: &Args, paths: &Paths) -> Result<()> {
             "The running daemon needs an update: run rspc stop, then rspc login."
         );
     }
-    rspc::ensure_catalog_login().await?;
+    if !rspc::setup::sign_in(new_key, optional).await? {
+        return Ok(false);
+    }
+    println!("Connecting the player...");
+    if new_key && daemon_identity(&paths.socket).await.is_some() {
+        // The running player keeps the previous key until it restarts.
+        stop(paths).await?;
+    }
     start_daemon(args, paths).await?;
-    let _ = request(&paths.socket, "rspc_login").await?;
-    println!("Spotify login verified for catalog access and Soloist playback.");
-    Ok(())
+    request(&paths.socket, "rspc_login").await.context(
+        "The player could not sign in. If your Soloist key is wrong or was replaced, run rspc login --new-key",
+    )?;
+    println!("Signed in to Spotify. Library and playback are ready.");
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -484,7 +513,8 @@ mod tests {
             Args::try_parse_from(["rspc", "login"]).unwrap().command,
             Some(Commands::Login {
                 catalog: false,
-                repair: false
+                repair: false,
+                new_key: false,
             })
         ));
         assert!(matches!(
@@ -493,7 +523,8 @@ mod tests {
                 .command,
             Some(Commands::Login {
                 catalog: false,
-                repair: true
+                repair: true,
+                new_key: false,
             })
         ));
     }

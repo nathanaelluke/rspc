@@ -9,6 +9,43 @@ use tokio::sync::SemaphorePermit;
 
 tokio::task_local! {
     static REQUESTS_LEFT: Cell<usize>;
+    /// Set while `warm` runs; true once the current item used an old response.
+    static WARMING: Cell<bool>;
+}
+
+/// Seconds before a response is requested again when someone looks at it.
+const FRESH_FOR: u64 = 300;
+/// Warming only prepares for a first visit, which refreshes the data anyway.
+/// Requesting a whole library more often would be work nobody sees.
+const WARM_FOR: u64 = 24 * 60 * 60;
+
+/// How old a cached response may be before `get` requests it again.
+pub(super) fn max_age(path: &str) -> u64 {
+    // The library's own lists reveal additions, and they are only a few pages.
+    if path.starts_with("me/") || WARMING.try_with(|_| ()).is_err() {
+        FRESH_FOR
+    } else {
+        WARM_FOR
+    }
+}
+
+/// Note that warming used a response which a visitor would have refreshed.
+pub(super) fn used_response(age: u64) {
+    if age > FRESH_FOR {
+        let _ = WARMING.try_with(|old| old.set(true));
+    }
+}
+
+/// The time to record for a prepared view. One built from old responses counts
+/// as expired, so that the first visit shows it at once and then refreshes it.
+pub(super) fn assembled_at() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    if WARMING.try_with(Cell::get).unwrap_or(false) {
+        now.checked_sub(Duration::from_secs(FRESH_FOR + 1))
+            .unwrap_or(now)
+    } else {
+        now
+    }
 }
 
 const MAX_PREFETCH_TRACKS: usize = 50_000;
@@ -142,90 +179,90 @@ impl Catalog {
         let generation = self.generation.load(Ordering::Relaxed);
         let rules = self.playlist_settings.lock().unwrap().rules.clone();
         let mut plan = std::mem::take(&mut *self.warming.lock().await);
-        REQUESTS_LEFT
-            .scope(Cell::new(128), async {
-                if plan.pending.is_empty() {
-                    let (playlists, albums, artists) =
-                        tokio::join!(self.playlist_names(), self.saved_albums(), self.artists());
-                    let mut albums = albums.unwrap_or_default();
-                    albums.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-                    let artists = artists.unwrap_or_default();
-                    let playlists: Vec<_> = playlists.unwrap_or_default().into_values().collect();
-                    plan.push(WarmItem::Playlist("me/tracks".into(), 0));
-                    for index in 0..playlists.len().max(albums.len()).max(artists.len()) {
-                        if let Some(id) = playlists.get(index) {
-                            plan.push(WarmItem::Playlist(format!("playlists/{id}/tracks"), 0));
-                        }
-                        if let Some(id) = albums.get(index).and_then(|album| album["id"].as_str()) {
-                            plan.push(WarmItem::Album(id.to_owned()));
-                        }
-                        if let Some((_, name)) = artists.get(index) {
-                            plan.push(WarmItem::Artist(name.clone(), 0));
-                        }
+        let pass = REQUESTS_LEFT.scope(Cell::new(128), async {
+            if plan.pending.is_empty() {
+                let (playlists, albums, artists) =
+                    tokio::join!(self.playlist_names(), self.saved_albums(), self.artists());
+                let mut albums = albums.unwrap_or_default();
+                albums.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                let artists = artists.unwrap_or_default();
+                let playlists: Vec<_> = playlists.unwrap_or_default().into_values().collect();
+                plan.push(WarmItem::Playlist("me/tracks".into(), 0));
+                for index in 0..playlists.len().max(albums.len()).max(artists.len()) {
+                    if let Some(id) = playlists.get(index) {
+                        plan.push(WarmItem::Playlist(format!("playlists/{id}/tracks"), 0));
+                    }
+                    if let Some(id) = albums.get(index).and_then(|album| album["id"].as_str()) {
+                        plan.push(WarmItem::Album(id.to_owned()));
+                    }
+                    if let Some((_, name)) = artists.get(index) {
+                        plan.push(WarmItem::Artist(name.clone(), 0));
                     }
                 }
-                while let Some(item) = plan.pending.pop_front() {
-                    if !has_budget()
-                        || self
-                            .cooldown
-                            .lock()
+            }
+            while let Some(item) = plan.pending.pop_front() {
+                if !has_budget()
+                    || self
+                        .cooldown
+                        .lock()
+                        .await
+                        .is_some_and(|until| until > std::time::Instant::now())
+                {
+                    plan.pending.push_front(item);
+                    break;
+                }
+                // Give each playlist one page per turn. A large collection
+                // cannot consume the entire startup budget before albums warm.
+                let retry = item.clone();
+                WARMING.with(|old| old.set(false));
+                let result = match item {
+                    WarmItem::Playlist(path, offset) => self
+                        .prefetch_playlist_page(&path, offset)
+                        .await
+                        .map(|(next, artwork)| {
+                            if let Some(next) = next {
+                                plan.push(WarmItem::Playlist(path, next));
+                            }
+                            for uri in artwork {
+                                plan.push(WarmItem::Artwork(uri));
+                            }
+                        }),
+                    WarmItem::Album(id) => {
+                        // Keep speculative discographies within a bounded track working set.
+                        if self.tracks.lock().await.len() >= MAX_PREFETCH_TRACKS {
+                            continue;
+                        }
+                        self.album_tracks(&id)
                             .await
-                            .is_some_and(|until| until > std::time::Instant::now())
-                    {
-                        plan.pending.push_front(item);
+                            .map(|tracks| plan.covers(&tracks))
+                    }
+                    WarmItem::Artist(name, offset) => {
+                        self.artist_album_page(&name, offset).await.map(|page| {
+                            if let Some(next) = page.next {
+                                plan.push(WarmItem::Artist(name, next));
+                            }
+                            for album in page.albums {
+                                if let Ok(uri) = url::Url::parse(&album.uri)
+                                    && let Some(id) = uri.path().strip_prefix("/spotify/")
+                                {
+                                    plan.push(WarmItem::Album(id.to_owned()));
+                                }
+                            }
+                        })
+                    }
+                    WarmItem::Artwork(uri) => self.artwork(&uri).await.map(|_| ()),
+                };
+                if let Err(error) = result {
+                    log::debug!("background cache warming: {error}");
+                    if !has_budget() {
+                        plan.pending.push_front(retry);
                         break;
                     }
-                    // Give each playlist one page per turn. A large collection
-                    // cannot consume the entire startup budget before albums warm.
-                    let retry = item.clone();
-                    let result = match item {
-                        WarmItem::Playlist(path, offset) => self
-                            .prefetch_playlist_page(&path, offset)
-                            .await
-                            .map(|(next, artwork)| {
-                                if let Some(next) = next {
-                                    plan.push(WarmItem::Playlist(path, next));
-                                }
-                                for uri in artwork {
-                                    plan.push(WarmItem::Artwork(uri));
-                                }
-                            }),
-                        WarmItem::Album(id) => {
-                            // Keep speculative discographies within a bounded track working set.
-                            if self.tracks.lock().await.len() >= MAX_PREFETCH_TRACKS {
-                                continue;
-                            }
-                            self.album_tracks(&id)
-                                .await
-                                .map(|tracks| plan.covers(&tracks))
-                        }
-                        WarmItem::Artist(name, offset) => {
-                            self.artist_album_page(&name, offset).await.map(|page| {
-                                if let Some(next) = page.next {
-                                    plan.push(WarmItem::Artist(name, next));
-                                }
-                                for album in page.albums {
-                                    if let Ok(uri) = url::Url::parse(&album.uri)
-                                        && let Some(id) = uri.path().strip_prefix("/spotify/")
-                                    {
-                                        plan.push(WarmItem::Album(id.to_owned()));
-                                    }
-                                }
-                            })
-                        }
-                        WarmItem::Artwork(uri) => self.artwork(&uri).await.map(|_| ()),
-                    };
-                    if let Err(error) = result {
-                        log::debug!("background cache warming: {error}");
-                        if !has_budget() {
-                            plan.pending.push_front(retry);
-                            break;
-                        }
-                    }
-                    tokio::task::yield_now().await;
                 }
-            })
-            .await;
+                tokio::task::yield_now().await;
+            }
+        });
+        WARMING.scope(Cell::new(false), pass).await;
         let mut saved = self.warming.lock().await;
         if generation == self.generation.load(Ordering::Relaxed)
             && self.playlist_settings.lock().unwrap().rules == rules
@@ -300,6 +337,41 @@ mod tests {
             .unwrap();
         }
         (dir, Arc::new(catalog))
+    }
+
+    #[tokio::test]
+    async fn repeated_warming_leaves_day_old_content_for_the_first_visit() {
+        let (_dir, catalog) = unvisited_artists(1);
+        let key = catalog.cache_key(
+            "artists/artist0/albums",
+            &[("limit", "100".into()), ("offset", "0".into())],
+        );
+        let age = |seconds| {
+            let mut entry: Cached =
+                serde_json::from_slice(&std::fs::read(catalog.disk(&key)).unwrap()).unwrap();
+            entry.fetched = now() - seconds;
+            std::fs::write(catalog.disk(&key), serde_json::to_vec(&entry).unwrap()).unwrap();
+        };
+        let requests = |catalog: &Arc<Catalog>| {
+            let catalog = Arc::clone(catalog);
+            async move {
+                let before = *catalog.next_request.lock().await;
+                catalog.warm().await;
+                *catalog.next_request.lock().await != before
+            }
+        };
+        age(3600);
+        assert!(
+            !requests(&catalog).await,
+            "warming refetched recent content"
+        );
+        // The prepared page is shown at once, but a visit still refreshes it.
+        let view = catalog.artist_pages.lock().await[&("Artist 00".into(), 0)].fetched_at();
+        assert!(view.elapsed() > Duration::from_secs(FRESH_FOR));
+
+        catalog.cache.lock().await.clear();
+        age(WARM_FOR + 60);
+        assert!(requests(&catalog).await);
     }
 
     #[tokio::test]

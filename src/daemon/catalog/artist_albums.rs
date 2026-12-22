@@ -13,6 +13,13 @@ pub(super) struct ArtistPageView {
     used: Instant,
 }
 
+#[cfg(test)]
+impl ArtistPageView {
+    pub(super) fn fetched_at(&self) -> Instant {
+        self.fetched
+    }
+}
+
 impl Catalog {
     async fn spotify_artist_album_page(
         self: &Arc<Self>,
@@ -94,7 +101,7 @@ impl Catalog {
                 ArtistPageView {
                     id,
                     page: page.clone(),
-                    fetched: Instant::now(),
+                    fetched: background::assembled_at(),
                     used: Instant::now(),
                 },
             );
@@ -158,7 +165,10 @@ impl Catalog {
         }
         let mut page = match spotify {
             Ok(page) => page,
-            Err(_) if !local_albums.is_empty() => ArtistAlbumPage::default(),
+            Err(error) if !local_albums.is_empty() => {
+                self.report_partial(&error);
+                ArtistAlbumPage::default()
+            }
             Err(error) => return Err(error),
         };
         page.total = page.total.map(|total| total + local_albums.len());

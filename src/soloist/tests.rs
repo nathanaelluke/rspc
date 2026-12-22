@@ -706,3 +706,40 @@ fn finishing_queue_accepts_the_next_local_track_and_a_later_explicit_remote_resu
             .any(|event| matches!(event, AudioEvent::ExternalState { .. }))
     );
 }
+
+#[test]
+fn versions_decide_how_the_key_is_handed_over() {
+    for (text, version, private) in [
+        ("Soloist 1.3.10.0 fixture", "1.3.10.0", false),
+        ("soloist 1.4.0.12 build 5", "1.4.0.12", true),
+        (
+            "soloist 2.1.1.4 build 1797897691 (20261222)",
+            "2.1.1.4",
+            true,
+        ),
+        ("soloist 10.0.0", "10.0.0", true),
+    ] {
+        assert_eq!(parse_version(text).as_deref(), Some(version));
+        assert_eq!(accepts_private_key(version), private, "{version}");
+    }
+    assert_eq!(parse_version("other 2.1.1"), None);
+}
+
+#[tokio::test]
+async fn the_key_reaches_soloist_on_standard_input_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let player = dir.path().join("soloist");
+    std::fs::write(
+        &player,
+        "#!/bin/sh\necho \"$@\" > \"$3/args\"\ncat > \"$3/key\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+    store_key(&player, dir.path(), "fixture-key").await.unwrap();
+    let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    assert_eq!(read("key"), "fixture-key\n");
+    assert!(!read("args").contains("fixture-key"));
+    std::fs::write(&player, "#!/bin/sh\nexit 3\n").unwrap();
+    assert!(store_key(&player, dir.path(), "fixture-key").await.is_err());
+}

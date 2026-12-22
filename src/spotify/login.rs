@@ -19,7 +19,10 @@ pub fn cache() -> Result<Cache> {
     Ok(Cache::new(Some(path), None, None, None)?)
 }
 pub fn available() -> Result<bool> {
-    Ok(super::auth::available() || catalog_available()?)
+    Ok(audio_available() || catalog_available()?)
+}
+pub fn audio_available() -> bool {
+    super::auth::available()
 }
 pub fn catalog_available() -> Result<bool> {
     Ok(cache()?.credentials().is_some())
@@ -72,8 +75,13 @@ pub struct DeviceLogin {
     device: StandardDeviceAuthorizationResponse,
 }
 impl DeviceLogin {
+    /// The approval page, with the code already filled in when Spotify offers it.
     pub fn url(&self) -> &str {
-        self.device.verification_uri().as_str()
+        self.device
+            .verification_uri_complete()
+            .map(|url| url.secret().as_str())
+            .filter(|url| url.starts_with("https://"))
+            .unwrap_or(self.device.verification_uri().as_str())
     }
     pub fn code(&self) -> &str {
         self.device.user_code().secret()

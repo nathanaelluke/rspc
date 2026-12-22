@@ -2,6 +2,7 @@ mod catalog;
 mod engine;
 mod filter;
 mod local;
+mod options;
 mod protocol;
 mod queue;
 use anyhow::{Context, Result};
@@ -102,6 +103,38 @@ impl log::Log for Logger {
     fn flush(&self) {}
 }
 static LOGGER: Logger = Logger;
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Errors that end one connection attempt or pass once resources are free.
+/// Anything else means the listener itself is broken.
+fn accept_can_recover(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::EINTR
+                | libc::EAGAIN
+                | libc::EPERM
+        )
+    )
+}
+
+struct Connected(Arc<engine::Engine>);
+impl Connected {
+    fn new(engine: Arc<engine::Engine>) -> Self {
+        engine.clients.send_modify(|count| *count += 1);
+        Self(engine)
+    }
+}
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.clients.send_modify(|count| *count -= 1);
+    }
+}
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
@@ -119,14 +152,23 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     let engine = engine::Engine::new(options.demo, options.queue, tx).await?;
-    engine
+    if let Err(error) = engine
         .catalog
         .playlist_settings
         .lock()
         .unwrap()
-        .configure(options.config)?;
+        .configure(options.config)
+    {
+        // The interface explains config errors. Music must still play, and the
+        // exclusions load as soon as the file is fixed.
+        log::warn!("playlist exclusions are off until the config is fixed: {error:#}");
+    }
     if !options.demo {
         engine.watch_local();
+        let mixer = Arc::clone(&engine);
+        tasks.spawn(async move {
+            mixer.seed_volume().await;
+        });
     }
     if !options.demo {
         let catalog = Arc::clone(&engine.catalog);
@@ -142,8 +184,18 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 if progress.changed {
                     notify.changed(vec!["database"]);
                 }
-                let delay = if progress.pending { 5 } else { 15 * 60 };
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if progress.pending {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                // The cache is prepared. Without an interface, nobody would see
+                // newer data, so wait for one instead of polling Spotify.
+                let _ = notify
+                    .clients
+                    .subscribe()
+                    .wait_for(|count| *count > 0)
+                    .await;
             }
         });
         tasks.spawn(async move {
@@ -159,6 +211,26 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         });
     }
     if !options.demo {
+        let catalog = Arc::clone(&engine.catalog);
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(60 * 60));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                clock.tick().await;
+                catalog.trim_cache().await;
+                let _ = tokio::task::spawn_blocking(|| {
+                    for name in ["daemon.log", "soloist.log"] {
+                        if let Err(error) = crate::paths::limit_log(
+                            &crate::paths::state().join(name),
+                            MAX_LOG_BYTES,
+                        ) {
+                            log::debug!("trimming {name}: {error}");
+                        }
+                    }
+                })
+                .await;
+            }
+        });
         let audio = Arc::clone(&engine);
         tasks.spawn(async move {
             if let Err(e) = audio.prepare_audio().await {
@@ -212,19 +284,46 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
+    let mut clients = JoinSet::new();
+    let mut accept_paused: Option<tokio::time::Instant> = None;
+    let mut accept_failing = false;
     let result = loop {
         tokio::select! {
-            connection = listener.accept() => {
+            connection = listener.accept(), if accept_paused.is_none() => {
                 let (connection, _) = match connection {
                     Ok(connection) => connection,
+                    Err(error) if accept_can_recover(&error) => {
+                        // Playback must outlive a shortage of file descriptors.
+                        if !accept_failing {
+                            log::warn!("cannot accept frontends for now: {error}");
+                        }
+                        accept_failing = true;
+                        accept_paused =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                        continue;
+                    }
                     Err(error) => break Err(error.into()),
                 };
-                let engine = Arc::clone(&engine);
-                tasks.spawn(async move {
+                accept_failing = false;
+                let connected = Connected::new(Arc::clone(&engine));
+                clients.spawn(async move {
+                    let engine = Arc::clone(&connected.0);
                     if let Err(error) = protocol::serve(connection, engine).await {
                         log::debug!("frontend disconnected: {error}");
                     }
                 });
+            }
+            _ = async {
+                match accept_paused {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => accept_paused = None,
+            Some(result) = clients.join_next() => {
+                // One frontend's failure must not take playback down with it.
+                if let Err(error) = result {
+                    log::error!("frontend connection failed: {error}");
+                }
             }
             Some(result) = tasks.join_next() => {
                 if let Err(error) = result {
@@ -238,6 +337,8 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
             result = &mut interrupt => break result.map_err(Into::into),
         }
     };
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     let _ = persist_stop.send(());

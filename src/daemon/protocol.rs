@@ -511,8 +511,11 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                     s.push_str(&format!("nextsong: {index}\nnextsongid: {}\n", next.id));
                 }
             }
-            if !state.error.is_empty() {
-                s.push_str(&format!("error: {}\n", clean(&state.error)));
+            let error = Some(state.error)
+                .filter(|error| !error.is_empty())
+                .or_else(|| engine.catalog.notice());
+            if let Some(error) = error {
+                s.push_str(&format!("error: {}\n", clean(&error)));
             }
             s
         }
@@ -782,7 +785,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             match spotify {
                 Ok(p) => names.extend(p.into_keys()),
                 Err(e) if !local_available => return Err(e),
-                Err(_) => {}
+                Err(e) => engine.catalog.report_partial(&e),
             }
             names.sort();
             names

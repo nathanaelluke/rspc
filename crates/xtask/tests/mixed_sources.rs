@@ -5,7 +5,7 @@ use std::{
     fs, thread,
     time::{Duration, Instant},
 };
-use support::{Harness, Protocol, quote, state_is, wait};
+use support::{Harness, Protocol, TuiStep, quote, state_is, wait};
 
 #[test]
 fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> Result<()> {
@@ -440,6 +440,315 @@ fn local_playback_works_without_soloist_or_spotify_credentials() -> Result<()> {
         h.raw("lsinfo \"Local Files\"")?
             .contains("file: mpd:long.wav")
     );
+    Ok(())
+}
+
+#[test]
+fn first_launch_offers_one_sign_in_that_local_users_can_decline_for_good() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.env.remove(std::ffi::OsStr::new("RSPC_SOLOIST_API_KEY"));
+    let declined = h.path("state/rspc/spotify-setup-declined");
+    let prompt = "Paste the key here";
+    fs::remove_file(&declined)?;
+    let screen = h.tui_steps(
+        &[
+            TuiStep::Key(b"not a key\r"),
+            TuiStep::WaitFor(b"does not look like"),
+            TuiStep::Key(b"\r"),
+            TuiStep::WaitFor(b"Morning Light"),
+        ],
+        false,
+    )?;
+    let screen = String::from_utf8_lossy(&screen);
+    assert!(screen.contains(prompt));
+    assert!(!screen.contains("not a key"), "typed text must stay hidden");
+    assert!(declined.exists());
+    assert!(!h.path("config/rspc/soloist-api-key").exists());
+
+    let screen = h.tui(&[], false)?;
+    assert!(!String::from_utf8_lossy(&screen).contains(prompt));
+    // Scripted commands never wait for input.
+    fs::remove_file(&declined)?;
+    h.cli(&["status"])?;
+    Ok(())
+}
+
+#[test]
+fn first_local_playback_keeps_the_mpd_volume() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.stop()?;
+    h.env.insert(
+        "RSPC_SOLOIST_PATH".into(),
+        h.path("not-installed").into_os_string(),
+    );
+    h.mpd("setvol 30", "default")?;
+    h.start()?;
+    wait(|| Ok(h.status()?["volume"] == 30))?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    assert!(h.mpd("status", "rspc")?.contains("volume: 30\n"));
+    assert_eq!(h.status()?["volume"], 30);
+    h.stop()?;
+
+    // A step before anything has played starts from MPD's volume too.
+    h.start()?;
+    h.raw("volume -5")?;
+    h.raw("playid 4")?;
+    wait(|| Ok(h.mpd("status", "rspc")?.contains("volume: 25\n")))?;
+    Ok(())
+}
+
+#[test]
+fn replacing_the_mpd_output_blocks_neither_player_after_a_crash() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    let lease = h.path("state/rspc/mpd-output-lease.json");
+    // Kill the daemon so it cannot return the output, then rename the output.
+    h.daemon.take();
+    let saved = fs::read(&lease)?;
+    let config = fs::read_to_string(h.path("mpd.conf"))?;
+    fs::write(
+        h.path("mpd.conf"),
+        config.replace("Isolated fixture", "Renamed fixture"),
+    )?;
+    h.restart_mpd()?;
+    fs::remove_file(&h.socket)?;
+    h.start()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    assert!(fs::read_to_string(&lease)?.contains("Renamed fixture"));
+    h.raw("playid 1")?;
+    wait(|| Ok(h.spotify()["uri"] == "spotify:track:first"))?;
+    assert!(!lease.exists());
+
+    // Loading the stale lease must not block Spotify either.
+    h.stop()?;
+    fs::write(&lease, saved)?;
+    h.start()?;
+    h.raw("playid 4")?;
+    h.raw("playid 1")?;
+    wait(|| Ok(h.spotify()["uri"] == "spotify:track:first"))?;
+    assert!(h.status()?["error"].is_null());
+    Ok(())
+}
+
+fn soloist_pid(h: &Harness) -> Result<i32> {
+    Ok(fs::read_to_string(h.path("state/rspc/soloist/soloist.pid"))?.parse()?)
+}
+fn running(pid: i32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| {
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            !state.is_empty() && !state.starts_with('Z')
+        })
+}
+
+#[test]
+fn a_force_killed_daemon_leaves_no_player_behind() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    let old = soloist_pid(&h)?;
+    assert!(running(old));
+    h.daemon.take();
+    // Linux stops the player at once. Elsewhere the next daemon does.
+    if cfg!(target_os = "linux") {
+        wait(|| Ok(!running(old)))?;
+    }
+    fs::remove_file(&h.socket)?;
+    h.start()?;
+    h.raw("playid 1")?;
+    wait(|| Ok(h.spotify()["uri"] == "spotify:track:first"))?;
+    assert_ne!(soloist_pid(&h)?, old);
+    assert!(!running(old));
+    Ok(())
+}
+
+#[test]
+fn the_soloist_key_stays_off_the_command_line_when_the_player_allows_it() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    // The fixture refuses to start if the key arrives the wrong way.
+    let saved = h.path("state/rspc/soloist/fixture-key");
+    assert_eq!(fs::read_to_string(&saved)?, "isolated-test-fixture");
+    h.stop()?;
+    h.env
+        .insert("RSPC_SOLOIST_API_KEY".into(), "replacement".into());
+    h.start()?;
+    wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
+    assert_eq!(fs::read_to_string(&saved)?, "replacement");
+    h.stop()?;
+    h.env
+        .insert("RSPC_FIXTURE_LEGACY_SOLOIST".into(), "1".into());
+    h.start()?;
+    wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
+    Ok(())
+}
+
+#[test]
+fn playback_settings_and_volume_survive_restarts() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.raw("repeat 1")?;
+    h.raw("random 1")?;
+    h.raw("single oneshot")?;
+    h.raw("playid 1")?;
+    h.raw("setvol 22")?;
+    wait(|| Ok(h.spotify()["volume"] == 22))?;
+    h.stop()?;
+    h.start()?;
+    let status = h.raw("status")?;
+    for line in ["repeat: 1", "random: 1", "single: oneshot", "volume: 22"] {
+        assert!(status.lines().any(|found| found == line), "{status}");
+    }
+    // The player starts at its own level and receives the saved one.
+    wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
+    assert_eq!(h.status()?["volume"], 22);
+    h.raw("playid 1")?;
+    wait(|| Ok(h.spotify()["volume"] == 22))?;
+    // MPD's mixer was not involved, so its level must not be overwritten.
+    h.stop()?;
+    h.mpd("setvol 15", "default")?;
+    h.start()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    assert!(h.mpd("status", "rspc")?.contains("volume: 15\n"));
+    wait(|| Ok(h.status()?["volume"] == 15))?;
+    Ok(())
+}
+
+#[test]
+fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.stop()?;
+    let config = h.path("config/rspc/config.ron");
+    let working = fs::read_to_string(&config)?;
+    fs::write(&config, "(spotify: (exclude_folders: [")?;
+    let log = h.path("daemon-output.log");
+    h.daemon = Some(support::Process(
+        h.command()
+            .arg("daemon")
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    ));
+    wait(|| Ok(h.socket.exists()))?;
+    h.raw("playid 4")?;
+    thread::sleep(Duration::from_millis(3200));
+    assert_eq!(
+        fs::read_to_string(&log)?
+            .matches("playlist exclusions")
+            .count(),
+        1
+    );
+    fs::write(&config, working)?;
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        fs::read_to_string(&log)?
+            .matches("playlist exclusions")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn playback_outlives_a_shortage_of_file_descriptors() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut h = Harness::mixed()?;
+    h.stop()?;
+    let mut command = h.command();
+    command
+        .arg("daemon")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // setrlimit is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    h.daemon = Some(support::Process(command.spawn()?));
+    wait(|| Ok(h.socket.exists()))?;
+    h.raw("playid 4")?;
+    let mut control = Protocol::connect(&h.socket)?;
+    let flood: Vec<_> = (0..100)
+        .filter_map(|_| std::os::unix::net::UnixStream::connect(&h.socket).ok())
+        .collect();
+    thread::sleep(Duration::from_millis(600));
+    assert!(control.command("status")?.contains("state: play\n"));
+    drop(flood);
+    wait(|| Ok(h.raw("ping").is_ok()))?;
+    assert!(state_is(&h.status()?, "play"));
+    Ok(())
+}
+
+#[test]
+fn a_spotify_outage_is_explained_while_local_results_stay_available() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    // Without a login there is nothing to explain.
+    h.raw("find \"(Title == 'missing')\"")?;
+    h.raw("listplaylists")?;
+    assert!(h.status()?["error"].is_null());
+    h.stop()?;
+    let login = h.path("cache/rspc/streaming_cache");
+    fs::create_dir_all(&login)?;
+    fs::write(
+        login.join("credentials.json"),
+        r#"{"username":"fixture","auth_type":1,"auth_data":"Zml4dHVyZQ=="}"#,
+    )?;
+    // Nothing listens on this port, so the test never reaches the network.
+    h.env
+        .insert("RSPC_STREAMING_PROXY".into(), "http://127.0.0.1:9".into());
+    h.start()?;
+    h.mpd("playlistadd Mine sentinel.wav", "default")?;
+    assert!(h.raw("listplaylists")?.contains("Local Playlists/Mine"));
+    wait(|| {
+        Ok(h.status()?["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("showing local music only")))
+    })?;
+    h.raw("clearerror")?;
+    assert!(h.status()?["error"].is_null());
+    Ok(())
+}
+
+#[test]
+fn local_mode_shows_which_outputs_another_partition_uses() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    let mpd = h.path("mpd.sock");
+    let engine = std::mem::replace(&mut h.socket, mpd);
+    h.extra = vec!["--local".into()];
+    h.ready = "1 tracks";
+    let screen = h.tui_steps(
+        &[
+            TuiStep::Key(b"o"),
+            TuiStep::Key(b"o"),
+            TuiStep::WaitFor(b"Isolated fixture"),
+            TuiStep::Key(b"\x1b"),
+            TuiStep::WaitUntilGone(b"Isolated fixture"),
+        ],
+        false,
+    )?;
+    h.socket = engine;
+    h.extra.clear();
+    let screen = String::from_utf8_lossy(&screen);
+    let row = screen
+        .lines()
+        .find(|line| line.contains("Isolated fixture"))
+        .expect("output row");
+    assert!(row.contains("other"), "{row}");
+    // Looking at the outputs must not disturb the player that uses them.
+    assert!(state_is(&h.status()?, "play"));
+    assert!(h.mpd("outputs", "rspc")?.contains("outputenabled: 1"));
     Ok(())
 }
 

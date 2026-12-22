@@ -64,8 +64,10 @@ pub(super) struct SoloistAuth {
     public: public::PublicSession,
 }
 
+/// Whether Soloist has a saved account. An unreadable store counts, so that the
+/// error reaches the user instead of looking like a missing login.
 pub(crate) fn available() -> bool {
-    crate::paths::state().join("soloist/cache/dbrts").is_file()
+    !matches!(cached_username(), Ok(None))
 }
 
 pub(super) async fn paired_username() -> anyhow::Result<Option<String>> {
@@ -83,21 +85,7 @@ impl SoloistAuth {
         let Some(stored) = tokio::task::spawn_blocking(move || store::read(&source)).await?? else {
             return Ok(None);
         };
-        let output = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::process::Command::new(crate::soloist::binary())
-                .arg("--version")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        anyhow::ensure!(output.status.success(), "Cannot query Soloist's version");
-        let text = std::str::from_utf8(&output.stdout)?;
-        let version = regex::Regex::new(r"(?i)soloist\s+(\d+(?:\.\d+){2,3})")?
-            .captures(text)
-            .and_then(|m| m.get(1))
-            .map(|m| m.as_str().to_owned())
-            .ok_or_else(|| anyhow::anyhow!("Cannot identify the installed Soloist version"))?;
+        let version = crate::soloist::version(&crate::soloist::binary()).await?;
         Ok(Some(Self {
             data,
             username: stored.username.clone(),

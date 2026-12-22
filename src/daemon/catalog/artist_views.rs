@@ -101,7 +101,7 @@ impl Catalog {
                 ArtistView {
                     id,
                     tracks: Arc::clone(&tracks),
-                    fetched: Instant::now(),
+                    fetched: background::assembled_at(),
                     used: Instant::now(),
                 },
             );

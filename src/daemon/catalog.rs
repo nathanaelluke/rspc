@@ -3,6 +3,7 @@ mod artist_views;
 mod artwork;
 mod background;
 mod browse;
+mod disk;
 mod library;
 mod people;
 mod playlist_views;
@@ -116,6 +117,8 @@ pub struct Catalog {
     next_request: Mutex<std::time::Instant>,
     cooldown: Mutex<Option<std::time::Instant>>,
     versions: std::sync::Mutex<HashMap<String, u64>>,
+    /// Why Spotify results are missing from replies that still succeeded.
+    notice: std::sync::Mutex<Option<String>>,
     demo_playlists: Mutex<BTreeMap<String, Vec<TrackInfo>>>,
     demo_liked: Mutex<Vec<TrackInfo>>,
     demo_saved_albums: Mutex<Vec<Value>>,
@@ -154,6 +157,7 @@ impl Catalog {
             next_request: Mutex::new(std::time::Instant::now()),
             cooldown: Mutex::new(None),
             versions: std::sync::Mutex::new(versions),
+            notice: std::sync::Mutex::new(None),
             demo_playlists: Mutex::new(BTreeMap::from([("Demo Mix".into(), demo_tracks())])),
             demo_liked: Mutex::new(demo_tracks()),
             demo_saved_albums: Mutex::new(demo_albums()),
@@ -177,6 +181,27 @@ impl Catalog {
             playlist_view_epoch: AtomicU64::new(0),
             playlist_views: Mutex::new(HashMap::new()),
         }
+    }
+    /// Local music stays usable while Spotify fails, but the missing half of a
+    /// result must be explained. People who never signed in see nothing.
+    pub fn report_partial(&self, error: &anyhow::Error) {
+        use crate::spotify::connection::Unavailable;
+        if background::is_background()
+            || error.downcast_ref::<Unavailable>() == Some(&Unavailable::NoLogin)
+        {
+            return;
+        }
+        log::warn!("showing local music only: {error:#}");
+        self.notice
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| format!("{error}; showing local music only"));
+    }
+    pub fn notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().clone()
+    }
+    pub fn clear_notice(&self) {
+        *self.notice.lock().unwrap() = None;
     }
     fn disk(&self, key: &str) -> std::path::PathBuf {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -266,6 +291,7 @@ impl Catalog {
                 return Err(error);
             }
         };
+        self.clear_notice();
         Ok(self.cache_response(generation, key, path, value).await)
     }
 
@@ -362,6 +388,7 @@ impl Catalog {
         if let Some(cached) = cached {
             let age = now().saturating_sub(cached.fetched);
             let value = cached.value.clone();
+            background::used_response(age);
             {
                 let mut memory = self.cache.lock().await;
                 // A disk read begun before invalidation may finish after the
@@ -371,7 +398,7 @@ impl Catalog {
                 }
                 cache_insert(&mut memory, key.clone(), cached);
             }
-            if age > 300 {
+            if age > background::max_age(path) {
                 let gate = self.request_gate(&key).await;
                 if background::is_background() {
                     // Keep warming within its request budget. Detached refresh
@@ -819,7 +846,10 @@ impl Catalog {
         let tracks = match spotify {
             Ok(t) => t,
             Err(e) if !local_available => return Err(e),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                self.report_partial(&e);
+                Vec::new()
+            }
         };
         let tracks = prefer_local_tracks(tracks, local_matches);
         Ok(self.remember(tracks).await)
@@ -933,7 +963,7 @@ impl Catalog {
         match spotify {
             Ok(v) => values.extend(v),
             Err(e) if !local_available => return Err(e),
-            Err(_) => {}
+            Err(e) => self.report_partial(&e),
         }
         Ok(values.into_iter().collect())
     }

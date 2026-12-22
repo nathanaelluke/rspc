@@ -29,11 +29,43 @@ pub struct Queue {
     pub consume_oneshot: bool,
 }
 impl Queue {
+    /// Load the saved queue. Unusable contents are set aside so that one bad
+    /// file cannot keep the daemon from starting. Read errors still fail: the
+    /// file may be intact, and an empty queue would later overwrite it.
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read queue {}", path.display()));
+            }
+        };
+        match Self::parse(&bytes) {
+            Ok(queue) => Ok(queue),
+            Err(error) => {
+                let backup = path.with_extension(format!(
+                    "corrupt-{}.json",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ")
+                ));
+                std::fs::rename(path, &backup)
+                    .with_context(|| format!("set aside unreadable queue {}", path.display()))?;
+                log::warn!(
+                    "saved queue is unreadable ({error:#}); starting empty, old file kept at {}",
+                    backup.display()
+                );
+                Ok(Self::default())
+            }
         }
-        let mut queue: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+    }
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut queue: Self = serde_json::from_slice(bytes)?;
         let mut ids = std::collections::HashSet::new();
         ensure!(
             queue.entries.iter().all(|e| ids.insert(e.id)),
@@ -160,11 +192,10 @@ impl Queue {
         );
         self.entries.drain(start..end);
         self.changed();
+        // The next row takes over. After the last row there is none, and falling
+        // back to an earlier one would replay a track that already finished.
         if self.current.is_some_and(|id| self.index(id).is_err()) {
-            self.current = self
-                .entries
-                .get(start.min(self.entries.len().saturating_sub(1)))
-                .map(|e| e.id);
+            self.current = self.entries.get(start).map(|e| e.id);
         }
         Ok(())
     }
@@ -203,6 +234,46 @@ mod tests {
             vec![ids[1], ids[2]]
         );
         assert!(q.next_id > 0);
+    }
+    #[test]
+    fn deleting_the_current_track_selects_only_a_later_one() {
+        let mut q = Queue::default();
+        let ids = q.add(vec![track(), track(), track()], 0).unwrap();
+        q.current = Some(ids[1]);
+        q.delete(1, 2).unwrap();
+        assert_eq!(q.current, Some(ids[2]));
+        q.delete(1, 2).unwrap();
+        assert_eq!(q.current, None);
+        assert_eq!(q.entries.len(), 1);
+    }
+    #[test]
+    fn unusable_queue_files_are_set_aside_instead_of_blocking_startup() {
+        let entry = serde_json::to_value(Entry {
+            id: 1,
+            track: track(),
+        })
+        .unwrap();
+        let duplicate =
+            serde_json::json!({"entries":[entry, entry],"next_id":2,"version":1,"current":null});
+        for contents in ["", "{\"entries\":[{\"id\":1,\"tra", &duplicate.to_string()] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            std::fs::write(&path, contents).unwrap();
+            assert!(Queue::load(&path).unwrap().entries.is_empty());
+            assert!(!path.exists());
+            let kept: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), contents);
+        }
+    }
+    #[test]
+    fn a_queue_that_cannot_be_read_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Queue::load(dir.path()).is_err());
+        assert!(dir.path().is_dir());
     }
     #[test]
     fn queue_roundtrips_with_private_permissions() {

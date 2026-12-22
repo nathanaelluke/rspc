@@ -367,7 +367,10 @@ async fn mixer_reports_cannot_replace_a_newer_volume_or_change_it_while_stopped(
         let mut player = engine.player.lock().await;
         player.backend = Some(Backend::Spotify);
         player.volume = 31;
-        player.volume_observed_at = Some(now);
+        player.volume_source = VolumeSource::Current {
+            at: now,
+            mpd: false,
+        };
     }
     engine
         .soloist_event(
@@ -861,4 +864,183 @@ async fn shuffle_consume_and_oneshot_do_not_reintroduce_finished_ids() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn deleting_the_last_playing_track_stops_unless_repeat_is_on() {
+    for paused in [false, true] {
+        let (_dir, engine) = fixture().await;
+        engine.play_id(3).await.unwrap();
+        if paused {
+            engine.pause(Some(true)).await.unwrap();
+        }
+        engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+        let state = engine.playback().await;
+        assert!(state.stopped);
+        assert!(state.entry.is_none());
+        assert_eq!(engine.player.lock().await.queue.entries.len(), 2);
+
+        let (_dir, engine) = fixture().await;
+        shuffle_option(&engine, "repeat", "1").await;
+        engine.play_id(3).await.unwrap();
+        if paused {
+            engine.pause(Some(true)).await.unwrap();
+        }
+        engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+        let state = engine.playback().await;
+        assert_eq!(state.entry.unwrap().id, 1);
+        assert_eq!((state.stopped, state.playing), (false, !paused));
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_last_row_in_random_mode_continues_with_unplayed_tracks() {
+    let (_dir, engine) = fixture().await;
+    shuffle_option(&engine, "random", "1").await;
+    engine.play_id(1).await.unwrap();
+    engine.play_id(3).await.unwrap();
+    engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+    assert_eq!(engine.playback().await.entry.unwrap().id, 2);
+    engine.edit_queue(|queue| queue.delete(1, 2)).await.unwrap();
+    assert!(engine.playback().await.stopped);
+}
+
+#[tokio::test]
+async fn previous_in_random_mode_follows_the_play_order_and_next_returns() {
+    let (_dir, engine) = fixture().await;
+    let track = engine.player.lock().await.queue.entries[0].track.clone();
+    engine
+        .edit_queue(|queue| queue.add(vec![track; 7], 3))
+        .await
+        .unwrap();
+    shuffle_option(&engine, "random", "1").await;
+    engine.play_id(5).await.unwrap();
+    let mut order = vec![5];
+    for _ in 0..6 {
+        engine.next(false).await.unwrap();
+        order.push(engine.playback().await.entry.unwrap().id);
+    }
+    for expected in order.iter().rev().skip(1) {
+        engine.next(true).await.unwrap();
+        assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
+    }
+    // The first track has nothing before it, so it restarts.
+    engine.next(true).await.unwrap();
+    assert_eq!(engine.playback().await.entry.unwrap().id, 5);
+    for expected in &order[1..] {
+        engine.next(false).await.unwrap();
+        assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
+    }
+    // Going back must not replay or drop anything from the rest of the cycle.
+    let mut all = shuffle_ids(&order);
+    all.extend(shuffle_pending(&engine).await);
+    assert_eq!(all.len(), 10);
+    assert_eq!(shuffle_pending(&engine).await.len(), 3);
+}
+
+#[tokio::test]
+async fn previous_in_random_mode_skips_deleted_tracks_and_crosses_cycles() {
+    let (_dir, engine) = fixture().await;
+    shuffle_option(&engine, "random", "1").await;
+    for id in [1, 2, 3] {
+        engine.play_id(id).await.unwrap();
+    }
+    engine.edit_queue(|queue| queue.delete(1, 2)).await.unwrap();
+    engine.next(true).await.unwrap();
+    assert_eq!(engine.playback().await.entry.unwrap().id, 1);
+
+    shuffle_option(&engine, "repeat", "1").await;
+    let mut order = vec![1];
+    for _ in 0..5 {
+        engine.next(false).await.unwrap();
+        order.push(engine.playback().await.entry.unwrap().id);
+    }
+    order.dedup();
+    for expected in order.iter().rev().skip(1) {
+        engine.next(true).await.unwrap();
+        assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
+    }
+}
+
+#[tokio::test]
+async fn playback_settings_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.json");
+    let new = || Engine::new(true, path.clone(), mpsc::unbounded_channel().0);
+    let engine = new().await.unwrap();
+    // The placeholder volume is not a setting, so it must never be saved.
+    shuffle_option(&engine, "repeat", "1").await;
+    shuffle_option(&engine, "random", "1").await;
+    shuffle_option(&engine, "single", "oneshot").await;
+    engine.flush().await.unwrap();
+    let engine = new().await.unwrap();
+    {
+        let p = engine.player.lock().await;
+        assert_eq!((p.repeat, p.random, p.single), (true, true, 2));
+        assert_eq!(p.options().volume, None);
+    }
+    engine.volume(30, false).await;
+    engine.flush().await.unwrap();
+    let engine = new().await.unwrap();
+    assert_eq!(engine.playback().await.volume, 30);
+    assert_eq!(engine.player.lock().await.options().volume, Some(30));
+}
+
+#[tokio::test]
+async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = |name: &str, volume, mpd_volume| {
+        let path = dir.path().join(name);
+        Options {
+            volume,
+            mpd_volume,
+            ..Default::default()
+        }
+        .save(&options::path(&path))
+        .unwrap();
+        Engine::new(true, path, mpsc::unbounded_channel().0)
+    };
+    let report = |value| AudioEvent::Volume {
+        value,
+        observed_at: Instant::now(),
+    };
+    let start = |p: &Player| {
+        (
+            p.start_volume(Backend::Spotify),
+            p.start_volume(Backend::Mpd),
+        )
+    };
+
+    // Soloist's own level when it connects must not reach MPD's mixer.
+    let engine = new("first.json", None, false).await.unwrap();
+    engine.soloist_event(0, report(100)).await.unwrap();
+    engine.soloist_event(0, report(95)).await.unwrap();
+    assert_eq!(engine.playback().await.volume, 95);
+    {
+        let p = engine.player.lock().await;
+        assert_eq!(start(&p), (None, None));
+        assert_eq!(p.options().volume, None);
+    }
+
+    // The previous run's level is for Soloist. MPD's may have changed since.
+    let engine = new("restored.json", Some(30), false).await.unwrap();
+    engine.soloist_event(0, report(100)).await.unwrap();
+    {
+        let mut p = engine.player.lock().await;
+        assert_eq!(p.volume, 30);
+        assert_eq!(start(&p), (Some(30), None));
+        p.backend = Some(Backend::Mpd);
+        p.request = Some(1);
+    }
+    engine
+        .audio_event(Backend::Mpd, 1, report(45))
+        .await
+        .unwrap();
+    let mut p = engine.player.lock().await;
+    assert_eq!(start(&p), (Some(45), Some(45)));
+    let options = p.options();
+    assert_eq!((options.volume, options.mpd_volume), (Some(45), true));
+    p.backend = Some(Backend::Spotify);
+    p.set_volume(50, Instant::now());
+    assert!(!p.options().mpd_volume);
 }

@@ -1,5 +1,6 @@
 use super::{
     catalog::Catalog,
+    options::{self, Options},
     queue::{Entry, Queue},
 };
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -43,15 +44,32 @@ pub struct Player {
     external: bool,
     loading: Option<Instant>,
     shuffle: Option<Shuffle>,
-    volume_observed_at: Option<Instant>,
+    volume_source: VolumeSource,
+}
+/// Where `Player::volume` comes from decides whether a player may receive it. A
+/// guess must never raise the volume of a player that is set lower.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VolumeSource {
+    /// Nothing is known yet.
+    Unknown,
+    /// Read from a player that is not in use. Good enough to show.
+    Idle,
+    /// Used in the previous run, with this kind of player. Soloist receives it
+    /// when playback starts, while MPD keeps whatever level it has now.
+    Restored { mpd: bool },
+    /// Set by the user or reported by the player in use.
+    Current { at: Instant, mpd: bool },
 }
 #[derive(Default)]
 struct Shuffle {
     played: HashSet<u32>,
     remaining: Vec<u32>,
     next_cycle: Vec<u32>,
+    /// Tracks in the order they played, ending with the current one.
+    history: VecDeque<u32>,
     queue_version: Option<u32>,
 }
+const MAX_SHUFFLE_HISTORY: usize = 1000;
 impl Shuffle {
     fn sync(&mut self, queue: &Queue, repeat: bool) {
         use rand::seq::SliceRandom;
@@ -59,6 +77,7 @@ impl Shuffle {
         if self.queue_version != Some(queue.version) {
             let live: HashSet<_> = queue.entries.iter().map(|entry| entry.id).collect();
             self.played.retain(|id| live.contains(id));
+            self.history.retain(|id| live.contains(id));
             self.played.extend(queue.current);
             self.remaining
                 .retain(|id| live.contains(id) && !self.played.contains(id));
@@ -79,6 +98,14 @@ impl Shuffle {
                 self.remaining.remove(0);
             } else {
                 self.remaining.retain(|candidate| *candidate != id);
+            }
+        }
+        if let Some(id) = queue.current
+            && self.history.back() != Some(&id)
+        {
+            self.history.push_back(id);
+            if self.history.len() > MAX_SHUFFLE_HISTORY {
+                self.history.pop_front();
             }
         }
         if repeat && self.remaining.is_empty() {
@@ -106,6 +133,16 @@ impl Shuffle {
             &self.remaining
         }
     }
+    /// Go back to the track that played before the current one, which becomes
+    /// the next one again. Returns nothing at the start of the history.
+    fn step_back(&mut self) -> Option<u32> {
+        let previous = *self.history.iter().nth_back(1)?;
+        let current = self.history.pop_back()?;
+        self.played.remove(&current);
+        self.remaining.retain(|id| *id != current);
+        self.remaining.insert(0, current);
+        Some(previous)
+    }
     fn advance_cycle(&mut self) {
         if self.remaining.is_empty() {
             self.played.clear();
@@ -123,6 +160,69 @@ impl Player {
             Some(PlayTarget::Position(0))
         } else {
             None
+        }
+    }
+
+    fn previous_target(&mut self, index: usize) -> PlayTarget {
+        match &mut self.shuffle {
+            Some(shuffle) if self.random && !self.stopped => shuffle
+                .step_back()
+                .map_or(PlayTarget::Position(index), PlayTarget::Id),
+            _ => PlayTarget::Position(index.saturating_sub(1)),
+        }
+    }
+
+    /// What plays once the current track has been removed from the queue.
+    fn replacement(&self) -> Option<PlayTarget> {
+        // `Queue::delete` already selected the next row, if there is one.
+        if let Some(id) = self.queue.current {
+            return Some(PlayTarget::Id(id));
+        }
+        if self.random
+            && let Some(shuffle) = &self.shuffle
+        {
+            return shuffle
+                .pending()
+                .iter()
+                .copied()
+                .find(|id| self.queue.index(*id).is_ok())
+                .map(PlayTarget::Shuffled);
+        }
+        let first = self.queue.entries.first().filter(|_| self.repeat)?;
+        Some(PlayTarget::Id(first.id))
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            repeat: self.repeat,
+            random: self.random,
+            single: self.single,
+            volume: (!matches!(
+                self.volume_source,
+                VolumeSource::Unknown | VolumeSource::Idle
+            ))
+            .then_some(self.volume),
+            mpd_volume: matches!(
+                self.volume_source,
+                VolumeSource::Restored { mpd: true } | VolumeSource::Current { mpd: true, .. }
+            ),
+        }
+    }
+
+    fn set_volume(&mut self, volume: u8, at: Instant) {
+        self.volume = volume;
+        self.volume_source = VolumeSource::Current {
+            at,
+            mpd: self.backend == Some(Backend::Mpd),
+        };
+    }
+
+    /// The volume to start a player with, if it should not keep its own.
+    fn start_volume(&self, backend: Backend) -> Option<u8> {
+        match self.volume_source {
+            VolumeSource::Current { .. } => Some(self.volume),
+            VolumeSource::Restored { .. } if backend == Backend::Spotify => Some(self.volume),
+            _ => None,
         }
     }
 
@@ -168,7 +268,11 @@ pub struct Engine {
     pub player: Mutex<Player>,
     pub events: watch::Sender<HashMap<&'static str, u64>>,
     pub shutdown: watch::Sender<bool>,
+    /// Connected frontends.
+    pub clients: watch::Sender<usize>,
+    announced_notice: std::sync::Mutex<Option<String>>,
     pub queue_path: PathBuf,
+    saved_options: std::sync::Mutex<Options>,
     soloist: RwLock<Option<Arc<Soloist>>>,
     soloist_init: Mutex<()>,
     soloist_epoch: AtomicU64,
@@ -210,6 +314,7 @@ impl Engine {
         tx: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Result<Arc<Self>> {
         let mut queue = Queue::load(&queue_path)?;
+        let options = Options::load(&options::path(&queue_path));
         let catalog = Arc::new(Catalog::new(demo));
         catalog
             .remember(queue.entries.iter().map(|e| e.track.clone()).collect())
@@ -223,12 +328,12 @@ impl Engine {
             catalog,
             player: Mutex::new(Player {
                 queue,
-                repeat: false,
-                random: false,
-                single: 0,
+                repeat: options.repeat,
+                random: options.random,
+                single: options.single,
                 stopped: true,
                 playing: false,
-                volume: 100,
+                volume: options.volume.unwrap_or(100),
                 position_ms: 0,
                 last_tick: Instant::now(),
                 pending_ids: Vec::new(),
@@ -238,11 +343,19 @@ impl Engine {
                 external: false,
                 loading: None,
                 shuffle: None,
-                volume_observed_at: None,
+                volume_source: match options.volume {
+                    Some(_) => VolumeSource::Restored {
+                        mpd: options.mpd_volume,
+                    },
+                    None => VolumeSource::Unknown,
+                },
             }),
             events,
             shutdown,
+            clients: watch::Sender::new(0),
+            announced_notice: std::sync::Mutex::new(None),
             queue_path,
+            saved_options: std::sync::Mutex::new(options),
             soloist: RwLock::new(None),
             soloist_init: Mutex::new(()),
             soloist_epoch: AtomicU64::new(0),
@@ -277,10 +390,20 @@ impl Engine {
             }
             result?;
         }
+        let options = self.player.lock().await.options();
+        if *self.saved_options.lock().unwrap() != options {
+            let path = options::path(&self.queue_path);
+            let latest = options.clone();
+            tokio::task::spawn_blocking(move || latest.save(&path))
+                .await
+                .context("settings persistence task failed")??;
+            *self.saved_options.lock().unwrap() = options;
+        }
         Ok(())
     }
     pub async fn clear_error(&self) {
         self.player.lock().await.error.clear();
+        self.catalog.clear_notice();
         self.changed(vec!["player"]);
     }
     pub async fn playback(&self) -> Playback {
@@ -294,7 +417,10 @@ impl Engine {
         if let Some(n) = self.soloist.read().await.as_ref().filter(|n| !n.invalid()) {
             return Ok(Arc::clone(n));
         }
-        self.soloist.write().await.take();
+        // Its files stay locked until it has exited.
+        if let Some(old) = self.soloist.write().await.take() {
+            old.shutdown().await;
+        }
         let epoch = self.soloist_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let n = Arc::new(Soloist::connect(epoch, self.tx.clone()).await?);
         *self.soloist.write().await = Some(Arc::clone(&n));
@@ -400,22 +526,19 @@ impl Engine {
     }
 
     async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
-        let (entry, previous_backend, mut volume, volume_known) = {
+        let (entry, previous_backend, backend, mut volume) = {
             let p = self.player.lock().await;
-            let index = target.index(&p.queue)?;
-            (
-                p.queue
-                    .entries
-                    .get(index)
-                    .context("queue position out of range")?
-                    .clone(),
-                p.backend,
-                p.volume,
-                p.volume_observed_at.is_some(),
-            )
+            let entry = p
+                .queue
+                .entries
+                .get(target.index(&p.queue)?)
+                .context("queue position out of range")?
+                .clone();
+            let uri = entry.track.uri.as_deref().context("track has no URI")?;
+            let backend = Backend::for_uri(uri)?;
+            (entry, p.backend, backend, p.start_volume(backend))
         };
         let uri = entry.track.uri.as_deref().context("track has no URI")?;
-        let backend = Backend::for_uri(uri)?;
         let mut soloist = None;
         let mut local = None;
         let request = if self.catalog.demo {
@@ -429,7 +552,7 @@ impl Engine {
                         if previous_backend == Some(Backend::Mpd)
                             && let Some(latest) = local.mixer_volume().await
                         {
-                            volume = latest;
+                            volume = Some(latest);
                         }
                         local.stop().await?;
                     }
@@ -466,14 +589,13 @@ impl Engine {
             p.external = false;
             p.backend = Some(backend);
             p.request = request;
-            if backend == Backend::Mpd || volume_known {
-                p.volume = volume;
-                p.volume_observed_at = Some(Instant::now());
+            if let Some(volume) = volume {
+                p.set_volume(volume, Instant::now());
             }
         }
         if let Some(soloist) = soloist {
             let result = async {
-                soloist.load(uri, volume_known.then_some(volume)).await?;
+                soloist.load(uri, volume).await?;
                 if position_ms > 0 {
                     soloist
                         .seek(position_ms.min(u32::MAX as u64) as u32)
@@ -660,8 +782,43 @@ impl Engine {
         self.changed(vec!["player"]);
         Ok(())
     }
+    /// Show MPD's volume until a player in use reports one, unless the previous
+    /// run used Spotify. Returns whether a volume is known.
+    pub async fn seed_volume(&self) -> bool {
+        let settled = |source| {
+            matches!(
+                source,
+                VolumeSource::Current { .. } | VolumeSource::Restored { mpd: false }
+            )
+        };
+        if self.catalog.demo || settled(self.player.lock().await.volume_source) {
+            return true;
+        }
+        let latest = self.catalog.local.volume().await;
+        let mut p = self.player.lock().await;
+        if let Some(volume) = latest
+            && !settled(p.volume_source)
+        {
+            if p.volume_source == VolumeSource::Unknown {
+                p.volume_source = VolumeSource::Idle;
+            }
+            if p.volume != volume {
+                p.volume = volume;
+                drop(p);
+                self.changed(vec!["mixer"]);
+            }
+            return true;
+        }
+        p.volume_source != VolumeSource::Unknown
+    }
     pub async fn volume(&self, value: i64, relative: bool) {
         let _control = self.control.lock().await;
+        if relative && !self.seed_volume().await {
+            self.player.lock().await.error =
+                "Volume is unknown until playback starts; set an exact volume instead".into();
+            self.changed(vec!["player"]);
+            return;
+        }
         let (volume, backend) = {
             let p = self.player.lock().await;
             let volume = value
@@ -683,8 +840,7 @@ impl Engine {
             }
         };
         let mut p = self.player.lock().await;
-        p.volume = volume;
-        p.volume_observed_at = Some(Instant::now());
+        p.set_volume(volume, Instant::now());
         if let Err(error) = result {
             p.error = error.to_string();
         }
@@ -705,10 +861,10 @@ impl Engine {
             return Ok(());
         }
         let (next, old) = {
-            let p = self.player.lock().await;
+            let mut p = self.player.lock().await;
             let i = p.queue.cursor().unwrap_or(0);
             let next = if previous {
-                Some(PlayTarget::Position(i.saturating_sub(1)))
+                Some(p.previous_target(i))
             } else {
                 p.next_target(i)
             };
@@ -761,20 +917,30 @@ impl Engine {
 
     pub async fn edit_queue<T>(&self, edit: impl FnOnce(&mut Queue) -> Result<T>) -> Result<T> {
         let _control = self.control.lock().await;
-        let (value, changed_current, current, stopped, paused) = {
+        let (value, changed_current, replacement, paused) = {
             let mut p = self.player.lock().await;
             let old = p.queue.current;
             let value = edit(&mut p.queue)?;
+            let changed = old != p.queue.current;
+            let replacement = if changed && !p.stopped {
+                let target = p.replacement();
+                p.queue.current = target
+                    .as_ref()
+                    .and_then(|target| target.index(&p.queue).ok())
+                    .map(|index| p.queue.entries[index].id);
+                target
+            } else {
+                None
+            };
             (
                 value,
-                old != p.queue.current,
-                p.queue.current,
-                p.stopped,
+                changed,
+                replacement,
                 !p.playing && p.loading.is_none(),
             )
         };
         let transition = if changed_current {
-            match current.filter(|_| !stopped) {
+            match replacement {
                 Some(_) if paused => {
                     // Selecting a replacement must not briefly start audio.
                     // Resume will load it and apply any seek made while paused.
@@ -783,7 +949,7 @@ impl Engine {
                     self.changed(vec!["player"]);
                     Ok(())
                 }
-                Some(id) => self.play_inner(PlayTarget::Id(id)).await,
+                Some(target) => self.play_inner(target).await,
                 None => {
                     self.stop_inner().await;
                     Ok(())
@@ -1104,13 +1270,19 @@ impl Engine {
                 drop(p);
                 self.changed(vec!["player"]);
             }
-            AudioEvent::Volume { value, observed_at }
-                if p.volume_observed_at
-                    .is_none_or(|last| p.backend == Some(backend) && observed_at >= last) =>
-            {
-                p.volume_observed_at = Some(observed_at);
-                if p.volume != value {
-                    p.volume = value;
+            AudioEvent::Volume { value, observed_at } => {
+                let changed = p.volume != value;
+                match p.volume_source {
+                    VolumeSource::Current { at, .. } if observed_at < at => return Ok(()),
+                    _ if p.backend == Some(backend) => p.set_volume(value, observed_at),
+                    // Soloist reports its own level as soon as it connects.
+                    VolumeSource::Unknown | VolumeSource::Idle => {
+                        p.volume = value;
+                        p.volume_source = VolumeSource::Idle;
+                    }
+                    _ => return Ok(()),
+                }
+                if changed {
                     drop(p);
                     self.changed(vec!["mixer"]);
                 }
@@ -1123,7 +1295,17 @@ impl Engine {
         let history = track.clone();
         tokio::task::spawn_blocking(move || crate::spotify::record(&history));
     }
+    /// Status includes the catalog's notice, so tell listeners when it changes.
+    fn announce_notice(&self) {
+        let notice = self.catalog.notice();
+        let mut announced = self.announced_notice.lock().unwrap();
+        if *announced != notice {
+            *announced = notice;
+            self.changed(vec!["player"]);
+        }
+    }
     pub async fn tick(&self) -> Result<()> {
+        self.announce_notice();
         match self.catalog.reload_playlist_settings().await {
             Ok(true) => self.changed(vec!["stored_playlist"]),
             Err(error) => log::warn!("playlist exclusions: {error:#}"),

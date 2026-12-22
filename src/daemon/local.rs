@@ -119,6 +119,13 @@ fn mixer_unavailable(error: &anyhow::Error) -> bool {
                     && message.ends_with("; disconnected"))
         })
 }
+fn output_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailure>()
+        .is_some_and(|failure| {
+            failure.0.starts_with("ACK [50@") && failure.0.contains("] {moveoutput} ")
+        })
+}
 fn disconnected(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.to_string() == "MPD disconnected"
@@ -462,6 +469,10 @@ impl Library {
     pub async fn request(&self, command: &str) -> Result<Vec<u8>> {
         self.request_inner(command, None).await
     }
+    /// The volume MPD reports before rspc has taken over its output.
+    pub async fn volume(&self) -> Option<u8> {
+        status_volume(&fields(&self.request("status").await.ok()?))
+    }
     pub async fn artwork(
         &self,
         command: &str,
@@ -487,6 +498,7 @@ impl Library {
                     | "readpicture"
                     | "albumart"
                     | "decoders"
+                    | "status"
             )
         );
         if !read_only && let Some(wire) = slot.as_mut() {
@@ -818,35 +830,48 @@ impl Player {
             result => result.map(|_| ()),
         }
     }
+    /// Move an output into the wire's current partition. This is a no-op when
+    /// it is already there. Returns false if MPD no longer has the output.
+    ///
+    /// Ownership cannot be read from `outputs`: MPD 0.24 reports an output held
+    /// by another partition as a "dummy", but 0.25 reports its real plugin.
+    async fn move_output(wire: &mut Wire, name: &str) -> Result<bool> {
+        match wire.command(&format!("moveoutput {}", quote(name)?)).await {
+            Ok(_) => Ok(true),
+            Err(error) if output_missing(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    async fn forget_lease(&self, p: &mut PlayerState) {
+        p.lease = None;
+        let _ = tokio::fs::remove_file(&self.lease_path).await;
+    }
     async fn claim(&self, p: &mut PlayerState) -> Result<()> {
-        if let Some(lease) = &p.lease {
-            let lease = lease.clone();
+        if let Some(lease) = p.lease.clone() {
             p.wire
                 .command(&format!("partition {}", quote(PARTITION)?))
                 .await?;
             // A saved lease can survive a crash or an MPD restart. Reclaim
             // the recorded output if it has returned to the default partition.
-            let mut values = outputs(&p.wire.command("outputs").await?);
-            if !values.iter().any(|o| {
-                o.get("outputname") == Some(&lease.name)
-                    && o.get("plugin").is_none_or(|p| p != "dummy")
-            }) {
+            if Self::move_output(&mut p.wire, &lease.name).await? {
+                let values = outputs(&p.wire.command("outputs").await?);
+                let output = values
+                    .iter()
+                    .find(|o| o.get("outputname") == Some(&lease.name))
+                    .context("MPD output is missing")?;
                 p.wire
-                    .command(&format!("moveoutput {}", quote(&lease.name)?))
+                    .command(&format!(
+                        "enableoutput {}",
+                        output.get("outputid").context("MPD output has no ID")?
+                    ))
                     .await?;
-                values = outputs(&p.wire.command("outputs").await?);
+                return Ok(());
             }
-            let output = values
-                .iter()
-                .find(|o| o.get("outputname") == Some(&lease.name))
-                .context("MPD output is missing")?;
-            p.wire
-                .command(&format!(
-                    "enableoutput {}",
-                    output.get("outputid").context("MPD output has no ID")?
-                ))
-                .await?;
-            return Ok(());
+            log::warn!(
+                "MPD output {:?} no longer exists; selecting another output",
+                lease.name
+            );
+            self.forget_lease(p).await;
         }
         p.wire.command("partition \"default\"").await?;
         let status = fields(&p.wire.command("status").await?);
@@ -892,7 +917,14 @@ impl Player {
         p.wire.command(&format!("enableoutput {id}")).await?;
         Ok(())
     }
-    pub async fn load(&self, uri: &str, request: u64, volume: u8, position_ms: u64) -> Result<()> {
+    /// Start a track. Without a requested volume, MPD keeps its own.
+    pub async fn load(
+        &self,
+        uri: &str,
+        request: u64,
+        volume: Option<u8>,
+        position_ms: u64,
+    ) -> Result<()> {
         let mut p = self.state.lock().await;
         let result = match self
             .load_inner(&mut p, uri, request, volume, position_ms)
@@ -915,7 +947,7 @@ impl Player {
         p: &mut PlayerState,
         uri: &str,
         request: u64,
-        volume: u8,
+        volume: Option<u8>,
         position_ms: u64,
     ) -> Result<()> {
         let file = uri.strip_prefix("mpd:").context("expected an MPD URI")?;
@@ -926,7 +958,7 @@ impl Player {
         let volume = if p.current.is_some() {
             status_volume(&fields(&p.wire.command("status").await?))
         } else {
-            Some(volume)
+            volume
         };
         self.claim(p).await?;
         for command in [
@@ -1091,30 +1123,11 @@ impl Player {
             result => result,
         }
     }
-    async fn stop_inner(&self, p: &mut PlayerState) -> Result<()> {
-        let partitions = p.wire.command("listpartitions").await?;
-        let exists = String::from_utf8_lossy(&partitions)
-            .lines()
-            .any(|line| line == format!("partition: {PARTITION}"));
-        if exists {
-            p.wire
-                .command(&format!("partition {}", quote(PARTITION)?))
-                .await?;
-            p.wire.command("stop").await?;
-        }
-        if let Some(lease) = p.lease.clone() {
-            p.wire
-                .command(&format!("partition {}", quote(&lease.origin)?))
-                .await?;
-            let owned = outputs(&p.wire.command("outputs").await?).iter().any(|o| {
-                o.get("outputname") == Some(&lease.name)
-                    && o.get("plugin").is_none_or(|p| p != "dummy")
-            });
-            if !owned {
-                p.wire
-                    .command(&format!("moveoutput {}", quote(&lease.name)?))
-                    .await?;
-            }
+    async fn release(&self, p: &mut PlayerState, lease: &Lease) -> Result<()> {
+        p.wire
+            .command(&format!("partition {}", quote(&lease.origin)?))
+            .await?;
+        if Self::move_output(&mut p.wire, &lease.name).await? {
             let reply = p.wire.command("outputs").await?;
             let output = outputs(&reply)
                 .into_iter()
@@ -1131,8 +1144,27 @@ impl Player {
             {
                 return Err(error);
             }
-            p.lease = None;
-            let _ = tokio::fs::remove_file(&self.lease_path).await;
+        } else {
+            // There is nothing left to return. Keeping the lease would block
+            // both players until its file was deleted by hand.
+            log::warn!("MPD output {:?} no longer exists", lease.name);
+        }
+        self.forget_lease(p).await;
+        Ok(())
+    }
+    async fn stop_inner(&self, p: &mut PlayerState) -> Result<()> {
+        let partitions = p.wire.command("listpartitions").await?;
+        let exists = String::from_utf8_lossy(&partitions)
+            .lines()
+            .any(|line| line == format!("partition: {PARTITION}"));
+        if exists {
+            p.wire
+                .command(&format!("partition {}", quote(PARTITION)?))
+                .await?;
+            p.wire.command("stop").await?;
+        }
+        if let Some(lease) = p.lease.clone() {
+            self.release(p, &lease).await?;
         }
         if exists {
             p.wire

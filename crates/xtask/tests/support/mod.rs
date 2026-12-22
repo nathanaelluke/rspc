@@ -127,6 +127,8 @@ pub struct Harness {
     pub socket: PathBuf,
     pub demo: bool,
     pub extra: Vec<OsString>,
+    /// Text that shows the terminal interface has loaded its queue.
+    pub ready: &'static str,
     pub daemon: Option<Process>,
     pub mpd: Option<Process>,
 }
@@ -157,6 +159,8 @@ impl Harness {
             env.remove(std::ffi::OsStr::new(key));
         }
         env.insert("TERM".into(), "xterm-256color".into());
+        // Tests must never open the developer's browser.
+        env.insert("SSH_CONNECTION".into(), "fixture".into());
         for (key, dir) in [
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_STATE_HOME", "state"),
@@ -176,6 +180,7 @@ impl Harness {
             socket,
             demo,
             extra: Vec::new(),
+            ready: "Morning Light",
             daemon: None,
             mpd: None,
         })
@@ -388,7 +393,9 @@ impl Harness {
                     Err(e) => return Err(e.into()),
                 }
             }
-            if populated.is_none() && screen.contains("Morning Light") {
+            if populated.is_none()
+                && (screen.contains(self.ready) || screen.contains("Paste the key here"))
+            {
                 populated = Some(start.elapsed());
                 next = Some(Instant::now() + Duration::from_millis(150));
                 if hangup {
@@ -586,7 +593,9 @@ impl Harness {
         fs::create_dir(h.path("playlists"))?;
         for (name, seconds) in [
             ("short.wav", 0.45),
-            ("long.wav", 8.0),
+            // MPD's player thread sometimes stalls for about five seconds; the
+            // track must outlast that for the control tests to stay meaningful.
+            ("long.wav", 30.0),
             ("sentinel.wav", 1.0),
         ] {
             wav(&h.path(&format!("music/{name}")), seconds)?;
@@ -619,7 +628,7 @@ impl Harness {
             ("spotify:track:first", "Morning Light", 1200),
             ("mpd:short.wav", "short.wav", 450),
             ("spotify:track:last", "Last Spotify Song", 1200),
-            ("mpd:long.wav", "long.wav", 8000),
+            ("mpd:long.wav", "long.wav", 30000),
         ];
         let entries:Vec<_>=entries.iter().enumerate().map(|(i,(uri,name,duration))|json!({"id":i+1,"track":{"uri":uri,"name":name,"artists":["Fixture Artist"],"album":"Mixed Queue","duration_ms":duration}})).collect();
         fs::create_dir_all(h.path("state/rspc"))?;
@@ -627,6 +636,8 @@ impl Harness {
             h.path("state/rspc/queue.json"),
             serde_json::to_vec(&json!({"entries":entries,"next_id":4,"version":1,"current":null}))?,
         )?;
+        // The fixture has no Spotify account to sign in to at launch.
+        fs::write(h.path("state/rspc/spotify-setup-declined"), "")?;
         h.start()?;
         wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
         Ok(h)

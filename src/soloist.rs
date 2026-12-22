@@ -1,5 +1,6 @@
 //! Spotify's official Soloist player, controlled over one persistent local socket.
 pub(crate) mod discovery;
+mod process;
 use crate::{
     model::{ArtistRef, TrackInfo},
     playback::{AudioEvent, AudioUpdate},
@@ -413,6 +414,62 @@ fn find_binary(
         .find(executable)
         .unwrap_or_else(|| state.join("soloist-bin/soloist"))
 }
+/// The installed player's version, as it is reported to Spotify.
+pub(crate) async fn version(executable: &Path) -> Result<String> {
+    let output = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        Command::new(executable)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Soloist did not report its version")??;
+    ensure!(output.status.success(), "Cannot query Soloist's version");
+    parse_version(std::str::from_utf8(&output.stdout)?)
+        .context("Cannot identify the installed Soloist version")
+}
+fn parse_version(text: &str) -> Option<String> {
+    regex::Regex::new(r"(?i)soloist\s+(\d+(?:\.\d+){2,3})")
+        .expect("valid version pattern")
+        .captures(text)
+        .map(|found| found[1].to_owned())
+}
+/// Soloist 1.4 added a way to receive the key on standard input.
+fn accepts_private_key(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    let part = |value: Option<Option<u32>>| value.flatten().unwrap_or(0);
+    (part(parts.next()), part(parts.next())) >= (1, 4)
+}
+/// Hand the key to Soloist without putting it on a command line, where every
+/// user of this computer could read it. Soloist keeps it in its data directory.
+async fn store_key(executable: &Path, data: &Path, key: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    check_api_key(key)?;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut child = Command::new(executable)
+            .arg("setup-api-key")
+            .arg("-D")
+            .arg(data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = child.stdin.take().context("Soloist has no input")?;
+        input.write_all(format!("{key}\n").as_bytes()).await?;
+        drop(input);
+        Ok::<_, anyhow::Error>(child.wait().await?)
+    })
+    .await
+    .context("Soloist did not finish saving the API key")??;
+    ensure!(
+        result.success(),
+        "Soloist could not save the API key ({result})"
+    );
+    Ok(())
+}
 pub fn key_file() -> PathBuf {
     crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/soloist-api-key")
 }
@@ -420,11 +477,25 @@ pub(crate) fn api_key() -> Result<String> {
     let key = std::env::var("RSPC_SOLOIST_API_KEY")
         .ok()
         .or_else(|| std::fs::read_to_string(key_file()).ok())
-        .context(
-            "Soloist API key missing: save it in ~/.config/rspc/soloist-api-key and run rspc login",
-        )?;
-    ensure!(!key.trim().is_empty(), "Soloist API key file is empty");
+        .context("Soloist API key missing; run rspc login to add it")?;
+    ensure!(
+        !key.trim().is_empty(),
+        "Soloist API key is empty; run rspc login to add it"
+    );
     Ok(key.trim().into())
+}
+/// Reject text that cannot be a key. Spotify checks the key itself at login.
+pub(crate) fn check_api_key(key: &str) -> Result<()> {
+    ensure!(
+        key.len() <= 4096 && !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()),
+        "That does not look like a Soloist API key; copy the whole key and try again"
+    );
+    Ok(())
+}
+/// Save the user's own key where only they can read it.
+pub(crate) fn save_api_key(key: &str) -> Result<()> {
+    check_api_key(key)?;
+    crate::paths::write_private_file_atomic(&key_file(), format!("{key}\n").as_bytes())
 }
 
 impl Soloist {
@@ -466,15 +537,31 @@ impl Soloist {
         let cache = crate::paths::cache().join("soloist");
         crate::paths::ensure_private_dir(&data)?;
         crate::paths::ensure_private_dir(&cache)?;
+        {
+            let data = data.clone();
+            tokio::task::spawn_blocking(move || process::stop_orphan(&data)).await?;
+        }
+        let private_key = accepts_private_key(&version(&executable).await?);
+        if private_key {
+            store_key(&executable, &data, &key).await?;
+        } else {
+            log::warn!(
+                "this Soloist only takes its API key on the command line, where other users of this computer can see it; update Soloist to 1.4 or later"
+            );
+        }
         use std::os::unix::fs::OpenOptionsExt;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(crate::paths::state().join("soloist.log"))?;
-        let mut child = Command::new(executable)
-            .args(["-n", "rspc", "-k"])
-            .arg(key)
+        let mut command = Command::new(executable);
+        command.args(["-n", "rspc"]);
+        if !private_key {
+            command.arg("-k").arg(key);
+        }
+        process::die_with_daemon(&mut command);
+        let mut child = command
             .arg("-D")
             .arg(&data)
             .arg("-C")
@@ -486,7 +573,11 @@ impl Soloist {
             .kill_on_drop(true)
             .spawn()
             .context("starting Soloist")?;
-        let id = child.id().context("Soloist has no process id")?.to_string();
+        let id = child.id().context("Soloist has no process id")?;
+        if let Err(error) = process::record(&data, id) {
+            log::warn!("could not record the player's process: {error:#}");
+        }
+        let id = id.to_string();
         let start = Instant::now();
         let (endpoint, socket) = loop {
             if let Some(status) = child.try_wait()? {
@@ -529,7 +620,7 @@ impl Soloist {
         }
         // The first auth event can precede restoration of a saved session.
         // Pairing still needs an unauthenticated receiver when no store exists.
-        if data.join("cache/dbrts").is_file() {
+        if crate::spotify::login::audio_available() {
             soloist.wait_for_restored_login().await;
         }
         Ok(soloist)

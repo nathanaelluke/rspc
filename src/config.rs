@@ -40,32 +40,34 @@ struct Config {
 #[derive(Default)]
 pub struct PlaylistSettings {
     path: Option<PathBuf>,
-    modified: Option<SystemTime>,
+    /// The version of the file seen last, whether or not it could be used.
+    seen: Option<Option<SystemTime>>,
     pub rules: PlaylistExclusions,
 }
 impl PlaylistSettings {
     pub fn configure(&mut self, path: Option<PathBuf>) -> Result<()> {
         self.path = path;
-        self.modified = None;
-        self.refresh()?;
-        Ok(())
+        self.seen = None;
+        self.refresh().map(|_| ())
     }
     pub fn refresh(&mut self) -> Result<bool> {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        let modified = std::fs::metadata(path)
-            .with_context(|| format!("read rspc config {}", path.display()))?
-            .modified()?;
-        if self.modified == Some(modified) {
+        let metadata =
+            std::fs::metadata(path).with_context(|| format!("read rspc config {}", path.display()));
+        // Report each problem once instead of on every check. The rules in use
+        // stay in force until the file changes to something readable.
+        let modified = metadata.as_ref().ok().and_then(|file| file.modified().ok());
+        if self.seen.replace(modified) == Some(modified) {
             return Ok(false);
         }
+        metadata?;
         let text = std::fs::read_to_string(path)?;
         let config: Config = ron::from_str(&text)
             .with_context(|| format!("read Spotify settings from {}", path.display()))?;
         let changed = config.spotify != self.rules;
         self.rules = config.spotify;
-        self.modified = Some(modified);
         Ok(changed)
     }
 }
@@ -103,6 +105,33 @@ mod tests {
         assert_eq!(config.spotify.exclude_playlists, ["Old Mix"]);
         let defaults: Config = ron::from_str("(address: \"/tmp/mpd.sock\",)").unwrap();
         assert_eq!(defaults.spotify, PlaylistExclusions::default());
+    }
+    #[test]
+    fn a_broken_config_is_reported_once_and_keeps_the_previous_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ron");
+        let write = |text: &str, second: u64| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second))
+                .unwrap();
+        };
+        write("(spotify:(exclude_playlists:[\"Old Mix\"]))", 1);
+        let mut settings = PlaylistSettings::default();
+        settings.configure(Some(path.clone())).unwrap();
+        write("(spotify:(exclude_playlists:[\"Old", 2);
+        assert!(settings.refresh().is_err());
+        assert!(!settings.refresh().unwrap());
+        assert!(settings.rules.playlist("", "Old Mix"));
+        write("()", 3);
+        assert!(settings.refresh().unwrap());
+        assert!(!settings.rules.playlist("", "Old Mix"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(settings.refresh().is_err());
+        assert!(!settings.refresh().unwrap());
     }
     #[test]
     fn original_rmpc_example_needs_no_spotify_section() {

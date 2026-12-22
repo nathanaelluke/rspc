@@ -177,7 +177,7 @@ pub fn recipes(root: &Path, artifacts: &Path, output: &Path) -> Result<()> {
   binary "rspc-#{{version}}/bin/rspc-ui"
 
   caveats <<~EOS
-    Spotify playback needs your own Soloist API key and `rspc login`.
+    Run `rspc` to sign in. Spotify requires your own Soloist API key.
     See {REPOSITORY}/blob/main/README.md#spotify-setup
     Refresh expiring builds with: brew upgrade --cask --greedy spotify-soloist
     Stop rspc before replacing its running player.

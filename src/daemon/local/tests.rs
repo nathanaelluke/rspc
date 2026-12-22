@@ -78,10 +78,7 @@ async fn handoff_reconnects_and_restores_output_after_an_idle_disconnect() {
             ("partition \"rspc\"", "OK\n"),
             ("stop", "OK\n"),
             ("partition \"default\"", "OK\n"),
-            (
-                "outputs",
-                "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
-            ),
+            ("moveoutput \"fixture\"", "OK\n"),
             (
                 "outputs",
                 "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
@@ -309,6 +306,7 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
         for (expected, response) in [
             ("partition \"rspc\"", "OK\n"),
             ("partition \"rspc\"", "OK\n"),
+            ("moveoutput \"fixture\"", "OK\n"),
             (
                 "outputs",
                 "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
@@ -346,7 +344,7 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
     });
     tokio::time::timeout(
         Duration::from_secs(3),
-        player.load("mpd:next.flac", 2, 25, 0),
+        player.load("mpd:next.flac", 2, Some(25), 0),
     )
     .await
     .unwrap()
@@ -381,6 +379,7 @@ async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
             ("ping", "OK\n"),
             ("status", "volume: 40\nOK\n"),
             ("partition \"rspc\"", "OK\n"),
+            ("moveoutput \"fixture\"", "OK\n"),
             (
                 "outputs",
                 "outputid: 0\noutputname: fixture\nplugin: pulse\nOK\n",
@@ -405,6 +404,7 @@ async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
         ("partition \"rspc\"", "OK\n"),
         ("status", "volume: 40\nOK\n"),
         ("partition \"rspc\"", "OK\n"),
+        ("moveoutput \"fixture\"", "OK\n"),
         (
             "outputs",
             "outputid: 0\noutputname: fixture\nplugin: pulse\nOK\n",
@@ -440,7 +440,7 @@ async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
     });
     tokio::time::timeout(
         Duration::from_secs(5),
-        player.load("mpd:next.flac", 2, 40, 0),
+        player.load("mpd:next.flac", 2, Some(40), 0),
     )
     .await
     .unwrap()
@@ -614,6 +614,7 @@ async fn check_load_volume(
     }
     commands.extend([
         ("partition \"rspc\"".into(), "OK\n".into()),
+        ("moveoutput \"fixture\"".into(), "OK\n".into()),
         (
             "outputs".into(),
             "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n".into(),
@@ -711,7 +712,7 @@ async fn check_load_volume(
     };
     tokio::time::timeout(
         Duration::from_secs(5),
-        player.load("mpd:next.flac", 2, 40, position_ms),
+        player.load("mpd:next.flac", 2, Some(40), position_ms),
     )
     .await
     .unwrap()
@@ -831,4 +832,96 @@ async fn oversized_binary_chunks_are_rejected_before_allocation() {
             .to_string()
             .contains("too large")
     );
+}
+
+const FOREIGN_OUTPUT: &str =
+    "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 0\nOK\n";
+const NO_OUTPUT: &str = "ACK [50@0] {moveoutput} No such output\n";
+
+fn connected_player(
+    commands: Vec<(&'static str, &'static str)>,
+    lease_path: PathBuf,
+) -> (Player, tokio::task::JoinHandle<()>) {
+    let (client, server) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        let mut server = BufStream::new(server);
+        for (expected, reply) in commands {
+            let mut command = String::new();
+            server.read_line(&mut command).await.unwrap();
+            assert_eq!(command.trim_end(), expected);
+            server.write_all(reply.as_bytes()).await.unwrap();
+            server.flush().await.unwrap();
+        }
+    });
+    let mut player = expired_player(Settings::default(), lease_path, true);
+    player.state.get_mut().wire = Wire::new(Box::new(client));
+    (player, task)
+}
+
+#[tokio::test]
+async fn stopping_returns_an_output_that_mpd_0_25_lists_with_its_real_plugin() {
+    // The first listing would look like ownership if the plugin were trusted.
+    let directory = tempfile::tempdir().unwrap();
+    let (player, server) = connected_player(
+        vec![
+            (
+                "listpartitions",
+                "partition: default\npartition: rspc\nOK\n",
+            ),
+            ("partition \"rspc\"", "OK\n"),
+            ("stop", "OK\n"),
+            ("partition \"default\"", "OK\n"),
+            ("moveoutput \"fixture\"", "OK\n"),
+            ("outputs", FOREIGN_OUTPUT),
+            ("partition \"rspc\"", "OK\n"),
+        ],
+        directory.path().join("lease.json"),
+    );
+    player.stop().await.unwrap();
+    server.await.unwrap();
+    assert!(player.state.lock().await.lease.is_none());
+}
+
+#[tokio::test]
+async fn a_lease_on_a_removed_output_is_dropped_so_spotify_can_play() {
+    let directory = tempfile::tempdir().unwrap();
+    let lease_path = directory.path().join("lease.json");
+    std::fs::write(&lease_path, "{}").unwrap();
+    let (player, server) = connected_player(
+        vec![
+            (
+                "listpartitions",
+                "partition: default\npartition: rspc\nOK\n",
+            ),
+            ("partition \"rspc\"", "OK\n"),
+            ("stop", "OK\n"),
+            ("partition \"default\"", "OK\n"),
+            ("moveoutput \"fixture\"", NO_OUTPUT),
+            ("partition \"rspc\"", "OK\n"),
+        ],
+        lease_path.clone(),
+    );
+    player.stop().await.unwrap();
+    server.await.unwrap();
+    assert!(player.state.lock().await.lease.is_none());
+    assert!(!lease_path.exists());
+}
+
+#[tokio::test]
+async fn a_failed_output_move_keeps_the_lease_for_another_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let (player, server) = connected_player(
+        vec![
+            ("listpartitions", "partition: default\nOK\n"),
+            ("partition \"default\"", "OK\n"),
+            (
+                "moveoutput \"fixture\"",
+                "ACK [4@0] {moveoutput} you don't have permission for \"moveoutput\"\n",
+            ),
+        ],
+        directory.path().join("lease.json"),
+    );
+    assert!(player.stop().await.is_err());
+    server.await.unwrap();
+    assert!(player.state.lock().await.lease.is_some());
 }

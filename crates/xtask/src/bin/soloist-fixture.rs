@@ -1,5 +1,5 @@
 //! Local player fixture. It never contacts Spotify or opens an audio device.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -38,8 +38,13 @@ fn write(path: PathBuf, value: Value) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    // Soloist before 1.4 can only take its key as an argument.
+    let legacy = std::env::var_os("RSPC_FIXTURE_LEGACY_SOLOIST").is_some();
     if args.iter().any(|a| a == "--version") {
-        println!("Soloist 1.3.10.0 fixture");
+        println!(
+            "soloist {} fixture",
+            if legacy { "1.3.10.0" } else { "2.1.1.4" }
+        );
         return Ok(());
     }
     let data = PathBuf::from(
@@ -49,6 +54,18 @@ async fn main() -> Result<()> {
             .clone(),
     );
     std::fs::create_dir_all(&data)?;
+    let key = data.join("fixture-key");
+    if args[1] == "setup-api-key" {
+        ensure!(!legacy, "Unknown command");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        std::fs::write(key, line.trim_end())?;
+        return Ok(());
+    }
+    ensure!(
+        args.iter().any(|arg| arg == "-k") == legacy && (legacy || key.exists()),
+        "The API key arrived the wrong way"
+    );
     std::fs::write(data.join("soloist.pid"), std::process::id().to_string())?;
     if let Some(delay) = read(data.join("fixture-startup-delay.json")).and_then(|v| v.as_f64()) {
         tokio::time::sleep(Duration::from_secs_f64(delay)).await;

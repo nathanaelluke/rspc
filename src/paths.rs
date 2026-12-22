@@ -58,6 +58,27 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+/// Keep a log that other processes append to within bounds. The previous part
+/// moves to `<name>.old`; the file itself stays, because it is still open.
+pub fn limit_log(path: &Path, max_bytes: u64) -> Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.len() <= max_bytes {
+        return Ok(());
+    }
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".old");
+    // Copying keeps the mode, so the old part stays private too.
+    std::fs::copy(path, PathBuf::from(old))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -86,6 +107,29 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn large_logs_are_moved_aside_while_writers_keep_their_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("daemon.log");
+        limit_log(&path, 4).unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"1234").unwrap();
+        limit_log(&path, 4).unwrap();
+        assert!(!temp.path().join("daemon.log.old").exists());
+        writer.write_all(b"5").unwrap();
+        limit_log(&path, 4).unwrap();
+        writer.write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let old = temp.path().join("daemon.log.old");
+        assert_eq!(std::fs::read(&old).unwrap(), b"12345");
+        assert_eq!(old.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

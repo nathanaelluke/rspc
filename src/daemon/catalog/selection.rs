@@ -79,9 +79,15 @@ impl Catalog {
                 liked.extend(albums);
                 liked
             }
-            (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) => tracks,
+            (Ok(tracks), Err(error)) | (Err(error), Ok(tracks)) => {
+                self.report_partial(&error);
+                tracks
+            }
             (Err(error), Err(_)) if local.is_err() => return Err(error),
-            (Err(_), Err(_)) => Vec::new(),
+            (Err(error), Err(_)) => {
+                self.report_partial(&error);
+                Vec::new()
+            }
         };
         let mut seen = HashSet::new();
         tracks.retain(|track| {

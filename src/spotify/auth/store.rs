@@ -52,6 +52,8 @@ pub(super) fn read_username(data: &Path) -> Result<Option<String>> {
 
 fn read_bytes(data: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     match private_file(&data.join("cache/dbrts")) {
+        // Soloist creates an empty store at startup, before anyone signs in.
+        Ok(bytes) if bytes.is_empty() => Ok(None),
         Ok(bytes) => Ok(Some(bytes)),
         Err(error)
             if error
@@ -297,6 +299,9 @@ mod tests {
         use super::super::super::protocol::soloist_session::Item;
         let temp = tempfile::tempdir().unwrap();
         assert!(read_username(temp.path()).unwrap().is_none());
+        crate::paths::write_private_file_atomic(&temp.path().join("cache/dbrts"), b"").unwrap();
+        assert!(read_username(temp.path()).unwrap().is_none());
+        assert!(read(temp.path()).unwrap().is_none());
         let mut store = Storage {
             items: vec![Item {
                 username: "test-user".into(),
