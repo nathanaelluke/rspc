@@ -1,7 +1,7 @@
 rspc third-party licenses
 Generated with cargo-about 0.9.0
-Inputs SHA256: fa513b3cdbfc8fe68b6dabbea7e60f4263a903d6d170cb2a74152a0bbff6a4f4
-Text SHA256: 5d4fc99f5c575427227a8b0736ee569b829d2e93cbe778287981ed30b8aeb35d
+Inputs SHA256: b7401be909265192cb380f14afe848c699a4bd26381450d4f411bf7323af8443
+Text SHA256: d17b6d01e356dc8ee72e1b27d99d4b07e4c437ea321204b21989c7b1793e786f
 
 These notices cover Rust dependencies for all three supported release targets,
 including build tools. rspc's own licenses are distributed separately.
@@ -4247,7 +4247,7 @@ Original upstream notices
   serde 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_core 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_derive 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_json 1.0.151 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_json 1.0.157
   serde_path_to_error 0.1.20 (authors: David Tolnay <dtolnay@gmail.com>)
   serde_urlencoded 0.7.1 (authors: Anthony Ramine <n.oxyde@gmail.com>)
   syn 2.0.114 (authors: David Tolnay <dtolnay@gmail.com>)
@@ -6741,7 +6741,7 @@ Apache-2.0 / Original upstream notices
   flate2 1.1.10 (authors: Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>)
   flexi_logger 0.31.7 (authors: emabee <meinolf.block-hd@t-online.de>)
   fnv 1.0.7 (authors: Alex Crichton <alex@alexcrichton.com>)
-  form_urlencoded 1.2.2 (authors: The rust-url developers)
+  form_urlencoded 1.2.3 (authors: The rust-url developers)
   futures-timer 3.0.3 (authors: Alex Crichton <alex@alexcrichton.com>)
   gif 0.14.1 (authors: The image-rs Developers)
   hashbrown 0.16.1 (authors: Amanieu d'Antras <amanieu@gmail.com>)
@@ -6806,7 +6806,7 @@ Apache-2.0 / Original upstream notices
   unicode-truncate 2.0.1 (authors: Aetf <aetf@unlimitedcodeworks.xyz>)
   unicode-width 0.2.2 (authors: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>)
   unicode-xid 0.2.6 (authors: erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>)
-  url 2.5.8 (authors: The rust-url developers)
+  url 2.5.9 (authors: The rust-url developers)
   uuid 1.19.0 (authors: Ashley Mannix<ashleymannix@live.com.au>, Dylan DPC<dylan.dpc@gmail.com>, Hunar Roop Kahlon<hunar.roop@gmail.com>)
   vcpkg 0.2.15 (authors: Jim McGrath <jimmc2@gmail.com>)
   version_check 0.9.5 (authors: Sergio Benitez <sb@sergio.bz>)
@@ -10452,7 +10452,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 MIT / Original upstream notices
-  form_urlencoded 1.2.2 (authors: The rust-url developers)
+  form_urlencoded 1.2.3 (authors: The rust-url developers)
 
 Copyright (c) 2013-2016 The rust-url developers
 
@@ -10484,7 +10484,7 @@ DEALINGS IN THE SOFTWARE.
 MIT / Original upstream notices
   idna 1.1.0 (authors: The rust-url developers)
   percent-encoding 2.3.2 (authors: The rust-url developers)
-  url 2.5.8 (authors: The rust-url developers)
+  url 2.5.9 (authors: The rust-url developers)
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -15430,7 +15430,7 @@ MIT / Original upstream notices
   serde 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_core 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_derive 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_json 1.0.151 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_json 1.0.157
   serde_path_to_error 0.1.20 (authors: David Tolnay <dtolnay@gmail.com>)
   syn 2.0.114 (authors: David Tolnay <dtolnay@gmail.com>)
   syn 3.0.8 (authors: David Tolnay <dtolnay@gmail.com>)
