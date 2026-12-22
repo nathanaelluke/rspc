@@ -4,7 +4,7 @@ use itertools::Itertools;
 
 use crate::shared::ytdlp::{
     error::YtDlpDownloadError,
-    ytdlp_item::{YtDlpHost, YtDlpItem, YtDlpPlaylist},
+    ytdlp_item::{YtDlpHost, YtDlpItem, YtDlpPlaylist, is_safe_id},
 };
 
 pub struct YtDlp {
@@ -65,7 +65,7 @@ impl YtDlp {
     ) -> anyhow::Result<Vec<YtDlpSearchItem>> {
         let expr = format!("{}{}:{query}", kind.search_key(), limit.max(1));
         let out = std::process::Command::new("yt-dlp")
-            .args(["-J", "--flat-playlist", &expr])
+            .args(["-J", "--flat-playlist", "--", &expr])
             .output()?;
         if !out.status.success() {
             anyhow::bail!(
@@ -115,6 +115,8 @@ impl YtDlp {
         command.arg("jpg");
         command.arg("--output");
         command.arg(cache);
+        // Everything after `--` is a URL, whatever it looks like.
+        command.arg("--");
         command.arg(id.to_url());
         let args = command
             .get_args()
@@ -173,7 +175,8 @@ impl YtDlp {
         command.arg("--flat-playlist");
         command.arg("--compat-options");
         command.arg("no-youtube-unavailable-videos");
-        command.arg(&playlist.id);
+        command.arg("--");
+        command.arg(playlist.to_url());
         let args = command
             .get_args()
             .map(|arg| format!("\"{}\"", arg.to_string_lossy()))
@@ -198,9 +201,16 @@ impl YtDlp {
 
         Ok(stdout
             .lines()
-            .map(|line| YtDlpItem {
-                id: line.to_owned(),
-                filename: line.to_owned(),
+            .filter(|id| {
+                let safe = is_safe_id(id);
+                if !safe {
+                    log::warn!(id; "Skipping playlist entry with an unusable ID");
+                }
+                safe
+            })
+            .map(|id| YtDlpItem {
+                id: id.to_owned(),
+                filename: id.to_owned(),
                 kind: playlist.kind,
             })
             .collect())

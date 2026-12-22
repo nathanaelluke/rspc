@@ -462,6 +462,13 @@ fn main_task<B: Backend + std::io::Write>(
                             let previous_status = std::mem::replace(&mut ctx.status, status);
                             let new_playlist = ctx.status.lastloadedplaylist.as_ref();
                             let mut song_changed = false;
+                            // Failures after a command has succeeded, such as a
+                            // player that never starts, are only reported here.
+                            if let Some(error) = &ctx.status.error
+                                && previous_status.error.as_ref() != Some(error)
+                            {
+                                status_error!("{error}");
+                            }
 
                             if ctx.config.reflect_changes_to_playlist
                                 && matches!(source_event, Some(IdleEvent::Playlist))

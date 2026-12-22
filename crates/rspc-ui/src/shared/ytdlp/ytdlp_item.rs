@@ -37,6 +37,22 @@ pub enum YtDlpHost {
     NicoVideo,
 }
 
+/// IDs come from pasted links and end up in URLs, file names and yt-dlp's
+/// output template, so `/`, `..` and `%` must never get through.
+pub fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl YtDlpPlaylist {
+    pub fn to_url(&self) -> String {
+        format!("https://www.youtube.com/playlist?list={}", self.id)
+    }
+}
+
 impl YtDlpItem {
     pub fn to_url(&self) -> String {
         self.kind.watch_url(&self.id)
@@ -119,6 +135,26 @@ impl FromStr for YtDlpContent {
     type Err = YtDlpParseError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let content = Self::parse(s)?;
+        let (kind, safe) = match &content {
+            // SoundCloud IDs are "user/track", so check each half.
+            Self::Single(item) => (item.kind, item.id.split('/').all(is_safe_id)),
+            Self::Playlist(list) => (list.kind, is_safe_id(&list.id)),
+        };
+        if safe {
+            Ok(content)
+        } else {
+            Err(YtDlpParseError::InvalidFormat {
+                host: kind,
+                url: s.to_string(),
+                msg: "the ID contains unsupported characters",
+            })
+        }
+    }
+}
+
+impl YtDlpContent {
+    fn parse(s: &str) -> std::result::Result<Self, YtDlpParseError> {
         let url = url::Url::parse(s)?;
 
         let Some(host) = url.host_str() else {
@@ -230,5 +266,61 @@ impl FromStr for YtDlpContent {
                 url: s.to_string(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(url: &str) -> Option<String> {
+        match url.parse().ok()? {
+            YtDlpContent::Single(item) => Some(item.id),
+            YtDlpContent::Playlist(list) => Some(list.id),
+        }
+    }
+
+    #[test]
+    fn ordinary_links_keep_working() {
+        for (url, expected) in [
+            ("https://www.youtube.com/watch?v=-Ab_9cdEfGh", "-Ab_9cdEfGh"),
+            ("https://youtu.be/dQw4w9WgXcQ?t=3", "dQw4w9WgXcQ"),
+            ("https://www.youtube.com/playlist?list=PL-x_1", "PL-x_1"),
+            (
+                "https://soundcloud.com/some-user/some_track",
+                "some-user/some_track",
+            ),
+            ("https://www.nicovideo.jp/watch/sm9", "sm9"),
+        ] {
+            assert_eq!(id(url).as_deref(), Some(expected), "{url}");
+        }
+    }
+
+    #[test]
+    fn ids_cannot_leave_the_cache_or_reach_the_output_template() {
+        for url in [
+            "https://www.youtube.com/watch?v=../../x",
+            "https://www.youtube.com/watch?v=%25(title)s",
+            "https://www.youtube.com/watch?v=",
+            "https://youtu.be/",
+            "https://www.youtube.com/playlist?list=a%20b",
+            "https://soundcloud.com/user/",
+        ] {
+            assert_eq!(id(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn playlists_are_passed_to_yt_dlp_as_urls() {
+        // The ID alone would be read as an option.
+        let Ok(YtDlpContent::Playlist(list)) =
+            "https://www.youtube.com/playlist?list=--version".parse()
+        else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(
+            list.to_url(),
+            "https://www.youtube.com/playlist?list=--version"
+        );
     }
 }

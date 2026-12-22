@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use crossbeam::channel::Sender;
 use flexi_logger::{FileSpec, FlexiLoggerError, LoggerHandle};
@@ -6,7 +9,43 @@ use flexi_logger::{FileSpec, FlexiLoggerError, LoggerHandle};
 use super::events::Level;
 use crate::AppEvent;
 
+const KEEP_LOGS: usize = 20;
+const KEEP_LOGS_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Every session writes its own file, so old ones have to be cleared away.
+fn remove_old_logs(directory: &Path, now: SystemTime) -> std::io::Result<()> {
+    let mut logs = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let session = name
+            .strip_prefix("ui-")
+            .and_then(|name| name.strip_suffix(".log"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        if session
+            && let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
+        {
+            logs.push((metadata.modified()?, entry.path()));
+        }
+    }
+    logs.sort_unstable();
+    let excess = (logs.len() + 1).saturating_sub(KEEP_LOGS);
+    for (index, (modified, path)) in logs.into_iter().enumerate() {
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > KEEP_LOGS_FOR);
+        if index < excess || expired {
+            // Another session may be clearing the same files.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
 pub fn init(tx: Sender<AppEvent>) -> Result<LoggerHandle, FlexiLoggerError> {
+    let _ = remove_old_logs(&super::paths::log_dir()?, SystemTime::now());
     #[cfg(debug_assertions)]
     return init_debug(tx);
     #[cfg(not(debug_assertions))]
@@ -228,5 +267,39 @@ impl<'kvs> log::kv::VisitSource<'kvs> for Visitor {
     ) -> Result<(), log::kv::Error> {
         self.values.push((key.to_string(), value.to_string()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_session_logs_are_removed_and_other_files_stay() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let write = |name: &str, age: Duration| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "log").expect("write log");
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(now - age))
+                .expect("set age");
+        };
+        for index in 0..30 {
+            write(&format!("ui-{index}.log"), hour * index);
+        }
+        write("ui-99.log", KEEP_LOGS_FOR + hour);
+        write("ui-notes.log", KEEP_LOGS_FOR + hour);
+        write("other.txt", KEEP_LOGS_FOR + hour);
+        remove_old_logs(dir.path(), now).expect("clean up");
+        let exists = |name: &str| dir.path().join(name).exists();
+        // One slot is left for the session that is starting.
+        assert!((0..19).all(|index| exists(&format!("ui-{index}.log"))));
+        assert!((19..30).all(|index| !exists(&format!("ui-{index}.log"))));
+        assert!(!exists("ui-99.log"));
+        assert!(exists("ui-notes.log") && exists("other.txt"));
     }
 }

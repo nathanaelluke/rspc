@@ -1,5 +1,6 @@
 use std::{
     io::{Read, Write},
+    path::PathBuf,
     process::{Child, Stdio},
     thread::JoinHandle,
     time::Duration,
@@ -57,10 +58,12 @@ enum CavaCommand {
 
 struct ProcessGuard {
     handle: Child,
+    config: PathBuf,
 }
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config);
         if let Err(e) = self.handle.kill() {
             log::error!("Failed to kill cava process: {e}");
             return;
@@ -69,6 +72,13 @@ impl Drop for ProcessGuard {
             log::error!("Failed to wait for cava process to die: {e}");
         }
     }
+}
+
+/// The number of bars that fit and the width they take up together.
+fn bar_layout(width: u16, bar_width: u16, bar_spacing: u16) -> Option<(u16, u16)> {
+    let bars = width.checked_div(bar_width.checked_add(bar_spacing)?)?;
+    let gaps = bars.checked_sub(1)?;
+    Some((bars, bars * bar_width + gaps * bar_spacing))
 }
 
 impl CavaPane {
@@ -191,20 +201,20 @@ impl CavaPane {
     }
 
     fn spawn_cava(bars: u16, config: &Cava) -> Result<ProcessGuard> {
-        let cfg_dir = std::env::temp_dir().join("rspc-ui");
-        std::fs::create_dir_all(&cfg_dir)?;
-        let cfg_path = cfg_dir.join(format!("cava-{}.conf", rustix::process::geteuid().as_raw()));
-        let config = config.to_cava_config_file(bars)?;
-        std::fs::write(&cfg_path, config)?;
+        // Other users must not be able to supply or redirect this file.
+        let cfg_path = crate::shared::paths::create_runtime_dir()?
+            .join(format!("cava-{}.conf", std::process::id()));
+        std::fs::write(&cfg_path, config.to_cava_config_file(bars)?)?;
 
         Ok(ProcessGuard {
             handle: std::process::Command::new("cava")
                 .arg("-p")
-                .arg(cfg_path)
+                .arg(&cfg_path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .stdin(Stdio::null())
                 .spawn()?,
+            config: cfg_path,
         })
     }
 
@@ -246,11 +256,10 @@ impl CavaPane {
             }
             let bar_width = cava_theme.bar_width;
             let bar_spacing = cava_theme.bar_spacing;
-            let bars = area.width / (bar_width + bar_spacing);
-
-            let total_bar_width = bars * bar_width;
-            let total_spacing_width = (bars - 1) * bar_spacing;
-            let total_width = total_bar_width + total_spacing_width;
+            let Some((bars, total_width)) = bar_layout(area.width, bar_width, bar_spacing) else {
+                log::debug!(area:?; "No room for any cava bars");
+                continue 'outer;
+            };
             let empty_bar_symbol = " ".repeat(bar_width as usize);
 
             let x_offset = (area.width - total_width) / 2;
@@ -487,5 +496,19 @@ impl Pane for CavaPane {
             self.run(ctx)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bar_layout;
+
+    #[test]
+    fn bars_are_only_laid_out_when_they_fit() {
+        assert_eq!(bar_layout(10, 1, 1), Some((5, 9)));
+        assert_eq!(bar_layout(2, 1, 1), Some((1, 1)));
+        assert_eq!(bar_layout(1, 1, 1), None);
+        assert_eq!(bar_layout(0, 1, 0), None);
+        assert_eq!(bar_layout(10, 0, 0), None);
     }
 }

@@ -12,7 +12,7 @@ use crate::{
     MpdQueryResult,
     config::keys::CommonAction,
     ctx::Ctx,
-    mpd::mpd_client::MpdClient,
+    mpd::{errors::MpdError, mpd_client::MpdClient},
     shared::{
         ext::rect::RectExt,
         id::{self, Id},
@@ -55,11 +55,10 @@ impl OutputsModal {
         let Some(output) = self.outputs.get(idx) else {
             return;
         };
+        let can_move = ctx.supported_commands.contains("moveoutput")
+            && ctx.supported_commands.contains("enableoutput");
         let supported = match output.kind {
-            PartitionedOutputKind::OtherPartition => {
-                ctx.supported_commands.contains("moveoutput")
-                    && ctx.supported_commands.contains("enableoutput")
-            }
+            PartitionedOutputKind::OtherPartition => can_move,
             PartitionedOutputKind::CurrentPartition => {
                 ctx.supported_commands.contains("toggleoutput")
             }
@@ -78,16 +77,23 @@ impl OutputsModal {
         let kind = output.kind;
         let current_partition = ctx.status.partition.clone();
         ctx.query().id("refresh_outputs").query(move |client| {
-            match kind {
-                PartitionedOutputKind::OtherPartition => {
-                    client.move_output(&name)?;
-                    let new_outputs = client.outputs()?.0;
-                    if let Some(output) = new_outputs.iter().find(|output| output.name == name) {
-                        client.enable_output(output.id)?;
+            let elsewhere = match kind {
+                PartitionedOutputKind::OtherPartition => true,
+                // MPD 0.25 no longer marks outputs of other partitions in its
+                // listing and refuses to toggle them instead.
+                PartitionedOutputKind::CurrentPartition => match client.toggle_output(id) {
+                    Err(MpdError::Mpd(error)) if can_move && error.is_no_exist() => true,
+                    result => {
+                        result?;
+                        false
                     }
-                }
-                PartitionedOutputKind::CurrentPartition => {
-                    client.toggle_output(id)?;
+                },
+            };
+            if elsewhere {
+                client.move_output(&name)?;
+                let new_outputs = client.outputs()?.0;
+                if let Some(output) = new_outputs.iter().find(|output| output.name == name) {
+                    client.enable_output(output.id)?;
                 }
             }
 

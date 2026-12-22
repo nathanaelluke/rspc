@@ -16,6 +16,7 @@ use crate::{
         errors::{ErrorCode, MpdError, MpdFailureResponse},
         mpd_client::{Filter, FilterKind, MpdClient, MpdCommand, SingleOrRange, Tag},
         proto_client::ProtoClient,
+        version::Version,
     },
     shared::macros::{status_info, status_warn},
 };
@@ -258,9 +259,8 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         &mut self,
         current_partition: &str,
     ) -> Result<Vec<PartitionedOutput>, MpdError> {
-        if current_partition == "default" {
-            Ok(self
-                .outputs()?
+        let mut outputs = if current_partition == "default" {
+            self.outputs()?
                 .0
                 .into_iter()
                 .map(|output| PartitionedOutput {
@@ -278,7 +278,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
                     },
                     plugin: output.plugin,
                 })
-                .collect())
+                .collect::<Vec<_>>()
         } else {
             // MPD lists all outputs only on the default partition so we have to
             // switch to it, list the outputs and then switch back. We also have to
@@ -321,8 +321,24 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
                 }
             }
 
-            Ok(result)
+            result
+        };
+
+        // MPD 0.25 shows outputs of other partitions like disabled ones of this
+        // partition. Disabling again changes nothing, but it is refused for an
+        // output that belongs elsewhere.
+        if self.version() >= Version::new(0, 25, 0) {
+            for output in outputs.iter_mut().filter(|output| {
+                !output.enabled && output.kind == PartitionedOutputKind::CurrentPartition
+            }) {
+                if let Err(MpdError::Mpd(error)) = self.disable_output(output.id)
+                    && error.is_no_exist()
+                {
+                    output.kind = PartitionedOutputKind::OtherPartition;
+                }
+            }
         }
+        Ok(outputs)
     }
 
     fn create_playlist(&mut self, name: &str, items: Vec<String>) -> Result<(), MpdError> {
@@ -596,7 +612,7 @@ pub struct PartitionedOutput {
     pub kind: PartitionedOutputKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionedOutputKind {
     OtherPartition,
     CurrentPartition,
