@@ -44,16 +44,6 @@ The last two interrupt playback. Soloist builds expire after 90 days, so keep
 the player package current. Use Soloist 1.4 or newer: older versions only accept
 the key on their command line, where other users of the computer can read it.
 
-### unofficial access
-
-Playback uses Soloist, Spotify's own player. Your library, playlists and search
-do not use Spotify's public Web API: rspc reads them through the private
-interfaces of Spotify's apps, using librespot and the client ID of a Spotify app.
-Spotify does not document or support this. It can stop working at any time, it
-may conflict with [Spotify's terms](https://www.spotify.com/legal/end-user-agreement/),
-and Spotify could restrict an account that uses it. Decide whether you accept
-that before signing in.
-
 ## usage
 
 ```sh
