@@ -38,6 +38,9 @@ impl KeyTreeNode {
             for seq in &cfg.queue {
                 root.insert(&seq.0.0, Actions::Queue(*seq.1));
             }
+            for seq in &cfg.gx {
+                root.insert(&seq.0.0, Actions::Gx(*seq.1));
+            }
         }
 
         if matches!(mode, InputModeDiscriminants::Normal) {

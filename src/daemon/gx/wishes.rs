@@ -48,6 +48,15 @@ pub type Range = (u64, u64);
 const SONG_SIZES: (u64, u64) = (1_000_000, 100_000_000);
 const ARTIST_SIZES: (u64, u64) = (100_000, 5_000_000);
 
+/// The size of an artist by monthly listeners: niche, in between, or hits.
+pub fn artist_size(listeners: u64) -> usize {
+    usize::from(listeners > ARTIST_SIZES.0) + usize::from(listeners >= ARTIST_SIZES.1)
+}
+/// How many of the new songs come from artists of each size when no size is
+/// typed. What fits is mostly by popular artists, so it takes a rule to hear
+/// the others.
+pub const SHARES: [f32; 3] = [0.4, 0.4, 0.2];
+
 /// Seconds since 1970, from the first to before the last.
 pub type Period = (i64, i64);
 
@@ -68,6 +77,12 @@ pub struct Wishes {
     /// The share of the new songs that are by artists you listen to.
     pub known: Option<f32>,
     pub batch: usize,
+}
+impl Wishes {
+    /// Whether the boxes say how popular the picks should be.
+    pub fn sized(&self) -> bool {
+        self.plays.is_some() || self.listeners.is_some()
+    }
 }
 impl Default for Wishes {
     fn default() -> Self {
@@ -370,7 +385,16 @@ fn period(text: &str, now: DateTime<Utc>) -> Option<Period> {
 
 /// "25000", "25k" or "1.5m".
 fn count(text: &str) -> Option<u64> {
-    let text = text.trim().replace([',', '_', ' '], "");
+    let mut text = text.trim().replace(['_', ' '], "");
+    // "1,5m" is one and a half million, but "1,500k" has a thousands separator.
+    if let Some((whole, rest)) = text.split_once(',')
+        && let digits = rest.chars().take_while(char::is_ascii_digit).count()
+        && (1..=2).contains(&digits)
+        && rest[digits..].len() == 1
+    {
+        text = format!("{whole}.{rest}");
+    }
+    let text = text.replace(',', "");
     let (number, factor) = match text.strip_suffix(['k', 'm', 'b']) {
         Some(number) => (
             number,
@@ -529,6 +553,9 @@ mod tests {
             ("under 1m", (0, 1_000_000)),
             ("50k", (0, 50_000)),
             ("less than 1.5m", (0, 1_500_000)),
+            ("under 1,5m", (0, 1_500_000)),
+            ("1,25m-2,5m", (1_250_000, 2_500_000)),
+            ("1,500k", (0, 1_500_000)),
             ("over 200,000", (200_000, u64::MAX)),
             ("10k+", (10_000, u64::MAX)),
             ("10k-200k", (10_000, 200_000)),

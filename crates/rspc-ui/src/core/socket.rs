@@ -1,6 +1,9 @@
 use std::{
     io::{BufRead, BufReader},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     sync::Arc,
 };
@@ -26,6 +29,10 @@ pub(crate) fn init(
     let pid = std::process::id();
     crate::shared::paths::create_runtime_dir()?;
     let addr = get_socket_path(pid);
+    // No one answers at a socket that was left behind by a killed process.
+    if UnixStream::connect(&addr).is_err() {
+        let _ = std::fs::remove_file(&addr);
+    }
     let listener = UnixListener::bind(&addr).context("Failed to bind to unix socket")?;
     let guard = SocketGuard(addr.clone());
     std::fs::set_permissions(&addr, std::fs::Permissions::from_mode(0o600))?;

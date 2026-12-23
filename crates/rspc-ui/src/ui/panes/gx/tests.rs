@@ -4,7 +4,7 @@ use crossbeam::channel::{Receiver, Sender};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use rstest::rstest;
 
-use super::*;
+use super::{map::Style, *};
 use crate::{
     mpd::commands::{
         Song, State,
@@ -45,7 +45,7 @@ fn stars() -> GxStars {
                 let (x, y) = (side + i * 37 % 300 - 150, side + i * 53 % 300 - 150);
                 let heard = i32::from(i % 4 < 2);
                 let time = if heard == 1 { i * 2 } else { -1 };
-                [x, y, heard, 1, i * 2, 1000 - i, -1, time]
+                [x, y, heard, 1, i * 2, 1000 - i, -1, time, i, i, i, -1]
             })
             .collect(),
         scales: GxScales {
@@ -105,6 +105,15 @@ fn every_size_can_be_drawn(mut ctx: Ctx) {
             draw(&mut pane, (width, height), &ctx);
         }
     }
+}
+
+#[rstest]
+fn a_taller_window_shows_the_first_boxes_again(mut ctx: Ctx) {
+    let mut pane = pane(&mut ctx);
+    pane.act(&CommonAction::Bottom, &ctx);
+    let top = |pane: &mut GxPane, height| draw(pane, (120, height), &ctx)[0].clone();
+    assert!(!top(&mut pane, 6).contains("Genre"));
+    assert!(top(&mut pane, 30).contains("Genre"));
 }
 
 #[rstest]
@@ -201,54 +210,172 @@ fn names_on_the_map_can_be_clicked(mut ctx: Ctx, client_request_channel: Request
     assert_eq!(pane.session.inputs["sound"], "jazz");
 }
 
-#[test]
-fn the_galaxy_turns_and_comes_to_rest() {
-    let mut map = Map::new();
-    map.load(stars());
+/// Draws a map without the pane. Returns when it wants to be drawn again and
+/// its lines.
+fn draw_map(
+    map: &mut Map,
+    view: View,
+    (width, height): (u16, u16),
+    now: Instant,
+    lively: bool,
+) -> (Option<Duration>, Vec<String>) {
     let session = session();
     let batch: Vec<_> = session.picks.iter().take(5).collect();
     let look = Look::new(&crate::config::theme::UiConfig::default());
-    let area = Rect::new(0, 0, 80, 30);
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let again = map.render(
+        area,
+        &mut buf,
+        &Scene {
+            session: &session,
+            batch: &batch,
+            playing: Some(1),
+            lively,
+            view,
+            look: &look,
+            now,
+        },
+    );
+    let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect();
+    (again, (0..height).map(line).collect())
+}
+
+fn across(across: Dimension) -> View {
+    View {
+        style: Style::Stars,
+        across,
+        ..View::default()
+    }
+}
+
+#[test]
+fn the_stars_fly_and_come_to_rest() {
+    let mut map = Map::new();
+    map.load(stars());
     let start = Instant::now();
     let mut render = |view, after| {
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        let moving = map.render(
-            area,
-            &mut buf,
-            &Scene {
-                session: &session,
-                batch: &batch,
-                playing: Some(1),
-                view,
-                look: &look,
-                now: start + Duration::from_millis(after),
-            },
-        );
-        let bottom: String = (0..80).map(|x| buf[(x, 29)].symbol()).collect();
-        (
-            moving,
-            bottom
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-        )
+        let now = start + Duration::from_millis(after);
+        let (again, lines) = draw_map(&mut map, view, (80, 30), now, true);
+        let scale: Vec<_> = lines[29].split_whitespace().map(str::to_owned).collect();
+        (again.is_some(), scale)
     };
-    assert_eq!(render(View::Galaxy, 0), (false, vec![]));
-    assert_eq!(render(View::Released, 0), (true, vec![]));
-    assert!(render(View::Released, 400).0);
-    let years = ["1960", "1980", "2000", "2010", "2024"];
-    let (moving, scale) = render(View::Released, 1_000);
-    assert!(!moving);
-    assert_eq!(scale, years);
-    render(View::Plays, 1_100);
+    let none = Vec::<String>::new();
+    assert_eq!(render(across(Dimension::Sound), 0), (false, none.clone()));
+    assert_eq!(render(across(Dimension::Released), 0), (true, none));
+    assert!(render(across(Dimension::Released), 400).0);
+    let years = ["1960", "1980", "2000", "2010", "2024"].map(str::to_owned);
     assert_eq!(
-        render(View::Plays, 2_000).1,
+        render(across(Dimension::Released), 1_000),
+        (false, years.to_vec())
+    );
+    render(across(Dimension::Plays), 1_100);
+    assert_eq!(
+        render(across(Dimension::Plays), 2_100).1,
         ["1K", "50K", "1M", "20M", "3B"]
     );
     // Nothing is known about listeners here, which is fine.
-    render(View::Listeners, 2_100);
-    render(View::Listened, 3_000);
-    assert!(!render(View::Listened, 4_000).0);
-    assert!(render(View::Closeup, 4_100).0);
-    assert!(!render(View::Closeup, 5_000).0);
+    render(across(Dimension::Listeners), 2_200);
+    render(across(Dimension::Listened), 3_200);
+    assert!(!render(across(Dimension::Listened), 4_200).0);
+    let near = View {
+        style: Style::Closeup,
+        ..View::default()
+    };
+    assert!(render(near, 4_300).0);
+    assert!(!render(near, 5_300).0);
+}
+
+#[test]
+fn every_map_can_compare_everything() {
+    let mut map = Map::new();
+    let full = stars();
+    let nameless = GxStars {
+        labels: Vec::new(),
+        ..stars()
+    };
+    let one = GxStars {
+        stars: stars().stars[..1].to_vec(),
+        ..stars()
+    };
+    let mut now = Instant::now();
+    for stars in [full, nameless, one] {
+        map.load(stars);
+        let mut view = View::default();
+        for _ in 0..Style::ALL.len() {
+            for _ in 0..9 {
+                for _ in 0..9 {
+                    for (size, time) in [((100, 30), 100), ((20, 4), 2_000), ((21, 9), 1)] {
+                        now += Duration::from_millis(time);
+                        draw_map(&mut map, view, size, now, true);
+                    }
+                    view.up = view.up.next();
+                }
+                view.across = view.across.next();
+            }
+            view.style = view.style.next();
+        }
+        assert_eq!(view, View::default());
+    }
+}
+
+#[test]
+fn only_music_turns_the_galaxy() {
+    let mut map = Map::new();
+    map.load(stars());
+    let view = View {
+        style: Style::Depth,
+        ..View::default()
+    };
+    let start = Instant::now();
+    let mut render = |after, lively| {
+        let now = start + Duration::from_secs(after);
+        draw_map(&mut map, view, (80, 30), now, lively)
+    };
+    let (again, first) = render(0, true);
+    assert!(again.is_some());
+    render(1, true);
+    let (_, later) = render(2, true);
+    assert_ne!(first, later);
+    let (again, paused) = render(3, false);
+    assert!(again.is_none());
+    assert_eq!(render(60, false).1, paused);
+}
+
+#[rstest]
+fn keys_change_the_map(mut ctx: Ctx) {
+    let mut pane = pane(&mut ctx);
+    let boxes = |pane: &mut GxPane, ctx: &Ctx| -> Vec<String> {
+        let lines = draw(pane, (160, 40), ctx);
+        let left = |line: String| line.chars().take(33).collect();
+        lines.into_iter().map(left).collect()
+    };
+    let before = boxes(&mut pane, &ctx);
+    pane.change_view(GxActions::NextMap);
+    assert_eq!(pane.view.style, Style::Stars);
+    // The boxes do not care which map there is.
+    assert_eq!(boxes(&mut pane, &ctx), before);
+    pane.change_view(GxActions::PreviousMap);
+    pane.change_view(GxActions::PreviousMap);
+    assert_eq!(pane.view.style, Style::Closeup);
+    pane.change_view(GxActions::NextDimension);
+    pane.change_view(GxActions::NextUpDimension);
+    pane.change_view(GxActions::NextUpDimension);
+    assert_eq!(pane.view.title(), "Close up  Energy × Texture");
+    pane.act(&CommonAction::Left, &ctx);
+    pane.act(&CommonAction::Left, &ctx);
+    assert_eq!(pane.view.across, Dimension::Listened);
+
+    // Nothing is compared with itself, whichever keys come together.
+    let actions = [
+        GxActions::NextMap,
+        GxActions::PreviousMap,
+        GxActions::NextDimension,
+        GxActions::NextUpDimension,
+    ];
+    for keys in 0..4096_usize {
+        pane.change_view(actions[keys * 7 / 3 % 4]);
+        pane.compare(keys % 5 < 2);
+        assert!(!pane.view.is_line(), "{}", pane.view.title());
+    }
 }

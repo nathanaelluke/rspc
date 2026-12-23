@@ -94,23 +94,32 @@ impl CollectionKind {
     }
 }
 
-async fn update_items(
-    client: &Client,
-    uris: &[String],
-    kind: CollectionKind,
-    edit: CollectionEdit,
-) -> anyhow::Result<(usize, usize)> {
-    let prefix = format!("spotify:{}:", kind.name());
+/// The different items among `uris`, which must all be of this kind.
+pub(in crate::spotify) fn distinct<'a>(
+    uris: &'a [String],
+    kind: &str,
+) -> anyhow::Result<HashSet<&'a str>> {
+    let prefix = format!("spotify:{kind}:");
     let mut unique = HashSet::new();
     for uri in uris {
         let id = uri
             .strip_prefix(&prefix)
             .ok_or_else(|| anyhow::anyhow!("Liked Songs accepts Spotify tracks only"))?;
         librespot_core::SpotifyId::from_base62(id)
-            .with_context(|| format!("Invalid Spotify {} ID", kind.name()))?;
+            .with_context(|| format!("Invalid Spotify {kind} ID"))?;
         unique.insert(uri.as_str());
     }
     anyhow::ensure!(!unique.is_empty(), "No songs selected");
+    Ok(unique)
+}
+
+async fn update_items(
+    client: &Client,
+    uris: &[String],
+    kind: CollectionKind,
+    edit: CollectionEdit,
+) -> anyhow::Result<(usize, usize)> {
+    let mut unique = distinct(uris, kind.name())?;
 
     let _write = client.collections.writes.lock().await;
     let existing = load(client, kind.set()).await?;

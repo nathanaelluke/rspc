@@ -384,6 +384,7 @@ impl Modal for KeybindsModal {
                     .chain(keybinds.queue.sort_by_action(|_| true))
                     .collect_vec(),
             ),
+            ("GX", keybinds.gx.sort_by_action(|_| true).collect_vec()),
         ];
 
         let mut rows = Vec::new();
@@ -597,6 +598,7 @@ mod tests {
         let config = Arc::make_mut(&mut ctx.config);
         config.keybinds.global.clear();
         config.keybinds.queue.clear();
+        config.keybinds.gx.clear();
         config.keybinds.navigation = HashMap::from([
             (KeySequence::new().char('j'), CommonAction::Down),
             (KeySequence::new().char(' '), CommonAction::Select),
@@ -724,6 +726,7 @@ mod tests {
         config.keybinds.global.clear();
         config.keybinds.navigation.clear();
         config.keybinds.queue.clear();
+        config.keybinds.gx.clear();
         let mut modal = KeybindsModal::new(&mut ctx);
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("test terminal");
         terminal

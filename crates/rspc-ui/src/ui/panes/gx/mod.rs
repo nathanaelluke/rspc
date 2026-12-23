@@ -4,7 +4,7 @@ mod form;
 mod look;
 mod map;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use ratatui::{Frame, layout::Rect};
@@ -12,15 +12,21 @@ use ratatui::{Frame, layout::Rect};
 use self::{
     form::{Action, Form, Row},
     look::{Look, put},
-    map::{Map, Scene, View},
+    map::{Dimension, Map, Scene, View},
 };
 use super::Pane;
 use crate::{
     MpdQueryResult,
-    config::{keys::CommonAction, tabs::PaneType},
+    config::{
+        keys::{CommonAction, GxActions},
+        tabs::PaneType,
+    },
     ctx::Ctx,
     mpd::{
-        commands::gx::{GxSession, GxStars},
+        commands::{
+            State,
+            gx::{GxSession, GxStars},
+        },
         mpd_client::MpdClient,
     },
     shared::{
@@ -37,8 +43,6 @@ use crate::{
 
 const SESSION: &str = "gx_session";
 const STARS: &str = "gx_stars";
-/// Time between the pictures of a turning galaxy.
-const FRAME: Duration = Duration::from_millis(33);
 /// Columns of the form next to the map.
 const FORM: u16 = 32;
 /// Too narrow for a map next to the form.
@@ -120,7 +124,7 @@ impl GxPane {
     fn activate(&mut self, ctx: &Ctx) {
         match self.form.focused() {
             Row::Field(field) => ctx.input.insert_mode(field.buffer),
-            Row::View => self.view = self.view.next(),
+            Row::View => self.compare(true),
             Row::Button(Action::Toggle) => {
                 Self::send(ctx, if self.session.on { "stop" } else { "start" });
             }
@@ -134,6 +138,38 @@ impl GxPane {
                 self.form.fill(ctx, &self.session);
             }
             Row::Rule => {}
+        }
+    }
+
+    /// Compare the next thing on the map, or the one before.
+    fn compare(&mut self, forward: bool) {
+        let step = if forward {
+            Dimension::next
+        } else {
+            Dimension::previous
+        };
+        self.view.across = step(self.view.compared());
+        if self.view.compared() != self.view.across || self.view.is_line() {
+            self.view.across = step(self.view.across);
+        }
+    }
+
+    fn change_view(&mut self, action: GxActions) {
+        match action {
+            GxActions::NextMap => self.view.style = self.view.style.next(),
+            GxActions::PreviousMap => self.view.style = self.view.style.previous(),
+            GxActions::NextDimension => self.compare(true),
+            GxActions::NextUpDimension if self.view.has_up() => {
+                self.view.up = self.view.up.next();
+                if self.view.is_line() {
+                    self.view.up = self.view.up.next();
+                }
+            }
+            GxActions::NextUpDimension => {}
+        }
+        // The map before may have compared only one thing.
+        if self.view.is_line() {
+            self.view.up = Dimension::Sound;
         }
     }
 
@@ -173,6 +209,8 @@ impl GxPane {
                     self.activate(ctx);
                 }
             }
+            CommonAction::Left => self.compare(false),
+            CommonAction::Right => self.compare(true),
             CommonAction::Delete => {
                 if let Row::Field(field) = self.form.focused() {
                     ctx.input.clear_buffer(field.buffer);
@@ -220,20 +258,21 @@ impl Pane for GxPane {
             .iter()
             .filter(|pick| Some(pick.batch) == batch)
             .collect();
-        let moving = self.map.render(
+        let again = self.map.render(
             map,
             buf,
             &Scene {
                 session: &self.session,
                 batch: &batch,
                 playing,
+                lively: ctx.status.state == State::Play,
                 view: self.view,
                 look: &look,
                 now: Instant::now(),
             },
         );
-        if moving {
-            ctx.scheduler.schedule(FRAME, |(events, _)| {
+        if let Some(time) = again {
+            ctx.scheduler.schedule(time, |(events, _)| {
                 events.send(AppEvent::RequestRender)?;
                 Ok(())
             });
@@ -323,6 +362,13 @@ impl Pane for GxPane {
     }
 
     fn handle_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
+        if Self::supported(ctx)
+            && let Some(action) = event.claim_gx().copied()
+        {
+            self.change_view(action);
+            ctx.render()?;
+            return Ok(());
+        }
         let Some(action) = event.claim_common().cloned() else {
             return Ok(());
         };

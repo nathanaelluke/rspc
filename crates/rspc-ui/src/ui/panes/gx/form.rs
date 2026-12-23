@@ -186,6 +186,8 @@ impl Form {
         self.offset = self
             .offset
             .min(self.focused)
+            // A taller window shows the first rows again.
+            .min(self.rows.len() - count)
             .max((self.focused + 1).saturating_sub(count));
         let label_width = self
             .fields()
@@ -227,7 +229,7 @@ impl Form {
                     let label = aligned_label("View", label_width);
                     Input::new_static()
                         .ctx(ctx)
-                        .text(view.title())
+                        .text(&view.compared().row())
                         .borderless(true)
                         .label(&label)
                         .label_style(style)

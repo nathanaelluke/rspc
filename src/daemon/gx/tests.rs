@@ -190,18 +190,20 @@ async fn typed_wishes_replace_what_was_planned() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_skips_leave_the_batch_and_a_new_batch_can_be_requested() {
+async fn skipping_goes_through_the_batch_and_a_new_batch_can_be_requested() {
     let f = Fixture::started().await;
     let batch = |f: &Fixture, id: Option<u32>| {
         let songs = f.planned();
         songs.iter().find(|song| Some(song.id) == id).unwrap().batch
     };
     let first = batch(&f, f.current().await);
+    // Skipping says nothing about the rest of the batch.
+    for _ in 0..4 {
+        f.send(&["next"]).await;
+        assert_eq!(batch(&f, f.current().await), first);
+    }
     f.send(&["next"]).await;
-    assert_eq!(batch(&f, f.current().await), first);
-    f.send(&["next"]).await;
-    let second = batch(&f, f.current().await);
-    assert_ne!(second, first);
+    assert_ne!(batch(&f, f.current().await), first);
     f.until("more songs", async |f: &Fixture| f.upcoming().await >= 5)
         .await;
 
@@ -212,6 +214,108 @@ async fn two_skips_leave_the_batch_and_a_new_batch_can_be_requested() {
     })
     .await;
     assert!(f.engine.playback().await.playing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_again_during_a_song_leaves_no_stray_songs() {
+    let f = Fixture::new().await;
+    f.send(&["play", "1"]).await;
+    let before = f.queue().await;
+    for _ in 0..3 {
+        f.send(&["rspc_gx_start"]).await;
+        f.until("start", async |f: &Fixture| f.upcoming().await >= 9)
+            .await;
+        f.send(&["rspc_gx_stop"]).await;
+        // Only the song that is playing stays, after the one it interrupted.
+        let queue = f.queue().await;
+        assert_eq!(queue.len(), before.len() + 1);
+        assert_eq!(Some(queue[2].0), f.current().await);
+    }
+    f.send(&["next"]).await;
+    f.until("the borrowed song leaves", async |f: &Fixture| {
+        f.queue().await == before
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skipping_works_with_shuffle() {
+    let f = Fixture::started().await;
+    f.send(&["random", "1"]).await;
+    for _ in 0..40 {
+        let current = f.current().await;
+        f.send(&["next"]).await;
+        assert_ne!(f.current().await, current);
+        assert!(f.engine.playback().await.playing);
+        f.until("more songs", async |f: &Fixture| {
+            f.engine.player.lock().await.pending_ids.len() >= 5
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playback_goes_on_once_something_fits_again() {
+    let f = Fixture::started().await;
+    let run_dry = async || {
+        f.send(&["rspc_gx_set", "artists", "Nobody Real"]).await;
+        f.until("nothing fits", async |f: &Fixture| {
+            f.upcoming().await == 0 && f.engine.gx.snapshot()["problem"].is_string()
+        })
+        .await;
+        f.send(&["next"]).await;
+        assert!(!f.engine.playback().await.playing);
+    };
+    run_dry().await;
+    f.send(&["rspc_gx_set", "artists", ""]).await;
+    f.until("music", async |f: &Fixture| {
+        f.engine.playback().await.playing && f.upcoming().await >= 5
+    })
+    .await;
+
+    // The same when the last songs are deleted.
+    f.send(&["delete", "0:"]).await;
+    f.until("music", async |f: &Fixture| {
+        f.engine.playback().await.playing && f.upcoming().await >= 5
+    })
+    .await;
+
+    // Silence that the user asked for stays.
+    run_dry().await;
+    f.send(&["stop"]).await;
+    f.send(&["rspc_gx_set", "artists", ""]).await;
+    f.until("songs", async |f: &Fixture| f.upcoming().await >= 5)
+        .await;
+    assert!(!f.engine.playback().await.playing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_from_before_a_crash_does_not_come_back_twice() {
+    for playing in [false, true] {
+        let f = Fixture::new().await;
+        f.send(&["play", "1"]).await;
+        let before = f.queue().await;
+        f.send(&["rspc_gx_start"]).await;
+        f.until("start", async |f: &Fixture| f.upcoming().await >= 9)
+            .await;
+        // The file with the queue was older than the one about GX.
+        let aside = f.engine.gx.state().aside.clone().unwrap();
+        {
+            let mut player = f.engine.player.lock().await;
+            let old = aside.entries.clone();
+            player.queue.entries.splice(0..0, old);
+            if playing {
+                player.queue.current = aside.current;
+            }
+        }
+        f.send(&["rspc_gx_stop"]).await;
+        let mut queue = f.queue().await;
+        if !playing {
+            // The song of GX that still plays.
+            queue.remove(2);
+        }
+        assert_eq!(queue, before);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -246,6 +350,27 @@ async fn songs_that_fail_are_passed_a_few_times_only() {
 const MAX_FAILED: usize = 3;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_song_goes_on_when_the_player_died_but_only_once() {
+    let f = Fixture::started().await;
+    let current = f.current().await.unwrap();
+    f.send(&["pause", "1"]).await;
+    f.engine.gx_interrupted(current, 90_000);
+    f.engine.gx_failed(Some(current));
+    f.until("the same song", async |f: &Fixture| {
+        let playback = f.engine.playback().await;
+        playback.playing && playback.position_ms >= 90_000
+    })
+    .await;
+    assert_eq!(f.current().await, Some(current));
+    f.engine.gx_interrupted(current, 95_000);
+    f.engine.gx_failed(Some(current));
+    f.until("another song", async |f: &Fixture| {
+        f.current().await != Some(current)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plays_are_remembered_and_the_map_is_described() {
     let f = Fixture::started().await;
     let songs = f.planned();
@@ -265,7 +390,7 @@ async fn plays_are_remembered_and_the_map_is_described() {
     assert!(map["labels"].as_array().unwrap().len() > 8);
     for star in stars {
         let star: Vec<i32> = serde_json::from_value(star.clone()).unwrap();
-        assert_eq!(star.len(), 8);
+        assert_eq!(star.len(), 12);
         assert!(star[..2].iter().all(|v| (-1000..=1000).contains(v)));
         assert!(star[4..].iter().all(|v| (-1..=1000).contains(v)));
         // Only known songs have a place in time.
@@ -283,7 +408,7 @@ async fn plays_are_remembered_and_the_map_is_described() {
             (pick["at"][0].as_f64().unwrap() * 1000.0).round() as i64
         );
     }
-    for scale in ["released", "plays", "listeners", "listened"] {
+    for scale in ["released", "plays", "listeners", "listened", "tempo"] {
         let scale: Vec<i64> = serde_json::from_value(map["scales"][scale].clone()).unwrap();
         assert!(scale.len() == 5 && scale.is_sorted());
     }

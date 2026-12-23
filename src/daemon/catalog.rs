@@ -197,7 +197,8 @@ impl Catalog {
             .get_or_insert_with(|| format!("{error}; showing local music only"));
     }
     pub fn notice(&self) -> Option<String> {
-        self.notice.lock().unwrap().clone()
+        let notice = self.notice.lock().unwrap().clone();
+        notice.or_else(crate::spotify::official::notice)
     }
     pub fn clear_notice(&self) {
         *self.notice.lock().unwrap() = None;
@@ -662,6 +663,25 @@ impl Catalog {
                 .filter_map(|uri| cache.get(uri).cloned().map(|track| (uri.clone(), track)))
                 .collect()
         };
+        // The official API sends the songs along with the album.
+        let mut included = Vec::new();
+        for album in albums {
+            let mut release = album.clone();
+            let songs = release["rspc_tracks"].take();
+            for song in songs.as_array().into_iter().flatten() {
+                let mut song = song.clone();
+                song["album"] = release.clone();
+                included.extend(track_from_json(&song).filter(|track| {
+                    let uri = track.uri.as_deref().unwrap_or_default();
+                    !known.contains_key(uri)
+                }));
+            }
+        }
+        for track in self.remember(included).await {
+            if let Some(uri) = &track.uri {
+                known.insert(uri.clone(), track);
+            }
+        }
         let mut requested = std::collections::HashSet::new();
         let missing: Vec<_> = uris
             .iter()

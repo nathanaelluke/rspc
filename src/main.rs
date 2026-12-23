@@ -79,6 +79,13 @@ enum Commands {
         /// Enter a different Soloist API key; stops playback.
         #[arg(long, conflicts_with = "catalog")]
         new_key: bool,
+        /// Use Spotify's official API for the library, playlists and search,
+        /// through a free Spotify app of your own.
+        #[arg(long, conflicts_with_all = ["catalog", "repair", "new_key"])]
+        official: bool,
+        /// Stop using the official API.
+        #[arg(long, conflicts_with_all = ["catalog", "repair", "new_key", "official"])]
+        no_official: bool,
     },
 }
 
@@ -321,10 +328,19 @@ async fn main() -> Result<()> {
             .await
         }
         Some(Commands::Pair) => pair(&args, &paths).await,
+        // The daemon notices either change by itself.
+        Some(Commands::Login { official: true, .. }) => {
+            anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
+            rspc::setup::official().await
+        }
+        Some(Commands::Login {
+            no_official: true, ..
+        }) => rspc::setup::unofficial(),
         Some(Commands::Login {
             catalog: false,
             repair,
             new_key,
+            ..
         }) => {
             anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
             if repair && daemon_identity(&paths.socket).await.is_some() {
@@ -523,12 +539,17 @@ mod tests {
     #[test]
     fn pairing_repair_and_catalog_login_cannot_run_together() {
         assert!(Args::try_parse_from(["rspc", "login", "--repair", "--catalog"]).is_err());
+        for other in ["--catalog", "--repair", "--new-key", "--no-official"] {
+            assert!(Args::try_parse_from(["rspc", "login", "--official", other]).is_err());
+        }
         assert!(matches!(
             Args::try_parse_from(["rspc", "login"]).unwrap().command,
             Some(Commands::Login {
                 catalog: false,
                 repair: false,
                 new_key: false,
+                official: false,
+                no_official: false,
             })
         ));
         assert!(matches!(
@@ -539,6 +560,7 @@ mod tests {
                 catalog: false,
                 repair: true,
                 new_key: false,
+                ..
             })
         ));
     }

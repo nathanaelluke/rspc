@@ -1,7 +1,7 @@
 //! What GX needs to know about songs, and where it finds unheard ones.
 use super::super::{
     client::Client,
-    protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
+    protocol::discovery::{AudioAttributes, RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
 use super::{collection, records};
@@ -17,6 +17,14 @@ use std::collections::HashMap;
 
 /// The most songs or artists for one request.
 pub const BATCH: usize = 100;
+/// The tempo and key of a song. librespot has no name for it yet.
+const AUDIO_ATTRIBUTES: i32 = 222;
+const TRACK: i32 = ExtensionKind::TRACK_V4 as i32;
+const ALBUM: i32 = ExtensionKind::ALBUM_V4 as i32;
+const ARTIST: i32 = ExtensionKind::ARTIST_V4 as i32;
+const DESCRIPTORS: i32 = ExtensionKind::TRACK_DESCRIPTOR as i32;
+const RELATED: i32 = ExtensionKind::RELATED_CREATORS_SECTION as i32;
+const REPUTATION: i32 = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT as i32;
 
 /// A song with what Spotify knows about its sound.
 pub struct Facts {
@@ -26,6 +34,8 @@ pub struct Facts {
     pub plays: Option<u64>,
     /// Genres and moods with their weights, strongest first.
     pub tags: Vec<(String, f32)>,
+    /// Beats per minute.
+    pub tempo: Option<f32>,
 }
 
 /// Artists worth trying for someone who likes this one.
@@ -34,7 +44,6 @@ pub struct Neighbors {
     pub top_tracks: Vec<String>,
     pub albums: Vec<String>,
     pub related: Vec<String>,
-    pub listeners: Option<u64>,
     pub name: String,
 }
 
@@ -42,15 +51,15 @@ pub struct Neighbors {
 async fn extensions(
     client: &Client,
     uris: &[String],
-    kinds: &[ExtensionKind],
-) -> anyhow::Result<Vec<(ExtensionKind, String, Vec<u8>)>> {
+    kinds: &[i32],
+) -> anyhow::Result<Vec<(i32, String, Vec<u8>)>> {
     let mut message = BatchedEntityRequest::new();
     for uri in uris {
         let mut entity = EntityRequest::new();
         entity.entity_uri.clone_from(uri);
         for kind in kinds {
             let mut query = ExtensionQuery::new();
-            query.extension_kind = EnumOrUnknown::new(*kind);
+            query.extension_kind = EnumOrUnknown::from_i32(*kind);
             entity.query.push(query);
         }
         message.entity_request.push(entity);
@@ -61,8 +70,8 @@ async fn extensions(
     Ok(reply
         .extended_metadata
         .into_iter()
-        .filter_map(|group| Some((group.extension_kind.enum_value().ok()?, group)))
-        .flat_map(|(kind, group)| {
+        .flat_map(|group| {
+            let kind = group.extension_kind.value();
             group.extension_data.into_iter().filter_map(move |entry| {
                 let data = entry.extension_data.into_option()?;
                 Some((kind, entry.entity_uri, data.value))
@@ -85,26 +94,30 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
     let mut songs = HashMap::new();
     let mut tags = HashMap::new();
     let mut plays = HashMap::new();
+    let mut tempos = HashMap::new();
     for (kind, uri, data) in extensions(
         client,
         uris,
-        &[
-            ExtensionKind::TRACK_V4,
-            ExtensionKind::TRACK_DESCRIPTOR,
-            ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT,
-        ],
+        &[TRACK, DESCRIPTORS, REPUTATION, AUDIO_ATTRIBUTES],
     )
     .await?
     {
         match kind {
-            ExtensionKind::TRACK_V4 => {
+            TRACK => {
                 if let Some(track) = entity::<Track>(&uri, &data) {
                     songs.insert(uri, records::value(records::Song::from(&track)));
                 }
             }
-            ExtensionKind::TRACK_DESCRIPTOR => {
+            DESCRIPTORS => {
                 if let Ok(found) = TrackDescriptors::parse_from_bytes(&data) {
                     tags.insert(uri, descriptors(found));
+                }
+            }
+            AUDIO_ATTRIBUTES => {
+                if let Ok(found) = AudioAttributes::parse_from_bytes(&data)
+                    && (20.0..400.0).contains(&found.tempo)
+                {
+                    tempos.insert(uri, found.tempo as f32);
                 }
             }
             _ => {
@@ -124,6 +137,7 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
                 song,
                 plays: plays.remove(&uri),
                 tags: tags.remove(&uri).unwrap_or_default(),
+                tempo: tempos.remove(&uri),
             };
             (uri, facts)
         })
@@ -146,20 +160,10 @@ pub async fn neighbors(
     artists: &[String],
 ) -> anyhow::Result<HashMap<String, Neighbors>> {
     let mut found: HashMap<String, Neighbors> = HashMap::new();
-    for (kind, uri, data) in extensions(
-        client,
-        artists,
-        &[
-            ExtensionKind::ARTIST_V4,
-            ExtensionKind::RELATED_CREATORS_SECTION,
-            ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT,
-        ],
-    )
-    .await?
-    {
+    for (kind, uri, data) in extensions(client, artists, &[ARTIST, RELATED]).await? {
         let entry = found.entry(uri.clone()).or_default();
         match kind {
-            ExtensionKind::ARTIST_V4 => {
+            ARTIST => {
                 if let Some(artist) = entity::<Artist>(&uri, &data) {
                     if let Some(top) = artist.top_tracks.first() {
                         entry.top_tracks =
@@ -173,41 +177,44 @@ pub async fn neighbors(
                     entry.name = artist.name;
                 }
             }
-            ExtensionKind::RELATED_CREATORS_SECTION => {
-                if let Ok(related) = RelatedArtists::parse_from_bytes(&data) {
-                    entry.related = related
-                        .items
-                        .into_iter()
-                        .flat_map(|item| item.targets)
-                        .map(|target| target.uri)
-                        .filter(|uri| uri.starts_with("spotify:artist:"))
-                        .collect();
-                }
-            }
-            _ => {
-                entry.listeners = Reputation::parse_from_bytes(&data)
-                    .ok()
-                    .and_then(|found| count(found.monthly_listeners));
-            }
+            _ => entry.related = related(&data),
         }
     }
     Ok(found)
 }
 
-/// Monthly listeners. Artists without a number are missing from the result.
-pub async fn listeners(
+/// Monthly listeners, if known, and related artists.
+pub type Circle = (Option<u64>, Vec<String>);
+
+/// Where artists are among the others.
+pub async fn circles(
     client: &Client,
     artists: &[String],
-) -> anyhow::Result<HashMap<String, u64>> {
-    let kind = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT;
-    Ok(extensions(client, artists, &[kind])
-        .await?
+) -> anyhow::Result<HashMap<String, Circle>> {
+    let mut found: HashMap<String, Circle> = HashMap::new();
+    for (kind, uri, data) in extensions(client, artists, &[RELATED, REPUTATION]).await? {
+        let entry = found.entry(uri).or_default();
+        if kind == RELATED {
+            entry.1 = related(&data);
+        } else {
+            entry.0 = monthly_listeners(&data);
+        }
+    }
+    Ok(found)
+}
+
+fn related(data: &[u8]) -> Vec<String> {
+    let found = RelatedArtists::parse_from_bytes(data).unwrap_or_default();
+    found
+        .items
         .into_iter()
-        .filter_map(|(_, uri, data)| {
-            let found = Reputation::parse_from_bytes(&data).ok()?;
-            Some((uri, count(found.monthly_listeners)?))
-        })
-        .collect())
+        .flat_map(|item| item.targets)
+        .map(|target| target.uri)
+        .filter(|uri| uri.starts_with("spotify:artist:"))
+        .collect()
+}
+fn monthly_listeners(data: &[u8]) -> Option<u64> {
+    count(Reputation::parse_from_bytes(data).ok()?.monthly_listeners)
 }
 
 /// The songs on each album.
@@ -215,7 +222,7 @@ pub async fn album_songs(
     client: &Client,
     albums: &[String],
 ) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    Ok(extensions(client, albums, &[ExtensionKind::ALBUM_V4])
+    Ok(extensions(client, albums, &[ALBUM])
         .await?
         .into_iter()
         .filter_map(|(_, uri, data)| {
@@ -226,20 +233,21 @@ pub async fn album_songs(
         .collect())
 }
 
-/// Songs that Spotify would play after this one.
-pub async fn radio(client: &Client, track: &str) -> anyhow::Result<Vec<String>> {
-    let path = format!("/radio-apollo/v3/tracks/{track}?autoplay=false&count=50");
-    let reply = request::read(|| client.get(&path, "application/json"))
+/// Songs that go with all of these, the best first. Works for songs that few
+/// people know as well.
+pub async fn more_like(client: &Client, songs: &[String]) -> anyhow::Result<Vec<String>> {
+    let ids: Vec<_> = songs
+        .iter()
+        .filter_map(|uri| uri.strip_prefix("spotify:track:"))
+        .collect();
+    let reply = request::read(|| client.more_like(&ids, BATCH))
         .await
         .map_err(request::upstream)?;
-    let reply: Value = serde_json::from_slice(&reply)?;
-    Ok(reply["tracks"]
+    Ok(reply["recommendedTracks"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|track| track["uri"].as_str())
-        .filter(|uri| uri.starts_with("spotify:track:"))
-        .map(str::to_owned)
+        .filter_map(|song| Some(format!("spotify:track:{}", song["id"].as_str()?)))
         .collect())
 }
 

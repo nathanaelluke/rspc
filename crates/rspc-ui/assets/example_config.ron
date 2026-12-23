@@ -137,6 +137,12 @@
             "C":          JumpToCurrent,
             "X":          Shuffle,
         },
+        gx: {
+            "m":          NextMap,
+            "M":          PreviousMap,
+            "d":          NextDimension,
+            "u":          NextUpDimension,
+        },
     ),
     search: (
         case_sensitive: false,
@@ -232,6 +238,16 @@
                     ),
                 ],
             ),
+        ),
+        (
+            name: "GX",
+            borders: "ALL",
+            border_symbols: Rounded,
+            pane: Split(
+                size: "100%",
+                direction: Vertical,
+                panes: [(pane: Pane(GX), size: "100%", borders: "ALL", border_symbols: Rounded)],
+            )
         ),
         (
             name: "Artists",

@@ -21,15 +21,29 @@ pub struct Look {
     pub heard: Color,
     pub new: Color,
     pub outside: Color,
+    /// The strongest light on the map, and what is behind it.
+    pub bright: Color,
+    pub background: Option<Color>,
 }
 
 impl Look {
     pub fn new(theme: &UiConfig) -> Self {
         let foreground = |style: Style| Style { bg: None, ..style };
         let color = |style: Style| style.fg.unwrap_or_default();
+        let mut strong = foreground(theme.current_item_style);
+        // Dark text on a bright bar cannot be read without the bar.
+        if let Style {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..
+        } = theme.current_item_style
+            && is_darker(fg, bg)
+        {
+            strong.fg = Some(bg);
+        }
         Self {
             text: Style::default().fg(theme.text_color.unwrap_or_default()),
-            strong: foreground(theme.current_item_style),
+            strong,
             selected: theme.current_item_style,
             active: theme.highlighted_item_style,
             dim: foreground(theme.tab_bar.inactive_style),
@@ -37,7 +51,25 @@ impl Look {
             heard: color(theme.highlighted_item_style),
             new: color(theme.highlight_border_style),
             outside: between(color(theme.borders_style), theme.background_color),
+            bright: color(strong),
+            background: theme.background_color,
         }
+    }
+
+    /// From hardly there to the strongest light.
+    pub fn shade(&self, part: f64) -> Color {
+        mix(self.outside, self.bright, part)
+    }
+}
+
+fn is_darker(color: Color, other: Color) -> bool {
+    match (color, other) {
+        (Color::Black, _) => other != Color::Black,
+        (Color::Rgb(r, g, b), Color::Rgb(red, green, blue)) => {
+            let light = |r, g, b| 3 * u32::from(r) + 6 * u32::from(g) + u32::from(b);
+            light(r, g, b) < light(red, green, blue)
+        }
+        _ => false,
     }
 }
 
@@ -50,6 +82,20 @@ fn between(color: Color, background: Option<Color>) -> Color {
             u8::midpoint(b, blue),
         ),
         _ => color,
+    }
+}
+
+/// Part of the way from one color to another.
+pub fn mix(from: Color, to: Color, part: f64) -> Color {
+    let part = part.clamp(0.0, 1.0);
+    match (from, to) {
+        (Color::Rgb(r, g, b), Color::Rgb(red, green, blue)) => {
+            let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * part) as u8;
+            Color::Rgb(mix(r, red), mix(g, green), mix(b, blue))
+        }
+        // The terminal chooses these colors, so there is nothing in between.
+        _ if part < 0.5 => from,
+        _ => to,
     }
 }
 

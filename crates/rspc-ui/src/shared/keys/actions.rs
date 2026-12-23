@@ -1,12 +1,13 @@
 #[cfg(debug_assertions)]
 use crate::config::keys::LogsActions;
-use crate::config::keys::{CommonAction, GlobalAction, QueueActions};
+use crate::config::keys::{CommonAction, GlobalAction, GxActions, QueueActions};
 
 #[derive(Debug, Clone)]
 pub enum Actions {
     Global(GlobalAction),
     Common(CommonAction),
     Queue(QueueActions),
+    Gx(GxActions),
     #[cfg(debug_assertions)]
     Logs(LogsActions),
 }
@@ -55,6 +56,14 @@ impl Actions {
 
     pub fn as_queue(&self) -> Option<&QueueActions> {
         if let Actions::Queue(action) = self {
+            Some(action)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_gx(&self) -> Option<&GxActions> {
+        if let Actions::Gx(action) = self {
             Some(action)
         } else {
             None

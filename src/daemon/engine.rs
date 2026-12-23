@@ -165,6 +165,22 @@ impl Player {
         }
     }
 
+    /// The entries that are still to come, in the order of the queue.
+    pub(super) fn unplayed(&self) -> impl Iterator<Item = &super::queue::Entry> {
+        let start = self.queue.cursor().map_or(0, |index| index + 1);
+        let shuffle = self.shuffle.as_ref().filter(|_| self.random);
+        let entries = self.queue.entries.iter().enumerate();
+        entries.filter_map(move |(index, entry)| {
+            match shuffle {
+                Some(shuffle) => {
+                    Some(entry.id) != self.queue.current && !shuffle.played.contains(&entry.id)
+                }
+                None => index >= start,
+            }
+            .then_some(entry)
+        })
+    }
+
     fn previous_target(&mut self, index: usize) -> PlayTarget {
         match &mut self.shuffle {
             Some(shuffle) if self.random && !self.stopped => shuffle
@@ -424,6 +440,7 @@ impl Engine {
     pub async fn clear_error(&self) {
         self.player.lock().await.error.clear();
         self.catalog.clear_notice();
+        crate::spotify::official::clear_notice();
         self.changed(vec!["player"]);
     }
     pub async fn playback(&self) -> Playback {
@@ -545,7 +562,7 @@ impl Engine {
         self.play_inner_at(target, 0).await
     }
 
-    async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
+    pub(super) async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
         let (entry, previous_backend, backend, mut volume, restored) = {
             let p = self.player.lock().await;
             let entry = p
@@ -595,6 +612,7 @@ impl Engine {
             })
         };
         let mut left = None;
+        self.gx_dry(false);
         {
             let mut p = self.player.lock().await;
             if p.stopped || p.external {
@@ -706,6 +724,7 @@ impl Engine {
     pub async fn stop(&self) {
         let _control = self.control.lock().await;
         self.stop_inner().await;
+        self.gx_dry(false);
     }
     // The caller serializes playback transitions with the control lock.
     async fn stop_inner(&self) {
@@ -889,7 +908,6 @@ impl Engine {
     pub async fn next(&self, previous: bool) -> Result<()> {
         let _control = self.control.lock().await;
         if !previous {
-            self.gx_skipping().await;
             self.player.lock().await.skipping = true;
         }
         let result = self.next_inner(previous).await;
@@ -918,6 +936,7 @@ impl Engine {
             self.play_inner(target).await?;
         } else {
             self.stop_inner().await;
+            self.gx_dry(true);
         }
         if !previous {
             self.finish_transition(old, false).await;
@@ -997,6 +1016,7 @@ impl Engine {
                 Some(target) => self.play_inner(target).await,
                 None => {
                     self.stop_inner().await;
+                    self.gx_dry(true);
                     Ok(())
                 }
             }
@@ -1289,7 +1309,16 @@ impl Engine {
                 self.changed(vec!["player"]);
             }
             AudioEvent::Error(error) => {
+                let playback = p.playback();
                 drop(p);
+                let died = backend == Backend::Spotify && playback.playing && {
+                    let soloist = self.soloist.read().await;
+                    soloist.as_ref().is_some_and(|n| n.invalid())
+                };
+                if let Some(entry) = playback.entry.filter(|_| died) {
+                    // That is not the fault of the song.
+                    self.gx_interrupted(entry.id, playback.position_ms);
+                }
                 self.fail_inner(format!(
                     "{}: {error}",
                     if backend == Backend::Spotify {
@@ -1402,6 +1431,7 @@ impl Engine {
         self.catalog.local.watch(self.tx.clone());
     }
     pub async fn diagnostics(&self) -> String {
+        let library_api = crate::spotify::official::description().await;
         let p = self.player.lock().await;
         let loading = p.loading.is_some();
         let error = super::protocol::clean(&p.error);
@@ -1427,7 +1457,7 @@ impl Engine {
             .map(|p| p.diagnostics())
             .unwrap_or_else(|| "mpd_connected: 0\n".into());
         format!(
-            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nplayer_request: {request}\nloading: {}\n{}{local}error: {error}\n",
+            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{}{local}error: {error}\n",
             u8::from(loading),
             detail
         )

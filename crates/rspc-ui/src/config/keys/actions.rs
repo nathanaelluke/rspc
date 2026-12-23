@@ -407,6 +407,41 @@ impl ToDescription for QueueActions {
     }
 }
 
+// GX actions
+
+#[derive(
+    Debug,
+    Display,
+    serde::Serialize,
+    serde::Deserialize,
+    Clone,
+    Copy,
+    EnumDiscriminants,
+    PartialEq,
+    Eq,
+)]
+#[strum_discriminants(derive(VariantArray))]
+pub enum GxActions {
+    NextMap,
+    PreviousMap,
+    NextDimension,
+    NextUpDimension,
+}
+
+impl ToDescription for GxActions {
+    fn to_description(&self) -> Cow<'static, str> {
+        match self {
+            GxActions::NextMap => "Draw the galaxy as the next kind of map",
+            GxActions::PreviousMap => "Draw the galaxy as the previous kind of map",
+            GxActions::NextDimension => "Change what the map compares",
+            GxActions::NextUpDimension => {
+                "Change what the map compares it with, from bottom to top"
+            }
+        }
+        .into()
+    }
+}
+
 #[derive(
     Debug,
     Display,

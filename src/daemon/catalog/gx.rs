@@ -1,5 +1,6 @@
 //! The library as GX sees it, and access to its Spotify requests.
 use super::*;
+use crate::daemon::gx::song_key;
 use std::{collections::HashSet, future::Future};
 
 /// Songs by how certain it is that the user knows them.
@@ -11,6 +12,9 @@ pub struct GxLibrary {
     /// Playlists by others. Their songs may be known, so they are not new,
     /// but they say nothing about taste.
     pub followed: Vec<TrackInfo>,
+    /// The keys of the songs in each playlist, by its ID. Songs that share a
+    /// playlist go together.
+    pub playlists: Vec<(String, Vec<String>)>,
 }
 
 impl Catalog {
@@ -46,10 +50,22 @@ impl Catalog {
             };
             let own = playlist["collaborative"] == true
                 || user.is_some() && playlist["owner"]["id"].as_str() == user.as_deref();
-            match self.playlist_view(&format!("playlists/{id}/tracks")).await {
-                Ok(tracks) if own => library.saved.extend(tracks.iter().cloned()),
-                Ok(tracks) => library.followed.extend(tracks.iter().cloned()),
-                Err(error) => log::debug!("GX: playlist: {error:#}"),
+            let tracks = match self.playlist_view(&format!("playlists/{id}/tracks")).await {
+                Ok(tracks) => tracks,
+                Err(error) => {
+                    log::debug!("GX: playlist: {error:#}");
+                    continue;
+                }
+            };
+            let keys = tracks
+                .iter()
+                .filter_map(|track| Some(song_key(&track.name, track.artists.first()?)))
+                .collect();
+            library.playlists.push((id.to_owned(), keys));
+            if own {
+                library.saved.extend(tracks.iter().cloned());
+            } else {
+                library.followed.extend(tracks.iter().cloned());
             }
         }
         for tracks in [

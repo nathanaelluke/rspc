@@ -220,6 +220,7 @@ mod test {
             #[cfg(debug_assertions)]
             logs: HashMap::new(),
             queue: HashMap::new(),
+            gx: HashMap::new(),
         };
 
         cfg.navigation
@@ -240,6 +241,7 @@ mod test {
             #[cfg(debug_assertions)]
             logs: HashMap::new(),
             queue: HashMap::new(),
+            gx: HashMap::new(),
         };
 
         insert_cfg

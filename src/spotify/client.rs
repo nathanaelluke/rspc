@@ -212,6 +212,19 @@ impl Client {
         Ok(SelectedListContent::parse_from_bytes(&bytes)?)
     }
 
+    /// Songs that Spotify would add to a playlist with these ones.
+    pub async fn more_like(&self, songs: &[&str], count: usize) -> Result<Value, Error> {
+        let body = json!({"trackIDs": songs, "trackSkipIDs": songs, "numResults": count});
+        let bytes = self
+            .post(
+                "/playlistextender/extendp/",
+                "application/json",
+                serde_json::to_vec(&body)?,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     async fn post(&self, path: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
         let base = self.base_url().await?;
         self.send(

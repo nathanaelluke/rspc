@@ -41,9 +41,9 @@ pub struct GxStars {
     /// The names of regions and their places from -1000 to 1000.
     pub labels: Vec<(String, i32, i32)>,
     /// Place, heard, fits what is typed, and the ranks from 0 to 1000 by
-    /// release, song plays, artist listeners and when it was heard. A rank of
-    /// -1 is unknown.
-    pub stars: Vec<[i32; 8]>,
+    /// release, song plays, artist listeners, when it was heard, tempo, energy,
+    /// mood and texture. A rank of -1 is unknown.
+    pub stars: Vec<[i32; 12]>,
     pub scales: GxScales,
 }
 
@@ -55,4 +55,5 @@ pub struct GxScales {
     pub plays: Vec<i64>,
     pub listeners: Vec<i64>,
     pub listened: Vec<i64>,
+    pub tempo: Vec<i64>,
 }

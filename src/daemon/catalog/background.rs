@@ -187,6 +187,13 @@ impl Catalog {
                 albums.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                 let artists = artists.unwrap_or_default();
                 let playlists: Vec<_> = playlists.unwrap_or_default().into_values().collect();
+                // The official API sends ten releases at a time and has a quota.
+                // Discographies nobody opened are not worth it.
+                let artists = if crate::spotify::official::api().await.is_some() {
+                    Vec::new()
+                } else {
+                    artists
+                };
                 plan.push(WarmItem::Playlist("me/tracks".into(), 0));
                 for index in 0..playlists.len().max(albums.len()).max(artists.len()) {
                     if let Some(id) = playlists.get(index) {

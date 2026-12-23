@@ -5,6 +5,7 @@ mod demo;
 mod explore;
 mod galaxy;
 mod history;
+mod links;
 mod picker;
 mod session;
 mod space;
@@ -14,7 +15,8 @@ mod zip;
 use super::{catalog::Catalog, engine::Engine};
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
-use galaxy::{Galaxy, Store};
+use galaxy::{Collection, Galaxy, Store};
+pub(super) use history::key as song_key;
 use history::{History, Play};
 use picker::{Memory, Pick};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,10 @@ use wishes::{Inputs, Wishes};
 pub const EVENT: &str = "rspc_gx";
 /// New songs are looked for once a day while GX is in use.
 const EXPLORE_AFTER: i64 = 20 * 60 * 60;
+/// How often to check whether the map is out of date while GX plays.
+const CHECK: Duration = Duration::from_secs(10 * 60);
+/// This many songs change what the user likes enough for another map.
+const NEW_PLAYS: u32 = 8;
 /// Fewer new songs than this for the typed wishes start another search.
 const THIN: usize = 40;
 
@@ -45,8 +51,6 @@ struct Planned {
     artist: String,
     #[serde(flatten)]
     pick: Pick,
-    #[serde(default)]
-    skipped: bool,
 }
 
 #[derive(Serialize)]
@@ -77,6 +81,8 @@ struct State {
     /// Read when GX is first used.
     history: Option<History>,
     galaxy: Option<Arc<Galaxy>>,
+    /// Songs that were played since the map was drawn.
+    plays: u32,
     /// Changes whenever clients need to load the map again.
     version: u64,
     working: Option<String>,
@@ -87,9 +93,15 @@ struct State {
     replan: bool,
     /// Play the next choice at once.
     jump: bool,
+    /// Playback ended because no more songs fit. It goes on with the next one.
+    dry: bool,
     /// The song that could not be played, and how many failed in a row.
     failed: Option<u32>,
     failures: u32,
+    /// The song that played when the player died, and where it was.
+    interrupted: Option<(u32, u64)>,
+    /// The last song that went on after that. It gets no third chance.
+    resumed: Option<u32>,
     /// The previous queue, also kept in a file.
     aside: Option<session::Aside>,
 }
@@ -183,6 +195,7 @@ impl Gx {
         let play = Play::new(track, ms, skipped);
         let mut state = self.state();
         state.failures = 0;
+        state.plays += 1;
         let result = match (&mut state.history, &self.files) {
             (Some(history), _) => history.add(play),
             (None, Some(files)) => History::write(&files.plays, &play),
@@ -259,6 +272,12 @@ impl Gx {
         let (plays, play_counts) = ranks(counts(|star| star.plays));
         let (listeners, listener_counts) = ranks(counts(|star| star.listeners));
         let (listened, times) = ranks(last());
+        let (tempo, tempos) = ranks(stars.iter().map(|star| Some(star.tempo?.round() as i64)));
+        let feels = [0, 1, 2].map(|feel| {
+            // Fine enough to keep their order.
+            let fine = |star: &galaxy::Star| Some((star.feels[feel]? * 1e6) as i64);
+            ranks(stars.iter().map(fine)).0
+        });
         let small = |v: f32| (v * 1000.0).round() as i32;
         let stars: Vec<_> = stars
             .iter()
@@ -273,6 +292,10 @@ impl Gx {
                     plays[i],
                     listeners[i],
                     listened[i],
+                    tempo[i],
+                    feels[0][i],
+                    feels[1][i],
+                    feels[2][i],
                 ]
             })
             .collect();
@@ -290,6 +313,7 @@ impl Gx {
                 "plays": play_counts,
                 "listeners": listener_counts,
                 "listened": times,
+                "tempo": tempos,
             },
         })
     }
@@ -389,7 +413,11 @@ impl Engine {
             self.gx.prepare.notify_one();
         }
         loop {
-            self.gx.prepare.notified().await;
+            let playing = self.gx.state().saved.on;
+            tokio::select! {
+                () = self.gx.prepare.notified() => {}
+                () = tokio::time::sleep(CHECK), if playing => {}
+            }
             // Typing in several boxes should start one search.
             tokio::time::sleep(Duration::from_millis(300)).await;
             let result = self.gx_prepare().await;
@@ -464,7 +492,7 @@ impl Engine {
         let store_file = self.gx.files.as_ref().map(|files| files.store.clone());
         if let Some(galaxy) = &current {
             let store = Self::gx_store(store_file.clone()).await?;
-            if !due(&store, galaxy) {
+            if self.gx.state().plays < NEW_PLAYS && !due(&store, galaxy) {
                 return Ok(());
             }
         } else {
@@ -474,17 +502,13 @@ impl Engine {
         let plays = self.gx.files.as_ref().map(|files| files.plays.clone());
         let history = tokio::task::spawn_blocking(move || History::load(plays)).await?;
         let mut store = Self::gx_store(store_file.clone()).await?;
-        let heard = galaxy::heard_songs(&library, &history);
-        let seen = library
-            .followed
-            .iter()
-            .filter_map(|track| Some(history::key(&track.name, track.artists.first()?)))
-            .collect();
+        let collection = Collection::new(library, history);
         ensure!(
-            !heard.is_empty(),
+            !collection.heard.is_empty(),
             "GX needs songs to start from. Like or save some music first."
         );
-        let uris = heard.values().filter_map(|(track, _)| track.uri.clone());
+        let songs = collection.heard.values();
+        let uris = songs.filter_map(|(track, _)| track.uri.clone());
         let learned = explore::learn(catalog, &mut store, uris, |done, total| {
             self.gx_working(format!(
                 "Listening to your library: {done} of {total} songs"
@@ -498,18 +522,18 @@ impl Engine {
             store.banned = banned.into_iter().collect();
         }
         self.gx_working("Drawing the map");
-        let shared = Arc::new((heard, seen, history));
+        self.gx.state().plays = 0;
+        let collection = Arc::new(collection);
         let draw = |store: Store| {
-            let shared = Arc::clone(&shared);
+            let collection = Arc::clone(&collection);
             tokio::task::spawn_blocking(move || {
                 let mut store = store;
-                let (heard, seen, history) = &*shared;
-                let galaxy = Galaxy::assemble(heard, seen, history, &mut store);
+                let galaxy = Galaxy::assemble(&collection, &mut store, now());
                 (galaxy, store)
             })
         };
         let (galaxy, mut store) = draw(store).await?;
-        self.gx.state().history = Some(shared.2.clone());
+        self.gx.state().history = Some(collection.history.clone());
         let explore = due(&store, &galaxy);
         if explore {
             self.gx_working("Looking for songs you have never heard");
@@ -529,20 +553,21 @@ impl Engine {
             }
             // Known songs can play while new ones are out of reach.
             let (galaxy, mut store) = draw(store).await?;
+            explore::trim(&galaxy, &wishes, &mut store);
             self.gx_publish(galaxy);
-            explore::forget(&mut store, &shared.0);
+            explore::forget(&mut store, &collection);
             Self::gx_write(store_file, store).await?;
             return found.map(|_| ());
         }
         self.gx_publish(galaxy);
-        explore::forget(&mut store, &shared.0);
+        explore::forget(&mut store, &collection);
         Self::gx_write(store_file, store).await
     }
     async fn gx_store(path: Option<PathBuf>) -> Result<Store> {
         let Some(path) = path else {
-            return Ok(Store::default());
+            return Ok(Store::default().current());
         };
-        Ok(tokio::task::spawn_blocking(move || read_json(&path)).await?)
+        Ok(tokio::task::spawn_blocking(move || read_json::<Store>(&path).current()).await?)
     }
     async fn gx_write(path: Option<PathBuf>, store: Store) -> Result<()> {
         let Some(path) = path else { return Ok(()) };

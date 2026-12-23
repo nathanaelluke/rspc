@@ -6,7 +6,6 @@ use super::{
     now,
     picker::{self, Batch},
     read_json,
-    space::Spot,
 };
 use crate::{
     daemon::{
@@ -21,16 +20,14 @@ use std::{collections::HashSet, sync::Arc};
 
 /// Played songs that stay visible in the queue.
 const KEEP_PLAYED: usize = 10;
-/// Leaving a batch after this many skips in it.
-const SKIPS: usize = 2;
 const MAX_FAILURES: u32 = 3;
 
 /// The queue and modes from before GX started.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Aside {
-    entries: Vec<Entry>,
-    current: Option<u32>,
+    pub(super) entries: Vec<Entry>,
+    pub(super) current: Option<u32>,
     repeat: bool,
     random: bool,
     single: u8,
@@ -81,7 +78,7 @@ impl Engine {
         let begun = {
             let mut state = self.gx.state();
             state.saved.on = false;
-            (state.replan, state.jump) = (false, false);
+            (state.replan, state.jump, state.dry) = (false, false, false);
             std::mem::take(&mut state.saved.begun)
         };
         if begun {
@@ -98,11 +95,16 @@ impl Engine {
                 leftover
             };
             self.gx.state().saved.leftover = leftover;
-            if let Some(files) = &self.gx.files {
-                let _ = std::fs::remove_file(&files.queue);
-            }
             self.queue_changed().await;
             self.changed(vec!["options", "player"]);
+            // The copy may go only once the queue itself is safe.
+            let safe = self.flush().await;
+            self.gx.save();
+            if let (Ok(()), Some(files)) = (&safe, &self.gx.files) {
+                let _ = std::fs::remove_file(&files.queue);
+            }
+            self.gx_changed();
+            return safe;
         }
         self.gx.save();
         self.gx_changed();
@@ -127,6 +129,12 @@ impl Engine {
         }
         self.gx.save();
         self.gx_changed();
+    }
+
+    /// The queue has ended, or the user decided what happens instead.
+    pub(in crate::daemon) fn gx_dry(&self, dry: bool) {
+        let mut state = self.gx.state();
+        state.dry = dry && state.saved.begun;
     }
 
     fn gx_aside(&self) -> Aside {
@@ -215,7 +223,9 @@ impl Engine {
             first = first.or(ids.first().copied());
             changed = true;
         }
-        if jump && let Some(id) = first {
+        if let Some(id) = first
+            && (std::mem::take(&mut self.gx.state().dry) || jump)
+        {
             self.play_inner(PlayTarget::Id(id)).await?;
         }
         if changed {
@@ -238,7 +248,8 @@ impl Engine {
             }
             return Ok(());
         };
-        let aside = {
+        let leftover = self.gx.state().saved.leftover;
+        let mut aside = {
             let mut player = self.player.lock().await;
             let p = &mut *player;
             let aside = Aside {
@@ -253,13 +264,24 @@ impl Engine {
             p.queue.changed();
             aside
         };
+        // A song of the last session may still play. It is not the user's own.
+        let whole = aside.clone();
+        if let Some(index) =
+            leftover.and_then(|id| aside.entries.iter().position(|entry| entry.id == id))
+        {
+            let song = aside.entries.remove(index);
+            if aside.current == Some(song.id) {
+                let before = index.checked_sub(1);
+                aside.current = before.map(|index| aside.entries[index].id);
+            }
+        }
         if let Some(files) = &self.gx.files {
             let saved = serde_json::to_vec(&aside)
                 .map_err(Into::into)
                 .and_then(|bytes| crate::paths::write_private_file_atomic(&files.queue, &bytes));
             if let Err(error) = saved {
                 let mut player = self.player.lock().await;
-                restore(&mut player, aside, &HashSet::new());
+                restore(&mut player, whole, &HashSet::new());
                 self.gx.state().saved.on = false;
                 return Err(error).context("GX could not set the queue aside");
             }
@@ -270,11 +292,15 @@ impl Engine {
             state.saved.begun = true;
             state.saved.planned.clear();
             state.saved.leftover = None;
-            (state.replan, state.jump) = (false, false);
+            (state.replan, state.jump, state.dry) = (false, false, false);
         }
         let ids = self.gx_append(first).await?;
         self.gx.save();
         self.queue_changed().await;
+        // Both files should tell the same story if the player dies now.
+        if let Err(error) = self.flush().await {
+            log::warn!("saving the queue: {error:#}");
+        }
         self.changed(vec!["options"]);
         self.gx_changed();
         if let Some(id) = ids.first() {
@@ -310,7 +336,6 @@ impl Engine {
                 title,
                 artist,
                 pick,
-                skipped: false,
             });
         }
         Ok(ids)
@@ -318,10 +343,9 @@ impl Engine {
 
     async fn gx_upcoming(&self) -> usize {
         let player = self.player.lock().await;
-        let start = player.queue.cursor().map_or(0, |index| index + 1);
         let state = self.gx.state();
-        player.queue.entries[start..]
-            .iter()
+        player
+            .unplayed()
             .filter(|entry| state.saved.planned.iter().any(|song| song.id == entry.id))
             .count()
     }
@@ -381,19 +405,27 @@ impl Engine {
 
     /// Go past songs that cannot be played, but not on and on.
     async fn gx_recover(&self) -> Result<()> {
-        let failed = {
+        let (failed, resume) = {
             let mut state = self.gx.state();
             let Some(id) = state.failed.take() else {
                 return Ok(());
             };
+            let interrupted = state.interrupted.take().filter(|song| song.0 == id);
             if !state.saved.planned.iter().any(|song| song.id == id)
                 || state.failures >= MAX_FAILURES
             {
                 return Ok(());
             }
             state.failures += 1;
-            id
+            let resume = interrupted.filter(|_| state.resumed != Some(id));
+            if resume.is_some() {
+                state.resumed = Some(id);
+            }
+            (id, resume)
         };
+        if let Some((id, position)) = resume {
+            return self.play_inner_at(PlayTarget::Id(id), position).await;
+        }
         let next = {
             let mut player = self.player.lock().await;
             let index = player.queue.index(failed)?;
@@ -407,6 +439,14 @@ impl Engine {
         }
     }
 
+    /// The player died while it played this song.
+    pub(in crate::daemon) fn gx_interrupted(&self, id: u32, position_ms: u64) {
+        let mut state = self.gx.state();
+        if state.saved.begun {
+            state.interrupted = Some((id, position_ms));
+        }
+    }
+
     /// The player gave up on the current song.
     pub(in crate::daemon) fn gx_failed(&self, id: Option<u32>) {
         let mut state = self.gx.state();
@@ -414,71 +454,6 @@ impl Engine {
             state.failed = id;
             drop(state);
             self.gx.feed.notify_one();
-        }
-    }
-
-    /// Called before the user moves on to the next song. Skipping twice in a
-    /// batch means that its sound is not wanted now.
-    pub(in crate::daemon) async fn gx_skipping(&self) {
-        let mut player = self.player.lock().await;
-        let playback = player.playback();
-        let Some(entry) = playback.entry else { return };
-        let early =
-            playback.position_ms.saturating_mul(5) < entry.track.duration_ms.saturating_mul(2);
-        let mut state = self.gx.state();
-        if !state.saved.begun || !early {
-            return;
-        }
-        let Some(song) = state
-            .saved
-            .planned
-            .iter_mut()
-            .find(|song| song.id == entry.id)
-        else {
-            return;
-        };
-        song.skipped = true;
-        let batch = song.batch;
-        let songs = || {
-            state
-                .saved
-                .planned
-                .iter()
-                .filter(|song| song.batch == batch)
-        };
-        if songs().filter(|song| song.skipped).count() < SKIPS {
-            return;
-        }
-        let spots: Vec<Spot> = songs()
-            .filter(|song| song.skipped)
-            .filter_map(|song| {
-                let galaxy = state.galaxy.as_ref()?;
-                galaxy
-                    .stars
-                    .iter()
-                    .find(|star| star.track.uri.as_deref() == Some(&song.pick.uri))
-                    .map(|star| star.spot.clone())
-            })
-            .collect();
-        let rest: HashSet<u32> = songs()
-            .map(|song| song.id)
-            .filter(|id| *id != entry.id)
-            .collect();
-        // Only when something else is ready to play.
-        let start = player.queue.cursor().map_or(0, |index| index + 1);
-        let other = player.queue.entries[start..]
-            .iter()
-            .any(|entry| !rest.contains(&entry.id));
-        if other {
-            let mut index = 0;
-            player.queue.entries.retain(|entry| {
-                index += 1;
-                index <= start || !rest.contains(&entry.id)
-            });
-            player.queue.changed();
-        }
-        if !spots.is_empty() {
-            state.saved.memory.dislike(Spot::mean(&spots));
         }
     }
 }
@@ -494,10 +469,16 @@ fn restore(p: &mut Player, aside: Aside, planned: &HashSet<u32>) -> Option<u32> 
         .iter()
         .position(|entry| Some(entry.id) == *current)
         .map_or(0, |index| index + 1);
+    // After a crash the queue may still have the songs that were set aside.
+    let known: HashSet<u32> = aside.entries.iter().map(|entry| entry.id).collect();
+    let resumed = playing.filter(|id| known.contains(id));
     // Songs the user queued during the session still come next.
     let mut own: Vec<Entry> = Vec::new();
     let mut now = None;
     for (index, entry) in std::mem::take(entries).into_iter().enumerate() {
+        if known.contains(&entry.id) {
+            continue;
+        }
         if Some(entry.id) == playing {
             now = Some(entry);
         } else if index >= start && !planned.contains(&entry.id) {
@@ -507,7 +488,7 @@ fn restore(p: &mut Player, aside: Aside, planned: &HashSet<u32>) -> Option<u32> 
     let position = aside
         .entries
         .iter()
-        .position(|entry| Some(entry.id) == aside.current)
+        .position(|entry| Some(entry.id) == resumed.or(aside.current))
         .map_or(0, |index| index + 1);
     let mut restored = aside.entries;
     let rest = restored.split_off(position);
@@ -515,7 +496,11 @@ fn restore(p: &mut Player, aside: Aside, planned: &HashSet<u32>) -> Option<u32> 
         .as_ref()
         .map(|entry| entry.id)
         .filter(|id| planned.contains(id));
-    *current = now.as_ref().map(|entry| entry.id).or(aside.current);
+    *current = now
+        .as_ref()
+        .map(|entry| entry.id)
+        .or(resumed)
+        .or(aside.current);
     restored.extend(now);
     restored.extend(own);
     restored.extend(rest);

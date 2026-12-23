@@ -23,7 +23,8 @@ pub struct Play {
     pub title: String,
     pub artist: String,
     pub ms: u64,
-    /// The user moved on early.
+    /// The user moved on early, so this was not a full play. It is no judgement
+    /// about the song.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
 }
@@ -35,7 +36,7 @@ impl Play {
             title: track.name.clone(),
             artist: track.artists.first().cloned().unwrap_or_default(),
             ms,
-            // Leaving near the end is not a judgement about the song.
+            // Most of a song is as good as all of it.
             skipped: skipped && ms.saturating_mul(5) < track.duration_ms.saturating_mul(2),
         }
     }
@@ -48,7 +49,6 @@ impl Play {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listening {
     pub plays: u32,
-    pub skips: u32,
     pub first: Option<i64>,
     pub last: Option<i64>,
     /// Plays per month, counted from year 0.
@@ -66,7 +66,6 @@ impl Listening {
             self.title = play.title;
             self.artist = play.artist;
         }
-        self.skips += u32::from(play.skipped);
         if play.skipped || play.ms < HEARD_MS {
             return;
         }
@@ -149,6 +148,10 @@ impl History {
     }
     pub fn songs(&self) -> &HashMap<String, Listening> {
         &self.songs
+    }
+    /// Whether this song was played for long enough to know it.
+    pub fn heard(&self, key: &str) -> bool {
+        self.songs.get(key).is_some_and(|song| song.plays > 0)
     }
     /// Add a play without reading what is there.
     pub fn write(path: &Path, play: &Play) -> Result<()> {
@@ -384,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_near_the_end_is_not_a_skip() {
+    fn leaving_near_the_end_is_a_full_play() {
         let track = TrackInfo {
             duration_ms: 200_000,
             ..Default::default()
@@ -418,7 +421,7 @@ mod tests {
         assert_eq!(import(&dir.path().join("export"), &path).unwrap(), 0);
         let history = History::load(Some(path));
         assert_eq!(history.songs()[&key("A", "Fixture")].plays, 2);
-        assert_eq!(history.songs()[&key("B", "Fixture")].skips, 1);
+        assert!(!history.heard(&key("B", "Fixture")));
         let empty = tempfile::tempdir().unwrap();
         assert!(import(empty.path(), &dir.path().join("other")).is_err());
     }

@@ -13,6 +13,7 @@ pub mod login;
 // Retained for optional Spotify lyrics; the default setup disables lyrics.
 #[allow(dead_code)]
 mod lyrics;
+pub mod official;
 mod people;
 mod request;
 use anyhow::{Context, Result, bail};
@@ -39,26 +40,67 @@ pub enum PlaylistChange {
     Rename(String),
 }
 pub async fn edit_playlist(id: &str, change: PlaylistChange) -> Result<()> {
+    let official = official::api().await;
+    if let Some(api) = official
+        && api.edit_playlist(id, &change).await?
+    {
+        return Ok(());
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
-    playlists::edit(&session, id, change).await
+    let result = playlists::edit(&session, id, change).await;
+    if let Some(api) = official {
+        api.playlist_edited(id).await;
+    }
+    result
 }
 pub async fn add_liked_tracks(uris: &[String]) -> Result<usize> {
+    if let Some(api) = official::api().await {
+        let (added, _) = api.edit_library(uris, "track", CollectionEdit::Add).await?;
+        return Ok(added);
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     library::add_tracks(&session, uris).await
 }
 pub async fn remove_liked_tracks(uris: &[String]) -> Result<usize> {
+    if let Some(api) = official::api().await {
+        let (_, removed) = api
+            .edit_library(uris, "track", CollectionEdit::Remove)
+            .await?;
+        return Ok(removed);
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     library::remove_tracks(&session, uris).await
 }
 pub async fn toggle_liked_tracks(uris: &[String]) -> Result<(usize, usize)> {
+    if let Some(api) = official::api().await {
+        return api
+            .edit_library(uris, "track", CollectionEdit::Toggle)
+            .await;
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     library::toggle_tracks(&session, uris).await
 }
 pub async fn update_saved_item(uri: &str, remove: bool) -> Result<usize> {
+    if let Some(api) = official::api().await {
+        let kind = match uri.split(':').nth(1) {
+            Some(kind @ ("album" | "artist")) => kind,
+            _ => bail!("Select a Spotify album or artist"),
+        };
+        let edit = if remove {
+            CollectionEdit::Remove
+        } else {
+            CollectionEdit::Add
+        };
+        let (added, removed) = api.edit_library(&[uri.to_owned()], kind, edit).await?;
+        return Ok(added + removed);
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     library::update_saved(&session, uri, remove).await
 }
 pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
+    if let Some(api) = official::api().await {
+        return api.create_playlist(name, &uris).await;
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     let playlist = playlists::create(
         &session,
@@ -85,6 +127,9 @@ pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
     Ok(())
 }
 pub async fn remove_playlist(id: &str) -> Result<()> {
+    if let Some(api) = official::api().await {
+        return api.remove_playlist(id).await;
+    }
     let session = connection::current().await.map_err(anyhow::Error::from)?;
     playlists::unlist(&session, &format!("spotify:playlist:{id}")).await
 }
@@ -103,6 +148,11 @@ pub async fn get(
     q: &[(&str, String)],
     exclusions: &crate::config::PlaylistExclusions,
 ) -> Result<Value> {
+    if let Some(api) = official::api().await
+        && let Some(answer) = api.get(path, q, exclusions).await?
+    {
+        return Ok(answer);
+    }
     let s = connection::current().await.map_err(anyhow::Error::from)?;
     let paging = request::Window::query(q, 100);
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
@@ -132,7 +182,7 @@ pub async fn get(
 pub mod discover {
     use super::{catalog::discovery, connection};
     use anyhow::{Error, Result};
-    pub use discovery::{BATCH, Facts, Neighbors};
+    pub use discovery::{BATCH, Circle, Facts, Neighbors};
     use std::collections::HashMap;
 
     pub async fn facts(uris: &[String]) -> Result<HashMap<String, Facts>> {
@@ -143,9 +193,9 @@ pub mod discover {
         let session = connection::current().await.map_err(Error::from)?;
         discovery::neighbors(&session, artists).await
     }
-    pub async fn listeners(artists: &[String]) -> Result<HashMap<String, u64>> {
+    pub async fn circles(artists: &[String]) -> Result<HashMap<String, Circle>> {
         let session = connection::current().await.map_err(Error::from)?;
-        discovery::listeners(&session, artists).await
+        discovery::circles(&session, artists).await
     }
     pub async fn album_songs(albums: &[String]) -> Result<HashMap<String, Vec<String>>> {
         let session = connection::current().await.map_err(Error::from)?;
@@ -155,9 +205,9 @@ pub mod discover {
         let session = connection::current().await.map_err(Error::from)?;
         Ok(session.username())
     }
-    pub async fn radio(track: &str) -> Result<Vec<String>> {
+    pub async fn more_like(songs: &[String]) -> Result<Vec<String>> {
         let session = connection::current().await.map_err(Error::from)?;
-        discovery::radio(&session, track).await
+        discovery::more_like(&session, songs).await
     }
     pub async fn banned() -> Result<Vec<String>> {
         let session = connection::current().await.map_err(Error::from)?;
