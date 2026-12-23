@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rspc::paths::{ensure_private_dir, xdg};
+use rspc::paths::{ensure_private_dir, write_private_file_atomic, xdg};
 use std::{
     ffi::OsString,
     fs,
@@ -110,6 +110,34 @@ fn install_if_absent(path: &Path, content: &str) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+/// SHA-256 of the default configurations of earlier versions. Add the current
+/// one here before changing it.
+const OLD_CONFIGS: [&str; 6] = [
+    "ecae725b3dc952d726678284817d268ea76bd79d111a74d9cd5c611fc0f539f6",
+    "662e33cf93b53afa8b33acefb876936312b8237cdbcf8ee68e49b17817d91820",
+    "293e4c358d8b62788201a77c0c9e851372e2e71eb0ffc8069d0de6a816da825d",
+    "81e6f8a68bdf561c5429fba02ae5aed6a13a24aeea3efcf5430b585d92369868",
+    "72802b3bfba30e52a68134aaa3d172abaf58aca1c9e525f262d6273048d24d24",
+    "31ac6d31f98a1438b9fd29dd61b822b9cc74027b137e9b75f81fc6497a36b774",
+];
+/// Bring a configuration that was never edited up to date, so that it gets new
+/// tabs. Edited files and links to files elsewhere stay as they are. The old
+/// one is kept for going back to an earlier version.
+fn update_untouched(path: &Path, content: &str) -> Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(());
+    }
+    let old = fs::read(path)?;
+    let digest: String = openssl::sha::sha256(&old)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if OLD_CONFIGS.contains(&digest.as_str()) {
+        write_private_file_atomic(&path.with_extension("ron.old"), &old)?;
+        write_private_file_atomic(path, content.as_bytes())?;
+    }
+    Ok(())
+}
 impl Paths {
     fn new(args: &Args) -> Result<Self> {
         let config_dir = xdg("XDG_CONFIG_HOME", ".config").join("rspc");
@@ -123,10 +151,12 @@ impl Paths {
             &config_dir.join("themes/default.ron"),
             include_str!("../config/themes/default.ron"),
         )?;
-        install_if_absent(
-            &config_dir.join("config.ron"),
-            include_str!("../config/config.ron"),
-        )?;
+        let config = config_dir.join("config.ron");
+        let default_config = include_str!("../config/config.ron");
+        install_if_absent(&config, default_config)?;
+        if let Err(error) = update_untouched(&config, default_config) {
+            eprintln!("Cannot update {}: {error:#}", config.display());
+        }
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -470,6 +500,41 @@ async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_untouched_configuration_is_brought_up_to_date() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.ron");
+        let old = include_str!("../config/config.ron")
+            .replace("    modal_max_aspect_ratio: Some(2.0),\n", "")
+            .replace(
+                r#"        (
+            name: "GX",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(GX)),
+            ]),
+        ),
+"#,
+                "",
+            );
+        fs::write(&path, &old).unwrap();
+        update_untouched(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        let kept = directory.path().join("config.ron.old");
+        assert_eq!(fs::read_to_string(kept).unwrap(), old);
+
+        let edited = old.replace("volume_step: 5", "volume_step: 2");
+        fs::write(&path, &edited).unwrap();
+        update_untouched(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+        let target = directory.path().join("dotfiles.ron");
+        fs::write(&target, &old).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        update_untouched(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), old);
+    }
     #[tokio::test]
     async fn launcher_rejects_an_oversized_daemon_greeting() {
         let directory = tempfile::tempdir().unwrap();
