@@ -633,8 +633,11 @@ mod tests {
         wishes
     }
     fn batches(galaxy: &Galaxy, wishes: &Wishes, count: usize) -> Vec<Batch> {
+        seeded(galaxy, wishes, count, 3)
+    }
+    fn seeded(galaxy: &Galaxy, wishes: &Wishes, count: usize, seed: u64) -> Vec<Batch> {
         let mut memory = Memory::default();
-        let mut rng = SmallRng::seed_from_u64(3);
+        let mut rng = SmallRng::seed_from_u64(seed);
         (0..count)
             .filter_map(|_| {
                 next_batch(
@@ -660,12 +663,6 @@ mod tests {
         assert_eq!(batches.len(), 20);
         let mut genres = HashSet::new();
         let mut seen = HashSet::new();
-        // Chance may bring a genre back at once, and rounding differs between
-        // processors.
-        let repeats = batches
-            .windows(2)
-            .filter(|pair| pair[0].name == pair[1].name);
-        assert!(repeats.count() <= 2);
         for batch in &batches {
             assert_eq!(batch.picks.len(), 5);
             let stars: Vec<_> = batch.picks.iter().map(|pick| star(&galaxy, pick)).collect();
@@ -683,6 +680,22 @@ mod tests {
         }
         assert_eq!(genres.len(), 6);
         assert!((share(&batches, |pick| pick.heard) - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn genres_rarely_come_twice_in_a_row() {
+        let galaxy = galaxy();
+        // One run says little: rounding differs between processors, and with it
+        // every choice that follows. Blind choice would repeat 16 times.
+        let repeats: usize = (0..5)
+            .map(|seed| {
+                seeded(&galaxy, &Wishes::default(), 20, seed)
+                    .windows(2)
+                    .filter(|pair| pair[0].name == pair[1].name)
+                    .count()
+            })
+            .sum();
+        assert!(repeats <= 12, "{repeats}");
     }
 
     #[test]

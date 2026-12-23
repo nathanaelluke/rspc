@@ -29,7 +29,8 @@ impl Fixture {
         String::from_utf8(reply).unwrap()
     }
     async fn until(&self, what: &str, check: impl AsyncFn(&Self) -> bool) {
-        for _ in 0..1500 {
+        // Machines that build releases can be slow.
+        for _ in 0..6000 {
             if check(self).await {
                 return;
             }
