@@ -466,7 +466,10 @@ fn first_launch_offers_one_sign_in_that_local_users_can_decline_for_good() -> Re
     assert!(!h.path("config/rspc/soloist-api-key").exists());
 
     let screen = h.tui(&[], false)?;
-    assert!(!String::from_utf8_lossy(&screen).contains(prompt));
+    let screen = String::from_utf8_lossy(&screen);
+    assert!(!screen.contains(prompt));
+    // Nobody who declined needs to hear that Spotify is missing.
+    assert!(!screen.contains("authorization"), "{screen}");
     // Scripted commands never wait for input.
     fs::remove_file(&declined)?;
     h.cli(&["status"])?;
@@ -623,6 +626,35 @@ fn playback_settings_and_volume_survive_restarts() -> Result<()> {
 }
 
 #[test]
+fn local_playback_after_a_restart_never_jumps_to_a_louder_mpd() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.mpd("setvol 100", "default")?;
+    h.raw("playid 4")?;
+    h.raw("setvol 22")?;
+    wait(|| Ok(h.mpd("status", "rspc")?.contains("volume: 22\n")))?;
+    h.stop()?;
+    h.mpd("setvol 100", "default")?;
+    h.start()?;
+    wait(|| Ok(h.status()?["volume"] == 22))?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    assert!(h.mpd("status", "rspc")?.contains("volume: 22\n"));
+
+    // The same goes for a level that was last used with Spotify.
+    h.raw("playid 1")?;
+    h.raw("setvol 18")?;
+    wait(|| Ok(h.spotify()["volume"] == 18))?;
+    h.stop()?;
+    h.mpd("setvol 100", "default")?;
+    h.start()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    assert!(h.mpd("status", "rspc")?.contains("volume: 18\n"));
+    assert_eq!(h.status()?["volume"], 18);
+    Ok(())
+}
+
+#[test]
 fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.stop()?;
@@ -639,6 +671,8 @@ fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> 
     ));
     wait(|| Ok(h.socket.exists()))?;
     h.raw("playid 4")?;
+    // Commands still reach this daemon instead of the default MPD address.
+    assert!(h.cli(&["status"])?.contains("\"state\""));
     thread::sleep(Duration::from_millis(3200));
     assert_eq!(
         fs::read_to_string(&log)?

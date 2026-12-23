@@ -185,10 +185,7 @@ impl Catalog {
     /// Local music stays usable while Spotify fails, but the missing half of a
     /// result must be explained. People who never signed in see nothing.
     pub fn report_partial(&self, error: &anyhow::Error) {
-        use crate::spotify::connection::Unavailable;
-        if background::is_background()
-            || error.downcast_ref::<Unavailable>() == Some(&Unavailable::NoLogin)
-        {
+        if background::is_background() || crate::spotify::connection::is_signed_out(error) {
             return;
         }
         log::warn!("showing local music only: {error:#}");

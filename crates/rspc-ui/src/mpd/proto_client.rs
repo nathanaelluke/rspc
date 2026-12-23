@@ -200,11 +200,10 @@ impl<T: SocketClient> ProtoClient for T {
                                 result.bytes_read = value.parse()?;
                                 break;
                             }
-                            key => {
-                                return Err(MpdError::Generic(format!(
-                                    "Unexpected key when parsing binary response: '{key}'"
-                                )));
-                            }
+                            // MPD 0.25 names the cover file here. Stopping
+                            // early would leave the image in the stream, where
+                            // the next command would read it as text.
+                            key => log::trace!(key; "Ignoring key in binary response"),
                         }
                     }
                 }
@@ -401,6 +400,20 @@ mod tests {
         };
 
         #[test]
+        fn reads_covers_that_name_their_file() {
+            // MPD 0.25 sends the extra line; the image may contain anything.
+            let buf: &[u8] =
+                b"file: cover.jpg\nsize: 6\nbinary: 6\n\xff:\n\xd8OK\nOK\nval_a: 5\nOK\n";
+            let mut client = TestClient::new(buf);
+            assert_eq!(
+                client.read_bin("albumart \"song\" 0"),
+                Ok(Some(b"\xff:\n\xd8OK".to_vec()))
+            );
+            let next = client.read_response::<TestMpdObject>().unwrap();
+            assert_eq!(next.val_a, "5");
+        }
+
+        #[test]
         fn parses_correct_response() {
             let buf: &[u8] = b"val_b: a\nval_a: 5\nOK\n";
 
@@ -569,17 +582,12 @@ mod tests {
         }
 
         #[test]
-        fn returns_error_when_unknown_receiving_value() {
+        fn skips_unknown_keys() {
             let buf: &[u8] = b"idc: value\nOK\n";
 
             let result = TestClient::new(buf).read_bin_inner(&mut Vec::new());
 
-            assert_eq!(
-                result,
-                Err(MpdError::Generic(String::from(
-                    "Unexpected key when parsing binary response: 'idc'"
-                )))
-            );
+            assert_eq!(result, Ok(None));
         }
 
         #[test]

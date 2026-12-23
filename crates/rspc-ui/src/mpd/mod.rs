@@ -32,8 +32,9 @@ pub fn split_line(mut line: String) -> Result<(String, String), MpdError> {
         Some(val) => val,
         None => return Err(MpdError::ValueExpected(line)),
     };
-    let mut value = line.split_off(delim_idx);
-    value.drain(..':'.len_utf8() + ' '.len_utf8());
+    let value = line.split_off(delim_idx);
+    let value = &value[':'.len_utf8()..];
+    let value = value.strip_prefix(' ').unwrap_or(value).to_owned();
 
     Ok((line, value))
 }
@@ -69,5 +70,24 @@ impl<T: std::str::FromStr> ParseErrorExt for Result<T, std::num::ParseIntError> 
             log::error!(key, value; "Failed to parse value");
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_line;
+
+    #[test]
+    fn malformed_lines_never_panic() {
+        for (line, key, value) in [
+            ("Title: a: b", "Title", "a: b"),
+            ("Album: ", "Album", ""),
+            ("Album:", "Album", ""),
+            ("x:\u{fffd}y", "x", "\u{fffd}y"),
+        ] {
+            let split = split_line(line.to_owned()).expect("a key and a value");
+            assert_eq!(split, (key.to_owned(), value.to_owned()));
+        }
+        assert!(split_line("no delimiter".to_owned()).is_err());
     }
 }

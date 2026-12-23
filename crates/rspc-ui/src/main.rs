@@ -1,6 +1,7 @@
 use core::{config_watcher::ERROR_CONFIG_MODAL_ID, scheduler::Scheduler};
 use std::{
     io::{BufRead, Write},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -19,7 +20,7 @@ use crate::{
     config::{
         Config, ConfigFile,
         cli::{Args, Command},
-        cli_config::CliConfig,
+        cli_config::{CliConfig, CliConfigFile},
     },
     mpd::{client::Client, mpd_client::MpdClient, proto_client::SocketClient},
     shared::{
@@ -51,6 +52,18 @@ mod ctx;
 mod mpd;
 mod shared;
 mod ui;
+
+/// A command with an unreadable config still reaches the player it was given.
+fn cli_config(path: Option<&Path>, address: Option<String>, password: Option<String>) -> CliConfig {
+    read_cli_config(path, address.clone(), password.clone()).unwrap_or_else(|err| {
+        eprintln!("Error: Failed to read config");
+        eprintln!("Caused by:");
+        eprintln!("  {err}");
+        eprintln!("\nUsing the default values");
+
+        CliConfigFile::default().into_config(address, password)
+    })
+}
 
 fn main() -> Result<()> {
     let mut args = Args::parse();
@@ -113,15 +126,7 @@ fn main() -> Result<()> {
             std::io::stdout().write_all(&std::fs::read(theme_path)?)?;
         }
         Some(Command::Raw { command }) => {
-            let config = read_cli_config(args.config.as_deref(), args.address, args.password)
-                .unwrap_or_else(|err| {
-                    eprintln!("Error: Failed to read config");
-                    eprintln!("Caused by:");
-                    eprintln!("  {err}");
-                    eprintln!("\nUsing the default values");
-
-                    CliConfig::default()
-                });
+            let config = cli_config(args.config.as_deref(), args.address, args.password);
 
             let mut client = Client::init(
                 config.address.clone(),
@@ -155,30 +160,31 @@ fn main() -> Result<()> {
                     .unwrap_or_default()
             );
 
-            let (config_file, config, config_path) =
-                read_config_for_debuginfo(args.config.as_deref(), args.address, args.password)
-                    .map_or_else(
-                        |err| {
-                            // use stdout here in case a user pipes the debug info to a
-                            // file/clipboard so its copied to the github issue as well
-                            if let ConfigReadError::ConfigNotFound = err {
-                                // Do not print error when config was not found, this is fine for
-                                // debuginfo
-                                println!("\nWarning:");
-                                println!("No config file was found. Using default values.");
-                            } else {
-                                println!("\nError: Failed to read config");
-                                println!("Caused by:");
-                                println!("  {err}");
-                                println!("\nUsing the default values");
-                            }
+            let (config_file, config, config_path) = read_config_for_debuginfo(
+                args.config.as_deref(),
+                args.address.clone(),
+                args.password.clone(),
+            )
+            .map_or_else(
+                |err| {
+                    // use stdout here in case a user pipes the debug info to a
+                    // file/clipboard so its copied to the github issue as well
+                    if let ConfigReadError::ConfigNotFound = err {
+                        // Do not print error when config was not found, this is fine for
+                        // debuginfo
+                        println!("\nWarning:");
+                        println!("No config file was found. Using default values.");
+                    } else {
+                        println!("\nError: Failed to read config");
+                        println!("Caused by:");
+                        println!("  {err}");
+                        println!("\nUsing the default values");
+                    }
 
-                            (ConfigFile::default(), Config::default(), None)
-                        },
-                        |(config_file, config, config_path)| {
-                            (config_file, config, Some(config_path))
-                        },
-                    );
+                    (ConfigFile::default(), Config::default_cli(&mut args), None)
+                },
+                |(config_file, config, config_path)| (config_file, config, Some(config_path)),
+            );
 
             let mut mpd_host = ENV.var("MPD_HOST").unwrap_or_else(|_| "unset".to_string());
             if let Some(at_idx) = mpd_host.find('@') {
@@ -316,15 +322,7 @@ fn main() -> Result<()> {
         }
         Some(cmd) => {
             logging::init_console().expect("Logger to initialize");
-            let config = read_cli_config(args.config.as_deref(), args.address, args.password)
-                .unwrap_or_else(|err| {
-                    eprintln!("Error: Failed to read config");
-                    eprintln!("Caused by:");
-                    eprintln!("  {err}");
-                    eprintln!("\nUsing the default values");
-
-                    CliConfig::default()
-                });
+            let config = cli_config(args.config.as_deref(), args.address, args.password);
 
             let result = cmd.execute(&config)?;
             let mut client = Client::init(

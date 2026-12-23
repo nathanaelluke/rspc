@@ -1004,12 +1004,6 @@ async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
         value,
         observed_at: Instant::now(),
     };
-    let start = |p: &Player| {
-        (
-            p.start_volume(Backend::Spotify),
-            p.start_volume(Backend::Mpd),
-        )
-    };
 
     // Soloist's own level when it connects must not reach MPD's mixer.
     let engine = new("first.json", None, false).await.unwrap();
@@ -1018,17 +1012,17 @@ async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
     assert_eq!(engine.playback().await.volume, 95);
     {
         let p = engine.player.lock().await;
-        assert_eq!(start(&p), (None, None));
+        assert_eq!(p.start_volume(), None);
         assert_eq!(p.options().volume, None);
     }
 
-    // The previous run's level is for Soloist. MPD's may have changed since.
+    // The previous run's level outranks the one Soloist connects with.
     let engine = new("restored.json", Some(30), false).await.unwrap();
     engine.soloist_event(0, report(100)).await.unwrap();
     {
         let mut p = engine.player.lock().await;
         assert_eq!(p.volume, 30);
-        assert_eq!(start(&p), (Some(30), None));
+        assert_eq!(p.start_volume(), Some(30));
         p.backend = Some(Backend::Mpd);
         p.request = Some(1);
     }
@@ -1037,7 +1031,7 @@ async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
         .await
         .unwrap();
     let mut p = engine.player.lock().await;
-    assert_eq!(start(&p), (Some(45), Some(45)));
+    assert_eq!(p.start_volume(), Some(45));
     let options = p.options();
     assert_eq!((options.volume, options.mpd_volume), (Some(45), true));
     p.backend = Some(Backend::Spotify);

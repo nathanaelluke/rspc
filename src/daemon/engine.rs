@@ -55,8 +55,8 @@ enum VolumeSource {
     /// Read from a player that is not in use. Good enough to show.
     Idle,
     /// Used in the previous run, with this kind of player. Soloist receives it
-    /// when playback starts, while MPD keeps whatever level it has now.
-    Restored { mpd: bool },
+    /// when playback starts. MPD does too, unless it is set lower by now.
+    Restored { level: u8, mpd: bool },
     /// Set by the user or reported by the player in use.
     Current { at: Instant, mpd: bool },
 }
@@ -201,10 +201,13 @@ impl Player {
                 self.volume_source,
                 VolumeSource::Unknown | VolumeSource::Idle
             ))
-            .then_some(self.volume),
+            .then_some(match self.volume_source {
+                VolumeSource::Restored { level, .. } => level,
+                _ => self.volume,
+            }),
             mpd_volume: matches!(
                 self.volume_source,
-                VolumeSource::Restored { mpd: true } | VolumeSource::Current { mpd: true, .. }
+                VolumeSource::Restored { mpd: true, .. } | VolumeSource::Current { mpd: true, .. }
             ),
         }
     }
@@ -218,11 +221,11 @@ impl Player {
     }
 
     /// The volume to start a player with, if it should not keep its own.
-    fn start_volume(&self, backend: Backend) -> Option<u8> {
+    fn start_volume(&self) -> Option<u8> {
         match self.volume_source {
             VolumeSource::Current { .. } => Some(self.volume),
-            VolumeSource::Restored { .. } if backend == Backend::Spotify => Some(self.volume),
-            _ => None,
+            VolumeSource::Restored { level, .. } => Some(level),
+            VolumeSource::Unknown | VolumeSource::Idle => None,
         }
     }
 
@@ -344,7 +347,8 @@ impl Engine {
                 loading: None,
                 shuffle: None,
                 volume_source: match options.volume {
-                    Some(_) => VolumeSource::Restored {
+                    Some(level) => VolumeSource::Restored {
+                        level,
                         mpd: options.mpd_volume,
                     },
                     None => VolumeSource::Unknown,
@@ -526,7 +530,7 @@ impl Engine {
     }
 
     async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
-        let (entry, previous_backend, backend, mut volume) = {
+        let (entry, previous_backend, backend, mut volume, restored) = {
             let p = self.player.lock().await;
             let entry = p
                 .queue
@@ -536,7 +540,8 @@ impl Engine {
                 .clone();
             let uri = entry.track.uri.as_deref().context("track has no URI")?;
             let backend = Backend::for_uri(uri)?;
-            (entry, p.backend, backend, p.start_volume(backend))
+            let restored = matches!(p.volume_source, VolumeSource::Restored { .. });
+            (entry, p.backend, backend, p.start_volume(), restored)
         };
         let uri = entry.track.uri.as_deref().context("track has no URI")?;
         let mut soloist = None;
@@ -561,6 +566,9 @@ impl Engine {
                 }
                 Backend::Mpd => {
                     let player = self.local().await?;
+                    if restored && let Some(latest) = self.catalog.local.volume().await {
+                        volume = volume.map(|level| level.min(latest));
+                    }
                     let _setup = self.soloist_init.lock().await;
                     if let Some(spotify) = self.soloist.read().await.as_ref() {
                         spotify.suspend().await?;
@@ -782,13 +790,13 @@ impl Engine {
         self.changed(vec!["player"]);
         Ok(())
     }
-    /// Show MPD's volume until a player in use reports one, unless the previous
-    /// run used Spotify. Returns whether a volume is known.
+    /// Show the volume MPD would start with until a player in use reports one,
+    /// unless the previous run used Spotify. Returns whether a volume is known.
     pub async fn seed_volume(&self) -> bool {
         let settled = |source| {
             matches!(
                 source,
-                VolumeSource::Current { .. } | VolumeSource::Restored { mpd: false }
+                VolumeSource::Current { .. } | VolumeSource::Restored { mpd: false, .. }
             )
         };
         if self.catalog.demo || settled(self.player.lock().await.volume_source) {
@@ -802,6 +810,7 @@ impl Engine {
             if p.volume_source == VolumeSource::Unknown {
                 p.volume_source = VolumeSource::Idle;
             }
+            let volume = p.start_volume().map_or(volume, |level| level.min(volume));
             if p.volume != volume {
                 p.volume = volume;
                 drop(p);

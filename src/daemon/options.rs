@@ -11,7 +11,7 @@ pub struct Options {
     pub single: u8,
     /// Absent until a player in use reports a volume or the user sets one.
     pub volume: Option<u8>,
-    /// The volume was last used with MPD, which keeps the current level itself.
+    /// The volume was last used with MPD, which may be set lower since.
     pub mpd_volume: bool,
 }
 

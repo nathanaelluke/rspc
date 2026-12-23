@@ -24,6 +24,11 @@ impl std::fmt::Display for Unavailable {
     }
 }
 impl std::error::Error for Unavailable {}
+
+/// Whether a request failed only because nobody has signed in.
+pub fn is_signed_out(error: &anyhow::Error) -> bool {
+    error.downcast_ref() == Some(&Unavailable::NoLogin)
+}
 #[derive(Default)]
 struct Manager {
     client: Option<Arc<Client>>,

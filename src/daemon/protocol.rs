@@ -958,6 +958,14 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                     .iter()
                     .map(|name| format!("playlist: {}\n", clean(name)))
                     .collect()
+            } else if path == "Liked Songs" && command == "lsinfo" {
+                // The interface loads this folder on launch. Without a login it
+                // is empty, which is no error for people who use local music.
+                let tracks = match engine.catalog.liked().await {
+                    Err(error) if crate::spotify::connection::is_signed_out(&error) => vec![],
+                    tracks => tracks?,
+                };
+                return Ok(list_songs(engine, tracks).await);
             } else if path == "Playlists" {
                 engine
                     .catalog
