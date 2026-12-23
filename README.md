@@ -22,27 +22,20 @@ separately.
 
 ## spotify setup
 
-You need Spotify Premium. Run `rspc` and it walks you through signing in once:
+You need Spotify Premium and your own
+[Soloist API key](https://developer.spotify.com/dashboard/soloist). Run `rspc` to
+paste the key and authorize Spotify, or press Enter at the prompt to use rspc
+without Spotify.
 
-1. Paste your own
-   [Soloist API key](https://developer.spotify.com/dashboard/soloist). Spotify
-   requires every listener to create one, so rspc cannot include it.
-2. Approve rspc on the Spotify page that opens. This covers both the library and
-   playback.
+```sh
+rspc login            # sign in later
+rspc login --new-key  # replace the Soloist key
+rspc login --repair   # renew an expired or revoked audio session
+```
 
-The key and login are stored only on your computer, in `~/.config/rspc`,
-`~/.cache/rspc` and `~/.local/state/rspc`, and are sent only to Spotify. Press
-Enter at the key prompt to use rspc without Spotify.
-
-| command                | use                                          |
-| ---------------------- | -------------------------------------------- |
-| `rspc login`           | sign in later or finish an interrupted setup |
-| `rspc login --new-key` | replace the Soloist key                      |
-| `rspc login --repair`  | renew an expired or revoked audio session    |
-
-The last two interrupt playback. Soloist builds expire after 90 days, so keep
-the player package current. Use Soloist 1.4 or newer: older versions only accept
-the key on their command line, where other users of the computer can read it.
+`--new-key` and `--repair` interrupt playback. Soloist builds expire after 90
+days, so keep the player package current, and use 1.4 or newer so the key stays
+off its command line.
 
 ## usage
 
