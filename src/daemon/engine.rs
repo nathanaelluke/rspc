@@ -45,6 +45,8 @@ pub struct Player {
     loading: Option<Instant>,
     shuffle: Option<Shuffle>,
     volume_source: VolumeSource,
+    /// The user asked for the next song.
+    skipping: bool,
 }
 /// Where `Player::volume` comes from decides whether a player may receive it. A
 /// guess must never raise the volume of a player that is set lower.
@@ -229,6 +231,16 @@ impl Player {
         }
     }
 
+    /// The current song and how far it got, when it is about to end.
+    fn leaving(&mut self) -> Option<(crate::model::TrackInfo, u64, bool)> {
+        let skipped = std::mem::take(&mut self.skipping);
+        if self.stopped || self.loading.is_some() {
+            return None;
+        }
+        let playback = self.playback();
+        Some((playback.entry?.track, playback.position_ms, skipped))
+    }
+
     pub(super) fn next_song_position(&self, index: usize) -> Option<usize> {
         if self.single != 0 && !self.stopped {
             return self.repeat.then_some(index);
@@ -281,12 +293,13 @@ pub struct Engine {
     soloist_epoch: AtomicU64,
     local_audio: RwLock<Option<Arc<super::local::Player>>>,
     local_request: AtomicU64,
-    control: Mutex<()>,
+    pub(super) control: Mutex<()>,
+    pub gx: super::gx::Gx,
     tx: mpsc::UnboundedSender<AudioUpdate>,
     dirty: AtomicBool,
 }
 
-enum PlayTarget {
+pub(super) enum PlayTarget {
     Position(usize),
     Id(u32),
     Shuffled(u32),
@@ -325,6 +338,7 @@ impl Engine {
         if demo && queue.entries.is_empty() {
             queue.add(super::catalog::demo_tracks(), 0)?;
         }
+        let gx = super::gx::Gx::new(demo, &queue_path);
         let (events, _) = watch::channel(HashMap::new());
         let (shutdown, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -346,6 +360,7 @@ impl Engine {
                 external: false,
                 loading: None,
                 shuffle: None,
+                skipping: false,
                 volume_source: match options.volume {
                     Some(level) => VolumeSource::Restored {
                         level,
@@ -366,6 +381,7 @@ impl Engine {
             local_audio: RwLock::new(None),
             local_request: AtomicU64::new(0),
             control: Mutex::new(()),
+            gx,
             tx,
             dirty: AtomicBool::new(false),
         }))
@@ -525,7 +541,7 @@ impl Engine {
     }
     // Playback and queue mutations share the control lock. State reads only
     // need the short-lived player lock, even while a backend is connecting.
-    async fn play_inner(&self, target: PlayTarget) -> Result<()> {
+    pub(super) async fn play_inner(&self, target: PlayTarget) -> Result<()> {
         self.play_inner_at(target, 0).await
     }
 
@@ -578,6 +594,7 @@ impl Engine {
                 }
             })
         };
+        let mut left = None;
         {
             let mut p = self.player.lock().await;
             if p.stopped || p.external {
@@ -586,6 +603,10 @@ impl Engine {
                 && let Some(shuffle) = &mut p.shuffle
             {
                 shuffle.advance_cycle();
+            }
+            // Resuming at a position continues the same play.
+            if position_ms == 0 || p.queue.current != Some(entry.id) {
+                left = p.leaving();
             }
             p.queue.current = Some(entry.id);
             p.stopped = false;
@@ -601,6 +622,7 @@ impl Engine {
                 p.set_volume(volume, Instant::now());
             }
         }
+        self.record_listening(left);
         if let Some(soloist) = soloist {
             let result = async {
                 soloist.load(uri, volume).await?;
@@ -687,8 +709,9 @@ impl Engine {
     }
     // The caller serializes playback transitions with the control lock.
     async fn stop_inner(&self) {
-        {
+        let left = {
             let mut p = self.player.lock().await;
+            let left = p.leaving();
             p.stopped = true;
             p.playing = false;
             p.loading = None;
@@ -697,7 +720,9 @@ impl Engine {
             p.backend = None;
             p.position_ms = 0;
             p.pending_ids.clear();
-        }
+            left
+        };
+        self.record_listening(left);
         let soloist = self.soloist.read().await.clone();
         if let Some(n) = soloist {
             n.stop().await;
@@ -712,7 +737,12 @@ impl Engine {
     }
     async fn fail_inner(&self, error: String) {
         self.stop_inner().await;
-        self.player.lock().await.error = error;
+        let current = {
+            let mut p = self.player.lock().await;
+            p.error = error;
+            p.queue.current
+        };
+        self.gx_failed(current);
         self.changed(vec!["player"]);
     }
     pub async fn seek(&self, seconds: f64, relative: bool) -> Result<()> {
@@ -858,7 +888,12 @@ impl Engine {
     }
     pub async fn next(&self, previous: bool) -> Result<()> {
         let _control = self.control.lock().await;
+        if !previous {
+            self.gx_skipping().await;
+            self.player.lock().await.skipping = true;
+        }
         let result = self.next_inner(previous).await;
+        self.player.lock().await.skipping = false;
         self.report_control_result(result).await
     }
 
@@ -914,6 +949,7 @@ impl Engine {
 
     pub async fn clear_queue(&self) {
         let _control = self.control.lock().await;
+        self.gx_abandon();
         self.stop_inner().await;
         {
             let mut player = self.player.lock().await;
@@ -1118,6 +1154,9 @@ impl Engine {
                 }
                 let entry = entry.clone();
                 let first = !p.external || p.queue.current != Some(entry.id);
+                let left = (p.queue.current != Some(entry.id))
+                    .then(|| p.leaving())
+                    .flatten();
                 p.queue.current = Some(entry.id);
                 p.request = None;
                 p.external = true;
@@ -1132,6 +1171,7 @@ impl Engine {
                     p.queue.changed();
                 }
                 drop(p);
+                self.record_listening(left);
                 self.catalog.remember(vec![entry.track.clone()]).await;
                 if first && playing && !self.catalog.demo {
                     Self::record_play(entry.track);
@@ -1299,6 +1339,11 @@ impl Engine {
             _ => {}
         }
         Ok(())
+    }
+    fn record_listening(&self, left: Option<(crate::model::TrackInfo, u64, bool)>) {
+        if let Some((track, ms, skipped)) = left {
+            self.gx.listened(&track, ms, skipped);
+        }
     }
     fn record_play(track: crate::model::TrackInfo) {
         let history = track.clone();

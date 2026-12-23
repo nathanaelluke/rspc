@@ -991,7 +991,9 @@ impl<'ui> Ui<'ui> {
                 ctx.liked_song_uris.borrow_mut().take();
                 let rspc = ctx.supported_commands.contains("rspc_identity");
                 ctx.input.retain_buffers(|id| {
-                    (rspc && self.panes.search.owns_input_buffer(id))
+                    (rspc
+                        && (self.panes.search.owns_input_buffer(id)
+                            || self.panes.gx.owns_input_buffer(id)))
                         || self.modals.iter().any(|modal| modal.owns_input_buffer(id))
                 });
                 if !rspc {
@@ -1074,6 +1076,7 @@ impl<'ui> Ui<'ui> {
                 Panes::FrameCount(p) => p.on_event(&mut event, visible, ctx),
                 Panes::Others(p) => p.on_event(&mut event, visible, ctx),
                 Panes::Cava(p) => p.on_event(&mut event, visible, ctx),
+                Panes::Gx(p) => p.on_event(&mut event, visible, ctx),
                 // Property and the dummy TabContent pane do not need to receive events
                 Panes::Property(_) | Panes::TabContent => Ok(()),
                 // Empty pane is a noop, no events
@@ -1122,6 +1125,7 @@ impl<'ui> Ui<'ui> {
                     #[cfg(debug_assertions)]
                     Panes::FrameCount(p) => p.on_query_finished(id, data, visible, ctx),
                     Panes::Cava(p) => p.on_query_finished(id, data, visible, ctx),
+                    Panes::Gx(p) => p.on_query_finished(id, data, visible, ctx),
                     // Property and the dummy TabContent pane do not need to receive command
                     // notifications
                     Panes::Property(_) | Panes::TabContent => Ok(()),
@@ -1232,6 +1236,7 @@ pub enum UiEvent {
     ImageEncoded { data: EncodeData },
     ImageEncodeFailed { err: anyhow::Error },
     DownloadsUpdated,
+    Gx,
 }
 
 impl TryFrom<IdleEvent> for UiEvent {
@@ -1243,6 +1248,7 @@ impl TryFrom<IdleEvent> for UiEvent {
             IdleEvent::Database => UiEvent::Database,
             IdleEvent::StoredPlaylist => UiEvent::StoredPlaylist,
             IdleEvent::Output => UiEvent::Output,
+            IdleEvent::RspcGx => UiEvent::Gx,
             _ => return Err(()),
         })
     }

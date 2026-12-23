@@ -28,6 +28,12 @@
             ]),
         ),
         (
+            name: "GX",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(GX)),
+            ]),
+        ),
+        (
             name: "Artists",
             pane: Split(direction: Vertical, panes: [
                 (size: "100%", pane: Pane(Artists)),

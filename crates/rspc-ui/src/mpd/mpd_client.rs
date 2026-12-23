@@ -16,6 +16,7 @@ use super::{
     commands::{
         IdleEvent, ListFiles, LsInfo, Mounts, Playlist, Song, Status, Update, Volume,
         decoders::Decoders,
+        gx::{GxSession, GxStars},
         library::LibraryItem,
         list::MpdList,
         list_playlist::FileList,
@@ -238,6 +239,19 @@ pub trait MpdClient: Sized {
         Err(MpdError::Generic(
             "Spotify library actions are not supported by this server".into(),
         ))
+    }
+
+    fn gx_session(&mut self) -> MpdResult<GxSession> {
+        Err(MpdError::Generic("GX needs the rspc player".into()))
+    }
+
+    fn gx_stars(&mut self) -> MpdResult<GxStars> {
+        Err(MpdError::Generic("GX needs the rspc player".into()))
+    }
+
+    /// Start, stop, next, or set a box to a text.
+    fn gx(&mut self, _action: &str, _args: &[&str]) -> MpdResult<()> {
+        Err(MpdError::Generic("GX needs the rspc player".into()))
     }
 
     fn update_saved_item(&mut self, _uri: &str, _remove: bool) -> MpdResult<usize> {
@@ -463,7 +477,36 @@ impl Client<'_> {
     }
 }
 
+/// The JSON value that rspc answers some commands with.
+fn read_json<T: serde::de::DeserializeOwned>(client: &mut Client<'_>) -> MpdResult<T> {
+    let values: MpdList = client.read_response()?;
+    let value = values
+        .0
+        .first()
+        .ok_or_else(|| MpdError::Parse("missing answer".into()))?;
+    serde_json::from_str(value).map_err(|error| MpdError::Parse(error.to_string()))
+}
+
 impl MpdClient for Client<'_> {
+    fn gx_session(&mut self) -> MpdResult<GxSession> {
+        self.execute("rspc_gx")?;
+        read_json(self)
+    }
+
+    fn gx_stars(&mut self) -> MpdResult<GxStars> {
+        self.execute("rspc_gx_stars")?;
+        read_json(self)
+    }
+
+    fn gx(&mut self, action: &str, args: &[&str]) -> MpdResult<()> {
+        let mut command = format!("rspc_gx_{action}");
+        for arg in args {
+            command.push(' ');
+            command.push_str(&arg.quote_and_escape());
+        }
+        self.execute(&command).and_then(|()| self.read_ok())
+    }
+
     fn library_items(&mut self, kind: &str, value: &str) -> MpdResult<Vec<LibraryItem>> {
         self.with_catalog_timeout(|client| {
             client.execute(&format!(
@@ -585,6 +628,14 @@ impl MpdClient for Client<'_> {
     }
 
     fn enter_idle(&mut self, subsystem: Option<IdleEvent>) -> MpdResult<()> {
+        if subsystem.is_none() && self.supported_commands.contains("rspc_gx") {
+            // rspc only tells about its own events by name.
+            return self.execute(&format!(
+                "idle player mixer playlist options database update stored_playlist output \
+                 partition sticker subscription message neighbor mount {}",
+                IdleEvent::RspcGx
+            ));
+        }
         self.send_idle(subsystem)
     }
 

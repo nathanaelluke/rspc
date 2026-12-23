@@ -25,6 +25,7 @@ pub enum IdleEvent {
                    * emitted when the queue is empty */
     Neighbor, // a neighbor was found or lost
     Mount,    // the mount list has changed
+    RspcGx,   // GX of the rspc player: its songs, settings or map
 }
 
 impl FromMpd for Vec<IdleEvent> {
@@ -44,6 +45,7 @@ impl FromMpd for Vec<IdleEvent> {
             "message" => self.push(IdleEvent::Message),
             "neighbor" => self.push(IdleEvent::Neighbor),
             "mount" => self.push(IdleEvent::Mount),
+            "rspc_gx" => self.push(IdleEvent::RspcGx),
             _ => return Ok(LineHandled::No { value }),
         }
         Ok(LineHandled::Yes)

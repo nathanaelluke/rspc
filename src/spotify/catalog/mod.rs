@@ -1,5 +1,6 @@
 //! Spotify catalog operations expressed in rspc's own record format.
 pub(super) mod collection;
+pub(crate) mod discovery;
 pub(super) mod entities;
 pub(super) mod playlists;
 pub(super) mod records;

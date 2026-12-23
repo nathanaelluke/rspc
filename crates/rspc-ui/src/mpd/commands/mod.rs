@@ -1,6 +1,7 @@
 pub mod artist_albums;
 pub mod current_song;
 pub mod decoders;
+pub mod gx;
 pub mod idle;
 pub mod library;
 pub mod list;

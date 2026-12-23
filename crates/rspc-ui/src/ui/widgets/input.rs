@@ -5,7 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{ctx::Ctx, ui::input::BufferId};
 
@@ -156,4 +156,23 @@ impl Widget for Input<'_> {
             buf,
         );
     }
+}
+
+/// The label of a form row, with its colon in the same column as the others.
+pub fn aligned_label(label: &str, width: usize) -> String {
+    let mut used = 0;
+    let text: String = label
+        .trim_end_matches(':')
+        .trim()
+        .chars()
+        .take_while(|character| {
+            let next = used + character.width().unwrap_or(0);
+            if next > width {
+                return false;
+            }
+            used = next;
+            true
+        })
+        .collect();
+    format!("{text}{:padding$}:", "", padding = width - used)
 }

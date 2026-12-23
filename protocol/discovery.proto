@@ -1,0 +1,32 @@
+// The fields rspc reads from Spotify's track descriptors, related artists and
+// listening numbers.
+
+syntax = "proto3";
+
+package rspc.discovery;
+
+message TrackDescriptors {
+    repeated Descriptor descriptors = 1;
+}
+
+message Descriptor {
+    string name = 1;
+    float weight = 2;
+}
+
+message RelatedArtists {
+    repeated RelatedArtist items = 1;
+}
+
+message RelatedArtist {
+    repeated Target targets = 1;
+}
+
+message Target {
+    string uri = 1;
+}
+
+message Reputation {
+    int64 total_plays = 3;
+    int64 monthly_listeners = 4;
+}

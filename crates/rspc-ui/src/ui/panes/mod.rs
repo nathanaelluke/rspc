@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use cava::CavaPane;
 use directories::DirectoriesPane;
 use either::Either;
+use gx::GxPane;
 use header::HeaderPane;
 use lyrics::LyricsPane;
 use playlists::PlaylistsPane;
@@ -74,6 +75,7 @@ pub mod directories;
 pub mod empty;
 #[cfg(debug_assertions)]
 pub mod frame_count;
+pub mod gx;
 pub mod header;
 #[cfg(test)]
 mod layout_tests;
@@ -113,6 +115,7 @@ pub enum Panes<'pane_ref, 'pane> {
     Property(PropertyPane<'pane_ref>),
     Others(&'pane_ref mut Box<dyn BoxedPane>),
     Cava(&'pane_ref mut CavaPane),
+    Gx(&'pane_ref mut GxPane),
     Empty(&'pane_ref mut EmptyPane),
 }
 
@@ -138,6 +141,7 @@ pub struct PaneContainer<'panes> {
     pub header: HeaderPane,
     pub tabs: TabsPane<'panes>,
     pub cava: CavaPane,
+    pub gx: GxPane,
     #[cfg(debug_assertions)]
     pub frame_count: FrameCountPane,
     pub empty: EmptyPane,
@@ -163,6 +167,7 @@ impl<'panes> PaneContainer<'panes> {
             header: HeaderPane::new(),
             tabs: TabsPane::new(ctx)?,
             cava: CavaPane::new(ctx),
+            gx: GxPane::new(ctx),
             #[cfg(debug_assertions)]
             frame_count: FrameCountPane::new(),
             empty: EmptyPane,
@@ -247,6 +252,7 @@ impl<'panes> PaneContainer<'panes> {
                 )?))
             }
             PaneType::Cava => Ok(Panes::Cava(&mut self.cava)),
+            PaneType::Gx => Ok(Panes::Gx(&mut self.gx)),
             PaneType::Empty => Ok(Panes::Empty(&mut self.empty)),
         }
     }
@@ -276,6 +282,7 @@ macro_rules! pane_call {
             Panes::Property(s) => s.$fn($($param),+),
             Panes::Others(s) => s.$fn($($param),+),
             Panes::Cava(s) => s.$fn($($param),+),
+            Panes::Gx(s) => s.$fn($($param),+),
             Panes::Empty(s) => s.$fn($($param),+),
         }
     }

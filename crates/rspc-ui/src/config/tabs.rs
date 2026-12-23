@@ -109,6 +109,8 @@ pub enum PaneTypeFile {
         separator: Option<String>,
     },
     Cava,
+    #[serde(rename = "GX")]
+    Gx,
     Empty(),
 }
 
@@ -149,6 +151,7 @@ pub enum PaneType {
         separator: Option<String>,
     },
     Cava,
+    Gx,
     Empty,
 }
 
@@ -251,6 +254,7 @@ impl TryFrom<PaneTypeFile> for PaneType {
                 separator,
             },
             PaneTypeFile::Cava => PaneType::Cava,
+            PaneTypeFile::Gx => PaneType::Gx,
             PaneTypeFile::Empty() => PaneType::Empty,
         })
     }

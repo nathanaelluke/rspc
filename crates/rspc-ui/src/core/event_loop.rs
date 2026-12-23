@@ -881,7 +881,7 @@ fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<Id
                     })
                 });
         }
-        IdleEvent::Output => {}
+        IdleEvent::Output | IdleEvent::RspcGx => {}
         IdleEvent::Partition
         | IdleEvent::Subscription
         | IdleEvent::Message

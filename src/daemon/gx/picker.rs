@@ -1,0 +1,740 @@
+//! Chooses what plays next: a few similar songs, then a few from elsewhere.
+use super::{
+    galaxy::{Galaxy, Origin, Star},
+    history::{History, folded, month},
+    space::Spot,
+    wishes::Wishes,
+};
+use rand::{Rng, RngExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+
+const DAY: i64 = 24 * 60 * 60;
+/// A known song rests this long after it was played.
+const REST_DAYS: i64 = 3;
+/// Offered songs are not offered again soon, even if they were not played.
+const OFFERED: usize = 400;
+const REGIONS: usize = 8;
+const ARTISTS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pick {
+    pub uri: String,
+    pub reason: String,
+    pub heard: bool,
+    pub at: [f32; 2],
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Batch {
+    pub name: String,
+    pub picks: Vec<Pick>,
+}
+
+/// What earlier batches mean for the next one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    offered: VecDeque<String>,
+    artists: VecDeque<String>,
+    /// How far the promised shares are behind.
+    heard_due: f32,
+    known_due: f32,
+    /// Where the last batches were on the map.
+    regions: VecDeque<[f32; 2]>,
+    #[serde(skip)]
+    centers: VecDeque<Spot>,
+    #[serde(skip)]
+    disliked: VecDeque<Spot>,
+}
+impl Memory {
+    fn remember(&mut self, star: &Star) {
+        self.offered.push_back(star.key.clone());
+        while self.offered.len() > OFFERED {
+            self.offered.pop_front();
+        }
+        self.artists.push_back(star.artist.clone());
+        while self.artists.len() > ARTISTS {
+            self.artists.pop_front();
+        }
+    }
+    /// The user skipped songs that sound like this.
+    pub fn dislike(&mut self, spot: Spot) {
+        self.disliked.push_back(spot);
+        while self.disliked.len() > 6 {
+            self.disliked.pop_front();
+        }
+    }
+}
+
+/// Which songs fit the wishes, before any judgement of taste.
+pub struct Filter<'a> {
+    wishes: &'a Wishes,
+    artists: Vec<String>,
+}
+impl<'a> Filter<'a> {
+    pub fn new(wishes: &'a Wishes) -> Self {
+        Self {
+            wishes,
+            artists: wishes.artists.iter().map(|name| folded(name)).collect(),
+        }
+    }
+    pub fn asks_for_artist(&self, star: &Star) -> bool {
+        star.track
+            .artists
+            .iter()
+            .any(|name| self.artists.contains(&folded(name)))
+    }
+    fn has(&self, star: &Star, term: &str) -> bool {
+        star.tags.iter().any(|(tag, _)| contains_words(tag, term))
+            || matches!(&star.origin, Some(Origin::Search { term: found }) if found == term)
+    }
+    /// How much a song is what was typed: "jazz" more than "jazz blues".
+    fn strength(&self, star: &Star) -> f32 {
+        star.tags
+            .iter()
+            .flat_map(|(tag, weight)| {
+                self.wishes.sounds.iter().map(move |term| {
+                    if tag == term {
+                        *weight
+                    } else if contains_words(tag, term) {
+                        weight * 0.6
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .fold(0.0, f32::max)
+    }
+    /// The limits that hold for every pick.
+    pub fn allows(&self, star: &Star) -> bool {
+        let within = |range: Option<(u64, u64)>, value: Option<u64>| {
+            range.is_none_or(|(least, most)| {
+                value.is_some_and(|value| (least..=most).contains(&value))
+            })
+        };
+        let wishes = self.wishes;
+        (wishes.sounds.is_empty() || wishes.sounds.iter().any(|term| self.has(star, term)))
+            && !wishes.avoid.iter().any(|term| {
+                self.has(star, term)
+                    || star
+                        .track
+                        .artists
+                        .iter()
+                        .any(|name| folded(name) == folded(term))
+            })
+            && wishes.released.is_none_or(|(first, last)| {
+                star.year.is_some_and(|year| (first..=last).contains(&year))
+            })
+            && within(wishes.plays, star.plays)
+            && within(wishes.listeners, star.listeners)
+            && star.heard.as_ref().is_none_or(|_| self.in_period(star))
+    }
+    fn in_period(&self, star: &Star) -> bool {
+        let (Some((start, end)), Some(heard)) = (self.wishes.listened, &star.heard) else {
+            return true;
+        };
+        let covers = |at: i64| (start..end).contains(&at);
+        heard.added.is_some_and(covers)
+            || [heard.listening.first, heard.listening.last]
+                .into_iter()
+                .flatten()
+                .any(covers)
+            || {
+                let first = if start == i64::MIN {
+                    i32::MIN
+                } else {
+                    month(start)
+                };
+                let last = if end == i64::MAX {
+                    i32::MAX
+                } else {
+                    month(end - 1)
+                };
+                heard.listening.months.range(first..=last).next().is_some()
+            }
+    }
+    /// Whether a batch may start from this song.
+    fn may_lead(&self, star: &Star) -> bool {
+        !star.spot.sound.is_empty() && (self.artists.is_empty() || self.asks_for_artist(star))
+    }
+}
+/// "folk" is part of "indie folk", but "rap" is not part of "trap".
+fn contains_words(tag: &str, term: &str) -> bool {
+    tag.match_indices(term).any(|(at, _)| {
+        !tag[..at].ends_with(char::is_alphanumeric)
+            && !tag[at + term.len()..].starts_with(char::is_alphanumeric)
+    })
+}
+
+struct Candidate<'a> {
+    star: &'a Star,
+    known_artist: bool,
+    /// Everything but the fit with the batch.
+    value: f32,
+}
+
+/// Choose the next batch. Returns nothing when no song fits the wishes.
+pub fn next_batch(
+    galaxy: &Galaxy,
+    wishes: &Wishes,
+    history: &History,
+    memory: &mut Memory,
+    now: i64,
+    rng: &mut impl Rng,
+) -> Option<Batch> {
+    let filter = Filter::new(wishes);
+    let offered: HashSet<&str> = memory.offered.iter().map(String::as_str).collect();
+    let allowed: Vec<&Star> = galaxy
+        .stars
+        .iter()
+        .filter(|star| filter.allows(star))
+        .collect();
+    let rested = |star: &Star| {
+        let last = history.songs().get(&star.key).and_then(|heard| heard.last);
+        last.is_none_or(|last| now - last > REST_DAYS * DAY)
+    };
+    let mut free: Vec<&Star> = allowed
+        .iter()
+        .copied()
+        .filter(|star| {
+            !offered.contains(star.key.as_str())
+                && (star.heard.is_some() || !history.songs().contains_key(&star.key))
+                && rested(star)
+        })
+        .collect();
+    // A small selection repeats rather than ends, but new songs stay new.
+    if free.len() < wishes.batch {
+        free = allowed
+            .iter()
+            .copied()
+            .filter(|star| star.heard.is_some() || !history.songs().contains_key(&star.key))
+            .collect();
+    }
+    if free.is_empty() {
+        return None;
+    }
+    let leader = lead(galaxy, &filter, &allowed, memory, rng);
+    let candidates: Vec<Candidate> = free
+        .iter()
+        .map(|star| {
+            let fondness = galaxy
+                .fondness
+                .get(&star.artist)
+                .copied()
+                .unwrap_or_default();
+            Candidate {
+                star,
+                known_artist: fondness > 0.0,
+                value: value(star, fondness, &filter, memory, now),
+            }
+        })
+        .collect();
+
+    let size = wishes.batch;
+    let heard = quota(&mut memory.heard_due, wishes.heard.unwrap_or(0.5), size);
+    let known = quota(
+        &mut memory.known_due,
+        wishes.known.unwrap_or(0.5),
+        size - heard,
+    );
+    let mut chosen: Vec<&Star> = Vec::new();
+    let (mut heard_left, mut new_left) = (heard, size - heard);
+    let mut known_left = known;
+    let mut noise: Vec<f32> = Vec::with_capacity(candidates.len());
+    noise.extend((0..candidates.len()).map(|_| rng.random_range(0.0..0.12)));
+    for _ in 0..size {
+        // Spread both kinds over the batch and begin with a familiar song.
+        let want_heard = heard_left * (size - heard).max(1) >= new_left * heard.max(1)
+            && heard_left > 0
+            || new_left == 0;
+        let want_known = known_left > 0;
+        // Two parts the song that leads, one part all that follow.
+        let around = Spot::mean(
+            [&leader.spot, &leader.spot]
+                .into_iter()
+                .chain(chosen.iter().map(|star| &star.spot)),
+        );
+        let previous = chosen.last().map_or(&leader.spot, |star| &star.spot);
+        let best = |strict: u8| {
+            candidates
+                .iter()
+                .zip(&noise)
+                .filter(|(c, _)| {
+                    let fits = c.star.heard.is_some() == want_heard;
+                    let artist = c.star.heard.is_some() || c.known_artist == want_known;
+                    let same = chosen.iter().filter(|s| s.artist == c.star.artist).count();
+                    let limit = if filter.asks_for_artist(c.star) { 2 } else { 1 };
+                    !chosen.iter().any(|star| star.key == c.star.key)
+                        && match strict {
+                            0 => fits && artist && same < limit,
+                            1 => fits && same < limit,
+                            2 => fits,
+                            _ => true,
+                        }
+                })
+                .map(|(c, noise)| {
+                    let fit =
+                        c.star.spot.similarity(&around) + 0.2 * c.star.spot.similarity(previous);
+                    (fit + c.value + noise, c)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        let Some((_, pick)) = (0..4).find_map(best) else {
+            break;
+        };
+        if pick.star.heard.is_some() {
+            heard_left = heard_left.saturating_sub(1);
+        } else {
+            new_left = new_left.saturating_sub(1);
+            known_left = known_left.saturating_sub(usize::from(pick.known_artist));
+        }
+        chosen.push(pick.star);
+    }
+    // Shares that could not be met are not owed forever.
+    if heard_left + new_left > 0 {
+        memory.heard_due = 0.0;
+    }
+    let center = Spot::mean(chosen.iter().map(|star| &star.spot));
+    let name = galaxy
+        .words
+        .name(&center.sound)
+        .unwrap_or("mixed")
+        .to_owned();
+    memory.centers.push_back(center);
+    memory.regions.push_back(leader.at);
+    while memory.regions.len() > REGIONS {
+        memory.regions.pop_front();
+    }
+    while memory.centers.len() > REGIONS {
+        memory.centers.pop_front();
+    }
+    for star in &chosen {
+        memory.remember(star);
+    }
+    let picks = chosen
+        .into_iter()
+        .filter_map(|star| {
+            Some(Pick {
+                uri: star.track.uri.clone()?,
+                reason: reason(star, galaxy, wishes, now),
+                heard: star.heard.is_some(),
+                at: star.at,
+            })
+        })
+        .collect();
+    Some(Batch { name, picks })
+}
+
+/// How many of the next songs belong to a share, exact over many batches.
+fn quota(due: &mut f32, share: f32, size: usize) -> usize {
+    let wanted = share * size as f32 + *due;
+    let count = (wanted.round().max(0.0) as usize).min(size);
+    *due = (wanted - count as f32).clamp(-1.0, 1.0);
+    count
+}
+
+/// The song that the next batch gathers around: something the user likes, away
+/// from the last batches.
+fn lead<'a>(
+    galaxy: &Galaxy,
+    filter: &Filter,
+    allowed: &[&'a Star],
+    memory: &Memory,
+    rng: &mut impl Rng,
+) -> &'a Star {
+    let choose = |heard: bool| -> Vec<&'a Star> {
+        allowed
+            .iter()
+            .copied()
+            .filter(|star| star.heard.is_some() == heard && filter.may_lead(star))
+            .collect()
+    };
+    let mut leaders = choose(true);
+    // Few familiar songs would lead to the same place again and again.
+    if leaders.len() < 10 {
+        leaders.extend(choose(false));
+    }
+    if leaders.is_empty() {
+        leaders = allowed.to_vec();
+    }
+    // Look in different places first, so that large regions do not win always.
+    let cell = |star: &Star| {
+        let index = |v: f32| ((v + 1.0) * 5.0).clamp(0.0, 9.0) as usize;
+        index(star.at[1]) * 10 + index(star.at[0])
+    };
+    let mut cells: Vec<Vec<&Star>> = vec![Vec::new(); 100];
+    for star in &leaders {
+        cells[cell(star)].push(star);
+    }
+    cells.retain(|stars| !stars.is_empty());
+    let mut best = (f32::MIN, leaders[0]);
+    for _ in 0..24 {
+        let weights: f32 = cells.iter().map(|stars| (stars.len() as f32).sqrt()).sum();
+        let mut left = rng.random_range(0.0..weights.max(f32::MIN_POSITIVE));
+        let stars = cells
+            .iter()
+            .find(|stars| {
+                left -= (stars.len() as f32).sqrt();
+                left <= 0.0
+            })
+            .unwrap_or(&cells[0]);
+        let star = stars[rng.random_range(0..stars.len())];
+        let similar = |spots: &VecDeque<Spot>| {
+            spots
+                .iter()
+                .map(|spot| spot.similarity(&star.spot))
+                .fold(0.0, f32::max)
+        };
+        let near = memory
+            .regions
+            .iter()
+            .map(|at| (star.at[0] - at[0]).hypot(star.at[1] - at[1]))
+            .fold(1.0, f32::min);
+        let taste = star.heard.as_ref().map_or(0.5, |heard| heard.taste());
+        let fondness = galaxy
+            .fondness
+            .get(&star.artist)
+            .copied()
+            .unwrap_or_default();
+        let score = near - similar(&memory.centers) - 3.0 * similar(&memory.disliked)
+            + 1.5 * filter.strength(star)
+            + 0.12 * taste
+            + 0.05 * fondness.ln_1p()
+            + rng.random_range(0.0..0.5);
+        if score > best.0 {
+            best = (score, star);
+        }
+    }
+    best.1
+}
+
+fn value(star: &Star, fondness: f32, filter: &Filter, memory: &Memory, now: i64) -> f32 {
+    let mut value = 0.2 * filter.strength(star);
+    if let Some(heard) = &star.heard {
+        value += 0.05 * heard.taste();
+        // Old favorites are welcome back.
+        if let Some(last) = heard.listening.last {
+            let days = ((now - last) / DAY).max(0) as f32;
+            value += 0.08 * (days / 365.0).min(1.0) - 0.15 * (-days / 14.0).exp();
+        }
+    } else {
+        value += 0.03 * fondness.ln_1p().min(3.0);
+        value += match star.origin {
+            Some(Origin::Radio { .. } | Origin::Search { .. }) => 0.06,
+            _ => 0.0,
+        };
+    }
+    if filter.asks_for_artist(star) {
+        value += 0.25;
+    } else if memory.artists.contains(&star.artist) {
+        value -= 0.2;
+    }
+    let dislike = memory
+        .disliked
+        .iter()
+        .map(|spot| spot.similarity(&star.spot))
+        .fold(0.0, f32::max);
+    value - 0.25 * dislike
+}
+
+fn date(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .unwrap_or_default()
+        .format("%B %Y")
+        .to_string()
+}
+
+/// One short line on why this song was chosen.
+fn reason(star: &Star, galaxy: &Galaxy, wishes: &Wishes, now: i64) -> String {
+    if let Some(heard) = &star.heard {
+        let plays = heard.listening.plays;
+        if let Some((start, end)) = wishes.listened
+            && let Some(at) = [heard.listening.last, heard.listening.first, heard.added]
+                .into_iter()
+                .flatten()
+                .find(|at| (start..end).contains(at))
+        {
+            return if heard.added == Some(at) {
+                format!("added in {}", date(at))
+            } else {
+                format!("played in {}", date(at))
+            };
+        }
+        return match (heard.listening.last, heard.added) {
+            (Some(last), _) if plays >= 3 && now - last > 180 * DAY => {
+                format!("{plays} plays, none since {}", date(last))
+            }
+            _ if plays >= 5 => format!("played {plays} times"),
+            (_, Some(added)) if heard.liked => format!("liked in {}", date(added)),
+            (_, Some(added)) => format!("saved in {}", date(added)),
+            _ if heard.liked => "from your liked songs".into(),
+            _ => "from your library".into(),
+        };
+    }
+    if galaxy.fondness.get(&star.artist).is_some_and(|f| *f > 0.0) {
+        return "new, by an artist you know".into();
+    }
+    match &star.origin {
+        Some(Origin::Radio { title }) => format!("new, like {title}"),
+        Some(Origin::Related { artist }) => format!("new, for fans of {artist}"),
+        Some(Origin::Search { term }) => format!("new, found for {term}"),
+        _ => "new to you".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        galaxy::{Heard, Store, tests as fixtures},
+        history::Play,
+        wishes::{Inputs, read},
+    };
+    use super::*;
+    use crate::model::TrackInfo;
+    use rand::{SeedableRng, rngs::SmallRng};
+    use std::collections::HashMap;
+
+    const NOW: i64 = 1_790_000_000;
+    const GENRES: [&str; 6] = ["folk", "house", "jazz", "metal", "opera", "trap"];
+
+    /// 60 songs per genre: every second one is known.
+    fn galaxy() -> Galaxy {
+        let mut store = Store::default();
+        let mut heard: HashMap<String, (TrackInfo, Heard)> = HashMap::new();
+        for i in 0..360 {
+            let genre = GENRES[i % 6];
+            let known = i / 6 % 2 == 0;
+            // New songs: half by artists with known songs, half by others.
+            let artist = if known {
+                format!("{genre} {}", i / 12 % 15)
+            } else if i / 12 % 2 == 0 {
+                format!("{genre} {}", i / 24 % 15)
+            } else {
+                format!("other {genre} {}", i / 24 % 15)
+            };
+            let title = format!("Song {i}");
+            let mut track = fixtures::track(&i.to_string(), &title, &artist);
+            track.release_date = Some((1980 + i % 40).to_string());
+            fixtures::remember(
+                &mut store,
+                track.clone(),
+                genre,
+                (!known).then(|| Origin::Related { artist: "X".into() }),
+            );
+            let entry = store.songs.get_mut(track.uri.as_ref().unwrap()).unwrap();
+            entry.plays = Some((i as u64 + 1) * 10_000);
+            if known {
+                let added = Some(1_600_000_000 + i as i64 * 10 * DAY);
+                heard.insert(
+                    super::super::history::key(&title, &artist),
+                    (
+                        track,
+                        Heard {
+                            liked: true,
+                            added,
+                            ..Default::default()
+                        },
+                    ),
+                );
+            }
+        }
+        Galaxy::assemble(&heard, &HashSet::new(), &History::default(), &mut store)
+    }
+    fn star<'a>(galaxy: &'a Galaxy, pick: &Pick) -> &'a Star {
+        galaxy
+            .stars
+            .iter()
+            .find(|star| star.track.uri.as_ref() == Some(&pick.uri))
+            .unwrap()
+    }
+    fn wishes(set: &[(&str, &str)]) -> Wishes {
+        let mut inputs = Inputs::default();
+        for (name, value) in set {
+            assert!(inputs.set(name, value));
+        }
+        let (wishes, problems) = read(&inputs, chrono::DateTime::from_timestamp(NOW, 0).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        wishes
+    }
+    fn batches(galaxy: &Galaxy, wishes: &Wishes, count: usize) -> Vec<Batch> {
+        let mut memory = Memory::default();
+        let mut rng = SmallRng::seed_from_u64(3);
+        (0..count)
+            .filter_map(|_| {
+                next_batch(
+                    galaxy,
+                    wishes,
+                    &History::default(),
+                    &mut memory,
+                    NOW,
+                    &mut rng,
+                )
+            })
+            .collect()
+    }
+    fn share(batches: &[Batch], what: impl Fn(&Pick) -> bool) -> f32 {
+        let picks: Vec<_> = batches.iter().flat_map(|batch| &batch.picks).collect();
+        picks.iter().filter(|pick| what(pick)).count() as f32 / picks.len() as f32
+    }
+
+    #[test]
+    fn empty_boxes_mix_new_and_old_in_batches_of_five_similar_songs() {
+        let galaxy = galaxy();
+        let batches = batches(&galaxy, &Wishes::default(), 20);
+        assert_eq!(batches.len(), 20);
+        let mut genres = HashSet::new();
+        let mut seen = HashSet::new();
+        for pair in batches.windows(2) {
+            assert_ne!(pair[0].name, pair[1].name);
+        }
+        for batch in &batches {
+            assert_eq!(batch.picks.len(), 5);
+            let stars: Vec<_> = batch.picks.iter().map(|pick| star(&galaxy, pick)).collect();
+            assert!(
+                stars.iter().all(|star| star.tags[0].0 == batch.name),
+                "{batch:?}"
+            );
+            genres.insert(batch.name.clone());
+            assert!(batch.picks[0].heard);
+            let artists: HashSet<_> = stars.iter().map(|star| &star.artist).collect();
+            assert_eq!(artists.len(), 5);
+            for star in stars {
+                assert!(seen.insert(star.key.clone()), "{} repeats", star.key);
+            }
+        }
+        assert_eq!(genres.len(), 6);
+        assert!((share(&batches, |pick| pick.heard) - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn shares_are_kept_exactly() {
+        let galaxy = galaxy();
+        for (text, expected) in [("none", 0.0), ("20", 0.2), ("70%", 0.7), ("all", 1.0)] {
+            let batches = batches(&galaxy, &wishes(&[("heard", text)]), 12);
+            let heard = share(&batches, |pick| pick.heard);
+            assert!((heard - expected).abs() < 0.02, "{text}: {heard}");
+        }
+        for (text, expected) in [("none", 0.0), ("all", 1.0)] {
+            let wishes = wishes(&[("heard", "none"), ("known", text)]);
+            let batches = batches(&galaxy, &wishes, 8);
+            let known = share(&batches, |pick| {
+                galaxy.fondness.contains_key(&star(&galaxy, pick).artist)
+            });
+            assert!((known - expected).abs() < 0.02, "{text}: {known}");
+        }
+    }
+
+    #[test]
+    fn typed_limits_hold_for_every_pick() {
+        let galaxy = galaxy();
+        type Check = fn(&Star) -> bool;
+        let checks: [(&str, &str, Check); 6] = [
+            ("sound", "folk, jazz", |s| {
+                ["folk", "jazz"].contains(&s.tags[0].0.as_str())
+            }),
+            ("avoid", "folk, metal 3", |s| {
+                s.tags[0].0 != "folk" && s.artist != "metal3"
+            }),
+            ("released", "90s", |s| {
+                s.year.is_some_and(|y| (1990..2000).contains(&y))
+            }),
+            ("plays", "under 1m", |s| s.plays.unwrap() <= 1_000_000),
+            ("plays", "over 2m", |s| s.plays.unwrap() >= 2_000_000),
+            ("listened", "2021", |s| {
+                s.heard
+                    .as_ref()
+                    .is_none_or(|h| (1_609_459_200..1_640_995_200).contains(&h.added.unwrap()))
+            }),
+        ];
+        for (name, text, check) in checks {
+            let batches = batches(&galaxy, &wishes(&[(name, text)]), 6);
+            assert_eq!(batches.len(), 6, "{name}");
+            for pick in batches.iter().flat_map(|batch| &batch.picks) {
+                assert!(check(star(&galaxy, pick)), "{name} {text}: {pick:?}");
+            }
+        }
+        let batches = batches(&galaxy, &wishes(&[("artists", "Opera 4")]), 3);
+        assert!(batches.iter().all(|batch| batch.name == "opera"));
+        assert!(share(&batches, |pick| star(&galaxy, pick).artist == "opera4") > 0.1);
+    }
+
+    #[test]
+    fn small_selections_repeat_and_impossible_ones_end() {
+        let galaxy = galaxy();
+        let small = wishes(&[
+            ("sound", "folk"),
+            ("released", "1980-1986"),
+            ("heard", "all"),
+        ]);
+        assert_eq!(batches(&galaxy, &small, 30).len(), 30);
+        assert!(batches(&galaxy, &wishes(&[("sound", "polka")]), 1).is_empty());
+        assert!(batches(&Galaxy::default(), &Wishes::default(), 1).is_empty());
+        // Unknown numbers do not pass a limit.
+        assert!(batches(&galaxy, &wishes(&[("listeners", "niche")]), 1).is_empty());
+    }
+
+    #[test]
+    fn recent_plays_rest_and_heard_new_songs_are_not_new_again() {
+        let galaxy = galaxy();
+        let mut history = History::default();
+        for star in galaxy.stars.iter().filter(|star| star.tags[0].0 == "folk") {
+            history
+                .add(Play {
+                    at: NOW - DAY,
+                    uri: star.track.uri.clone(),
+                    title: star.track.name.clone(),
+                    artist: star.track.artists[0].clone(),
+                    ms: 200_000,
+                    skipped: false,
+                })
+                .unwrap();
+        }
+        let mut memory = Memory::default();
+        let mut rng = SmallRng::seed_from_u64(1);
+        for _ in 0..20 {
+            let batch = next_batch(
+                &galaxy,
+                &Wishes::default(),
+                &history,
+                &mut memory,
+                NOW,
+                &mut rng,
+            )
+            .unwrap();
+            assert_ne!(batch.name, "folk");
+        }
+        let folk = wishes(&[("sound", "folk"), ("heard", "none")]);
+        let batch = next_batch(&galaxy, &folk, &history, &mut memory, NOW, &mut rng).unwrap();
+        assert!(batch.picks.iter().all(|pick| pick.heard));
+    }
+
+    #[test]
+    fn skipped_sounds_are_avoided() {
+        let galaxy = galaxy();
+        let mut memory = Memory::default();
+        let disliked = galaxy.stars.iter().find(|star| star.tags[0].0 == "house");
+        memory.dislike(disliked.unwrap().spot.clone());
+        let mut rng = SmallRng::seed_from_u64(1);
+        for _ in 0..12 {
+            let history = History::default();
+            let batch = next_batch(
+                &galaxy,
+                &Wishes::default(),
+                &history,
+                &mut memory,
+                NOW,
+                &mut rng,
+            );
+            assert_ne!(batch.unwrap().name, "house");
+        }
+    }
+
+    #[test]
+    fn genres_match_whole_words() {
+        assert!(contains_words("indie folk", "folk"));
+        assert!(contains_words("folk", "folk"));
+        assert!(!contains_words("trap", "rap"));
+        assert!(!contains_words("folktronica", "folk"));
+        assert!(contains_words("pop rap", "rap"));
+    }
+}

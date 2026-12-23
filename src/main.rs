@@ -61,6 +61,12 @@ enum Commands {
     Pair,
     /// Stop the background engine and its playback.
     Stop,
+    /// Add your past plays to GX from Spotify's data download. They stay on
+    /// this computer.
+    History {
+        /// The downloaded zip file, or the folder with its contents.
+        path: PathBuf,
+    },
     /// Sign in to Spotify for library access and playback. Opening rspc for the
     /// first time does the same.
     Login {
@@ -335,6 +341,14 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Stop) => stop(&paths).await,
+        Some(Commands::History { path }) => {
+            let count = rspc::import_history(&path)?;
+            println!("Added {count} plays to your listening history.");
+            if daemon_identity(&paths.socket).await.is_some() {
+                request(&paths.socket, "rspc_gx_reload").await?;
+            }
+            Ok(())
+        }
         Some(Commands::Login { catalog: true, .. }) => {
             anyhow::ensure!(
                 daemon_identity(&paths.socket).await.is_none(),

@@ -158,7 +158,7 @@ fn curator_browser_and_public_playlists() -> Result<()> {
         );
     }
     let output = h.tui(
-        &[b"6", b"/", b"People", b"\r", b"l", b"l", b"l", b"1"],
+        &[b"7", b"/", b"People", b"\r", b"l", b"l", b"l", b"1"],
         false,
     )?;
     assert!(contains(&output, b"Example Curator") && contains(&output, b"Demo Mix"));
@@ -218,7 +218,7 @@ fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
     h.raw("clear")?;
     h.raw(&format!("add {}", quote(uri)))?;
     assert_eq!(h.raw("playlistinfo")?.matches("file: ").count(), 3);
-    let output = h.tui(&[b"2", b"l", b"l", b"oi", b"\x1b"], false)?;
+    let output = h.tui(&[b"3", b"l", b"l", b"oi", b"\x1b"], false)?;
     assert!(!contains(&output, b"timed out"));
     assert!(contains(&output, b"Morning Light"));
     assert_eq!(h.raw("playlistinfo")?.matches("file: ").count(), 3);
@@ -251,7 +251,7 @@ fn liked_song_shortcuts_save_the_selection_and_current_song_independently() -> R
             WaitFor(b"Selected fixture"),
             Key(b"j"),
             Key(b"\x13l"),
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"File: spotify:track:selected-fixture"),
         ],
         false,
@@ -263,10 +263,10 @@ fn liked_song_shortcuts_save_the_selection_and_current_song_independently() -> R
         &[
             WaitFor(b"Selected fixture"),
             Key(b"j"),
-            Key(b"2"),
+            Key(b"3"),
             WaitFor(b"The Example Ensemble"),
             Key(b"\x13L"),
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"File: spotify:track:current-fixture"),
         ],
         false,
@@ -286,7 +286,7 @@ fn changing_liked_songs_preserves_the_search_query_and_selection() -> Result<()>
     let h = Harness::demo()?;
     h.tui_steps(
         &[
-            Key(b"7"),
+            Key(b"8"),
             WaitFor(b"Any Tag"),
             Key(b"i"),
             Key(b"wInDoW\r"),
@@ -301,10 +301,10 @@ fn changing_liked_songs_preserves_the_search_query_and_selection() -> Result<()>
             WaitFor(b"Remove 1 song from Spotify Liked Songs?"),
             Key(b"\r"),
             WaitFor(b"Removed 1 song from Liked Songs"),
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"Morning Light"),
             WaitUntilGone(b"Second Window"),
-            Key(b"7"),
+            Key(b"8"),
             WaitFor(b"wInDoW"),
             WaitFor(b"Second Window"),
             Key(b"\x1a"),
@@ -314,9 +314,9 @@ fn changing_liked_songs_preserves_the_search_query_and_selection() -> Result<()>
             Key(b"\r"),
             Key(b"\r"),
             WaitFor(b"Added 1 song to Liked Songs"),
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"Second Window"),
-            Key(b"7"),
+            Key(b"8"),
             WaitFor(b"wInDoW"),
             WaitFor(b"Second Window"),
             Key(b"\x13l"),
@@ -490,12 +490,12 @@ fn album_and_artist_menus_follow_saved_state_and_confirm_removal() -> Result<()>
             Key(b"Follow artist"),
             Key(b"\r\r"),
             WaitFor(b"Following artist: The Example Ensemble"),
-            Key(b"4"),
+            Key(b"5"),
             WaitFor(b"Example Sessions"),
             Key(b"\x1a"),
             WaitFor(b"Remove album: Example Sessions"),
             Key(b"\x1b"),
-            Key(b"2"),
+            Key(b"3"),
             WaitFor(b"The Example Ensemble"),
             Key(b"\x1a"),
             WaitFor(b"Unfollow artist: The Example Ensemble"),
@@ -517,7 +517,7 @@ fn marking_with_m_keeps_the_cursor_on_the_marked_song() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
 
     let h = Harness::demo()?;
-    for tab in [b"1".as_slice(), b"3".as_slice()] {
+    for tab in [b"1".as_slice(), b"4".as_slice()] {
         let output = h.tui_steps(
             &[
                 Key(tab),
@@ -557,7 +557,7 @@ fn liked_songs_removal_supports_confirmation_marks_sorting_and_context_menus() -
     let playlist = h.raw("listplaylistinfo \"Demo Mix\"")?;
     h.tui_steps(
         &[
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"File: spotify:track:demo1"),
             Key(b"sr"),
             Key(b"gg"),
@@ -575,7 +575,7 @@ fn liked_songs_removal_supports_confirmation_marks_sorting_and_context_menus() -
     );
     h.tui_steps(
         &[
-            Key(b"3"),
+            Key(b"4"),
             WaitFor(b"File: spotify:track:demo3"),
             Key(b"mjmj"),
             Key(b"D"),
@@ -617,7 +617,7 @@ fn removing_a_like_from_directories_keeps_the_liked_songs_page_open() -> Result<
     h.cli(&["play", "0"])?;
     h.tui_steps(
         &[
-            Key(b"6"),
+            Key(b"7"),
             WaitFor(b"Liked Songs"),
             Key(b"/"),
             Key(b"Liked Songs"),
@@ -646,18 +646,18 @@ fn selection_info_on_every_library_page() -> Result<()> {
 
     let h = Harness::demo()?;
     let pages: &[(&[u8], &[u8])] = &[
-        (b"6", b"Liked Songs"),
-        (b"2", b"The Example Ensemble"),
-        (b"3", b"Morning Light"),
-        (b"4", b"Example Sessions"),
-        (b"5", b"Demo Mix"),
+        (b"7", b"Liked Songs"),
+        (b"3", b"The Example Ensemble"),
+        (b"4", b"Morning Light"),
+        (b"5", b"Example Sessions"),
+        (b"6", b"Demo Mix"),
     ];
     for &(tab, ready) in pages {
         let mut steps = vec![Key(tab), WaitFor(ready)];
-        if tab == b"6" {
+        if tab == b"7" {
             steps.extend([Key(b"/"), Key(b"Liked Songs"), Key(b"\r")]);
         }
-        let title = if tab == b"3" {
+        let title = if tab == b"4" {
             b"Song info".as_slice()
         } else {
             b"Selection info".as_slice()

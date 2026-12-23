@@ -128,6 +128,42 @@ pub async fn get(
         _ => bail!("unsupported Spotify read: {path}"),
     }
 }
+/// Requests for GX. Each is one round trip, except for `banned`.
+pub mod discover {
+    use super::{catalog::discovery, connection};
+    use anyhow::{Error, Result};
+    pub use discovery::{BATCH, Facts, Neighbors};
+    use std::collections::HashMap;
+
+    pub async fn facts(uris: &[String]) -> Result<HashMap<String, Facts>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::facts(&session, uris).await
+    }
+    pub async fn neighbors(artists: &[String]) -> Result<HashMap<String, Neighbors>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::neighbors(&session, artists).await
+    }
+    pub async fn listeners(artists: &[String]) -> Result<HashMap<String, u64>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::listeners(&session, artists).await
+    }
+    pub async fn album_songs(albums: &[String]) -> Result<HashMap<String, Vec<String>>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::album_songs(&session, albums).await
+    }
+    pub async fn username() -> Result<String> {
+        let session = connection::current().await.map_err(Error::from)?;
+        Ok(session.username())
+    }
+    pub async fn radio(track: &str) -> Result<Vec<String>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::radio(&session, track).await
+    }
+    pub async fn banned() -> Result<Vec<String>> {
+        let session = connection::current().await.map_err(Error::from)?;
+        discovery::banned(&session).await
+    }
+}
 pub fn load_recent() -> Vec<Value> {
     std::fs::read(crate::paths::state().join("recent.json"))
         .ok()

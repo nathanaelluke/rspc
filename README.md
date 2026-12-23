@@ -70,6 +70,52 @@ and reads MPD settings from `~/.config/rmpc/config.ron` or `--config`. Override
 them with `RSPC_MPD_ADDRESS`, `RSPC_MPD_PASSWORD` and `RSPC_MPD_OUTPUT`. MPD is
 optional for Spotify-only use. Switching between players has a short gap.
 
+## gx
+
+GX plays without end: songs you know and songs you have never heard, in batches
+of five that sound alike. Open the GX tab and press Enter on Start. Your own
+queue is set aside and comes back when you stop. Songs that you queue meanwhile
+play first, and skipping two songs of a batch moves on to something else.
+
+The galaxy shows every song it knows as a star, brighter if you have heard it.
+Songs that sound alike are close to each other. A song has a place by genre and
+mood, but also by release, plays, listeners and when you listened to it; change
+View to turn the galaxy and see it from there.
+
+Boxes narrow the choice. Empty ones leave it open.
+
+| box              | examples                                        |
+| ---------------- | ----------------------------------------------- |
+| Genre or mood    | `shoegaze`, `jazz, calm`                        |
+| Artists          | `Big Thief, Caamp` also finds artists like them |
+| Avoid            | `christmas`, `rap`                              |
+| Heard before     | `70%`, `all`, `none`                            |
+| Known artists    | `20%`: new songs mostly by artists new to you   |
+| Batch size       | `1` to `20`                                     |
+| Listened         | `summer 2022`, `last 3 months`                  |
+| Released         | `90s`, `2015-2020`, `before 2000`               |
+| Song plays       | `niche`, `hits`, `under 1m`                     |
+| Artist listeners | `niche`, `10k-200k`                             |
+
+The coming songs are in the Queue tab. With an older config, add the GX tab
+yourself, for example after Queue:
+
+```ron
+(name: "GX", pane: Pane(GX)),
+```
+
+Songs are chosen on your computer. GX asks Spotify about your library, similar
+artists and new songs, as described under [unofficial access](#unofficial-access).
+To know what you have heard, rspc writes down what it plays in
+`~/.local/state/rspc/plays.jsonl`, which never leaves your computer. Delete the
+file to start over. For everything you played before, request your data on
+Spotify's [privacy page](https://www.spotify.com/account/privacy/) and import
+the download:
+
+```sh
+rspc history my_spotify_data.zip
+```
+
 ## configuration
 
 Config lives in `~/.config/rspc/config.ron`, with themes in `themes/`. Themes,

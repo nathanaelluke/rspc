@@ -1,6 +1,8 @@
 mod catalog;
 mod engine;
 mod filter;
+mod gx;
+pub use gx::import_history;
 mod local;
 mod options;
 mod protocol;
@@ -238,6 +240,8 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
             }
         });
     }
+    tasks.spawn(Arc::clone(&engine).gx_feeder());
+    tasks.spawn(Arc::clone(&engine).gx_mapper());
     let mut shutdown = engine.shutdown.subscribe();
     let persist = Arc::clone(&engine);
     let (persist_stop, mut persist_end) = tokio::sync::oneshot::channel::<()>();

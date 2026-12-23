@@ -84,6 +84,13 @@ const COMMANDS: &[&str] = &[
     "rspc_library_toggle",
     "rspc_library_items",
     "rspc_library_update",
+    "rspc_gx",
+    "rspc_gx_stars",
+    "rspc_gx_set",
+    "rspc_gx_start",
+    "rspc_gx_stop",
+    "rspc_gx_next",
+    "rspc_gx_reload",
     "rspc_diagnostics",
     "rspc_pair",
     "rspc_login",
@@ -432,6 +439,31 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 .artist_album_page(arg(args, 1)?, arg(args, 2)?.parse()?)
                 .await?;
             format!("album_page: {}\n", serde_json::to_string(&page)?)
+        }
+        "rspc_gx" => {
+            engine.gx_wanted();
+            format!("gx: {}\n", engine.gx.snapshot())
+        }
+        "rspc_gx_stars" => format!("gx_stars: {}\n", engine.gx.stars()),
+        "rspc_gx_set" => {
+            engine.gx_set(arg(args, 1)?, arg(args, 2)?)?;
+            String::new()
+        }
+        "rspc_gx_start" => {
+            engine.gx_start().await;
+            String::new()
+        }
+        "rspc_gx_stop" => {
+            engine.gx_stop().await?;
+            String::new()
+        }
+        "rspc_gx_next" => {
+            engine.gx_next();
+            String::new()
+        }
+        "rspc_gx_reload" => {
+            engine.gx_reload();
+            String::new()
         }
         "rspc_diagnostics" => engine.diagnostics().await,
         "rspc_pair" => engine.prepare_audio().await?,
@@ -1143,7 +1175,9 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
                     .iter()
                     .filter(|(key, n)| {
                         seen.get(*key).copied().unwrap_or(0) != **n
-                            && (args.len() == 1 || args.iter().skip(1).any(|s| s == *key))
+                            // Other MPD clients may not accept unknown names.
+                            && (args.len() == 1 && !key.starts_with("rspc_")
+                                || args.iter().skip(1).any(|s| s == *key))
                     })
                     .map(|(key, n)| (*key, *n))
                     .collect();

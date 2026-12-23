@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Widget},
 };
 use strum::{FromRepr, IntoStaticStr, VariantNames};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     config::{FilterKindFile, Search},
@@ -14,7 +14,10 @@ use crate::{
     mpd::mpd_client::{FilterKind, StickerFilter},
     ui::{
         input::BufferId,
-        widgets::{button::Button, input::Input},
+        widgets::{
+            button::Button,
+            input::{Input, aligned_label},
+        },
     },
 };
 
@@ -690,24 +693,6 @@ impl InputGroups {
             remaining_height = remaining_height.saturating_sub(1);
         }
     }
-}
-
-fn aligned_label(label: &str, width: usize) -> String {
-    let mut used = 0;
-    let text: String = label
-        .trim_end_matches(':')
-        .trim()
-        .chars()
-        .take_while(|character| {
-            let next = used + character.width().unwrap_or(0);
-            if next > width {
-                return false;
-            }
-            used = next;
-            true
-        })
-        .collect();
-    format!("{text}{:padding$}:", "", padding = width - used)
 }
 
 #[cfg(test)]

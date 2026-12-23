@@ -148,6 +148,14 @@ async fn update_items(
     Ok((added, removed))
 }
 
+pub(super) async fn members(client: &Client, name: &'static str) -> anyhow::Result<Vec<String>> {
+    Ok(load(client, name)
+        .await?
+        .iter()
+        .map(|entry| entry.uri.clone())
+        .collect())
+}
+
 async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<CollectionItem>>> {
     let gate = client.collections.gate(name).await;
     let mut slot = gate.lock().await;
