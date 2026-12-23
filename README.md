@@ -61,11 +61,10 @@ layouts and keybindings use rmpc 0.11's RON format. See the
 [rmpc documentation](https://rmpc.mierak.dev/configuration/). Use `--config` for
 an existing config. Spotify options live under `spotify`.
 
-Caches live in `~/.cache/rspc`. The queue, volume, repeat and shuffle settings,
-pairing and logs are in `~/.local/state/rspc`. Library pages unused for 30 days
-and old logs are removed automatically. XDG overrides are supported. Keep keys
-and pairing state private, and inspect logs for paths and library metadata
-before sharing.
+Caches live in `~/.cache/rspc`, and state, pairing and logs live in
+`~/.local/state/rspc` (XDG overrides supported). Stale caches and old logs are
+removed automatically. Keep keys and pairing state private, and check logs for
+paths and library metadata before sharing.
 
 ## development
 
@@ -73,11 +72,8 @@ From a checkout, use `nix develop` for build dependencies, `make build install`
 to build and install, and `make check` for tests, formatting and Clippy. Live
 Spotify tests require `--ignored` and a saved login.
 
-Release tools live in `crates/xtask`: `check-release --history` scans for
-private data, `licenses` refreshes the third-party notices after dependency
-changes, and `update-soloist --write` refreshes Nix's player checksums. Run them
-with `cargo run --locked -p xtask -- <command>`. Version tags create draft
-releases. A weekly run repeats all checks and tests the newest MPD and Soloist.
+Release and maintenance tools live in `crates/xtask`
+(`cargo run --locked -p xtask -- --help`). Version tags create draft releases.
 
 The frontend derives from [rmpc](https://github.com/mierak/rmpc). Protocol
 libraries come from [librespot](https://github.com/librespot-org/librespot). See
