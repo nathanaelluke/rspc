@@ -1,7 +1,7 @@
 rspc third-party licenses
 Generated with cargo-about 0.9.0
-Inputs SHA256: b7401be909265192cb380f14afe848c699a4bd26381450d4f411bf7323af8443
-Text SHA256: d17b6d01e356dc8ee72e1b27d99d4b07e4c437ea321204b21989c7b1793e786f
+Inputs SHA256: b54c91e906e09f6d7b2290b38249ed4c4a7d9483d0fa7baade7d5ef0982927f0
+Text SHA256: 91d29d7474037dd3a4674c0ba7495288609fdaf97374d731c0bf2854e1ac5b17
 
 These notices cover Rust dependencies for all three supported release targets,
 including build tools. rspc's own licenses are distributed separately.
@@ -9,8 +9,8 @@ including build tools. rspc's own licenses are distributed separately.
 Corresponding source and rebuilding
 ===================================
 The complete application and vendored Cargo dependency sources are provided in
-rspc-0.1.2-source.tar.gz alongside the binaries at:
-https://github.com/nathanaelluke/rspc/releases/tag/v0.1.2
+rspc-0.2.0-beta.1-source.tar.gz alongside the binaries at:
+https://github.com/nathanaelluke/rspc/releases/tag/v0.2.0-beta.1
 
 You may modify and relink the LGPL-covered dependency under the terms below.
 To do so, extract the source archive, copy the dependency out of vendor/, and

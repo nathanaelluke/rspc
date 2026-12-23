@@ -143,15 +143,17 @@ jobs:
           tar -xzf dist/package-recipes.tar.gz
           tap="$RUNNER_TEMP/rspc-tap"
           mkdir -p "$tap/Casks"
-          cp homebrew/Casks/rspc.rb "$tap/Casks/rspc.rb"
+          cp homebrew/Casks/*.rb "$tap/Casks/"
+          # rspc, or rspc@beta for versions such as 0.2.0-beta.1.
+          cask="$(basename "$tap"/Casks/*.rb .rb)"
           git -C "$tap" init -b main
-          git -C "$tap" add Casks/rspc.rb
+          git -C "$tap" add Casks
           git -C "$tap" -c user.name=Test -c user.email=test@example.org commit -m 'Test release cask'
           brew tap nathanaelluke/rspc-release-test "$tap"
           tap="$(brew --repository nathanaelluke/rspc-release-test)"
-          brew style --cask nathanaelluke/rspc-release-test/rspc
+          brew style --cask "nathanaelluke/rspc-release-test/$cask"
           # Exercise the exact release archive before its download URL is public.
-          python3 - "$tap/Casks/rspc.rb" "$PWD/dist" <<'PY'
+          python3 - "$tap/Casks/$cask.rb" "$PWD/dist" <<'PY'
           import pathlib, re, sys
           cask = pathlib.Path(sys.argv[1])
           text = cask.read_text()
@@ -163,11 +165,11 @@ jobs:
           )
           cask.write_text(text)
           PY
-          brew install --cask nathanaelluke/rspc-release-test/rspc
+          brew install --cask "nathanaelluke/rspc-release-test/$cask"
           rspc --version
           rspc-ui version
           soloist --version
-          brew uninstall --cask nathanaelluke/rspc-release-test/rspc
+          brew uninstall --cask "nathanaelluke/rspc-release-test/$cask"
 
   draft:
     needs: homebrew
@@ -189,5 +191,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" dist/* --verify-tag --draft \
+          prerelease=
+          case "$RELEASE_TAG" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --draft $prerelease \
             --title "rspc $RELEASE_TAG" --notes-file "release-notes/$RELEASE_TAG.md"

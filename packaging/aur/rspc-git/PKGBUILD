@@ -1,6 +1,6 @@
 # Build the current rspc sources. Soloist stays a separate AUR dependency.
 pkgname=rspc-git
-pkgver=0.1.2
+pkgver=0.2.0beta.1
 pkgrel=1
 pkgdesc='Terminal music player for Spotify, local files and streams'
 arch=('x86_64' 'aarch64')
@@ -25,7 +25,7 @@ pkgver() {
   cd "$srcdir/rspc"
   local version
   version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
-  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  printf '%s.r%s.g%s' "${version//-/}" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {

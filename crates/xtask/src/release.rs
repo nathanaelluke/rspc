@@ -135,17 +135,33 @@ pub fn checksums(artifacts: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn recipes(root: &Path, artifacts: &Path, output: &Path) -> Result<()> {
-    let base = format!("{REPOSITORY}/releases/download/v{VERSION}");
+/// Homebrew installs a beta only when asked for it by name.
+pub fn cask_name(version: &str) -> &'static str {
+    if version.contains('-') {
+        "rspc@beta"
+    } else {
+        "rspc"
+    }
+}
+
+pub fn recipes(root: &Path, version: &str, artifacts: &Path, output: &Path) -> Result<()> {
+    let beta = version.contains('-');
+    let name = cask_name(version);
+    let conflicts = if beta {
+        "  conflicts_with cask: \"rspc\"\n"
+    } else {
+        ""
+    };
+    let base = format!("{REPOSITORY}/releases/download/v{version}");
     let hashes = TARGETS
-        .map(|target| digest(&artifacts.join(format!("rspc-{VERSION}-{target}.tar.gz"))))
+        .map(|target| digest(&artifacts.join(format!("rspc-{version}-{target}.tar.gz"))))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let source_name = format!("rspc-{VERSION}-source.tar.gz");
+    let source_name = format!("rspc-{version}-source.tar.gz");
     let source_hash = digest(&artifacts.join(&source_name))?;
     let cask = format!(
-        r##"cask "rspc" do
-  version "{VERSION}"
+        r##"cask "{name}" do
+  version "{version}"
 
   on_macos do
     sha256 "{mac}"
@@ -170,7 +186,7 @@ pub fn recipes(root: &Path, artifacts: &Path, output: &Path) -> Result<()> {
   desc "Terminal music player for Spotify, local files and streams"
   homepage "{REPOSITORY}"
 
-  depends_on cask: "spotify-soloist"
+{conflicts}  depends_on cask: "spotify-soloist"
   depends_on formula: "openssl@3"
 
   binary "rspc-#{{version}}/bin/rspc"
@@ -188,6 +204,11 @@ end
         arm = hashes[1],
         mac = hashes[2]
     );
+    write_recipe(&output.join(format!("homebrew/Casks/{name}.rb")), &cask)?;
+    if beta {
+        // Arch packages follow stable releases, and pkgver allows no hyphen.
+        return Ok(());
+    }
     // Keep stable and development dependencies in one recipe.
     let template = fs::read_to_string(root.join("packaging/aur/rspc-git/PKGBUILD"))?;
     let mut aur = String::new();
@@ -209,7 +230,7 @@ end
         let line = if line.starts_with("pkgname=") {
             "pkgname=rspc".into()
         } else if line.starts_with("pkgver=") {
-            format!("pkgver={VERSION}")
+            format!("pkgver={version}")
         } else if line.starts_with("source=") {
             format!("source=(\"rspc-${{pkgver}}.tar.gz::{base}/{source_name}\")")
         } else if line.starts_with("sha256sums=") {
@@ -221,12 +242,10 @@ end
         aur.push_str(&line);
         aur.push('\n');
     }
-    for (path, content) in [
-        (output.join("homebrew/Casks/rspc.rb"), cask),
-        (output.join("aur/rspc/PKGBUILD"), aur),
-    ] {
-        fs::create_dir_all(path.parent().context("Recipe has no parent directory")?)?;
-        fs::write(path, content)?;
-    }
-    Ok(())
+    write_recipe(&output.join("aur/rspc/PKGBUILD"), &aur)
+}
+
+fn write_recipe(path: &Path, content: &str) -> Result<()> {
+    fs::create_dir_all(path.parent().context("Recipe has no parent directory")?)?;
+    Ok(fs::write(path, content)?)
 }
