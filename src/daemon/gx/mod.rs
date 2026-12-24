@@ -435,6 +435,8 @@ impl Engine {
             }
             self.gx_changed();
             self.gx.feed.notify_one();
+            // Drawing a map needs several times what is kept of it.
+            self.catalog.trim_memory().await;
             if failed {
                 // Do not hammer a server that is out of reach.
                 tokio::time::sleep(Duration::from_secs(5)).await;
