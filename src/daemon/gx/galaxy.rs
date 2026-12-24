@@ -308,6 +308,20 @@ impl Galaxy {
             })
             .collect();
         let mut taken: HashSet<String> = stars.iter().map(|star| star.key.clone()).collect();
+        let with_genres: HashSet<String> = store
+            .songs
+            .values()
+            .filter(|known| !known.tags.is_empty())
+            .filter_map(|known| artist_uri(&known.track))
+            .collect();
+        // Audiobooks and radio plays have no genre, and neither has anyone
+        // related to who made them. Music without a genre mostly has company.
+        let spoken = |known: &Known| {
+            known.tags.is_empty()
+                && artist_uri(&known.track)
+                    .and_then(|artist| store.related.get(&artist))
+                    .is_some_and(|related| !related.iter().any(|uri| with_genres.contains(uri)))
+        };
         let mut found: Vec<_> = store.found.keys().collect();
         found.sort_unstable();
         for uri in found {
@@ -317,6 +331,9 @@ impl Galaxy {
             let Some(artist) = known.track.artists.first() else {
                 continue;
             };
+            if spoken(known) {
+                continue;
+            }
             let key = key(&known.track.name, artist);
             if heard.contains_key(&key)
                 || seen.contains(&key)
@@ -661,6 +678,31 @@ pub mod tests {
             );
             assert!(same > other + 0.1, "{i}: {same} {other}");
         }
+    }
+
+    #[test]
+    fn audiobooks_are_not_offered_but_music_without_a_genre_is() {
+        let mut store = Store::default();
+        let origin = || Some(Origin::Artist);
+        remember(&mut store, track("0", "Tune", "Known"), "folk", origin());
+        for (id, artist, related) in [
+            ("1", "Reader", vec!["other reader"]),
+            ("2", "Obscure", vec!["other reader", "known"]),
+            ("3", "Alone", vec![]),
+            ("4", "Unknown", vec!["known"]),
+        ] {
+            remember(&mut store, track(id, artist, artist), "", origin());
+            let song = format!("spotify:track:{id}");
+            store.songs.get_mut(&song).unwrap().tags.clear();
+            let uri = |name: &str| format!("spotify:artist:{}", folded(name));
+            let related = related.into_iter().map(uri).collect();
+            store.related.insert(uri(artist), related);
+        }
+        store.related.remove("spotify:artist:unknown");
+        let collection = Collection::new(GxLibrary::default(), History::default());
+        let galaxy = Galaxy::assemble(&collection, &mut store, NOW);
+        let names: Vec<_> = galaxy.stars.iter().map(|s| s.track.name.as_str()).collect();
+        assert_eq!(names, ["Obscure", "Tune", "Unknown"]);
     }
 
     #[test]

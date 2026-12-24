@@ -15,6 +15,7 @@ use crate::{
 use anyhow::Result;
 use futures::{StreamExt, stream};
 use rand::{RngExt, seq::SliceRandom};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -617,13 +618,7 @@ async fn search_sound(
             ],
         )
         .await?;
-    let playlists: Vec<String> = page["playlists"]["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|playlist| playlist["id"].as_str().map(str::to_owned))
-        .take(4)
-        .collect();
+    let playlists = playlists_about(&page, term);
     let origin = Origin::Search {
         term: term.to_owned(),
     };
@@ -654,6 +649,33 @@ async fn search_sound(
         });
     }
     Ok(answers)
+}
+
+/// The first playlists whose title or description has all that was typed. For
+/// "jun" Spotify also answers "junko", which is about something else.
+fn playlists_about(page: &Value, term: &str) -> Vec<String> {
+    let words = |text: &str| -> HashSet<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let wanted = words(term);
+    let mut playlists: Vec<(bool, String)> = page["playlists"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|playlist| {
+            let text = ["name", "description"].map(|key| playlist[key].as_str().unwrap_or(""));
+            let exact = wanted.is_subset(&words(&text.join(" ")));
+            Some((exact, playlist["id"].as_str()?.to_owned()))
+        })
+        .collect();
+    if playlists.iter().any(|(exact, _)| *exact) {
+        playlists.retain(|(exact, _)| *exact);
+    }
+    playlists.into_iter().map(|(_, id)| id).take(4).collect()
 }
 
 /// Forget finds when there are too many. What fits the wishes stays first,
@@ -722,6 +744,26 @@ pub fn forget(store: &mut Store, collection: &Collection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn playlists_must_have_every_typed_word_unless_none_does() {
+        let playlist = |id: &str, name: &str, description: &str| json!({"id":id,"name":name,"description":description});
+        let page = json!({"playlists":{"items":[
+            playlist("radio", "Junko Tanaka Radio", ""),
+            playlist("own", "JUN TANAKA", ""),
+            null,
+            playlist("fan", "Albums", "from Jun&#x27;s lists (Tanaka)"),
+            playlist("other", "Tanaka Zen", ""),
+        ]}});
+        assert_eq!(playlists_about(&page, "jun tanaka"), ["own", "fan"]);
+        assert_eq!(playlists_about(&page, "tanaka jun"), ["own", "fan"]);
+        assert_eq!(
+            playlists_about(&page, "quiet"),
+            ["radio", "own", "fan", "other"]
+        );
+        assert!(playlists_about(&json!({}), "quiet").is_empty());
+    }
 
     #[test]
     fn sizes_share_the_room_and_leave_none_empty() {
