@@ -43,7 +43,7 @@ impl Catalog {
             });
         };
         let epoch = self.artist_view_epoch.load(Ordering::Relaxed);
-        let page = self
+        let mut page = self
             .get(
                 &format!("artists/{id}/albums"),
                 &[
@@ -62,7 +62,7 @@ impl Catalog {
         {
             return Ok(view.page.clone());
         }
-        let albums = page["items"].as_array().context("missing artist albums")?;
+        let albums = take_items(&mut page).context("missing artist albums")?;
         let total = page["total"]
             .as_u64()
             .and_then(|value| usize::try_from(value).ok());
@@ -74,11 +74,11 @@ impl Catalog {
         let mut known = self.albums.lock().await;
         let mut result = Vec::new();
         for album in albums {
-            let Some(id) = album["id"].as_str() else {
+            let Some(id) = album["id"].as_str().map(str::to_owned) else {
                 continue;
             };
-            known.insert(id.to_owned(), album.clone());
-            result.push(album_summary(name, id, album));
+            result.push(album_summary(name, &id, &album));
+            known.insert(id, known_album(&album));
         }
         drop(known);
         let page = ArtistAlbumPage {

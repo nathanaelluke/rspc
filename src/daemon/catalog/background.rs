@@ -302,11 +302,7 @@ mod tests {
         let artists: Vec<_> = (0..count)
             .map(|i| json!({"id":format!("artist{i}"),"name":format!("Artist {i:02}")}))
             .collect();
-        let following = Cached {
-            fetched: now(),
-            value: json!({"artists":{"items":artists,"next":null}}),
-            used: Default::default(),
-        };
+        let following = Cached::new(&json!({"artists":{"items":artists,"next":null}})).unwrap();
         crate::paths::write_private_file_atomic(
             &catalog.disk(&catalog.cache_key("me/following", &[("limit", "100".into())])),
             &serde_json::to_vec(&following).unwrap(),
@@ -332,11 +328,7 @@ mod tests {
                 vec![album],
                 1,
             );
-            let tracks = Cached {
-                fetched: now(),
-                value: json!({"tracks":[track]}),
-                used: Default::default(),
-            };
+            let tracks = Cached::new(&json!({"tracks":[track]})).unwrap();
             crate::paths::write_private_file_atomic(
                 &catalog.disk(&catalog.cache_key("tracks", &[("ids", format!("fixture{i}"))])),
                 &serde_json::to_vec(&tracks).unwrap(),
@@ -397,7 +389,8 @@ mod tests {
                 .tracks
                 .lock()
                 .await
-                .contains_key("spotify:track:fixture0")
+                .get("spotify:track:fixture0")
+                .is_some()
         );
     }
 
@@ -408,10 +401,12 @@ mod tests {
             "artists/artist0/albums",
             &[("limit", "100".into()), ("offset", "0".into())],
         );
-        let mut entry: Cached =
+        let entry: Cached =
             serde_json::from_slice(&std::fs::read(catalog.disk(&key)).unwrap()).unwrap();
-        entry.value["total"] = json!(101);
-        entry.value["next"] = json!("internal://page?offset=100");
+        let mut value = entry.value().unwrap();
+        value["total"] = json!(101);
+        value["next"] = json!("internal://page?offset=100");
+        let entry = Cached::new(&value).unwrap();
         crate::paths::write_private_file_atomic(
             &catalog.disk(&key),
             &serde_json::to_vec(&entry).unwrap(),
@@ -423,11 +418,7 @@ mod tests {
         let mut album = track["album"].clone();
         album["rspc_track_uris"] = json!(["spotify:track:fixture100"]);
         cache_page(&catalog, "artists/artist0/albums", 100, vec![album], 101);
-        let tracks = Cached {
-            fetched: now(),
-            value: json!({"tracks":[track]}),
-            used: Default::default(),
-        };
+        let tracks = Cached::new(&json!({"tracks":[track]})).unwrap();
         let key = catalog.cache_key("tracks", &[("ids", "fixture100".into())]);
         crate::paths::write_private_file_atomic(
             &catalog.disk(&key),
@@ -640,11 +631,7 @@ mod tests {
         );
         // A malformed collection must not cancel the rest of the warm plan.
         let key = catalog.cache_key("broken", &[("limit", "100".into()), ("offset", "0".into())]);
-        let entry = Cached {
-            fetched: now(),
-            value: json!({"total":1}),
-            used: Default::default(),
-        };
+        let entry = Cached::new(&json!({"total":1})).unwrap();
         crate::paths::write_private_file_atomic(
             &catalog.disk(&key),
             &serde_json::to_vec(&entry).unwrap(),
@@ -712,11 +699,7 @@ mod tests {
                 json!({"tracks":[playlist_track(1)]}),
             ),
         ] {
-            let entry = Cached {
-                fetched: now(),
-                value,
-                used: Default::default(),
-            };
+            let entry = Cached::new(&value).unwrap();
             crate::paths::write_private_file_atomic(
                 &catalog.disk(&catalog.cache_key(path, &query)),
                 &serde_json::to_vec(&entry).unwrap(),
@@ -733,7 +716,8 @@ mod tests {
                 .tracks
                 .lock()
                 .await
-                .contains_key("spotify:track:fixture1")
+                .get("spotify:track:fixture1")
+                .is_some()
         );
         assert!(
             catalog

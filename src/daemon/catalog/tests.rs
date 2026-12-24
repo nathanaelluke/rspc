@@ -338,11 +338,11 @@ fn duplicate_names_preserve_every_item_and_accept_unicode_ids() {
 async fn completed_requests_do_not_leave_unbounded_cache_gates() {
     let catalog = Catalog::new(true);
     let active = catalog.request_gate("active").await;
-    for index in 0..CACHE_CAPACITY * 2 {
+    for index in 0..MAX_GATES * 2 {
         drop(catalog.request_gate(&index.to_string()).await);
     }
     assert!(Arc::ptr_eq(&active, &catalog.request_gate("active").await));
-    assert!(catalog.gates.lock().await.len() <= CACHE_CAPACITY);
+    assert!(catalog.gates.lock().await.len() <= MAX_GATES);
 }
 
 #[tokio::test]
@@ -365,11 +365,7 @@ async fn invalidation_clears_derived_metadata_and_rejects_queued_cache_writes() 
             .persist_entry(
                 "stale",
                 0,
-                Arc::new(Cached {
-                    used: Default::default(),
-                    fetched: now(),
-                    value: json!({"old":true}),
-                }),
+                Arc::new(Cached::new(&json!({"old":true})).unwrap()),
             )
             .await
     });
@@ -381,7 +377,7 @@ async fn invalidation_clears_derived_metadata_and_rejects_queued_cache_writes() 
     drop(blocked);
     pending.await.unwrap().unwrap();
     invalidation.await.unwrap();
-    assert!(catalog.tracks.lock().await.is_empty());
+    assert_eq!(catalog.tracks.lock().await.len(), 0);
     assert!(catalog.albums.lock().await.is_empty());
     assert!(catalog.artist_views.lock().await.is_empty());
     assert!(
@@ -428,11 +424,7 @@ async fn people_browsing_keeps_curators_separate_and_opens_public_playlist_track
             json!({"name":"Bob","uri":"spotify:user:bob"}),
         ),
     ] {
-        let entry = Cached {
-            used: Default::default(),
-            fetched: now(),
-            value,
-        };
+        let entry = Cached::new(&value).unwrap();
         crate::paths::write_private_file_atomic(
             &catalog.disk(&catalog.cache_key(path, &[])),
             &serde_json::to_vec(&entry).unwrap(),
@@ -544,11 +536,7 @@ async fn song_info_catalog_navigation_fetches_full_releases_without_changing_lib
         vec![album.clone()],
         1,
     );
-    let entry = Cached {
-        used: Default::default(),
-        fetched: now(),
-        value: album,
-    };
+    let entry = Cached::new(&album).unwrap();
     crate::paths::write_private_file_atomic(
         &catalog.disk(&catalog.cache_key("albums/fullalbum1", &[])),
         &serde_json::to_vec(&entry).unwrap(),
@@ -906,16 +894,35 @@ async fn artists_only_lists_saved_artists_across_cursor_pages() {
         ["First Saved Artist", "Second Saved Artist"]
     );
 }
+#[tokio::test]
+async fn malformed_library_entries_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    catalog.versions.get_mut().unwrap().clear();
+    let odd = || [json!(null), json!("text"), json!([1]), json!(7), json!({})];
+    let mut artists: Vec<_> = odd().into();
+    artists.push(json!({"id":"saved","name":"Saved Artist"}));
+    cache_following(&catalog, None, artists, None);
+    let mut albums: Vec<_> = odd().into();
+    albums.push(json!({"album":{"id":"saved","name":"Saved Album"}}));
+    let total = albums.len();
+    cache_page(&catalog, "me/albums", 0, albums, total);
+    let catalog = Arc::new(catalog);
+    assert_eq!(
+        catalog.artists().await.unwrap(),
+        [("saved".into(), "Saved Artist".into())]
+    );
+    assert_eq!(catalog.saved_albums().await.unwrap().len(), total);
+    assert_eq!(catalog.albums.lock().await.len(), 1);
+}
+
 fn cache_following(catalog: &Catalog, after: Option<&str>, items: Vec<Value>, next: Option<&str>) {
     let mut query = vec![("limit", "100".to_owned())];
     if let Some(after) = after {
         query.push(("after", after.to_owned()));
     }
-    let entry = Cached {
-        used: Default::default(),
-        fetched: now(),
-        value: json!({"artists":{"items":items,"next":next.map(|_|"internal://following"),"cursors":{"after":next}}}),
-    };
+    let entry = Cached::new(&json!({"artists":{"items":items,"next":next.map(|_|"internal://following"),"cursors":{"after":next}}})).unwrap();
     crate::paths::write_private_file_atomic(
         &catalog.disk(&format!("me/following|{query:?}")),
         &serde_json::to_vec(&entry).unwrap(),
@@ -965,11 +972,7 @@ pub(super) fn cache_page(
 ) {
     let query = [("limit", "100".to_owned()), ("offset", offset.to_string())];
     let key = catalog.cache_key(path, &query);
-    let entry = Cached {
-        used: Default::default(),
-        fetched: now(),
-        value: json!({"items":items,"total":total,"next":null}),
-    };
+    let entry = Cached::new(&json!({"items":items,"total":total,"next":null})).unwrap();
     crate::paths::write_private_file_atomic(
         &catalog.disk(&key),
         &serde_json::to_vec(&entry).unwrap(),
@@ -1107,11 +1110,8 @@ async fn disk_cache_serves_concurrent_reads_without_a_spotify_session() {
     let catalog = Arc::new(catalog);
     let query = [("offset", "0".to_owned())];
     let key = format!("me/albums|{query:?}");
-    let entry = Cached {
-        used: Default::default(),
-        fetched: now(),
-        value: json!({"items":[{"album":{"name":"Cached album"}}],"total":1}),
-    };
+    let entry =
+        Cached::new(&json!({"items":[{"album":{"name":"Cached album"}}],"total":1})).unwrap();
     crate::paths::write_private_file_atomic(
         &catalog.disk(&key),
         &serde_json::to_vec(&entry).unwrap(),
@@ -1147,11 +1147,8 @@ async fn artist_index_reads_one_page_without_resolving_any_track_metadata() {
     })).collect();
     let query = [("limit", "100".to_owned()), ("offset", "0".to_owned())];
     let key = catalog.cache_key("artists/composer/albums", &query);
-    let cached = Cached {
-        used: Default::default(),
-        fetched: now(),
-        value: json!({"items":albums,"next":"internal://more","total":700}),
-    };
+    let cached =
+        Cached::new(&json!({"items":albums,"next":"internal://more","total":700})).unwrap();
     crate::paths::write_private_file_atomic(
         &catalog.disk(&key),
         &serde_json::to_vec(&cached).unwrap(),
@@ -1169,7 +1166,7 @@ async fn artist_index_reads_one_page_without_resolving_any_track_metadata() {
         info.contains(&("Releases".into(), "700".into())),
         "Artist info must use the reported total without requesting every page"
     );
-    assert!(catalog.tracks.lock().await.is_empty());
+    assert_eq!(catalog.tracks.lock().await.len(), 0);
     assert_eq!(catalog.albums.lock().await.len(), 100);
     catalog.cache.lock().await.clear();
     std::fs::remove_dir_all(&catalog.disk_root).unwrap();
@@ -1210,38 +1207,6 @@ async fn artist_scoped_album_excludes_other_performers_without_refetching_the_al
         .unwrap();
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].uri, a.uri);
-}
-
-#[test]
-fn catalog_eviction_keeps_hot_pages_instead_of_emptying_the_cache() {
-    let mut cache = HashMap::new();
-    for index in 0..CACHE_CAPACITY {
-        cache_insert(
-            &mut cache,
-            index.to_string(),
-            Arc::new(Cached {
-                fetched: now(),
-                value: json!(index),
-                used: Default::default(),
-            }),
-        );
-    }
-    let hot = Arc::clone(&cache["0"]);
-    cache_insert(&mut cache, "0".into(), hot);
-    cache_insert(
-        &mut cache,
-        "new".into(),
-        Arc::new(Cached {
-            fetched: now(),
-            value: json!("new"),
-            used: Default::default(),
-        }),
-    );
-    assert!(cache.len() > CACHE_CAPACITY / 2);
-    assert!(cache.len() <= CACHE_CAPACITY);
-    assert!(cache.contains_key("0"));
-    assert!(cache.contains_key("new"));
-    assert!(!cache.contains_key("1"));
 }
 
 #[tokio::test]

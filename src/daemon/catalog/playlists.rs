@@ -91,10 +91,7 @@ impl Catalog {
         let file = self.disk_root.join("catalog-versions.json");
         tokio::task::spawn_blocking(move || crate::paths::write_private_file_atomic(&file, &bytes))
             .await??;
-        self.cache
-            .lock()
-            .await
-            .retain(|key, _| !key.starts_with(&format!("{path}|")));
+        self.cache.lock().await.forget(path);
         Ok(())
     }
     async fn playlist_changed(&self, id: Option<&str>) -> Result<()> {

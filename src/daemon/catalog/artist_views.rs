@@ -31,6 +31,13 @@ impl Catalog {
         }
     }
 
+    pub(super) async fn drop_expired_artist_views(&self) {
+        self.artist_views
+            .lock()
+            .await
+            .retain(|_, view| view.fetched.elapsed() < FRESH_FOR);
+    }
+
     pub(super) async fn artist_id(self: &Arc<Self>, name: &str) -> Result<Option<String>> {
         let id = self
             .artists()
@@ -45,8 +52,7 @@ impl Catalog {
                 .tracks
                 .lock()
                 .await
-                .values()
-                .flat_map(|track| &track.artist_refs)
+                .artists()
                 .find(|artist| artist.name == name)
                 .and_then(|artist| artist.id.clone()),
         };
@@ -82,6 +88,7 @@ impl Catalog {
         let mut views = self.artist_views.lock().await;
         if tracks.len() <= MAX_TRACKS && epoch == self.artist_view_epoch.load(Ordering::Relaxed) {
             views.remove(name);
+            views.retain(|_, view| view.fetched.elapsed() < FRESH_FOR);
             while views.len() >= MAX_VIEWS
                 || views.values().map(|view| view.tracks.len()).sum::<usize>() + tracks.len()
                     > MAX_TRACKS

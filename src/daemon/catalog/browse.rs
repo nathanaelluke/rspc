@@ -102,7 +102,7 @@ impl Catalog {
                         label.push_str(&format!(" ({count})"));
                     }
                     directories.push(format!("{PREFIX}release/{id}/{label}"));
-                    known.insert(id.to_owned(), album);
+                    known.insert(id.to_owned(), known_album(&album));
                 }
                 Ok((directories, vec![]))
             }

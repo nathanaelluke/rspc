@@ -164,8 +164,7 @@ impl Catalog {
                         .tracks
                         .lock()
                         .await
-                        .values()
-                        .flat_map(|track| &track.artist_refs)
+                        .artists()
                         .find(|artist| artist.id.as_deref() == Some(id))
                         .map(|artist| artist.name.clone())
                     {
@@ -229,8 +228,7 @@ impl Catalog {
                 .tracks
                 .lock()
                 .await
-                .values()
-                .find(|track| track.album_id.as_deref() == Some(id))
+                .on_album(id)
                 .map(|track| json!({"id":id,"name":track.album,"artists":track.artist_refs}))
                 .context("Album not found");
         }

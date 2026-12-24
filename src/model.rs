@@ -15,7 +15,7 @@ pub struct ArtistAlbum {
     pub date: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ArtistRef {
     pub id: Option<String>,
     pub name: String,

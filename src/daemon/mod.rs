@@ -190,6 +190,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
+                catalog.trim_memory().await;
                 tokio::time::sleep(Duration::from_secs(15 * 60)).await;
                 // The cache is prepared. Without an interface, nobody would see
                 // newer data, so wait for one instead of polling Spotify.
@@ -213,6 +214,15 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         });
     }
     if !options.demo {
+        let catalog = Arc::clone(&engine.catalog);
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(5 * 60));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                clock.tick().await;
+                catalog.trim_memory().await;
+            }
+        });
         let catalog = Arc::clone(&engine.catalog);
         tasks.spawn(async move {
             let mut clock = tokio::time::interval(Duration::from_secs(60 * 60));
