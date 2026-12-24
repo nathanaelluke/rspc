@@ -1,16 +1,16 @@
 {
-  "checked": "2026-12-23",
+  "checked": "2026-12-24",
   "sources": {
     "aarch64-darwin": {
-      "sha256": "de57b2d592f1acc6881d49d0d077ea158c15305c6c5d97b431656afa48c6b9ca",
+      "sha256": "acd884b1991de943060e0641a8a5ca54f64b2b889e076bdd380f7190c3568fd3",
       "url": "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
     },
     "aarch64-linux": {
-      "sha256": "63691b5cc186ccb3b092851d24cc2d89b74a17d86d0a0b231354b54ca43f0168",
+      "sha256": "10bc4a76b5ad0b4bd9a9df5f5a2cba7fc41bc6a3c6ad553e03d68598813b9478",
       "url": "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
     },
     "x86_64-linux": {
-      "sha256": "1c321d4382e41854a7ea27cb78f279c40cb4aef378db85e1b020d372a5a6e019",
+      "sha256": "8d961f83e3b1e746cb69781d41de69ae3b2823a732bdb29dcb689a2ef8b6a2e7",
       "url": "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
     }
   },
