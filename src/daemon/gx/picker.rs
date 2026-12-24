@@ -8,7 +8,7 @@ use super::{
 use crate::model::TrackInfo;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const DAY: i64 = 24 * 60 * 60;
 /// A known song rests this long after it was played.
@@ -251,6 +251,13 @@ pub fn next_batch(
             .copied()
             .filter(|star| star.heard.is_some() || !history.heard(&star.key))
             .collect();
+        // What came longest ago comes back first.
+        let turns: HashMap<&str, usize> = (memory.offered.iter())
+            .enumerate()
+            .map(|(turn, key)| (key.as_str(), turn + 1))
+            .collect();
+        free.sort_by_key(|star| turns.get(star.key.as_str()).copied().unwrap_or(0));
+        free.truncate((free.len() / 2).max(wishes.batch));
     }
     if free.is_empty() {
         return None;
@@ -635,7 +642,6 @@ mod tests {
     use super::*;
     use crate::model::TrackInfo;
     use rand::{SeedableRng, rngs::SmallRng};
-    use std::collections::HashMap;
 
     const NOW: i64 = 1_790_000_000;
     const GENRES: [&str; 6] = ["folk", "house", "jazz", "metal", "opera", "trap"];
@@ -848,7 +854,17 @@ mod tests {
             ("released", "1980-1986"),
             ("heard", "all"),
         ]);
-        assert_eq!(batches(&galaxy, &small, 30).len(), 30);
+        let repeated = batches(&galaxy, &small, 30);
+        assert_eq!(repeated.len(), 30);
+        // In turns, and not some of them again and again.
+        let filter = Filter::new(&small);
+        let songs = galaxy.stars.iter().filter(|s| filter.allows(s)).count();
+        assert!(songs > 10, "{songs}");
+        let picks: Vec<_> = repeated.iter().flat_map(|b| &b.picks).collect();
+        for (at, pick) in picks.iter().enumerate() {
+            let recent = &picks[at.saturating_sub(songs / 3)..at];
+            assert!(!recent.iter().any(|p| p.uri == pick.uri), "{at}");
+        }
         assert!(batches(&galaxy, &wishes(&[("sound", "polka")]), 1).is_empty());
         assert!(batches(&Galaxy::default(), &Wishes::default(), 1).is_empty());
         // Unknown numbers do not pass a limit.
