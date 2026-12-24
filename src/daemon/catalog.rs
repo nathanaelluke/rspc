@@ -288,15 +288,13 @@ impl Catalog {
         };
         let mut cache = self.cache.lock().await;
         if generation == self.generation.load(Ordering::Relaxed) {
-            let library_changed = cache.get(key).map_or_else(
-                || {
-                    matches!(
-                        path,
-                        "me/playlists" | "me/albums" | "me/tracks" | "me/following"
-                    )
-                },
-                |previous| !previous.same_value(&entry),
-            );
+            let library_changed = match cache.get(key) {
+                Some(previous) => !previous.same_value(&entry),
+                None => matches!(
+                    path,
+                    "me/playlists" | "me/albums" | "me/tracks" | "me/following"
+                ),
+            };
             if library_changed {
                 self.content_revision.fetch_add(1, Ordering::Relaxed);
             }

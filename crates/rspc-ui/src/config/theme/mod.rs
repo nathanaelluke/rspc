@@ -109,7 +109,7 @@ pub struct UiConfigFile {
     pub(super) text_color: Option<String>,
     pub(super) preview_label_style: StyleFile,
     pub(super) preview_metadata_group_style: StyleFile,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     pub(super) header_background_color: Option<String>,
     pub(super) modal_background_color: Option<String>,
     pub(super) modal_backdrop: bool,
@@ -117,7 +117,7 @@ pub struct UiConfigFile {
     pub(super) highlighted_item_style: Option<StyleFile>,
     pub(super) current_item_style: Option<StyleFile>,
     pub(super) highlight_border_style: Option<StyleFile>,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     pub(super) show_song_table_header: bool,
     pub(super) song_table_format: QueueTableColumnsFile,
     pub(super) song_table_column_spacing: u16,

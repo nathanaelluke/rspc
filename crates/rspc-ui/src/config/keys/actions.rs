@@ -341,11 +341,11 @@ pub enum QueueActionsFile {
     Delete,
     DeleteAll,
     Play,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     Save,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     AddToPlaylist,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     ShowInfo,
     JumpToCurrent,
     Shuffle,

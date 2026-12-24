@@ -311,7 +311,7 @@ pub struct Tabs {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct TabFile {
     name: String,
-    #[deprecated]
+    #[deprecated(since = "0.1.0")]
     #[serde(default)]
     border_type: BorderTypeFile,
     pane: PaneOrSplitFile,

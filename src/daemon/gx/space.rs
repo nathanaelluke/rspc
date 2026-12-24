@@ -213,7 +213,7 @@ impl Spot {
                 .into_iter()
                 .filter_map(|spot| spot.axes[index]);
             let (count, sum) = values.fold((0_u32, 0.0), |(n, sum), value| (n + 1, sum + value));
-            *axis = (count > 0).then(|| sum / count as f32);
+            *axis = (count > 0).then_some(sum / count as f32);
         }
         Self {
             direction: Direction::mean(spots.clone().into_iter().map(|spot| &spot.direction)),
