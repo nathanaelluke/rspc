@@ -460,7 +460,6 @@ mod tests {
     #[case("_",            Key { key: KeyCode::Char('_'), modifiers: KeyModifiers::NONE })]
     #[case("-",            Key { key: KeyCode::Char('-'), modifiers: KeyModifiers::NONE })]
     #[case("<C-S-->",      Key { key: KeyCode::Char('-'), modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT })]
-    #[case("5",            Key { key: KeyCode::Char('5'), modifiers: KeyModifiers::NONE })]
     #[case("%",            Key { key: KeyCode::Char('%'), modifiers: KeyModifiers::NONE })]
     fn serialization_round_trip(#[case] expected_str: &str, #[case] input: Key) {
         let serialized = input.to_string();

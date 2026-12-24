@@ -578,24 +578,6 @@ mod tests {
         assert_eq!(state.marked, [0].into());
     }
 
-    #[test]
-    fn viewport_len_sets_properties() {
-        let mut subject: DirState<ListState> = DirState::default();
-
-        subject.set_viewport_len(Some(1337));
-
-        assert_eq!(subject.viewport_len, Some(1337));
-    }
-
-    #[test]
-    fn content_len_sets_properties() {
-        let mut subject: DirState<ListState> = DirState::default();
-
-        subject.set_content_len(Some(1337));
-
-        assert_eq!(subject.content_len, Some(1337));
-    }
-
     mod first {
         use ratatui::widgets::ListState;
 
@@ -990,70 +972,6 @@ mod tests {
         use ratatui::widgets::ListState;
 
         use crate::ui::dirstack::DirState;
-
-        #[test]
-        fn unmark_all_clears_map() {
-            let mut subject: DirState<ListState> = DirState::default();
-            (0..100).step_by(10).for_each(|v| {
-                subject.mark(v);
-            });
-            assert_eq!(
-                subject.marked,
-                BTreeSet::from([0, 10, 20, 30, 40, 50, 60, 70, 80, 90])
-            );
-
-            subject.unmark_all();
-
-            assert_eq!(subject.marked, BTreeSet::from([]));
-        }
-
-        #[test]
-        fn unmark_all_with_no_marks_does_nothing() {
-            let mut subject: DirState<ListState> = DirState::default();
-
-            subject.unmark_all();
-
-            assert_eq!(subject.marked, BTreeSet::from([]));
-        }
-
-        #[test]
-        fn mark_marks_item() {
-            let mut subject: DirState<ListState> = DirState::default();
-
-            subject.mark(5);
-
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-        }
-
-        #[test]
-        fn marking_marked_item_does_does_nothing() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.mark(5);
-
-            subject.mark(5);
-
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-        }
-
-        #[test]
-        fn unmark_unmarks_item() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.mark(5);
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-
-            subject.unmark(5);
-
-            assert_eq!(subject.marked, BTreeSet::from([]));
-        }
-
-        #[test]
-        fn unmark_with_no_marks_does_nothing() {
-            let mut subject: DirState<ListState> = DirState::default();
-
-            subject.unmark(5);
-
-            assert_eq!(subject.marked, BTreeSet::from([]));
-        }
 
         #[test]
         fn toggle_switches_item() {

@@ -136,555 +136,116 @@ mod sorting {
 }
 
 mod on_idle_event {
+    use crossbeam::channel::{Receiver, Sender};
+
     use super::*;
     use crate::{
         ctx::Ctx,
-        shared::mpd_query::MpdQueryResult,
-        ui::panes::playlists::{INIT, REINIT},
+        shared::{
+            events::{AppEvent, ClientRequest, WorkRequest},
+            mpd_query::MpdQueryResult,
+        },
+        tests::fixtures::{app_event_channel, client_request_channel, work_request_channel},
+        ui::{
+            dirstack::DirStackItem,
+            panes::playlists::{FETCH_DATA, INIT, REINIT},
+        },
     };
 
-    mod browsing_playlists {
-
-        use super::*;
-
-        #[rstest]
-        fn selects_the_same_playlist_by_name(mut screen: PlaylistsPane, ctx: Ctx) {
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            let current = screen.stack.current_mut();
-            current.select_idx(1, 0);
-            assert_eq!(current.selected(), Some(dir("pl2")).as_ref());
-
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl2"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-
-            assert_eq!(screen.stack.current().selected(), Some(dir("pl2")).as_ref());
-        }
-
-        #[rstest]
-        fn selects_the_same_index_when_playlist_not_found_after_refresh(
-            mut screen: PlaylistsPane,
-            ctx: Ctx,
-        ) {
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-
-            assert_eq!(screen.stack.current().selected_with_idx().unwrap().0, 2);
-        }
-
-        #[rstest]
-        fn selects_the_last_playlist_when_last_was_selected_and_removed(
-            mut screen: PlaylistsPane,
-            ctx: Ctx,
-        ) {
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(3, 0);
-
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-
-            assert_eq!(screen.stack.current().selected_with_idx().unwrap().0, 1);
-        }
-
-        #[rstest]
-        fn selects_the_first_playlist_when_first_was_selected_and_removed(
-            mut screen: PlaylistsPane,
-            ctx: Ctx,
-        ) {
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(0, 0);
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-
-            assert_eq!(screen.stack.current().selected_with_idx().unwrap().0, 0);
+    fn playlists(names: &[&str]) -> MpdQueryResult {
+        MpdQueryResult::DirOrSong {
+            data: names.iter().map(|name| dir(name)).collect(),
+            path: None,
         }
     }
 
-    mod browsing_songs {
-        use crossbeam::channel::{Receiver, Sender};
+    #[rstest]
+    #[case::same_name(1, &["pl2", "pl4"], 0)]
+    #[case::same_index_when_removed(2, &["pl1", "pl2", "pl4"], 2)]
+    #[case::last_when_last_was_removed(3, &["pl1", "pl2"], 1)]
+    #[case::first_when_first_was_removed(0, &["pl3", "pl4"], 0)]
+    fn keeps_the_selected_playlist(
+        mut screen: PlaylistsPane,
+        ctx: Ctx,
+        #[case] selected: usize,
+        #[case] refreshed: &[&str],
+        #[case] expected: usize,
+    ) {
+        let initial = playlists(&["pl1", "pl2", "pl3", "pl4"]);
+        screen.on_query_finished(INIT, initial, true, &ctx).unwrap();
+        screen.stack.current_mut().select_idx(selected, 0);
 
-        use super::*;
-        use crate::{
-            shared::events::{AppEvent, ClientRequest, WorkRequest},
-            tests::fixtures::{app_event_channel, client_request_channel, work_request_channel},
-            ui::panes::playlists::FETCH_DATA,
+        screen
+            .on_query_finished(REINIT, playlists(refreshed), true, &ctx)
+            .unwrap();
+
+        let current = screen.stack.current();
+        assert_eq!(
+            current.items,
+            refreshed.iter().map(|name| dir(name)).collect::<Vec<_>>()
+        );
+        assert_eq!(current.selected_with_idx().unwrap().0, expected);
+    }
+
+    /// "pl3" is open when the playlists change.
+    #[rstest]
+    #[case::same_song(2, ("pl2 pl3 pl4", "s2 s3 s4"), ("pl3", "s3"))]
+    #[case::last_song(2, ("pl1 pl2 pl3 pl4", "s1 s2"), ("pl3", "s2"))]
+    #[case::moved_to_the_start(2, ("pl1 pl2 pl3 pl4", "s3 s4"), ("pl3", "s3"))]
+    #[case::same_song_index(1, ("pl1 pl2 pl3 pl4", "s1 s3 s4"), ("pl3", "s3"))]
+    #[case::same_playlist_index(1, ("pl1 pl2 pl4", "s1 s3 s4"), ("pl4", "s3"))]
+    fn keeps_the_selected_song(
+        mut screen: PlaylistsPane,
+        app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
+        work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
+        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+        #[case] selected: usize,
+        #[case] (refreshed, refreshed_songs): (&str, &str),
+        #[case] (expected_playlist, expected_song): (&str, &str),
+    ) {
+        let requests = client_request_channel.1.clone();
+        let ctx = ctx(
+            app_event_channel,
+            work_request_channel,
+            client_request_channel,
+        );
+        let initial = playlists(&["pl1", "pl2", "pl3", "pl4"]);
+        screen.on_query_finished(INIT, initial, true, &ctx).unwrap();
+        screen.stack.current_mut().select_idx(2, 0);
+        screen.stack_mut().enter();
+        let songs = MpdQueryResult::DirOrSong {
+            data: ["s1", "s2", "s3", "s4"]
+                .map(|name| DirOrSong::Song(song(name)))
+                .into(),
+            path: Some("pl3".into()),
         };
+        screen
+            .on_query_finished(FETCH_DATA, songs, true, &ctx)
+            .unwrap();
+        screen.stack.current_mut().select_idx(selected, 0);
+        while requests.try_recv().is_ok() {}
 
-        #[rstest]
-        fn selects_the_same_playlist_and_song(
-            mut screen: PlaylistsPane,
-            app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-            work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-            client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-        ) {
-            let rx = client_request_channel.1.clone();
-            let ctx = ctx(
-                app_event_channel,
-                work_request_channel,
-                client_request_channel,
-            );
-            let initial_songs = [song("s1"), song("s2"), song("s3"), song("s4")];
-            // init playlists
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            // select third playlist ind init its songs
-            screen.stack.current_mut().select_idx(2, 0);
-            screen.stack_mut().enter();
-            screen
-                .on_query_finished(
-                    FETCH_DATA,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_songs.iter().cloned().map(DirOrSong::Song).collect(),
-                        path: Some("pl3".into()),
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            // select third song - s3
-            screen.stack.current_mut().select_idx(2, 0);
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(initial_songs[2].clone()))
-            );
+        let refreshed: Vec<_> = refreshed.split(' ').collect();
+        let songs: Vec<_> = refreshed_songs.split(' ').map(song).collect();
+        let server = std::thread::spawn(move || {
+            let ClientRequest::QuerySync(query) = requests.recv().unwrap() else {
+                panic!("expected a request for the songs");
+            };
+            query.tx.send(MpdQueryResult::Any(Box::new(songs))).unwrap();
+        });
+        screen
+            .on_query_finished(REINIT, playlists(&refreshed), true, &ctx)
+            .unwrap();
+        server.join().unwrap();
 
-            while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
-
-            // then
-            let rx2 = rx.clone();
-            let new_songs = vec![song("s2"), song("s3"), song("s4")];
-            let new_songs2 = new_songs.clone();
-            // send in new songs without s1
-            std::thread::spawn(move || {
-                let req = rx2.recv().unwrap();
-                if let ClientRequest::QuerySync(qry) = req {
-                    qry.tx
-                        .send(MpdQueryResult::Any(Box::new(new_songs2)))
-                        .unwrap();
-                }
-            });
-            // trigger reinit of playlists without pl1
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            assert_eq!(
-                screen.stack.previous().and_then(|p| p.selected()),
-                Some(&dir("pl3"))
-            );
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(new_songs[1].clone()))
-            );
-        }
-
-        #[rstest]
-        fn selects_the_same_playlist_and_last_song(
-            mut screen: PlaylistsPane,
-            app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-            work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-            client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-        ) {
-            let rx = client_request_channel.1.clone();
-            let ctx = ctx(
-                app_event_channel,
-                work_request_channel,
-                client_request_channel,
-            );
-            let initial_songs = [song("s1"), song("s2"), song("s3"), song("s4")];
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            screen.stack_mut().enter();
-            screen
-                .on_query_finished(
-                    FETCH_DATA,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_songs.iter().cloned().map(DirOrSong::Song).collect(),
-                        path: Some("pl3".into()),
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(initial_songs[2].clone()))
-            );
-            while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
-
-            // then
-            let rx2 = rx.clone();
-            let new_songs = vec![song("s1"), song("s2")];
-            let new_songs2 = new_songs.clone();
-            std::thread::spawn(move || {
-                let req = rx2.recv().unwrap();
-                if let ClientRequest::QuerySync(qry) = req {
-                    qry.tx
-                        .send(MpdQueryResult::Any(Box::new(new_songs2)))
-                        .unwrap();
-                }
-            });
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            assert_eq!(
-                screen.stack.previous().and_then(|p| p.selected()),
-                Some(&dir("pl3"))
-            );
-
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(new_songs[1].clone()))
-            );
-        }
-
-        #[rstest]
-        fn selects_the_same_playlist_and_first_song(
-            mut screen: PlaylistsPane,
-            app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-            work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-            client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-        ) {
-            let rx = client_request_channel.1.clone();
-            let ctx = ctx(
-                app_event_channel,
-                work_request_channel,
-                client_request_channel,
-            );
-            let initial_songs = [song("s1"), song("s2"), song("s3"), song("s4")];
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            screen.stack_mut().enter();
-            screen
-                .on_query_finished(
-                    FETCH_DATA,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_songs.iter().cloned().map(DirOrSong::Song).collect(),
-                        path: Some("pl3".into()),
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(initial_songs[2].clone()))
-            );
-            while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
-
-            // then
-            let rx2 = rx.clone();
-            let new_songs = vec![song("s3"), song("s4")];
-            let new_songs2 = new_songs.clone();
-            std::thread::spawn(move || {
-                let req = rx2.recv().unwrap();
-                if let ClientRequest::QuerySync(qry) = req {
-                    qry.tx
-                        .send(MpdQueryResult::Any(Box::new(new_songs2)))
-                        .unwrap();
-                }
-            });
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            assert_eq!(
-                screen.stack.previous().and_then(|p| p.selected()),
-                Some(&dir("pl3"))
-            );
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(new_songs[0].clone()))
-            );
-        }
-
-        #[rstest]
-        fn selects_the_same_playlist_and_song_idx(
-            mut screen: PlaylistsPane,
-            app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-            work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-            client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-        ) {
-            let rx = client_request_channel.1.clone();
-            let ctx = ctx(
-                app_event_channel,
-                work_request_channel,
-                client_request_channel,
-            );
-            let initial_songs = [song("s1"), song("s2"), song("s3"), song("s4")];
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            screen.stack_mut().enter();
-            screen
-                .on_query_finished(
-                    FETCH_DATA,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_songs.iter().cloned().map(DirOrSong::Song).collect(),
-                        path: Some("pl3".into()),
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(1, 0);
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(initial_songs[1].clone()))
-            );
-            while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
-
-            // then
-            let rx2 = rx.clone();
-            let new_songs = vec![song("s1"), song("s3"), song("s4")];
-            let new_songs2 = new_songs.clone();
-            std::thread::spawn(move || {
-                let req = rx2.recv().unwrap();
-                if let ClientRequest::QuerySync(qry) = req {
-                    qry.tx
-                        .send(MpdQueryResult::Any(Box::new(new_songs2)))
-                        .unwrap();
-                }
-            });
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            assert_eq!(
-                screen.stack.previous().and_then(|p| p.selected()),
-                Some(&dir("pl3"))
-            );
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(new_songs[1].clone()))
-            );
-        }
-
-        #[rstest]
-        fn selects_the_same_playlist_idx_and_last_song(
-            mut screen: PlaylistsPane,
-            app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-            work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-            client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-        ) {
-            let rx = client_request_channel.1.clone();
-            let ctx = ctx(
-                app_event_channel,
-                work_request_channel,
-                client_request_channel,
-            );
-            let initial_songs = [song("s1"), song("s2"), song("s3"), song("s4")];
-            let initial_playlists = vec![dir("pl1"), dir("pl2"), dir("pl3"), dir("pl4")];
-            screen
-                .on_query_finished(
-                    INIT,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_playlists,
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(2, 0);
-            screen.stack_mut().enter();
-            screen
-                .on_query_finished(
-                    FETCH_DATA,
-                    MpdQueryResult::DirOrSong {
-                        data: initial_songs.iter().cloned().map(DirOrSong::Song).collect(),
-                        path: Some("pl3".into()),
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            screen.stack.current_mut().select_idx(1, 0);
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(initial_songs[1].clone()))
-            );
-            while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
-
-            // then
-            let rx2 = rx.clone();
-            let new_songs = vec![song("s1"), song("s3"), song("s4")];
-            let new_songs2 = new_songs.clone();
-            std::thread::spawn(move || {
-                let req = rx2.recv().unwrap();
-                if let ClientRequest::QuerySync(qry) = req {
-                    qry.tx
-                        .send(MpdQueryResult::Any(Box::new(new_songs2)))
-                        .unwrap();
-                }
-            });
-            screen
-                .on_query_finished(
-                    REINIT,
-                    MpdQueryResult::DirOrSong {
-                        data: vec![dir("pl1"), dir("pl2"), dir("pl4")],
-                        path: None,
-                    },
-                    true,
-                    &ctx,
-                )
-                .unwrap();
-            assert_eq!(
-                screen.stack.previous().and_then(|p| p.selected()),
-                Some(&dir("pl4"))
-            );
-            assert_eq!(
-                screen.stack.current().selected(),
-                Some(&DirOrSong::Song(new_songs[1].clone()))
-            );
-        }
+        assert_eq!(
+            screen.stack.previous().and_then(|p| p.selected()),
+            Some(&dir(expected_playlist))
+        );
+        assert_eq!(
+            screen.stack.current().selected().unwrap().as_path(),
+            expected_song
+        );
     }
 }
 

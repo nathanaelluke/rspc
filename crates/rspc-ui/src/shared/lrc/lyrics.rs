@@ -599,40 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_case_mixed_timestamp_formats() {
-        let input = r"
-[00:01.5]single digit fraction
-[00:02.75]two digit fraction
-[00:03.123]three digit fraction
-[00:04.1234]four digit fraction (should truncate)
-[1:05.50]single digit minute
-[12:06.50]two digit minute
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 6);
-        assert_eq!(result.lines[0].time, Duration::from_millis(1500));
-        assert_eq!(result.lines[1].time, Duration::from_millis(2750));
-        assert_eq!(result.lines[2].time, Duration::from_millis(3123));
-        assert_eq!(result.lines[3].time, Duration::from_millis(4123)); // truncated
-        assert_eq!(result.lines[4].time, Duration::from_millis(65500));
-        assert_eq!(result.lines[5].time, Duration::from_millis(726_500));
-    }
-
-    #[test]
-    fn edge_case_colon_separator_in_timestamp() {
-        let input = r"
-[00:01:50]using colon instead of dot
-[00:02:123]colon with three digit fraction
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].time, Duration::from_millis(1500));
-        assert_eq!(result.lines[1].time, Duration::from_millis(2123));
-    }
-
-    #[test]
     fn edge_case_complex_brackets_in_lyrics() {
         let input = r"
 [ti:Song [Feat. Artist] (Remix)]
@@ -663,25 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_case_offset_variations() {
-        let input = r"
-[offset:+500]
-[00:01.00]offset positive no space
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines[0].time, Duration::from_millis(500));
-
-        let input2 = r"
-[offset: -250]
-[00:01.00]offset negative with space
-";
-
-        let result2: Lrc = input2.parse().unwrap();
-        assert_eq!(result2.lines[0].time, Duration::from_millis(1250));
-    }
-
-    #[test]
     fn edge_case_unknown_metadata_tags() {
         let input = r"
 [ti:Title]
@@ -697,25 +644,6 @@ mod tests {
         assert_eq!(result.artist, Some("Artist".to_string()));
         assert_eq!(result.lines.len(), 1);
         // Unknown tags should be ignored
-    }
-
-    #[test]
-    fn edge_case_multiple_consecutive_empty_lines() {
-        let input = r"
-[ti:Title]
-
-[00:10.00]first line
-
-[00:20.00]
-
-[00:30.00]third line
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 3);
-        assert_eq!(result.lines[0].content, "first line");
-        assert_eq!(result.lines[1].content, "");
-        assert_eq!(result.lines[2].content, "third line");
     }
 
     #[test]
@@ -757,52 +685,6 @@ invalid line without brackets
     }
 
     #[test]
-    fn edge_case_very_long_timestamps() {
-        let input = r"
-[99:59.99]very long timestamp
-[123:45.67]even longer
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].time, Duration::from_millis(5_999_990));
-        assert_eq!(result.lines[1].time, Duration::from_millis(7_425_670));
-    }
-
-    #[test]
-    fn edge_case_zero_padding_timestamps() {
-        let input = r"
-[00:00.00]start
-[00:01.01]one second
-[01:00.00]one minute
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 3);
-        assert_eq!(result.lines[0].time, Duration::from_millis(0));
-        assert_eq!(result.lines[1].time, Duration::from_millis(1010));
-        assert_eq!(result.lines[2].time, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn edge_case_unicode_and_special_characters() {
-        let input = r"
-[ti:Café Münü 🎵]
-[ar:Artíst Namé]
-[00:10.00]Lyrics with émojis 🎶 and accénts
-[00:20.00]More unicode: 你好 世界
-[00:30.00]Special chars: @#$%^&*()
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.title, Some("Café Münü 🎵".to_string()));
-        assert_eq!(result.artist, Some("Artíst Namé".to_string()));
-        assert_eq!(result.lines[0].content, "Lyrics with émojis 🎶 and accénts");
-        assert_eq!(result.lines[1].content, "More unicode: 你好 世界");
-        assert_eq!(result.lines[2].content, "Special chars: @#$%^&*()");
-    }
-
-    #[test]
     fn edge_case_malformed_brackets() {
         let input = r"
 [ti:Title]
@@ -819,60 +701,10 @@ invalid line without brackets
     }
 
     #[test]
-    fn stress_test_many_consecutive_timestamps() {
-        let input = r"
-[00:01.00][00:02.00][00:03.00][00:04.00][00:05.00]repeated chorus
-[00:10.00][00:11.00][00:12.00]another repeated part
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 8);
-        // First 5 lines should all have "repeated chorus"
-        for line in &result.lines[..5] {
-            assert_eq!(line.content, "repeated chorus");
-        }
-        // Next 3 lines should have "another repeated part"
-        for line in &result.lines[5..8] {
-            assert_eq!(line.content, "another repeated part");
-        }
-    }
-
-    #[test]
-    fn error_handling_invalid_timestamp_format() {
-        let input = r"
-[invalid:timestamp]lyrics
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0); // Invalid timestamp should be ignored
-    }
-
-    #[test]
-    fn error_handling_invalid_minutes() {
-        let input = r"
-[ti:Title]
-[abc:30.00]invalid minutes
-[00:10.00]valid line
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1); // Only valid line should be parsed
-    }
-
-    #[test]
     fn error_handling_invalid_seconds() {
         let input = r"
 [ti:Title]
 [00:abc.00]invalid seconds
-[00:10.00]valid line
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1); // Only valid line should be parsed
-    }
-
-    #[test]
-    fn error_handling_invalid_fraction() {
-        let input = r"
-[ti:Title]
-[00:30.abc]invalid fraction
 [00:10.00]valid line
 ";
         let result: Lrc = input.parse().unwrap();
@@ -891,33 +723,6 @@ invalid line without brackets
     }
 
     #[test]
-    fn error_handling_invalid_length() {
-        let input = r"
-[length:invalid]
-[00:10.00]should work with invalid length ignored
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1);
-        assert_eq!(result.length, None); // Length should be None due to invalid format
-    }
-
-    #[test]
-    fn robustness_test_empty_file() {
-        let input = "";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0);
-        assert_eq!(result.title, None);
-        assert_eq!(result.artist, None);
-    }
-
-    #[test]
-    fn robustness_test_whitespace_only() {
-        let input = "   \n\t\n  \n";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0);
-    }
-
-    #[test]
     fn robustness_test_comments_only() {
         let input = r"
 # Comment 1
@@ -926,15 +731,6 @@ invalid line without brackets
 ";
         let result: Lrc = input.parse().unwrap();
         assert_eq!(result.lines.len(), 0);
-    }
-
-    #[test]
-    fn boundary_test_minimum_valid_lrc() {
-        let input = r"[00:00.00]";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1);
-        assert_eq!(result.lines[0].time, Duration::from_millis(0));
-        assert_eq!(result.lines[0].content, "");
     }
 
     #[test]

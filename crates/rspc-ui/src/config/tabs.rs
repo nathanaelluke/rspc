@@ -1271,3 +1271,14 @@ pub(crate) fn validate_tabs(layout: &SizedPaneOrSplit, tabs: &Tabs) -> Result<()
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TabName;
+
+    #[test]
+    fn tab_names_ignore_case() {
+        assert_eq!(TabName::from("Queue"), TabName::from("qUEUE"));
+        assert_ne!(TabName::from("Queue"), TabName::from("Search"));
+    }
+}

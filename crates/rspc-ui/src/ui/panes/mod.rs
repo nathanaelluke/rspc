@@ -1431,529 +1431,152 @@ mod format_tests {
         tests::fixtures::ctx,
     };
 
-    mod replace {
+    /// Spans, plain text and shortened lines resolve formats separately, so
+    /// every transform is checked in all three.
+    mod transforms {
         use super::*;
         use crate::config::theme::{SymbolsConfig, properties::Transform};
 
-        #[rstest]
-        // simple 1:1 replace
-        #[case(PropertyKindOrText::Text("abcdefgh".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace input found
-        #[case(PropertyKindOrText::Text("a".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "a")]
-        // Replace of group
-        #[case(PropertyKindOrText::Group(vec![Property { kind: PropertyKindOrText::Text("a".into()), style: None, default: None }, Property { kind: PropertyKindOrText::Text("b".into()), style: None, default: None }]),
-            None,
-            "ab",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace of input found, fallback to original default
-        #[case(PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "does not match",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "original default")]
-        // Replace found, but resolved to None - use replacement's default
-        #[case(PropertyKindOrText::Text("a".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "a",
-            PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("replacement default".into())),
-            "replacement default")]
-        fn as_span(
-            #[case] input_props: PropertyKindOrText<PropertyKind>,
-            #[case] input_default: Option<PropertyKindOrText<PropertyKind>>,
-            #[case] input: String,
-            #[case] replace_props: PropertyKindOrText<PropertyKind>,
-            #[case] replace_default: Option<PropertyKindOrText<PropertyKind>>,
-            #[case] expected: String,
-            ctx: Ctx,
-        ) {
-            let format = Property::<PropertyKind> {
-                kind: PropertyKindOrText::Transform(Transform::Replace {
-                    content: Box::new(Property {
-                        kind: input_props,
-                        style: None,
-                        default: None,
-                    }),
-                    replacements: [(
-                        input,
-                        Property {
-                            kind: replace_props,
-                            style: None,
-                            default: replace_default.map(|d| {
-                                Box::new(Property {
-                                    kind: d,
-                                    style: None,
-                                    default: None,
-                                })
-                            }),
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                }),
+        fn property<T>(kind: PropertyKindOrText<T>, default: Option<Property<T>>) -> Property<T> {
+            Property {
+                kind,
                 style: None,
-                default: input_default.map(|d| {
-                    Box::new(Property {
-                        kind: d,
-                        style: None,
-                        default: None,
-                    })
-                }),
-            };
-
-            let result = format.as_span(None, &ctx, "", TagResolutionStrategy::All);
-
-            assert_eq!(
-                match result {
-                    Some(Either::Left(v)) => Some(v.content.into_owned()),
-                    Some(Either::Right(v)) =>
-                        Some(v.iter().map(|s| s.content.clone()).collect::<String>()),
-                    None => None,
-                },
-                Some(expected)
-            );
+                default: default.map(Box::new),
+            }
+        }
+        fn text<T>(text: &str) -> Property<T> {
+            property(PropertyKindOrText::Text(text.to_owned()), None)
+        }
+        fn group<T>(texts: &[&str]) -> Property<T> {
+            let texts = texts.iter().map(|value| text(value)).collect();
+            property(PropertyKindOrText::Group(texts), None)
+        }
+        fn missing<T>() -> PropertyKindOrText<T> {
+            PropertyKindOrText::Sticker("does not exist".to_owned())
         }
 
-        #[rstest]
-        // simple 1:1 replace
-        #[case(PropertyKindOrText::Text("abcdefgh".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace input found
-        #[case(PropertyKindOrText::Text("a".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "a")]
-        // Replace of group
-        #[case(PropertyKindOrText::Group(vec![Property { kind: PropertyKindOrText::Text("a".into()), style: None, default: None }, Property { kind: PropertyKindOrText::Text("b".into()), style: None, default: None }]),
-            None,
-            "ab",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace of input found, fallback to original default
-        #[case(PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "does not match",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "original default")]
-        // Replace found, but resolved to None - use replacement's default
-        #[case(PropertyKindOrText::Text("a".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "a",
-            PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("replacement default".into())),
-            "replacement default")]
-        fn as_string(
-            #[case] input_props: PropertyKindOrText<SongProperty>,
-            #[case] input_default: Option<PropertyKindOrText<SongProperty>>,
-            #[case] input: String,
-            #[case] replace_props: PropertyKindOrText<SongProperty>,
-            #[case] replace_default: Option<PropertyKindOrText<SongProperty>>,
-            #[case] expected: &str,
-            ctx: Ctx,
-        ) {
-            let format = Property::<SongProperty> {
-                kind: PropertyKindOrText::Transform(Transform::Replace {
-                    content: Box::new(Property {
-                        kind: input_props,
-                        style: None,
-                        default: None,
-                    }),
-                    replacements: [(
-                        input,
-                        Property {
-                            kind: replace_props,
-                            style: None,
-                            default: replace_default.map(|d| {
-                                Box::new(Property {
-                                    kind: d,
-                                    style: None,
-                                    default: None,
-                                })
-                            }),
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                }),
-                style: None,
-                default: input_default.map(|d| {
-                    Box::new(Property {
-                        kind: d,
-                        style: None,
-                        default: None,
-                    })
-                }),
+        fn replacements<T>() -> Vec<(Property<T>, Vec<&'static str>)> {
+            let replace = |content, input: &str, replacement, default| {
+                let transform = Transform::Replace {
+                    content: Box::new(content),
+                    replacements: [(input.to_owned(), replacement)].into(),
+                };
+                property(PropertyKindOrText::Transform(transform), default)
             };
-
-            let result = format.as_string(None, "", TagResolutionStrategy::All, &ctx);
-
-            assert_eq!(result, Some(expected.to_string()));
-        }
-
-        #[rstest]
-        #[rstest]
-        // simple 1:1 replace
-        #[case(PropertyKindOrText::Text("abcdefgh".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace input found
-        #[case(PropertyKindOrText::Text("a".into()),
-            None,
-            "abcdefgh",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "a")]
-        // Replace of group
-        #[case(PropertyKindOrText::Group(vec![Property { kind: PropertyKindOrText::Text("a".into()), style: None, default: None }, Property { kind: PropertyKindOrText::Text("b".into()), style: None, default: None }]),
-            None,
-            "ab",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "replaced text")]
-        // No replace of input found, fallback to original default
-        #[case(PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "does not match",
-            PropertyKindOrText::Text("replaced text".into()),
-            None,
-            "original default")]
-        // Replace found, but resolved to None - use replacement's default
-        #[case(PropertyKindOrText::Text("a".into()),
-            Some(PropertyKindOrText::Text("original default".into())),
-            "a",
-            PropertyKindOrText::Sticker("does not exist".into()),
-            Some(PropertyKindOrText::Text("replacement default".into())),
-            "replacement default")]
-        fn as_line_ellipsized(
-            #[case] input_props: PropertyKindOrText<SongProperty>,
-            #[case] input_default: Option<PropertyKindOrText<SongProperty>>,
-            #[case] input: String,
-            #[case] replace_props: PropertyKindOrText<SongProperty>,
-            #[case] replace_default: Option<PropertyKindOrText<SongProperty>>,
-            #[case] expected: String,
-            ctx: Ctx,
-        ) {
-            let format = Property::<SongProperty> {
-                kind: PropertyKindOrText::Transform(Transform::Replace {
-                    content: Box::new(Property {
-                        kind: input_props,
-                        style: None,
-                        default: None,
-                    }),
-                    replacements: [(
-                        input,
-                        Property {
-                            kind: replace_props,
-                            style: None,
-                            default: replace_default.map(|d| {
-                                Box::new(Property {
-                                    kind: d,
-                                    style: None,
-                                    default: None,
-                                })
-                            }),
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                }),
-                style: None,
-                default: input_default.map(|d| {
-                    Box::new(Property {
-                        kind: d,
-                        style: None,
-                        default: None,
-                    })
-                }),
-            };
-
-            let song = Song::default();
-            let result = song.as_line_ellipsized(
-                &format,
-                999,
-                &SymbolsConfig::default(),
-                "",
-                TagResolutionStrategy::All,
-                &ctx,
-            );
-
-            assert_eq!(
-                result.map(|line| line
-                    .spans
-                    .iter()
-                    .map(|s| s.content.clone())
-                    .collect::<String>()),
-                Some(expected)
-            );
-        }
-    }
-
-    mod truncate {
-        use itertools::Itertools;
-        use ratatui::text::Line;
-
-        use super::*;
-        use crate::config::theme::{SymbolsConfig, properties::Transform};
-
-        #[rstest]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, false, Either::Left(""))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, true, Either::Left(""))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, false, Either::Left("abc"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, true, Either::Left("fgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, false, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, true, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, false, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, true, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, false, Either::Right(vec!["ab", "c"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, true, Either::Right(vec!["f", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, false, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, true, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, false, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, true, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        fn as_span(
-            ctx: Ctx,
-            #[case] props: PropertyKindOrText<PropertyKind>,
-            #[case] length: usize,
-            #[case] from_start: bool,
-            #[case] expected: Either<&str, Vec<&str>>,
-        ) {
-            let format = Property::<PropertyKind> {
-                kind: PropertyKindOrText::Transform(Transform::Truncate {
-                    content: Box::new(Property {
-                        kind: props,
-                        style: None,
-                        default: None,
-                    }),
-                    length,
-                    from_start,
-                }),
-                style: None,
-                default: None,
-            };
-
-            let result = format.as_span(None, &ctx, "", TagResolutionStrategy::All);
-
-            assert_eq!(
-                result,
-                Some(match expected {
-                    Either::Left(value) =>
-                        either::Either::<Span<'_>, Vec<Span<'_>>>::Left(Span::raw(value)),
-                    Either::Right(values) => either::Either::<Span<'_>, Vec<Span<'_>>>::Right(
-                        values.into_iter().map(Span::raw).collect()
+            vec![
+                (replace(text("a"), "a", text("new"), None), vec!["new"]),
+                // Something else is left alone.
+                (replace(text("a"), "b", text("new"), None), vec!["a"]),
+                (
+                    replace(group(&["a", "b"]), "ab", text("new"), None),
+                    vec!["new"],
+                ),
+                // Without content, the default of the whole format is used.
+                (
+                    replace(
+                        property(missing(), None),
+                        "b",
+                        text("new"),
+                        Some(text("default")),
                     ),
-                })
-            );
+                    vec!["default"],
+                ),
+                // Without a replacement, its own default comes first.
+                (
+                    replace(
+                        text("a"),
+                        "a",
+                        property(missing(), Some(text("replacement default"))),
+                        Some(text("default")),
+                    ),
+                    vec!["replacement default"],
+                ),
+            ]
+        }
+
+        fn truncations<T>() -> Vec<(Property<T>, Vec<&'static str>)> {
+            let truncate = |content, length, from_start| {
+                let transform = Transform::Truncate {
+                    content: Box::new(content),
+                    length,
+                    from_start,
+                };
+                property(PropertyKindOrText::Transform(transform), None)
+            };
+            let word = || text("abcdefgh");
+            let parts = || group(&["ab", "cd", "ef", "gh"]);
+            let mut cases = vec![
+                (truncate(word(), 3, false), vec!["abc"]),
+                (truncate(word(), 3, true), vec!["fgh"]),
+                (truncate(parts(), 3, false), vec!["ab", "c"]),
+                (truncate(parts(), 3, true), vec!["f", "gh"]),
+            ];
+            for from_start in [false, true] {
+                cases.push((truncate(word(), 0, from_start), vec![]));
+                for length in [8, 99] {
+                    cases.push((truncate(word(), length, from_start), vec!["abcdefgh"]));
+                    cases.push((
+                        truncate(parts(), length, from_start),
+                        vec!["ab", "cd", "ef", "gh"],
+                    ));
+                }
+            }
+            cases
+        }
+
+        /// Whether nothing is an empty span or no span makes no difference.
+        fn contents(spans: &[Span<'_>]) -> Vec<String> {
+            spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .filter(|content| !content.is_empty())
+                .collect()
         }
 
         #[rstest]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, false, "")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, true, "")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, false, "abc")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, true, "fgh")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, false, "abcdefgh")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, true, "abcdefgh")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, false, "abcdefgh")]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, true, "abcdefgh")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, false, "abc")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, true, "fgh")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, false, "abcdefgh")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, true, "abcdefgh")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, false, "abcdefgh")]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, true, "abcdefgh")]
-        fn as_string(
-            #[case] props: PropertyKindOrText<SongProperty>,
-            #[case] length: usize,
-            #[case] from_start: bool,
-            #[case] expected: &str,
-            ctx: Ctx,
-        ) {
-            let format = Property::<SongProperty> {
-                kind: PropertyKindOrText::Transform(Transform::Truncate {
-                    content: Box::new(Property {
-                        kind: props,
-                        style: None,
-                        default: None,
-                    }),
-                    length,
-                    from_start,
-                }),
-                style: None,
-                default: None,
-            };
-
-            let result = format.as_string(None, "", TagResolutionStrategy::All, &ctx);
-
-            assert_eq!(result, Some(expected.to_string()));
+        #[case::replace(replacements())]
+        #[case::truncate(truncations())]
+        fn as_span(ctx: Ctx, #[case] cases: Vec<(Property<PropertyKind>, Vec<&str>)>) {
+            for (format, expected) in cases {
+                let result = match format
+                    .as_span(None, &ctx, "", TagResolutionStrategy::All)
+                    .unwrap()
+                {
+                    Either::Left(span) => contents(&[span]),
+                    Either::Right(spans) => contents(&spans),
+                };
+                assert_eq!(result, expected, "{format:?}");
+            }
         }
 
         #[rstest]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, false, Either::Left(""))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 0, true, Either::Left(""))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, false, Either::Left("abc"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 3, true, Either::Left("fgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, false, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 8, true, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, false, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Text("abcdefgh".into()), 99, true, Either::Left("abcdefgh"))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, false, Either::Right(vec!["ab", "c"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 3, true, Either::Right(vec!["f", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, false, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 8, true, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, false, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        #[case(PropertyKindOrText::Group(vec![
-                Property::builder().kind(PropertyKindOrText::Text("ab".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("cd".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("ef".into())).build(),
-                Property::builder().kind(PropertyKindOrText::Text("gh".into())).build(),
-            ]), 99, true, Either::Right(vec!["ab", "cd", "ef", "gh"]))]
-        fn as_line_ellipsized(
-            #[case] props: PropertyKindOrText<SongProperty>,
-            #[case] length: usize,
-            #[case] from_start: bool,
-            #[case] expected: Either<&str, Vec<&str>>,
-            ctx: Ctx,
-        ) {
-            let format = Property::<SongProperty> {
-                kind: PropertyKindOrText::Transform(Transform::Truncate {
-                    content: Box::new(Property {
-                        kind: props,
-                        style: None,
-                        default: None,
-                    }),
-                    length,
-                    from_start,
-                }),
-                style: None,
-                default: None,
-            };
+        #[case::replace(replacements())]
+        #[case::truncate(truncations())]
+        fn as_string(ctx: Ctx, #[case] cases: Vec<(Property<SongProperty>, Vec<&str>)>) {
+            for (format, expected) in cases {
+                let result = format.as_string(None, "", TagResolutionStrategy::All, &ctx);
+                assert_eq!(result, Some(expected.concat()), "{format:?}");
+            }
+        }
 
+        #[rstest]
+        #[case::replace(replacements())]
+        #[case::truncate(truncations())]
+        fn as_line_ellipsized(ctx: Ctx, #[case] cases: Vec<(Property<SongProperty>, Vec<&str>)>) {
             let song = Song::default();
-            let result = song.as_line_ellipsized(
-                &format,
-                999,
-                &SymbolsConfig::default(),
-                "",
-                TagResolutionStrategy::All,
-                &ctx,
-            );
-
-            assert_eq!(
-                result,
-                Some(match expected {
-                    Either::Left(value) => Line::from(value),
-                    Either::Right(values) =>
-                        Line::from(values.into_iter().map(Span::raw).collect_vec()),
-                })
-            );
+            for (format, expected) in cases {
+                let line = song
+                    .as_line_ellipsized(
+                        &format,
+                        999,
+                        &SymbolsConfig::default(),
+                        "",
+                        TagResolutionStrategy::All,
+                        &ctx,
+                    )
+                    .unwrap();
+                assert_eq!(contents(&line.spans), expected, "{format:?}");
+            }
         }
     }
 

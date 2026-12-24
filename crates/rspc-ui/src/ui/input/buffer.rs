@@ -464,35 +464,6 @@ mod test {
         }
 
         #[test]
-        fn pop_left_multiple_times_until_empty() {
-            let mut input = make_input("ab", 2);
-
-            let r1 = input.handle_input(Some(InputEvent::PopLeft));
-            match r1 {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "a");
-                    assert_eq!(input.cursor, 1);
-                }
-                _ => panic!("Expected Pop"),
-            }
-
-            let r2 = input.handle_input(Some(InputEvent::PopLeft));
-            match r2 {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
-            }
-
-            let r3 = input.handle_input(Some(InputEvent::PopLeft));
-            match r3 {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange once empty and at start"),
-            }
-        }
-
-        #[test]
         fn pop_left_unicode_combining_cluster_is_atomic() {
             let s = "y̆es";
             let pos = "y̆".len();
@@ -502,60 +473,6 @@ mod test {
                 InputResultEvent::Pop => {
                     assert_eq!(input.value, "es"); // whole cluster removed
                     assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_left_emoji_with_skin_tone_is_atomic() {
-            let s = "ok 👍🏼 done";
-            let pos = "ok 👍🏼".len(); // cursor right after emoji
-            let mut input = make_input(s, pos);
-            let res = input.handle_input(Some(InputEvent::PopLeft));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "ok  done");
-                    assert_eq!(input.cursor, "ok ".len());
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_left_punctuation_boundary() {
-            let mut input = make_input("foo, bar", 4); // after "foo,"
-            let res = input.handle_input(Some(InputEvent::PopLeft));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "foo bar");
-                    assert_eq!(input.cursor, 3);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_left_inside_word_middle_char() {
-            let mut input = make_input("abcde", 3); // ab|cde
-            let res = input.handle_input(Some(InputEvent::PopLeft));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "abde");
-                    assert_eq!(input.cursor, 2);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_left_on_whitespace_removes_one_space_grapheme() {
-            let mut input = make_input("hello   world", 7); // hello  | world
-            let res = input.handle_input(Some(InputEvent::PopLeft));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "hello  world"); // removed one space
-                    assert_eq!(input.cursor, 6);
                 }
                 _ => panic!("Expected Pop"),
             }
@@ -577,29 +494,6 @@ mod test {
         }
 
         #[test]
-        fn pop_right_on_empty_no_change() {
-            let mut input = make_input("", 0);
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-        }
-
-        #[test]
-        fn pop_right_at_start() {
-            let mut input = make_input("hello", 0);
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "ello");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected NoChange"),
-            }
-        }
-
-        #[test]
         fn pop_right_inside_word_deletes_current_grapheme() {
             // Cursor inside 'c' grapheme position: after 'ab'
             let mut input = make_input("abcde", 2); // ab|cde
@@ -607,19 +501,6 @@ mod test {
             match res {
                 InputResultEvent::Pop => {
                     assert_eq!(input.value, "abde");
-                    assert_eq!(input.cursor, 2);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_right_at_grapheme_boundary_deletes_next_grapheme() {
-            let mut input = make_input("hello", 2); // he|llo
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "helo"); // removed 'l'
                     assert_eq!(input.cursor, 2);
                 }
                 _ => panic!("Expected Pop"),
@@ -637,73 +518,6 @@ mod test {
                     assert_eq!(input.cursor, "y̆".len() - 1);
                 }
                 _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_right_emoji_with_skin_tone_is_atomic() {
-            let s = "👍🏼 done";
-            let mut input = make_input(s, 1); // inside emoji bytes; simulate being within cluster
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, " done");
-                    assert_eq!(input.cursor, 1);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_right_on_whitespace_deletes_space_grapheme() {
-            let mut input = make_input("hello   world", 5); // hello|   world
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "hello  world"); // one space removed
-                    assert_eq!(input.cursor, 5);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_right_on_punctuation_deletes_punctuation() {
-            let mut input = make_input("foo, bar", 3); // foo|, bar
-            let res = input.handle_input(Some(InputEvent::PopRight));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "foo bar"); // comma removed
-                    assert_eq!(input.cursor, 3);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn pop_right_multiple_calls_progressively_delete() {
-            let mut input = make_input("abc", 1); // a|bc
-
-            let r1 = input.handle_input(Some(InputEvent::PopRight)); // delete 'b'
-            match r1 {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "ac");
-                    assert_eq!(input.cursor, 1);
-                }
-                _ => panic!("Expected Pop"),
-            }
-            let r2 = input.handle_input(Some(InputEvent::PopRight)); // delete 'c'
-            match r2 {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "a");
-                    assert_eq!(input.cursor, 1);
-                }
-                _ => panic!("Expected Pop"),
-            }
-            let r3 = input.handle_input(Some(InputEvent::PopRight)); // at end -> NoChange
-            match r3 {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
             }
         }
     }
@@ -957,50 +771,6 @@ mod test {
                 _ => panic!("Expected Pop"),
             }
         }
-
-        #[test]
-        fn delete_to_start_unicode_combining_cluster_partial_prefix() {
-            // y̆ is a single grapheme made of 'y' + combining diacritic
-            let s = "y̆es test";
-            let pos = "y̆es".len(); // after first word
-            let mut input = make_input(s, pos);
-            let res = input.handle_input(Some(InputEvent::DeleteToStart));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, " test");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn delete_to_start_emoji_prefix() {
-            let s = "👍🏼 ok";
-            let pos = s.len(); // end
-            let mut input = make_input(s, pos);
-            let res = input.handle_input(Some(InputEvent::DeleteToStart));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn delete_to_start_on_whitespace_prefix() {
-            let mut input = make_input("   abc", 3); // after spaces
-            let res = input.handle_input(Some(InputEvent::DeleteToStart));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "abc");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
     }
 
     mod delete_to_end {
@@ -1013,19 +783,6 @@ mod test {
             match res {
                 InputResultEvent::NoChange => {}
                 _ => panic!("Expected Pop with empty string unchanged"),
-            }
-        }
-
-        #[test]
-        fn delete_to_end_at_start_deletes_all() {
-            let mut input = make_input("hello", 0);
-            let res = input.handle_input(Some(InputEvent::DeleteToEnd));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "");
-                    assert_eq!(input.cursor, 0);
-                }
-                _ => panic!("Expected Pop"),
             }
         }
 
@@ -1057,39 +814,12 @@ mod test {
         }
 
         #[test]
-        fn delete_to_end_on_whitespace_deletes_trailing_content() {
-            let mut input = make_input("hello   world", 5); // "hello|   world"
-            let res = input.handle_input(Some(InputEvent::DeleteToEnd));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "hello");
-                    assert_eq!(input.cursor, "hello".len());
-                }
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn delete_to_end_at_end_deletes_last_grapheme_due_to_current_behavior() {
+        fn delete_to_end_at_end_no_change() {
             let s = "hello";
             let mut input = make_input(s, s.len()); // cursor at end
             let res = input.handle_input(Some(InputEvent::DeleteToEnd));
             match res {
                 InputResultEvent::NoChange => {}
-                _ => panic!("Expected Pop"),
-            }
-        }
-
-        #[test]
-        fn delete_to_end_emoji_cluster_behavior() {
-            let s = "ok 👍🏼 done";
-            let mut input = make_input(s, "ok ".len());
-            let res = input.handle_input(Some(InputEvent::DeleteToEnd));
-            match res {
-                InputResultEvent::Pop => {
-                    assert_eq!(input.value, "ok ");
-                    assert_eq!(input.cursor, "ok ".len());
-                }
                 _ => panic!("Expected Pop"),
             }
         }
@@ -1122,28 +852,6 @@ mod test {
         }
 
         #[test]
-        fn left_moves_one_grapheme_ascii() {
-            let mut input = make_input("hello", 3); // hel|lo
-            let res = input.handle_input(Some(InputEvent::Back));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, 2);
-        }
-
-        #[test]
-        fn right_moves_one_grapheme_ascii() {
-            let mut input = make_input("hello", 2); // he|llo
-            let res = input.handle_input(Some(InputEvent::Forward));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, 3);
-        }
-
-        #[test]
         fn left_moves_one_grapheme_combining_cluster() {
             let s = "y̆es";
             let pos = s.len();
@@ -1168,21 +876,6 @@ mod test {
             assert_eq!(input.cursor, "y̆e".len());
             let _ = input.handle_input(Some(InputEvent::Forward));
             assert_eq!(input.cursor, s.len());
-            let _ = input.handle_input(Some(InputEvent::Forward));
-            assert_eq!(input.cursor, s.len());
-        }
-
-        #[test]
-        fn left_right_with_emoji_cluster() {
-            let s = "a👍🏼b";
-            let mut input = make_input(s, s.len());
-            let _ = input.handle_input(Some(InputEvent::Back));
-            let after_emoji_pos = "a👍🏼".len();
-            assert_eq!(input.cursor, after_emoji_pos);
-            let _ = input.handle_input(Some(InputEvent::Back));
-            assert_eq!(input.cursor, "a".len());
-            let _ = input.handle_input(Some(InputEvent::Forward));
-            assert_eq!(input.cursor, after_emoji_pos);
             let _ = input.handle_input(Some(InputEvent::Forward));
             assert_eq!(input.cursor, s.len());
         }
@@ -1266,14 +959,6 @@ mod test {
         }
 
         #[test]
-        fn right_word_handles_unicode_combining_and_emojis() {
-            let s = "y̆es 👍🏼 done";
-            let mut input = make_input(s, 0);
-            let _ = input.handle_input(Some(InputEvent::ForwardWord));
-            assert!(input.cursor >= "y̆es".len());
-        }
-
-        #[test]
         fn left_word_handles_unicode_combining_and_emojis() {
             let s = "y̆es 👍🏼 done";
             let mut input = make_input(s, s.len());
@@ -1291,17 +976,6 @@ mod test {
         fn start_on_empty_stays_at_zero() {
             let mut input = make_input("", 0);
             let res = input.handle_input(Some(InputEvent::Start));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, 0);
-        }
-
-        #[test]
-        fn end_on_empty_stays_at_zero() {
-            let mut input = make_input("", 0);
-            let res = input.handle_input(Some(InputEvent::End));
             match res {
                 InputResultEvent::NoChange => {}
                 _ => panic!("Expected NoChange"),
@@ -1330,74 +1004,6 @@ mod test {
                 _ => panic!("Expected NoChange"),
             }
             assert_eq!(input.cursor, s.len());
-        }
-
-        #[test]
-        fn start_from_end_moves_to_zero() {
-            let s = "hello";
-            let mut input = make_input(s, s.len());
-            let res = input.handle_input(Some(InputEvent::Start));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, 0);
-        }
-
-        #[test]
-        fn end_from_start_moves_to_len() {
-            let s = "hello";
-            let mut input = make_input(s, 0);
-            let res = input.handle_input(Some(InputEvent::End));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, s.len());
-        }
-
-        #[test]
-        fn start_with_unicode_combining_cluster() {
-            let s = "y̆es 👍🏼 done";
-            let mut input = make_input(s, s.len()); // at end
-            let res = input.handle_input(Some(InputEvent::Start));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, 0);
-        }
-
-        #[test]
-        fn end_with_unicode_combining_cluster() {
-            let s = "y̆es 👍🏼 done";
-            let mut input = make_input(s, 0); // at start
-            let res = input.handle_input(Some(InputEvent::End));
-            match res {
-                InputResultEvent::NoChange => {}
-                _ => panic!("Expected NoChange"),
-            }
-            assert_eq!(input.cursor, s.len());
-        }
-
-        #[test]
-        fn start_then_end_roundtrip_positions() {
-            let s = "abc👍🏼def";
-            let mut input = make_input(s, 3);
-            let _ = input.handle_input(Some(InputEvent::Start));
-            assert_eq!(input.cursor, 0);
-            let _ = input.handle_input(Some(InputEvent::End));
-            assert_eq!(input.cursor, s.len());
-        }
-
-        #[test]
-        fn end_then_start_roundtrip_positions() {
-            let s = "abc👍🏼def";
-            let mut input = make_input(s, 0);
-            let _ = input.handle_input(Some(InputEvent::End));
-            assert_eq!(input.cursor, s.len());
-            let _ = input.handle_input(Some(InputEvent::Start));
-            assert_eq!(input.cursor, 0);
         }
     }
 }

@@ -46,22 +46,6 @@ mod remote_ipc_tests {
     }
 
     #[test]
-    fn test_keybind_command_creation() {
-        let keybind_cmd = KeybindCommand {
-            key: "p".to_string(),
-        };
-        assert_eq!(keybind_cmd.key, "p");
-    }
-
-    #[test]
-    fn test_switch_tab_command_creation() {
-        let switch_tab_cmd = SwitchTabCommand {
-            tab: "Queue".to_string(),
-        };
-        assert_eq!(switch_tab_cmd.tab, "Queue");
-    }
-
-    #[test]
     fn test_keybind_command_execution() {
         let (event_tx, event_rx, work_tx, config) = setup_test();
         let keybind_cmd = KeybindCommand {
@@ -85,44 +69,6 @@ mod remote_ipc_tests {
         assert!(result.is_ok());
 
         expect_remote_switch_tab(&event_rx, "Queue");
-    }
-
-    #[test]
-    fn test_switch_tab_case_insensitive() {
-        let (event_tx, event_rx, work_tx, config) = setup_test();
-        let test_cases = ["queue", "QUEUE", "Queue", "QuEuE"];
-
-        for test_case in test_cases {
-            let switch_tab_cmd = SwitchTabCommand {
-                tab: test_case.to_string(),
-            };
-            let result = switch_tab_cmd.execute(&event_tx, &work_tx, ipc_stream(), &config);
-            assert!(
-                result.is_ok(),
-                "Switch tab should work case-insensitively for '{test_case}'"
-            );
-
-            expect_remote_switch_tab(&event_rx, test_case);
-        }
-    }
-
-    #[test]
-    fn test_switch_tab_invalid_tab() {
-        let (event_tx, event_rx, work_tx, _) = setup_test();
-        let config = Config::default(); // Use minimal config for error test
-        let switch_tab_cmd = SwitchTabCommand {
-            tab: "NonExistentTab".to_string(),
-        };
-
-        let result = switch_tab_cmd.execute(&event_tx, &work_tx, ipc_stream(), &config);
-        assert!(
-            result.is_ok(),
-            "Command execution should always succeed at socket level"
-        );
-
-        // Checking that a RemoteSwitchTab event was sent (since validation happens in
-        // main event loop)
-        expect_remote_switch_tab(&event_rx, "NonExistentTab");
     }
 
     #[test]

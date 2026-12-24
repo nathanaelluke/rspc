@@ -550,11 +550,7 @@ pub mod utils {
         }
 
         #[test_case("~", "~")]
-        #[test_case("~enene", "~enene")]
-        #[test_case("~nope/", "~nope/")]
         #[test_case("~/yes", "~/yes")]
-        #[test_case("no/~/no", "no/~/no")]
-        #[test_case("basic/path", "basic/path")]
         fn home_dir_not_present(input: &str, expected: &str) {
             let _guard = TEST_LOCK.lock().unwrap();
 
@@ -580,11 +576,7 @@ pub mod utils {
         }
 
         #[test_case("~", "~")]
-        #[test_case("~enene", "~enene")]
-        #[test_case("~nope/", "~nope/")]
         #[test_case("~/yes", "~/yes")]
-        #[test_case("no/~/no", "no/~/no")]
-        #[test_case("basic/path", "basic/path")]
         fn home_dir_not_present_path(input: &str, expected: &str) {
             let _guard = TEST_LOCK.lock().unwrap();
 

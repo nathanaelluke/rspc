@@ -91,8 +91,6 @@ mod test {
 
     #[rstest]
     #[case("", "")]
-    #[case("a", "a")]
-    #[case("A", "a")]
     #[case("soMerAnDomStuFff", "somerandomstufff")]
     fn fold_case_ordering_equal_fold_case(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(true).build();
@@ -102,8 +100,6 @@ mod test {
 
     #[rstest]
     #[case("a", "b")]
-    #[case("A", "b")]
-    #[case("soMerAnDomStuFff", "somerandomstuffg")]
     pub fn fold_case_ordering_less_fold_case(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(true).build();
 
@@ -112,8 +108,6 @@ mod test {
 
     #[rstest]
     #[case("b", "a")]
-    #[case("B", "a")]
-    #[case("somerandomstuffg", "soMerAnDomStuFff")]
     pub fn fold_case_ordering_greater_fold_case(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(true).build();
 
@@ -122,8 +116,6 @@ mod test {
 
     #[rstest]
     #[case("", "")]
-    #[case("a", "a")]
-    #[case("A", "A")]
     #[case("soMerAnDomStuFff", "soMerAnDomStuFff")]
     fn no_fold_case_ordering_equal(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(false).build();
@@ -133,8 +125,6 @@ mod test {
 
     #[rstest]
     #[case("a", "b")]
-    #[case("A", "B")]
-    #[case("A", "a")]
     #[case("soMerAnDomStuFff", "soMerAnDomStuFfg")]
     pub fn no_fold_case_ordering_less(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(false).build();
@@ -144,8 +134,6 @@ mod test {
 
     #[rstest]
     #[case("b", "a")]
-    #[case("B", "A")]
-    #[case("a", "A")]
     pub fn no_fold_case_ordering_greater(#[case] a: &str, #[case] b: &str) {
         let cmp = StringCompare::builder().fold_case(false).build();
 

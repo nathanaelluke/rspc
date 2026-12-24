@@ -653,11 +653,38 @@ mod tests {
         }
 
         #[rstest]
-        fn first_after_current_album(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentAlbum;
-            let autoplay = AutoplayKind::First;
-            let current_song_idx = Some(4);
-            let hovered = None;
+        #[rustfmt::skip]
+        #[case(Position::AfterCurrentAlbum, Some(4), None, AutoplayKind::First, Some(QueuePosition::Absolute(6)), Some(6))]
+        #[case(Position::AfterCurrentAlbum, Some(4), Some(1), AutoplayKind::Hovered, Some(QueuePosition::Absolute(6)), Some(7))]
+        #[case(Position::AfterCurrentAlbum, Some(4), Some(1), AutoplayKind::None, Some(QueuePosition::Absolute(6)), None)]
+        #[case(Position::AfterCurrentAlbum, Some(9), None, AutoplayKind::First, Some(QueuePosition::Absolute(10)), Some(10))]
+        #[case(Position::BeforeCurrentAlbum, Some(5), None, AutoplayKind::First, Some(QueuePosition::Absolute(4)), Some(4))]
+        #[case(Position::BeforeCurrentAlbum, Some(5), Some(1), AutoplayKind::Hovered, Some(QueuePosition::Absolute(4)), Some(5))]
+        #[case(Position::BeforeCurrentAlbum, Some(5), Some(1), AutoplayKind::None, Some(QueuePosition::Absolute(4)), None)]
+        #[case(Position::AfterCurrentSong, Some(5), None, AutoplayKind::First, Some(QueuePosition::RelativeAdd(0)), Some(6))]
+        #[case(Position::AfterCurrentSong, Some(5), Some(1), AutoplayKind::Hovered, Some(QueuePosition::RelativeAdd(0)), Some(7))]
+        #[case(Position::AfterCurrentSong, Some(5), Some(1), AutoplayKind::None, Some(QueuePosition::RelativeAdd(0)), None)]
+        #[case(Position::StartOfQueue, Some(5), None, AutoplayKind::First, Some(QueuePosition::Absolute(0)), Some(0))]
+        #[case(Position::StartOfQueue, Some(5), Some(1), AutoplayKind::Hovered, Some(QueuePosition::Absolute(0)), Some(1))]
+        #[case(Position::StartOfQueue, Some(5), Some(1), AutoplayKind::None, Some(QueuePosition::Absolute(0)), None)]
+        #[case(Position::Replace, Some(5), Some(1), AutoplayKind::First, None, Some(0))]
+        #[case(Position::Replace, Some(5), Some(1), AutoplayKind::Hovered, None, Some(1))]
+        #[case(Position::Replace, Some(5), Some(1), AutoplayKind::None, None, None)]
+        #[case(Position::BeforeCurrentSong, Some(5), Some(1), AutoplayKind::First, Some(QueuePosition::RelativeSub(0)), Some(5))]
+        #[case(Position::BeforeCurrentSong, Some(5), Some(1), AutoplayKind::Hovered, Some(QueuePosition::RelativeSub(0)), Some(6))]
+        #[case(Position::BeforeCurrentSong, Some(5), Some(1), AutoplayKind::None, Some(QueuePosition::RelativeSub(0)), None)]
+        #[case(Position::EndOfQueue, Some(5), Some(1), AutoplayKind::First, None, Some(10))]
+        #[case(Position::EndOfQueue, Some(5), Some(1), AutoplayKind::Hovered, None, Some(11))]
+        #[case(Position::EndOfQueue, Some(5), Some(1), AutoplayKind::None, None, None)]
+        fn position_and_autoplay(
+            ctx_with_queue: Ctx,
+            #[case] position: Position,
+            #[case] current_song_idx: Option<usize>,
+            #[case] hovered: Option<usize>,
+            #[case] autoplay: AutoplayKind,
+            #[case] expected_position: Option<QueuePosition>,
+            #[case] expected_autoplay: Option<usize>,
+        ) {
             let opts = AddOpts {
                 autoplay,
                 position,
@@ -668,428 +695,8 @@ mod tests {
                 .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
                 .unwrap();
 
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(6)));
-            assert_eq!(autoplay_idx, Some(6));
-        }
-
-        #[rstest]
-        fn hovered_after_current_album(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentAlbum;
-            let current_song_idx = Some(4);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(6)));
-            assert_eq!(autoplay_idx, Some(7));
-        }
-
-        #[rstest]
-        fn none_after_current_album(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentAlbum;
-            let current_song_idx = Some(4);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(6)));
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_after_current_album_when_at_the_end_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentAlbum;
-            let autoplay = AutoplayKind::First;
-            let current_song_idx = Some(9);
-            let hovered = None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(10)));
-            assert_eq!(autoplay_idx, Some(10));
-        }
-
-        #[rstest]
-        fn first_before_current_album(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentAlbum;
-            let autoplay = AutoplayKind::First;
-            let current_song_idx = Some(5);
-            let hovered = None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(4)));
-            assert_eq!(autoplay_idx, Some(4));
-        }
-
-        #[rstest]
-        fn hovered_before_current_album(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentAlbum;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(4)));
-            assert_eq!(autoplay_idx, Some(5));
-        }
-
-        #[rstest]
-        fn none_before_current_album(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentAlbum;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(4)));
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_after_current_song(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentSong;
-            let autoplay = AutoplayKind::First;
-            let current_song_idx = Some(5);
-            let hovered = None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeAdd(0)));
-            assert_eq!(autoplay_idx, Some(6));
-        }
-
-        #[rstest]
-        fn hovered_after_current_song(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentSong;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeAdd(0)));
-            assert_eq!(autoplay_idx, Some(7));
-        }
-
-        #[rstest]
-        fn none_after_current_song(ctx_with_queue: Ctx) {
-            let position = Position::AfterCurrentSong;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeAdd(0)));
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_start_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::StartOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = None;
-            let autoplay = AutoplayKind::First;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(0)));
-            assert_eq!(autoplay_idx, Some(0));
-        }
-
-        #[rstest]
-        fn hovered_start_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::StartOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(0)));
-            assert_eq!(autoplay_idx, Some(1));
-        }
-
-        #[rstest]
-        fn none_start_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::StartOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::Absolute(0)));
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_replace(ctx_with_queue: Ctx) {
-            let position = Position::Replace;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::First;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, Some(0));
-        }
-
-        #[rstest]
-        fn hovered_replace(ctx_with_queue: Ctx) {
-            let position = Position::Replace;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, Some(1));
-        }
-
-        #[rstest]
-        fn none_replace(ctx_with_queue: Ctx) {
-            let position = Position::Replace;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_before_current_song(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentSong;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::First;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeSub(0)));
-            assert_eq!(autoplay_idx, Some(5));
-        }
-
-        #[rstest]
-        fn hovered_before_current_song(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentSong;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeSub(0)));
-            assert_eq!(autoplay_idx, Some(6));
-        }
-
-        #[rstest]
-        fn none_before_current_song(ctx_with_queue: Ctx) {
-            let position = Position::BeforeCurrentSong;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, Some(QueuePosition::RelativeSub(0)));
-            assert_eq!(autoplay_idx, None);
-        }
-
-        #[rstest]
-        fn first_end_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::EndOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::First;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, Some(10));
-        }
-
-        #[rstest]
-        fn hovered_end_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::EndOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::Hovered;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, Some(11));
-        }
-
-        #[rstest]
-        fn none_end_of_queue(ctx_with_queue: Ctx) {
-            let position = Position::EndOfQueue;
-            let current_song_idx = Some(5);
-            let hovered = Some(1);
-            let autoplay = AutoplayKind::None;
-            let opts = AddOpts {
-                autoplay,
-                position,
-                all: false,
-            };
-
-            let (autoplay_idx, queue_position) = opts
-                .autoplay_idx_and_queue_position(&ctx_with_queue.queue, current_song_idx, hovered)
-                .unwrap();
-
-            assert_eq!(queue_position, None);
-            assert_eq!(autoplay_idx, None);
+            assert_eq!(queue_position, expected_position);
+            assert_eq!(autoplay_idx, expected_autoplay);
         }
     }
 }

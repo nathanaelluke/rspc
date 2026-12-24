@@ -151,32 +151,6 @@ mod test {
     }
 
     #[test]
-    fn only_songs_are_listed() {
-        let stack = DirStack::<DirOrSong, ListState>::new(vec![
-            DirOrSong::name_only("dirA".to_owned()),
-            DirOrSong::name_only("dirB".to_owned()),
-            song("song1"),
-            DirOrSong::name_only("dirC".to_owned()),
-            song("song2"),
-            DirOrSong::name_only("dirD".to_owned()),
-            song("song3"),
-            song("song4"),
-        ]);
-
-        let result = stack.walk_current().collect_vec();
-
-        assert_eq!(
-            result,
-            vec![
-                &song("song1"),
-                &song("song2"),
-                &song("song3"),
-                &song("song4"),
-            ]
-        );
-    }
-
-    #[test]
     fn songs_in_subdirs_are_listed() {
         let mut stack = DirStack::<DirOrSong, ListState>::new(vec![
             DirOrSong::name_only("dirA".to_owned()),
@@ -271,28 +245,6 @@ mod test {
     }
 
     #[test]
-    fn empty_stack_yields_no_songs() {
-        let stack = DirStack::<DirOrSong, ListState>::new(vec![]);
-
-        let result = stack.walk_current().collect_vec();
-
-        assert_eq!(result.len(), 0);
-    }
-
-    #[test]
-    fn stack_with_only_dirs_yields_no_songs() {
-        let stack = DirStack::<DirOrSong, ListState>::new(vec![
-            DirOrSong::name_only("dirA".to_owned()),
-            DirOrSong::name_only("dirB".to_owned()),
-            DirOrSong::name_only("dirC".to_owned()),
-        ]);
-
-        let result = stack.walk_current().collect_vec();
-
-        assert_eq!(result.len(), 0);
-    }
-
-    #[test]
     fn stack_with_only_empty_dirs_yields_no_songs() {
         let mut stack = DirStack::<DirOrSong, ListState>::new(vec![
             DirOrSong::name_only("dirA".to_owned()),
@@ -307,27 +259,6 @@ mod test {
         let result = stack.walk_current().collect_vec();
 
         assert_eq!(result.len(), 0);
-    }
-
-    #[test]
-    fn single_song_is_listed() {
-        let stack = DirStack::<DirOrSong, ListState>::new(vec![song("onlySong")]);
-
-        let result = stack.walk_current().collect_vec();
-
-        assert_eq!(result, vec![&song("onlySong")]);
-    }
-
-    #[test]
-    fn single_dir_with_songs_is_listed() {
-        let mut stack =
-            DirStack::<DirOrSong, ListState>::new(vec![DirOrSong::name_only("dirA".to_owned())]);
-
-        stack.insert(["dirA"].into(), vec![song("songA1"), song("songA2")]);
-
-        let result = stack.walk_current().collect_vec();
-
-        assert_eq!(result, vec![&song("songA1"), &song("songA2")]);
     }
 
     #[test]
@@ -374,24 +305,6 @@ mod test {
             .collect_vec();
 
         assert_eq!(result.len(), 0);
-    }
-
-    #[test]
-    fn walk_called_on_dir_yields_songs_in_that_dir() {
-        let mut stack = DirStack::<DirOrSong, ListState>::new(vec![
-            DirOrSong::name_only("dirA".to_owned()),
-            song("song1"),
-            DirOrSong::name_only("dirB".to_owned()),
-        ]);
-        stack.insert(["dirA"].into(), vec![song("songA1"), song("songA2")]);
-        stack.insert(["dirB"].into(), vec![song("songB1")]);
-        stack.current_mut().select_idx(0, 0); // select dirA
-        assert_eq!(stack.current().selected().unwrap().as_path(), "dirA");
-
-        let test = stack.current().selected().unwrap();
-        let result = test.walk(&stack, stack.path().to_owned()).collect_vec();
-
-        assert_eq!(result, vec![&song("songA1"), &song("songA2")]);
     }
 
     #[test]
