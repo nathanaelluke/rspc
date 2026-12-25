@@ -6,70 +6,47 @@ use ratatui::{
     style::Color,
 };
 
-use super::layout::Point;
+pub type Point = (f64, f64);
 
 const BITS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
 
-/// The part of the plane that fills the screen.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Window {
-    pub x: [f64; 2],
-    pub y: [f64; 2],
+/// How far a place is from the left and from the top; 0 to 1 is inside.
+fn part((x, y): Point) -> Point {
+    (0.5 + x / 2.1, 0.5 - y / 2.1)
 }
 
-impl Window {
-    pub const ALL: Self = Self {
-        x: [-1.05, 1.05],
-        y: [-1.05, 1.05],
+/// How many cells a place is from the middle of a cell, counted in rows.
+pub fn rows_between(at: Point, cell: Position, area: Rect) -> f64 {
+    let (x, y) = part(at);
+    let x = x * f64::from(area.width) - f64::from(cell.x - area.x) - 0.5;
+    let y = y * f64::from(area.height) - f64::from(cell.y - area.y) - 0.5;
+    // A cell is twice as high as it is wide.
+    (x / 2.0).hypot(y)
+}
+
+/// The cell of a place, or the nearest one.
+pub fn nearest(at: Point, area: Rect) -> Position {
+    let (x, y) = part(at);
+    let place = |part: f64, size: u16| {
+        let last = f64::from(size.saturating_sub(1));
+        (part * f64::from(size)).clamp(0.0, last) as u16
     };
-
-    /// Around these places, and some of what is next to them.
-    pub fn around(places: impl Iterator<Item = Point>) -> Self {
-        let mut range = None::<[f64; 4]>;
-        for (x, y) in places {
-            let [a, b, c, d] = range.unwrap_or([x, x, y, y]);
-            range = Some([a.min(x), b.max(x), c.min(y), d.max(y)]);
-        }
-        let Some([a, b, c, d]) = range else {
-            return Self::ALL;
-        };
-        let side = |from: f64, to: f64| {
-            let half = ((to - from) * 0.7).max(0.16);
-            let middle = f64::midpoint(from, to);
-            [middle - half, middle + half]
-        };
-        Self {
-            x: side(a, b),
-            y: side(c, d),
-        }
+    Position {
+        x: area.x + place(x, area.width),
+        y: area.y + place(y, area.height),
     }
+}
 
-    pub fn blend(from: Self, to: Self, part: f64) -> Self {
-        let mix =
-            |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
-        Self {
-            x: mix(from.x, to.x),
-            y: mix(from.y, to.y),
-        }
+/// The cell of a place.
+pub fn cell(at: Point, area: Rect) -> Option<Position> {
+    let (x, y) = part(at);
+    if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) || area.is_empty() {
+        return None;
     }
-
-    /// How far a place is from the left and from the top; 0 to 1 is inside.
-    pub fn part(&self, (x, y): Point) -> Point {
-        let part = |v: f64, [from, to]: [f64; 2]| (v - from) / (to - from);
-        (part(x, self.x), 1.0 - part(y, self.y))
-    }
-
-    /// The cell of a place.
-    pub fn cell(&self, at: Point, area: Rect) -> Option<Position> {
-        let (x, y) = self.part(at);
-        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) || area.is_empty() {
-            return None;
-        }
-        Some(Position {
-            x: area.x + (x * f64::from(area.width)) as u16,
-            y: area.y + (y * f64::from(area.height)) as u16,
-        })
-    }
+    Some(Position {
+        x: area.x + (x * f64::from(area.width)) as u16,
+        y: area.y + (y * f64::from(area.height)) as u16,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +58,11 @@ struct Cell {
 
 pub struct Dots {
     area: Rect,
-    window: Window,
     cells: Vec<Cell>,
 }
 
 impl Dots {
-    pub fn new(area: Rect, window: Window) -> Self {
+    pub fn new(area: Rect) -> Self {
         let empty = Cell {
             bits: 0,
             rank: f64::MIN,
@@ -94,13 +70,12 @@ impl Dots {
         };
         Self {
             area,
-            window,
             cells: vec![empty; usize::from(area.width) * usize::from(area.height)],
         }
     }
 
     /// Dots from left to right and from top to bottom.
-    pub fn size(&self) -> (usize, usize) {
+    fn size(&self) -> (usize, usize) {
         (
             usize::from(self.area.width) * 2,
             usize::from(self.area.height) * 4,
@@ -108,7 +83,7 @@ impl Dots {
     }
 
     /// Fill one dot. `rank` says which color wins in a cell.
-    pub fn fill(&mut self, x: usize, y: usize, color: Color, rank: f64) {
+    fn fill(&mut self, x: usize, y: usize, color: Color, rank: f64) {
         let (width, height) = self.size();
         if x >= width || y >= height {
             return;
@@ -122,7 +97,7 @@ impl Dots {
     }
 
     fn place(&self, at: Point) -> Point {
-        let (x, y) = self.window.part(at);
+        let (x, y) = part(at);
         let (width, height) = self.size();
         (x * width as f64, y * height as f64)
     }
@@ -131,18 +106,6 @@ impl Dots {
         let (x, y) = self.place(at);
         if x >= 0.0 && y >= 0.0 {
             self.fill(x as usize, y as usize, color, rank);
-        }
-    }
-
-    pub fn line(&mut self, from: Point, to: Point, color: Color, rank: f64) {
-        let ((x0, y0), (x1, y1)) = (self.place(from), self.place(to));
-        let steps = (x1 - x0).abs().max((y1 - y0).abs()).min(4_000.0).ceil();
-        for step in 0..=steps as usize {
-            let part = step as f64 / steps.max(1.0);
-            let (x, y) = (x0 + (x1 - x0) * part, y0 + (y1 - y0) * part);
-            if x >= 0.0 && y >= 0.0 {
-                self.fill(x as usize, y as usize, color, rank);
-            }
         }
     }
 
@@ -160,22 +123,21 @@ impl Dots {
 
 /// How crowded the plane is, on a grid. The usual peak is 1.
 pub struct Crowd {
-    pub width: usize,
-    pub height: usize,
-    pub values: Vec<f64>,
+    width: usize,
+    height: usize,
+    values: Vec<f64>,
 }
 
 impl Crowd {
     /// `blur` is how far a star reaches, in fields of the grid.
     pub fn new(
         places: impl Iterator<Item = Point>,
-        window: Window,
         (width, height): (usize, usize),
         blur: (f64, f64),
     ) -> Self {
         let mut values = vec![0.0; width * height];
         for at in places {
-            let (x, y) = window.part(at);
+            let (x, y) = part(at);
             if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
                 let (column, row) = (x * width as f64, y * height as f64);
                 values[row as usize * width + column as usize] += 1.0;
@@ -203,8 +165,8 @@ impl Crowd {
         self.values.get(y * self.width + x).copied().unwrap_or(0.0)
     }
 
-    pub fn near(&self, at: Point, window: Window) -> f64 {
-        let (x, y) = window.part(at);
+    pub fn near(&self, at: Point) -> f64 {
+        let (x, y) = part(at);
         if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
             return 0.0;
         }

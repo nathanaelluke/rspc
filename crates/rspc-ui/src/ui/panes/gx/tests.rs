@@ -4,11 +4,11 @@ use crossbeam::channel::{Receiver, Sender};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use rstest::rstest;
 
-use super::{map::Style, *};
+use super::*;
 use crate::{
     mpd::commands::{
         Song, State,
-        gx::{GxPick, GxScales},
+        gx::{GxPick, GxRegion},
     },
     shared::events::ClientRequest,
     tests::fixtures::{client_request_channel, ctx},
@@ -27,7 +27,6 @@ fn pick(id: u32, batch: u32) -> GxPick {
 
 fn session() -> GxSession {
     GxSession {
-        on: true,
         ready: true,
         version: 3,
         picks: (0..10).map(|id| pick(id, id / 5)).collect(),
@@ -38,21 +37,29 @@ fn session() -> GxSession {
 fn stars() -> GxStars {
     GxStars {
         version: 3,
-        labels: vec![("jazz".into(), -500, -500), ("folk".into(), 500, 500)],
+        regions: [
+            ("genre", "sound", ["jazz", "folk"]),
+            ("released", "released", ["80s", "90s"]),
+            ("plays", "plays", ["under 10k", "over 10k"]),
+            ("listeners", "listeners", ["under 10k", "over 10k"]),
+        ]
+        .map(|(view, input, names)| {
+            let region = |name: &str| GxRegion {
+                name: name.into(),
+                input: input.into(),
+                text: name.into(),
+            };
+            (view.to_owned(), names.map(region).to_vec())
+        })
+        .into(),
         stars: (0..400)
             .map(|i: i32| {
                 let side = if i % 2 == 0 { 500 } else { -500 };
                 let (x, y) = (side + i * 37 % 300 - 150, side + i * 53 % 300 - 150);
                 let heard = i32::from(i % 4 < 2);
-                let time = if heard == 1 { i * 2 } else { -1 };
-                [x, y, heard, 1, i * 2, 1000 - i, -1, time, i, i, i, -1]
+                [x, y, heard, 1, i % 2, i / 200, i % 3 / 2, i % 7 / 4]
             })
             .collect(),
-        scales: GxScales {
-            released: vec![1960, 1980, 2000, 2010, 2024],
-            plays: vec![1_000, 50_000, 1_000_000, 20_000_000, 3_000_000_000],
-            ..GxScales::default()
-        },
     }
 }
 
@@ -112,31 +119,207 @@ fn a_taller_window_shows_the_first_boxes_again(mut ctx: Ctx) {
     let mut pane = pane(&mut ctx);
     pane.act(&CommonAction::Bottom, &ctx);
     let top = |pane: &mut GxPane, height| draw(pane, (120, height), &ctx)[0].clone();
-    assert!(!top(&mut pane, 6).contains("Genre"));
-    assert!(top(&mut pane, 30).contains("Genre"));
+    assert!(!top(&mut pane, 6).contains("Map"));
+    assert!(top(&mut pane, 30).contains("Map"));
 }
 
 #[rstest]
-fn the_map_the_boxes_and_the_playing_song_are_shown(mut ctx: Ctx) {
+fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
     play(&mut ctx, 6);
     let mut pane = pane(&mut ctx);
-    let text = draw(&mut pane, (160, 40), &ctx).join("\n");
+    let lines = draw(&mut pane, (160, 40), &ctx);
+    let text = lines.join("\n");
     for expected in [
-        "Genre or mood   :  <Any>",
-        "Heard before    :  <Half>",
-        " jazz ",
-        " folk ",
-        "● heard  ● new",
-        " Song 6 ",
-        "Stop",
+        "Map             :  Genre",
+        "Vibe            :  <Any>",
+        "Released        :  <Any>   – <Any>",
+        "Artist listeners:  <Any>   – <Any>",
+        "Song heard      :  <Half>",
+        "Artist heard    :  <Half>",
+        "Songs           :  <5>",
+        "Add to queue",
+        "Endless         :  Off",
+        "●",
     ] {
         assert!(
             text.contains(expected),
             "{expected:?} is missing in\n{text}"
         );
     }
-    // The queue has its own tab.
-    assert!(!text.contains("Song 7"));
+    let galaxy = |lines: &[String]| -> String {
+        let right = |line: &String| line.chars().skip(FORM as usize + 2).collect::<String>();
+        lines.iter().map(right).collect()
+    };
+    assert!(!galaxy(&lines).contains(char::is_alphanumeric));
+
+    pane.session.endless = true;
+    pane.session.problem = Some("Only 3 more songs fit what you typed.".into());
+    let lines = draw(&mut pane, (160, 40), &ctx);
+    assert!(lines.join("\n").contains("Endless         :  On"));
+    assert!(galaxy(&lines).contains("Only 3 more songs fit"));
+}
+
+#[rstest]
+fn names_can_be_clicked_while_nothing_moves(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    for (name, expected) in [("jazz", "jazz"), ("folk", "jazz, folk"), ("jazz", "folk")] {
+        let rows = draw(&mut pane, (160, 40), &ctx);
+        let (x, y) = (rows.iter().enumerate())
+            .find_map(|(y, row)| {
+                // Not the one in the box.
+                let x = row[..row.rfind(name)?].chars().count();
+                (x > usize::from(FORM)).then_some((x as u16, y as u16))
+            })
+            .expect("a name next to the galaxy");
+        let kind = MouseEventKind::LeftClick;
+        pane.handle_mouse_event(MouseEvent { x, y, kind }, &ctx)
+            .expect("click");
+        assert_eq!(pane.session.inputs["sound"], expected);
+    }
+    play(&mut ctx, 6);
+    let text = draw(&mut pane, (160, 40), &ctx).join("\n");
+    assert!(!text.contains("jazz"));
+}
+
+#[rstest]
+fn a_click_next_to_stars_plays_a_song_from_there(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    play(&mut ctx, 6);
+    draw(&mut pane, (160, 40), &ctx);
+    commands(&client_request_channel);
+    let mut regions = std::collections::HashSet::new();
+    for y in 0..40 {
+        for x in 0..160 {
+            let region = pane.map.region_at((x, y).into()).map(ToOwned::to_owned);
+            // The form comes first.
+            assert!(region.is_none() || x > FORM);
+            let sent = usize::from(region.is_some());
+            if x > FORM {
+                for (kind, sent) in [
+                    (MouseEventKind::LeftClick, sent),
+                    (MouseEventKind::DoubleClick, 0),
+                ] {
+                    pane.handle_mouse_event(MouseEvent { x, y, kind }, &ctx)
+                        .expect("click");
+                    assert_eq!(commands(&client_request_channel), sent);
+                }
+            }
+            regions.insert(region);
+        }
+    }
+    let regions: Vec<_> = ["jazz", "folk"]
+        .map(|name| regions.remove(&Some(name.into())))
+        .into();
+    assert_eq!(regions, [true, true]);
+    // Far from all stars nothing happens.
+    assert_eq!(pane.map.region_at((FORM + 3, 0).into()), None);
+}
+
+#[rstest]
+fn ranges_have_two_boxes(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    pane.act(&CommonAction::Down, &ctx);
+    let mut write = |pane: &mut GxPane, side: CommonAction, text: &str| {
+        assert!(pane.act(&side, &ctx));
+        pane.activate(&ctx);
+        let buffer = pane.form.buffer().expect("a box");
+        assert!(ctx.input.is_active(buffer) && pane.owns_input_buffer(buffer));
+        ctx.input.set_buffer(text.into(), buffer);
+        pane.handle_insert_mode(InputResultEvent::Confirm, &mut ctx)
+            .expect("confirm");
+        ctx.input.normal_mode();
+        pane.session.inputs["released"].clone()
+    };
+    let (left, right) = (CommonAction::Left, CommonAction::Right);
+    assert_eq!(write(&mut pane, left.clone(), "1990"), "1990 to");
+    assert_eq!(write(&mut pane, right.clone(), " 2005 "), "1990 to 2005");
+    assert_eq!(write(&mut pane, left.clone(), ""), "to 2005");
+    assert_eq!(write(&mut pane, right, ""), "");
+    // Both ends in one box.
+    assert_eq!(write(&mut pane, left, "80s to 90s"), "80s to 90s");
+
+    let shown = |pane: &mut GxPane, value: &str| {
+        pane.session.inputs.insert("released".into(), value.into());
+        pane.form.fill(&ctx, &pane.session);
+        let line = draw(pane, (120, 30), &ctx)[3].clone();
+        line.chars().skip(19).take(17).collect::<String>()
+    };
+    assert_eq!(shown(&mut pane, "80s to 90s"), "80s     – 90s    ");
+    assert_eq!(shown(&mut pane, "to 2005"), "<Any>   – 2005   ");
+    assert_eq!(shown(&mut pane, "1990 to"), "1990    – <Any>  ");
+    assert_eq!(shown(&mut pane, "90s"), "90s     – <Any>  ");
+    // Long texts show their beginning.
+    assert!(shown(&mut pane, "september 2001 to").starts_with("sept"));
+    // Other boxes have only one side.
+    pane.act(&CommonAction::Top, &ctx);
+    pane.act(&CommonAction::Down, &ctx);
+    assert!(!pane.act(&CommonAction::Right, &ctx));
+}
+
+#[rstest]
+fn the_galaxy_can_show_other_things(mut ctx: Ctx) {
+    let mut pane = pane(&mut ctx);
+    pane.act(&CommonAction::Top, &ctx);
+    let mut seen = Vec::new();
+    for name in ["Genre", "Released", "Song plays", "Artist listeners"] {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).expect("terminal");
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &ctx).expect("render"))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let row: String = (0..FORM).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row.trim(), format!("Map             :  {name}"));
+        assert!(!seen.contains(&buffer), "{name}");
+        seen.push(buffer);
+        pane.activate(&ctx);
+    }
+    assert_eq!(pane.view, View::Genre);
+    assert!(pane.act(&CommonAction::Left, &ctx));
+    assert_eq!(pane.view, View::Listeners);
+    assert!(pane.act(&CommonAction::Right, &ctx));
+    assert_eq!(pane.view, View::Genre);
+}
+
+#[rstest]
+fn names_of_other_views_fill_their_boxes(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    pane.view = View::Released;
+    draw(&mut pane, (160, 40), &ctx);
+    // The stars fly to their places first, and names wait for that.
+    assert!(pane.map.name_at((100, 20).into()).is_none());
+    std::thread::sleep(Duration::from_millis(750));
+    for expected in ["90s", ""] {
+        let rows = draw(&mut pane, (160, 40), &ctx);
+        let (x, y) = (rows.iter().enumerate())
+            .find_map(|(y, row)| {
+                let x = row[..row.rfind("90s")?].chars().count();
+                (x > usize::from(FORM)).then_some((x as u16, y as u16))
+            })
+            .expect("a name next to the galaxy");
+        let kind = MouseEventKind::LeftClick;
+        pane.handle_mouse_event(MouseEvent { x, y, kind }, &ctx)
+            .expect("click");
+        assert_eq!(pane.session.inputs["released"], expected);
+        assert!(!pane.session.inputs.contains_key("sound"));
+    }
+}
+
+#[rstest]
+fn buttons_add_songs_and_switch_the_endless_queue(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    commands(&client_request_channel);
+    pane.act(&CommonAction::Bottom, &ctx);
+    for (row, sent) in [(Action::Reset, 0), (Action::Endless, 1), (Action::Add, 1)] {
+        assert!(matches!(pane.form.focused(), Row::Button(action) if *action == row));
+        pane.activate(&ctx);
+        assert_eq!(commands(&client_request_channel), sent);
+        pane.act(&CommonAction::Up, &ctx);
+    }
 }
 
 #[rstest]
@@ -154,7 +337,7 @@ fn boxes_are_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Request
     let mut pane = pane(&mut ctx);
     commands(&client_request_channel);
     pane.activate(&ctx);
-    let buffer = pane.form.fields().next().expect("a box").buffer;
+    let buffer = pane.form.buffer().expect("a box");
     assert!(ctx.input.is_active(buffer) && pane.owns_input_buffer(buffer));
     ctx.input.set_buffer(" jazz ".into(), buffer);
 
@@ -181,40 +364,12 @@ fn boxes_are_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Request
         .expect("cancel");
     ctx.input.normal_mode();
     assert_eq!(commands(&client_request_channel), 0);
-
-    pane.toggle_region("folk", &ctx);
-    assert_eq!(ctx.input.value(buffer), "jazz, folk");
-    pane.toggle_region("jazz", &ctx);
-    assert_eq!(ctx.input.value(buffer), "folk");
 }
 
-#[rstest]
-fn names_on_the_map_can_be_clicked(mut ctx: Ctx, client_request_channel: Requests) {
-    ctx.client_request_sender = client_request_channel.0.clone();
-    let mut pane = pane(&mut ctx);
-    let rows = draw(&mut pane, (160, 40), &ctx);
-    let (y, x) = rows
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            let at = row.find(" jazz ")?;
-            Some((y, row[..at].chars().count()))
-        })
-        .expect("a name on the map");
-    let event = MouseEvent {
-        x: x as u16 + 2,
-        y: y as u16,
-        kind: MouseEventKind::LeftClick,
-    };
-    pane.handle_mouse_event(event, &ctx).expect("click");
-    assert_eq!(pane.session.inputs["sound"], "jazz");
-}
-
-/// Draws a map without the pane. Returns when it wants to be drawn again and
-/// its lines.
+/// Draws the galaxy without the pane. Returns when it wants to be drawn again
+/// and its lines.
 fn draw_map(
     map: &mut Map,
-    view: View,
     (width, height): (u16, u16),
     now: Instant,
     lively: bool,
@@ -232,7 +387,7 @@ fn draw_map(
             batch: &batch,
             playing: Some(1),
             lively,
-            view,
+            view: View::default(),
             look: &look,
             now,
         },
@@ -241,81 +396,23 @@ fn draw_map(
     (again, (0..height).map(line).collect())
 }
 
-fn across(across: Dimension) -> View {
-    View {
-        style: Style::Stars,
-        across,
-        ..View::default()
-    }
-}
-
 #[test]
-fn the_stars_fly_and_come_to_rest() {
+fn small_libraries_have_a_galaxy_too() {
     let mut map = Map::new();
-    map.load(stars());
-    let start = Instant::now();
-    let mut render = |view, after| {
-        let now = start + Duration::from_millis(after);
-        let (again, lines) = draw_map(&mut map, view, (80, 30), now, true);
-        let scale: Vec<_> = lines[29].split_whitespace().map(str::to_owned).collect();
-        (again.is_some(), scale)
-    };
-    let none = Vec::<String>::new();
-    assert_eq!(render(across(Dimension::Sound), 0), (false, none.clone()));
-    assert_eq!(render(across(Dimension::Released), 0), (true, none));
-    assert!(render(across(Dimension::Released), 400).0);
-    let years = ["1960", "1980", "2000", "2010", "2024"].map(str::to_owned);
-    assert_eq!(
-        render(across(Dimension::Released), 1_000),
-        (false, years.to_vec())
-    );
-    render(across(Dimension::Plays), 1_100);
-    assert_eq!(
-        render(across(Dimension::Plays), 2_100).1,
-        ["1K", "50K", "1M", "20M", "3B"]
-    );
-    // Nothing is known about listeners here, which is fine.
-    render(across(Dimension::Listeners), 2_200);
-    render(across(Dimension::Listened), 3_200);
-    assert!(!render(across(Dimension::Listened), 4_200).0);
-    let near = View {
-        style: Style::Closeup,
-        ..View::default()
-    };
-    assert!(render(near, 4_300).0);
-    assert!(!render(near, 5_300).0);
-}
-
-#[test]
-fn every_map_can_compare_everything() {
-    let mut map = Map::new();
-    let full = stars();
     let nameless = GxStars {
-        labels: Vec::new(),
+        regions: std::collections::HashMap::new(),
         ..stars()
     };
     let one = GxStars {
         stars: stars().stars[..1].to_vec(),
         ..stars()
     };
-    let mut now = Instant::now();
-    for stars in [full, nameless, one] {
+    let now = Instant::now();
+    for stars in [stars(), nameless, one, GxStars::default()] {
         map.load(stars);
-        let mut view = View::default();
-        for _ in 0..Style::ALL.len() {
-            for _ in 0..9 {
-                for _ in 0..9 {
-                    for (size, time) in [((100, 30), 100), ((20, 4), 2_000), ((21, 9), 1)] {
-                        now += Duration::from_millis(time);
-                        draw_map(&mut map, view, size, now, true);
-                    }
-                    view.up = view.up.next();
-                }
-                view.across = view.across.next();
-            }
-            view.style = view.style.next();
+        for size in [(100, 30), (20, 4), (21, 9)] {
+            draw_map(&mut map, size, now, true);
         }
-        assert_eq!(view, View::default());
     }
 }
 
@@ -323,14 +420,10 @@ fn every_map_can_compare_everything() {
 fn only_music_turns_the_galaxy() {
     let mut map = Map::new();
     map.load(stars());
-    let view = View {
-        style: Style::Depth,
-        ..View::default()
-    };
     let start = Instant::now();
     let mut render = |after, lively| {
         let now = start + Duration::from_secs(after);
-        draw_map(&mut map, view, (80, 30), now, lively)
+        draw_map(&mut map, (80, 30), now, lively)
     };
     let (again, first) = render(0, true);
     assert!(again.is_some());
@@ -342,40 +435,20 @@ fn only_music_turns_the_galaxy() {
     assert_eq!(render(60, false).1, paused);
 }
 
-#[rstest]
-fn keys_change_the_map(mut ctx: Ctx) {
-    let mut pane = pane(&mut ctx);
-    let boxes = |pane: &mut GxPane, ctx: &Ctx| -> Vec<String> {
-        let lines = draw(pane, (160, 40), ctx);
-        let left = |line: String| line.chars().take(33).collect();
-        lines.into_iter().map(left).collect()
-    };
-    let before = boxes(&mut pane, &ctx);
-    pane.change_view(GxActions::NextMap);
-    assert_eq!(pane.view.style, Style::Stars);
-    // The boxes do not care which map there is.
-    assert_eq!(boxes(&mut pane, &ctx), before);
-    pane.change_view(GxActions::PreviousMap);
-    pane.change_view(GxActions::PreviousMap);
-    assert_eq!(pane.view.style, Style::Closeup);
-    pane.change_view(GxActions::NextDimension);
-    pane.change_view(GxActions::NextUpDimension);
-    pane.change_view(GxActions::NextUpDimension);
-    assert_eq!(pane.view.title(), "Close up  Energy × Texture");
-    pane.act(&CommonAction::Left, &ctx);
-    pane.act(&CommonAction::Left, &ctx);
-    assert_eq!(pane.view.across, Dimension::Listened);
-
-    // Nothing is compared with itself, whichever keys come together.
-    let actions = [
-        GxActions::NextMap,
-        GxActions::PreviousMap,
-        GxActions::NextDimension,
-        GxActions::NextUpDimension,
-    ];
-    for keys in 0..4096_usize {
-        pane.change_view(actions[keys * 7 / 3 % 4]);
-        pane.compare(keys % 5 < 2);
-        assert!(!pane.view.is_line(), "{}", pane.view.title());
-    }
+#[test]
+fn a_moving_map_has_one_timer() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let (fast, slow) = (Duration::from_millis(33), Duration::from_millis(100));
+    let mut next = None;
+    assert!(wake(&mut next, at(0), slow));
+    // Keys and the clock draw the map as well.
+    assert!(!wake(&mut next, at(10), slow));
+    assert!(!wake(&mut next, at(99), slow));
+    assert!(wake(&mut next, at(100), slow));
+    // Flying stars cannot wait that long, and the older timer changes nothing.
+    assert!(wake(&mut next, at(110), fast));
+    assert!(wake(&mut next, at(143), slow));
+    assert!(!wake(&mut next, at(200), slow));
+    assert!(wake(&mut next, at(243), slow));
 }

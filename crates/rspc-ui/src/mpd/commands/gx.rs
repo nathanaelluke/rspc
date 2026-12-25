@@ -1,4 +1,4 @@
-//! What the rspc player tells about GX, its endless mix of known and new songs.
+//! What the rspc player tells about GX, which finds known and new songs.
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -6,7 +6,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct GxSession {
-    pub on: bool,
+    /// Songs are added whenever the queue is about to end.
+    pub endless: bool,
     /// The map is there.
     pub ready: bool,
     /// What is being prepared.
@@ -38,22 +39,19 @@ pub struct GxPick {
 #[serde(default)]
 pub struct GxStars {
     pub version: u64,
-    /// The names of regions and their places from -1000 to 1000.
-    pub labels: Vec<(String, i32, i32)>,
-    /// Place, heard, fits what is typed, and the ranks from 0 to 1000 by
-    /// release, song plays, artist listeners, when it was heard, tempo, energy,
-    /// mood and texture. A rank of -1 is unknown.
-    pub stars: Vec<[i32; 12]>,
-    pub scales: GxScales,
+    /// The regions by view.
+    pub regions: HashMap<String, Vec<GxRegion>>,
+    /// Place, heard, fits what is typed, and its region in each view. What is
+    /// unknown is -1. Similar songs are next to each other.
+    pub stars: Vec<[i32; 8]>,
 }
 
-/// The values at every quarter of the ranks.
+/// Songs that belong together.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct GxScales {
-    pub released: Vec<i64>,
-    pub plays: Vec<i64>,
-    pub listeners: Vec<i64>,
-    pub listened: Vec<i64>,
-    pub tempo: Vec<i64>,
+pub struct GxRegion {
+    pub name: String,
+    /// The box that asks for these songs, and what to type into it.
+    pub input: String,
+    pub text: String,
 }

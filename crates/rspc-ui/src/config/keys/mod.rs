@@ -165,10 +165,9 @@ impl Default for KeyConfigFile {
         ]);
 
         let gx = HashMap::from([
-            (s().char('m'),                       GxActions::NextMap),
-            (s().char('M'),                       GxActions::PreviousMap),
-            (s().char('d'),                       GxActions::NextDimension),
-            (s().char('u'),                       GxActions::NextUpDimension),
+            (s().char('m'),                       GxActions::NextView),
+            (s().char('M'),                       GxActions::PreviousView),
+            (s().char('d'),                       GxActions::NextView),
         ]);
 
         #[cfg(debug_assertions)]
@@ -323,7 +322,7 @@ mod tests {
                 (Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), CommonActionFile::Up),
                 (Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::SHIFT }.into(), CommonActionFile::Up)
             ]),
-            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextMap)]),
+            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextView)]),
         };
         let expected = KeyConfig {
             global: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), GlobalAction::Quit)]),
@@ -335,7 +334,7 @@ mod tests {
             artists: HashMap::from([]),
             directories: HashMap::from([]),
             search: HashMap::from([]),
-            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextMap)]),
+            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextView)]),
             navigation: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL }.into(), CommonAction::Up),
                                        (Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::SHIFT }.into(), CommonAction::Up)]),
         };
@@ -361,7 +360,7 @@ mod tests {
                 (Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), CommonActionFile::Up),
                 (Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::SHIFT }.into(), CommonActionFile::Up),
             ]),
-            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextMap)]),
+            gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextView)]),
             #[cfg(debug_assertions)]
             logs: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), LogsActionsFile::Clear)]),
         };
@@ -381,10 +380,23 @@ mod tests {
         default.gx.remove(&Key { key: KeyCode::Char('m'), modifiers: KeyModifiers::NONE, }.into());
         // The same for b, which seeks by default.
         default.global.remove(&Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE, }.into());
-        default.gx.insert(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE, }.into(), GxActions::NextMap);
+        default.gx.insert(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE, }.into(), GxActions::NextView);
 
         let result: KeyConfig = input.try_into().unwrap();
 
         assert_eq!(result, default);
+    }
+
+    #[test]
+    fn galaxy_keys_of_the_first_beta_still_work() {
+        let keys: KeyConfigFile = ron::from_str(
+            r#"(gx: {"m": NextMap, "M": PreviousMap, "d": NextDimension, "u": NextUpDimension})"#,
+        )
+        .unwrap();
+        let next = keys
+            .gx
+            .values()
+            .filter(|action| **action == GxActions::NextView);
+        assert_eq!((keys.gx.len(), next.count()), (4, 2));
     }
 }

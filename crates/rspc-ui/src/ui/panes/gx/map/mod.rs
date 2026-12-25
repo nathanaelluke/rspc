@@ -1,72 +1,98 @@
-//! The galaxy: every song is a star, and songs that sound alike are close to
-//! each other. It has more dimensions than a screen, so it can be drawn as
-//! different kinds of maps that compare different things.
+//! The galaxy: every song is a star on a spiral that slowly turns, next to those
+//! that are similar.
 mod dots;
-mod layout;
-mod paint;
+mod spiral;
 
 use std::time::{Duration, Instant};
 
 use ratatui::{
     buffer::Buffer,
-    layout::{Position, Rect},
+    layout::{Offset, Position, Rect},
+    style::{Color, Style},
 };
 use unicode_width::UnicodeWidthStr;
 
-pub use self::layout::{Dimension, Style, View};
 use self::{
-    dots::{Dots, Window},
-    layout::{Point, Star, along_time, never_heard, on_arm, places, turned},
+    dots::{Crowd, Dots, Point, cell, nearest, rows_between},
+    spiral::{Camera, Spot, Star, unroll},
 };
-use super::look::{Look, fit, put};
-use crate::mpd::commands::gx::{GxPick, GxScales, GxSession, GxStars};
+use super::look::{Look, fit, mix, put, step};
+use crate::mpd::commands::gx::{GxPick, GxRegion, GxSession, GxStars};
 
-/// The way of the stars from one map to the next.
-const FLIGHT: Duration = Duration::from_millis(900);
-/// Time between the pictures of flying stars, and of a map that turns.
-const FRAME: Duration = Duration::from_millis(33);
-const SLOW_FRAME: Duration = Duration::from_millis(100);
+/// Time between two pictures while it turns.
+const FRAME: Duration = Duration::from_millis(100);
+/// How long the stars fly to their places in another view.
+const FLIGHT: Duration = Duration::from_millis(700);
+const FLIGHT_FRAME: Duration = Duration::from_millis(50);
 /// Radians in a second.
 const TURNING: f64 = 0.12;
-/// Stars that decide where the name of a region is on other maps.
-const NEIGHBORS: usize = 40;
-
-#[derive(Debug)]
-struct Label {
-    name: String,
-    at: Point,
-    /// The stars around it.
-    near: Vec<usize>,
-}
-
-/// What decides where the stars are.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Shown {
-    view: View,
-    center: Option<usize>,
-}
+/// Where the regions begin in the numbers of a star.
+const FIRST_VIEW: usize = 4;
+/// How many rows a click may be away from a star.
+const REACH: f64 = 3.0;
+/// How far the light around the current song goes, in rows.
+const HALO: f64 = 4.5;
+/// The part of all dots that stars fill at most. Others only give light.
+const FULL: f64 = 0.13;
+/// So many stars next to a click say which region it is.
+const VOTES: usize = 9;
 
 #[derive(Debug)]
 pub struct Map {
     pub version: Option<u64>,
+    data: GxStars,
+    view: View,
     stars: Vec<Star>,
-    labels: Vec<Label>,
-    /// The arm of the spiral for every region.
-    arms: Vec<usize>,
-    scales: GxScales,
-    shown: Option<Shown>,
-    /// Where the stars belong, where they are, and where they set off.
-    goal: Vec<Option<Point>>,
-    now: Vec<Option<Point>>,
-    from: Vec<Option<Point>>,
-    windows: [Window; 2],
-    /// How near the stars are on a map with depth.
-    near: Vec<f64>,
-    since: Option<Instant>,
+    /// The regions of this view and where their names are.
+    regions: Vec<(GxRegion, Spot)>,
+    /// Where the stars are on the screen, and how near.
+    seen: Vec<(Point, f64)>,
+    /// Since when the stars fly, and from where.
+    flight: Option<(Instant, Vec<(Point, f64)>)>,
     angle: f64,
     turned: Option<Instant>,
-    /// Where the names of regions are on the screen.
-    names: Vec<(Rect, String)>,
+    /// Where the names are on the screen.
+    names: Vec<(Rect, usize)>,
+    area: Rect,
+}
+
+/// What the regions of the galaxy are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Genre,
+    Released,
+    Plays,
+    Listeners,
+}
+
+impl View {
+    const ALL: [Self; 4] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
+
+    /// The same names as next to the boxes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Genre => "Genre",
+            Self::Released => "Released",
+            Self::Plays => "Song plays",
+            Self::Listeners => "Artist listeners",
+        }
+    }
+
+    /// Its name for the player.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Genre => "genre",
+            Self::Released => "released",
+            Self::Plays => "plays",
+            Self::Listeners => "listeners",
+        }
+    }
+
+    pub fn step(self, forward: bool) -> Self {
+        let count = Self::ALL.len();
+        Self::ALL[(self as usize + if forward { 1 } else { count - 1 }) % count]
+    }
 }
 
 /// What there is to draw.
@@ -88,469 +114,314 @@ impl Map {
     pub fn new() -> Self {
         Self {
             version: None,
+            data: GxStars::default(),
+            view: View::default(),
             stars: Vec::new(),
-            labels: Vec::new(),
-            arms: Vec::new(),
-            scales: GxScales::default(),
-            shown: None,
-            goal: Vec::new(),
-            now: Vec::new(),
-            from: Vec::new(),
-            windows: [Window::ALL; 2],
-            near: Vec::new(),
-            since: None,
+            regions: Vec::new(),
+            seen: Vec::new(),
+            flight: None,
             angle: 0.75,
             turned: None,
             names: Vec::new(),
+            area: Rect::default(),
         }
     }
 
     pub fn load(&mut self, map: GxStars) {
-        let mut stars: Vec<_> = map.stars.iter().map(Star::new).collect();
-        let small = |v: i32| f64::from(v) / 1000.0;
-        let labels: Vec<(String, Point)> = map
-            .labels
-            .into_iter()
-            .map(|(name, x, y)| (name, (small(x), small(y))))
-            .collect();
-        let far = |a: Point, b: Point| (a.0 - b.0).hypot(a.1 - b.1);
-        for star in &mut stars {
-            star.region = (0..labels.len())
-                .min_by(|a, b| far(labels[*a].1, star.at).total_cmp(&far(labels[*b].1, star.at)))
-                .unwrap_or(0);
-        }
-        // Regions next to each other become arms next to each other.
-        let mut around: Vec<usize> = (0..labels.len()).collect();
-        let angle = |region: usize| labels[region].1.1.atan2(labels[region].1.0);
-        around.sort_by(|a, b| angle(*a).total_cmp(&angle(*b)));
-        self.arms = vec![0; labels.len()];
-        for (arm, region) in around.into_iter().enumerate() {
-            self.arms[region] = arm;
-        }
-        self.labels = labels
-            .into_iter()
-            .map(|(name, at)| {
-                let mut near: Vec<usize> = (0..stars.len()).collect();
-                let count = NEIGHBORS.min(near.len());
-                if count < near.len() {
-                    near.select_nth_unstable_by(count, |a, b| {
-                        far(stars[*a].at, at).total_cmp(&far(stars[*b].at, at))
-                    });
-                    near.truncate(count);
+        self.version = Some(map.version);
+        self.data = map;
+        // These stars are others, so they cannot fly.
+        self.flight = None;
+        self.arrange();
+    }
+
+    /// Give every star its place in this view.
+    fn arrange(&mut self) {
+        let regions = self.data.regions.get(self.view.id());
+        let regions = regions.map_or(&[][..], Vec::as_slice);
+        // Genres are where their songs are. Everything else has sections.
+        let sections = (self.view != View::Genre).then_some(regions.len());
+        let stars = &self.data.stars;
+        self.stars = (unroll(stars.iter().map(|star| [star[0], star[1]])).into_iter())
+            .zip(stars)
+            .enumerate()
+            .map(|(index, (at, star))| {
+                let region = usize::try_from(star[FIRST_VIEW + self.view as usize]).ok();
+                // Always the same for a song.
+                let above = (index as f64 * 0.618).fract() * 2.0 - 1.0;
+                Star {
+                    spot: Spot::new(at, above, region.zip(sections)),
+                    heard: star[2] != 0,
+                    fits: star[3] != 0,
                 }
-                Label { name, at, near }
             })
             .collect();
-        self.stars = stars;
-        self.scales = map.scales;
-        self.version = Some(map.version);
-        // Stars of another map cannot fly to their places on this one.
-        self.shown = None;
+        self.regions = (regions.iter().enumerate())
+            .map(|(index, region)| {
+                let own = self.stars.iter().zip(stars).filter(|(_, star)| {
+                    usize::try_from(star[FIRST_VIEW + self.view as usize]) == Ok(index)
+                });
+                (
+                    region.clone(),
+                    Spot::outside(own.map(|(star, _)| star.spot)),
+                )
+            })
+            .collect();
+        self.seen.clear();
     }
 
     /// The region whose name is at this place.
-    pub fn name_at(&self, at: Position) -> Option<&str> {
-        self.names
-            .iter()
-            .find(|(area, _)| area.contains(at))
-            .map(|(_, name)| name.as_str())
+    pub fn name_at(&self, at: Position) -> Option<&GxRegion> {
+        let (_, index) = self.names.iter().find(|(area, _)| area.contains(at))?;
+        Some(&self.regions[*index].0)
+    }
+
+    /// The region that most stars next to this place belong to. Its name is
+    /// empty in a galaxy without regions.
+    pub fn region_at(&self, at: Position) -> Option<&str> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        let view = FIRST_VIEW + self.view as usize;
+        let mut near: Vec<(f64, i32)> = (self.seen.iter().zip(&self.data.stars))
+            .map(|((place, _), star)| (rows_between(*place, at, self.area), star[view]))
+            .filter(|(far, region)| *far <= REACH && (*region >= 0 || self.regions.is_empty()))
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.truncate(VOTES);
+        let votes = |region: i32| near.iter().filter(|(_, other)| *other == region).count();
+        // The nearest one wins a tie.
+        let (_, region) = near.iter().rev().max_by_key(|(_, region)| votes(*region))?;
+        let region = usize::try_from(*region)
+            .ok()
+            .and_then(|at| self.regions.get(at));
+        Some(region.map_or("", |(region, _)| region.name.as_str()))
     }
 
     /// Draws the galaxy. Returns when it needs to be drawn again because it
     /// moves.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) -> Option<Duration> {
         self.names.clear();
+        self.area = area;
         if area.height < 4 || area.width < 20 {
             return None;
         }
-        self.render_heading(area, buf, scene);
-        let plot = Rect {
-            y: area.y + 1,
-            height: area.height - 2,
-            ..area
+        let Scene { session, look, .. } = *scene;
+        let news = match (&session.working, &session.problem) {
+            (Some(working), _) => Some((working, look.dim)),
+            (None, Some(problem)) => Some((problem, look.text)),
+            (None, None) => None,
         };
-        let Scene {
-            session,
-            batch,
-            playing,
-            view,
-            look,
-            ..
-        } = *scene;
         if self.stars.is_empty() {
-            let text = match (&session.problem, &session.working) {
-                (Some(problem), _) => problem,
-                (None, Some(working)) => working,
-                (None, None) => "Getting ready",
-            };
-            let lines = textwrap::wrap(text, usize::from(plot.width.min(60)));
-            let top = plot.height.saturating_sub(lines.len() as u16) / 2;
-            for (line, y) in lines.iter().zip(top..) {
-                let pad = usize::from(plot.width).saturating_sub(line.width()) / 2;
-                let line = format!("{:pad$}{line}", "");
-                put(buf, plot, y, &line, look.dim);
-            }
+            let text = news.map_or("Getting ready", |(text, _)| text);
+            write(area, buf, area.height / 2, text, look.dim);
             return None;
         }
-
+        if self.view != scene.view {
+            self.view = scene.view;
+            self.flight = Some((scene.now, std::mem::take(&mut self.seen)));
+            self.arrange();
+        }
+        self.turn(scene);
         // Older picks may have been chosen on another version of the map.
         let current = self.version == Some(session.version);
-        let star = |pick: &GxPick| pick.star.filter(|star| current && *star < self.stars.len());
-        let picks: Vec<Option<usize>> = batch.iter().map(|pick| star(pick)).collect();
-        let center = batch
-            .iter()
-            .zip(&picks)
-            .find_map(|(pick, star)| star.filter(|_| Some(pick.id) == playing));
-        let part = self.advance(scene, center, &picks);
-        let window = Window::blend(self.windows[0], self.windows[1], part);
-
-        let mut dots = Dots::new(plot, window);
-        self.paint(plot, buf, &mut dots, window, scene, part);
-        let seen: Vec<_> = picks
-            .iter()
-            .map(|star| star.and_then(|star| self.now[star]))
-            .collect();
-        // The songs that play one after another are a constellation.
-        for pair in seen.windows(2) {
-            if let [Some(a), Some(b)] = pair {
-                dots.line(*a, *b, look.text.fg.unwrap_or_default(), f64::MAX);
-            }
-        }
-        dots.render(buf);
-
-        let mut taken = Taken::default();
-        render_picks(
-            plot,
-            buf,
-            batch.iter().zip(&seen),
-            window,
-            scene,
-            &mut taken,
-        );
-        self.render_labels(plot, buf, window, scene, &mut taken);
-        let flying = self.since.is_some();
-        if !flying {
-            self.render_scale(area, buf, scene);
-        }
-        if flying {
-            Some(FRAME)
-        } else if view.style == Style::Depth && scene.lively {
-            Some(SLOW_FRAME)
-        } else {
-            None
-        }
-    }
-
-    /// Move everything to where it is now. Returns how much of the flight is
-    /// over, from 0 to 1.
-    fn advance(
-        &mut self,
-        scene: &Scene<'_>,
-        center: Option<usize>,
-        picks: &[Option<usize>],
-    ) -> f64 {
-        let view = scene.view;
-        let shown = Shown {
-            view,
-            center: center.filter(|_| view.style == Style::Orbit),
-        };
-        let first = self.shown.is_none();
-        let mut depart = false;
-        if self.shown != Some(shown) {
-            self.goal = places(&self.stars, view, center, &self.arms);
-            self.shown = Some(shown);
-            depart = true;
-        }
-        let window = if view.style == Style::Closeup {
-            let place = |star: &Option<usize>| star.and_then(|star| self.goal[star]);
-            Window::around(picks.iter().filter_map(place))
-        } else {
-            Window::ALL
-        };
-        let before = self.part(scene.now);
-        if depart || window != self.windows[1] {
-            self.windows = [
-                Window::blend(self.windows[0], self.windows[1], before),
-                window,
-            ];
-            self.from = std::mem::take(&mut self.now);
-            self.since = Some(scene.now);
-        }
-        if first {
-            self.since = None;
-        }
-
-        // It rests while nothing plays.
-        if view.style == Style::Depth {
-            if scene.lively
-                && let Some(last) = self.turned
-            {
-                let time = scene.now.duration_since(last).as_secs_f64().min(0.5);
-                self.angle = (self.angle + time * TURNING) % std::f64::consts::TAU;
-            }
-            self.turned = Some(scene.now);
-            let seen = |star| turned(star, view, self.angle);
-            let seen: Vec<_> = self.stars.iter().map(seen).collect();
-            self.goal = seen.iter().map(|star| Some(star.as_ref()?.0)).collect();
-            self.near = seen
-                .into_iter()
-                .map(|star| star.map_or(0.0, |s| s.1))
-                .collect();
-        } else {
-            self.turned = None;
-        }
-
-        let part = self.part(scene.now);
-        if part >= 1.0 {
-            self.since = None;
-            self.now.clone_from(&self.goal);
-            return 1.0;
-        }
-        self.now = self
-            .from
-            .iter()
-            .zip(&self.goal)
-            .map(|places| match places {
-                (Some(from), Some(to)) => Some((
-                    from.0 + (to.0 - from.0) * part,
-                    from.1 + (to.1 - from.1) * part,
-                )),
-                (Some(from), None) if part < 0.5 => Some(*from),
-                (None, Some(to)) if part >= 0.5 => Some(*to),
-                _ => None,
+        let picks: Vec<(&GxPick, Point)> = (scene.batch.iter())
+            .filter_map(|pick| {
+                let star = pick.star.filter(|_| current)?;
+                Some((*pick, self.seen.get(star)?.0))
             })
             .collect();
-        part
+
+        let playing = (picks.iter())
+            .find(|(pick, _)| Some(pick.id) == scene.playing)
+            .and_then(|(_, at)| cell(*at, area));
+        let mut dots = Dots::new(area);
+        self.paint(area, buf, &mut dots, look, playing);
+        dots.render(buf);
+
+        for (pick, at) in &picks {
+            let playing = Some(pick.id) == scene.playing;
+            if let Some(at) = cell(*at, area).filter(|_| !playing) {
+                buf.set_string(at.x, at.y, "●", Style::new().fg(look.heard));
+            }
+        }
+        // The song that plays is above all others.
+        if let Some(at) = playing {
+            buf.set_string(at.x, at.y, "●", look.strong);
+        }
+        let message = news.map(|(text, style)| write(area, buf, area.height - 1, text, style));
+        // Names that move would be in the way.
+        if self.flight.is_some() {
+            return Some(FLIGHT_FRAME);
+        }
+        if !scene.lively {
+            self.render_names(area, buf, scene, message);
+        }
+        scene.lively.then_some(FRAME)
     }
 
-    fn part(&self, now: Instant) -> f64 {
-        let Some(since) = self.since else { return 1.0 };
-        let part = now.duration_since(since).as_secs_f64() / FLIGHT.as_secs_f64();
-        if part >= 1.0 {
-            return 1.0;
+    /// Turn on. It rests while nothing plays.
+    fn turn(&mut self, scene: &Scene<'_>) {
+        if scene.lively
+            && let Some(last) = self.turned
+        {
+            let time = scene.now.duration_since(last).as_secs_f64().min(0.5);
+            self.angle = (self.angle + time * TURNING) % std::f64::consts::TAU;
+        }
+        self.turned = Some(scene.now);
+        if scene.lively || self.seen.is_empty() || self.flight.is_some() {
+            let camera = Camera::new(self.angle);
+            self.seen.clear();
+            self.seen
+                .extend(self.stars.iter().map(|star| star.spot.seen(&camera)));
+        }
+        let Some((since, from)) = &self.flight else {
+            return;
+        };
+        let time = scene.now.duration_since(*since).as_secs_f64() / FLIGHT.as_secs_f64();
+        if time >= 1.0 {
+            self.flight = None;
+            return;
         }
         // Slow at both ends.
-        part * part * (3.0 - 2.0 * part)
+        let part = time * time * (3.0 - 2.0 * time);
+        let between = |a: f64, b: f64| a + (b - a) * part;
+        for ((to, near), (from, was)) in self.seen.iter_mut().zip(from) {
+            *to = (between(from.0, to.0), between(from.1, to.1));
+            *near = between(*was, *near);
+        }
     }
 
-    fn render_heading(&self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) {
-        let Scene {
-            session,
-            view,
-            look,
-            ..
-        } = *scene;
-        if self.stars.is_empty() {
-            return;
-        }
-        // The other maps use light for something else.
-        let legend: &[_] = match view.style {
-            Style::Contours | Style::Depth | Style::Light => &[],
-            _ => &[("● heard", look.heard), ("● new", look.new)],
-        };
-        let width: usize = legend.iter().map(|(text, _)| text.width() + 2).sum();
-        let left = usize::from(area.width).saturating_sub(width);
-        let mut x = area.x + left as u16;
-        for (text, color) in legend {
-            buf.set_string(x + 2, area.y, text, look.dim);
-            buf[(x + 2, area.y)].set_fg(*color);
-            x += 2 + text.width() as u16;
-        }
-        let (text, style) = match (&session.working, &session.problem) {
-            (Some(working), _) => (format!("{working}..."), look.dim),
-            (None, Some(problem)) => (problem.clone(), look.strong),
-            (None, None) => (view.title(), look.dim),
-        };
-        put(buf, area, 0, fit(&text, left).trim_end(), style);
-    }
-
-    /// Where the name of a region is on this map: in the middle of its songs.
-    fn label_place(&self, region: usize, view: View) -> Option<Point> {
-        let label = &self.labels[region];
-        match (view.style, view.across, view.up) {
-            (Style::Spiral, _, Dimension::Sound) if self.since.is_none() => {
-                let turn = self.arms[region] as f64 / self.arms.len() as f64;
-                return Some(on_arm(turn, 0.8));
-            }
-            (
-                Style::Nebula | Style::Stars | Style::Contours | Style::Countries | Style::Closeup,
-                Dimension::Sound,
-                Dimension::Sound,
-            ) if self.since.is_none() => return Some(label.at),
-            _ => {}
-        }
-        // Regions are where you listened to them, not where new songs wait.
-        let by_time = [view.across, view.up].contains(&Dimension::Listened);
-        let places: Vec<Point> = label
-            .near
-            .iter()
-            .filter(|star| !by_time || self.stars[**star].heard)
-            .filter_map(|star| self.now[*star])
-            .collect();
-        let count = places.len() as f64;
-        (!places.is_empty()).then(|| {
-            (
-                places.iter().map(|at| at.0).sum::<f64>() / count,
-                places.iter().map(|at| at.1).sum::<f64>() / count,
-            )
-        })
-    }
-
-    fn render_labels(
+    fn render_names(
         &mut self,
-        plot: Rect,
+        area: Rect,
         buf: &mut Buffer,
-        window: Window,
         scene: &Scene<'_>,
-        taken: &mut Taken,
+        message: Option<Rect>,
     ) {
         let look = scene.look;
-        let sounds = scene
-            .session
-            .inputs
-            .get("sound")
-            .cloned()
-            .unwrap_or_default();
-        for region in 0..self.labels.len() {
-            let place = self.label_place(region, scene.view);
-            let Some(at) = place.and_then(|at| window.cell(at, plot)) else {
-                continue;
-            };
-            let name = &self.labels[region].name;
+        let camera = Camera::new(self.angle);
+        let mut taken: Vec<Rect> = message.into_iter().collect();
+        for (index, (region, spot)) in self.regions.iter().enumerate() {
+            let name = &region.name;
             let width = name.width() as u16;
-            if width + 2 > plot.width {
+            if width == 0 || width > area.width {
                 continue;
             }
-            let x =
-                at.x.saturating_sub(width / 2)
-                    .clamp(plot.x + 1, plot.right() - width - 1);
-            // Leave a space on both sides.
-            let Some(area) = taken.near(Rect::new(x - 1, at.y, width + 2, 1), plot) else {
-                continue;
-            };
-            let style = if has(&sounds, name) {
-                look.strong
-            } else {
-                look.text
-            };
-            put(buf, area, 0, &format!(" {name} "), style);
-            self.names.push((area, name.clone()));
-        }
-    }
-
-    fn render_scale(&self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) {
-        let Scene { view, look, .. } = *scene;
-        let bottom = area.height - 1;
-        if !view.style.is_flat() {
-            // From the middle to the rim, or from dark to light.
-            let mut ends = match (view.style, view.across) {
-                (Style::Spiral, Dimension::Sound) => Dimension::Listened.scale(&self.scales),
-                (Style::Spiral, across) => across.scale(&self.scales),
-                (Style::Light, _) => view.extra().scale(&self.scales),
-                _ => Vec::new(),
-            };
-            if let (Some(low), Some(high)) = (ends.pop(), ends.drain(..).next()) {
-                let text = if view.style == Style::Light {
-                    format!("○ {high}   ● {low}")
-                } else {
-                    format!("● {low}   ○ {high}")
-                };
-                let pad = usize::from(area.width).saturating_sub(text.width()) / 2;
-                put(buf, area, bottom, &format!("{:pad$}{text}", ""), look.dim);
-            }
-            return;
-        }
-        if view.style == Style::Closeup {
-            return;
-        }
-        self.render_across(area, buf, view.across, look);
-        let up = view.up.scale(&self.scales);
-        if let (Some(low), Some(high)) = (up.first(), up.last()) {
-            for (y, text) in [(1, high), (area.height.saturating_sub(2), low)] {
-                put(buf, area, y, text, look.dim);
+            let at = nearest(spot.seen(&camera).0, area);
+            let x = at.x.saturating_sub(width / 2);
+            let x = x.clamp(area.x, area.right() - width);
+            // Names must not cover each other or read as one.
+            let place = [0, -1, 1, -2, 2]
+                .into_iter()
+                .map(|y| Rect::new(x, at.y, width, 1).offset(Offset { x: 0, y }))
+                .find(|place| {
+                    let wide = Rect {
+                        x: place.x.saturating_sub(1),
+                        width: width + 2,
+                        ..*place
+                    };
+                    area.intersection(*place) == *place
+                        && !taken.iter().any(|other| other.intersects(wide))
+                });
+            if let Some(place) = place {
+                let chosen = asked(scene.session, region);
+                let style = if chosen { look.strong } else { look.dim };
+                put(buf, place, 0, name, style);
+                taken.push(place);
+                self.names.push((place, index));
             }
         }
     }
 
-    fn render_across(&self, area: Rect, buf: &mut Buffer, across: Dimension, look: &Look) {
-        let values = across.scale(&self.scales);
-        if values.is_empty() {
-            return;
-        }
-        let bottom = area.bottom() - 1;
-        let mut free = area.x;
-        let mut write = |place: f64, text: &str| {
-            let width = text.width() as u16;
-            let (part, _) = Window::ALL.part((place, 0.0));
-            let x = area.x + (part * f64::from(area.width)) as u16;
-            let x = x
-                .saturating_sub(width / 2)
-                .clamp(area.x, area.right().saturating_sub(width).max(area.x));
-            if x >= free {
-                buf.set_stringn(x, bottom, text, width.into(), look.dim);
-                free = x + width + 2;
-            }
+    /// Everything below the names. Light gathers where many songs are, and
+    /// around the song that plays.
+    fn paint(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        dots: &mut Dots,
+        look: &Look,
+        playing: Option<Position>,
+    ) {
+        let size = (usize::from(area.width), usize::from(area.height));
+        let fitting = (self.stars.iter().zip(&self.seen))
+            .filter(|(star, _)| star.fits)
+            .map(|(_, (at, _))| *at);
+        let crowd = Crowd::new(fitting, size, (3.0, 1.5));
+        let light = |at: Position| {
+            let glow = crowd.at((at.x - area.x).into(), (at.y - area.y).into());
+            let glow = 0.19 * step(glow.clamp(0.0, 1.0).powf(0.7), 12);
+            let halo = playing.map_or(0.0, |song| {
+                let (x, y) = (at.x.abs_diff(song.x), at.y.abs_diff(song.y));
+                // A cell is twice as high as it is wide.
+                let far = (f64::from(x) / 2.0).hypot(y.into());
+                0.3 * step((1.0 - far / HALO).max(0.0).powf(1.5), 12)
+            });
+            glow + halo * (1.0 - glow)
         };
-        let last = (values.len() - 1).max(1) as f64;
-        for (index, value) in values.iter().enumerate() {
-            let rank = index as f64 / last * 2.0 - 1.0;
-            let place = if across == Dimension::Listened {
-                along_time(rank)
-            } else {
-                rank
-            };
-            write(place, value);
+        // Without a known background there is nothing to make lighter.
+        let behind: Vec<Color> = (look.background.iter())
+            .flat_map(|dark| {
+                let light = &light;
+                (area.positions()).map(move |at| mix(*dark, look.bright, light(at)))
+            })
+            .collect();
+        for (at, color) in area.positions().zip(&behind) {
+            if Some(*color) != look.background {
+                buf[at].set_bg(*color);
+            }
         }
-        if across == Dimension::Listened {
-            write(never_heard(), "never heard");
+        // What is hardly seen must not be darker than the light behind it.
+        let faint = |at: Point, part: f64| {
+            let index = cell(at, area)
+                .map(|at| usize::from(at.y - area.y) * size.0 + usize::from(at.x - area.x));
+            let behind = index.and_then(|index| behind.get(index));
+            behind.map_or(look.outside, |color| mix(*color, look.heard, part))
+        };
+        // Too many dots would hide the shape, so the others only give light.
+        let room = FULL * (size.0 * size.1 * 8) as f64;
+        let fitting = self.stars.iter().filter(|star| star.fits).count();
+        // The fewer songs fit, the clearer each one is.
+        let rare = 0.3 * (1.0 - fitting as f64 / self.stars.len().max(1) as f64);
+        let part = |count: usize| room / count.max(1) as f64;
+        let (fitting, others) = (part(fitting), part(self.stars.len() - fitting));
+        for (index, (star, (at, near))) in self.stars.iter().zip(&self.seen).enumerate() {
+            // Spread evenly, and always the same ones.
+            let turn = (index as f64 * 0.618).fract();
+            if turn >= if star.fits { fitting } else { others } {
+                continue;
+            }
+            if !star.fits {
+                dots.star(*at, faint(*at, 0.12), 0.0);
+                continue;
+            }
+            // What is far away is darker.
+            let glow = step(crowd.near(*at).min(1.0) * (0.45 + near * 0.75), 8);
+            if star.heard {
+                dots.star(
+                    *at,
+                    mix(look.new, look.bright, 0.25 + rare + glow * (0.75 - rare)),
+                    2.0,
+                );
+            } else {
+                dots.star(
+                    *at,
+                    mix(look.outside, look.heard, 0.35 + rare + glow * 0.35),
+                    1.0,
+                );
+            }
         }
     }
 }
 
-/// The songs of a batch, and the title of the one that plays.
-fn render_picks<'a>(
-    plot: Rect,
-    buf: &mut Buffer,
-    batch: impl Iterator<Item = (&'a &'a GxPick, &'a Option<Point>)>,
-    window: Window,
-    scene: &Scene<'_>,
-    taken: &mut Taken,
-) {
-    let look = scene.look;
-    // These are about the songs around you.
-    let titles = matches!(scene.view.style, Style::Closeup | Style::Orbit);
-    let mut batch: Vec<_> = batch.collect();
-    // The title goes first, so that it finds room.
-    batch.sort_by_key(|(pick, _)| Some(pick.id) != scene.playing);
-    for (pick, at) in batch {
-        let Some(at) = at.and_then(|at| window.cell(at, plot)) else {
-            continue;
-        };
-        let title = fit(&pick.title, 28);
-        let title = title.trim_end();
-        let playing = Some(pick.id) == scene.playing;
-        let text = if playing {
-            format!(" {title} ")
-        } else if titles {
-            format!("● {title}")
-        } else {
-            "●".to_owned()
-        };
-        let width = text.width() as u16;
-        if width > plot.width {
-            continue;
-        }
-        let mut x = at.x.min(plot.right() - width);
-        if playing && scene.view.style == Style::Orbit {
-            x = at.x.saturating_sub(width / 2).max(plot.x);
-        }
-        if let Some(area) = taken.near(Rect::new(x, at.y, width, 1), plot) {
-            let style = if playing { look.selected } else { look.text };
-            put(buf, area, 0, &text, style);
-            if !playing {
-                put(buf, area, 0, "●", look.strong);
-            }
-        }
+/// Whether the boxes ask for this region already.
+pub fn asked(session: &GxSession, region: &GxRegion) -> bool {
+    let typed = session.inputs.get(&region.input).map_or("", String::as_str);
+    if region.input == "sound" {
+        has(typed, &region.text)
+    } else {
+        typed == region.text
     }
 }
 
@@ -560,40 +431,11 @@ pub fn has(list: &str, name: &str) -> bool {
         .any(|item| item.trim().eq_ignore_ascii_case(name))
 }
 
-/// Texts must not cover each other.
-#[derive(Default)]
-struct Taken(Vec<Rect>);
-
-impl Taken {
-    /// This area, or a free one next to it.
-    fn near(&mut self, wanted: Rect, bounds: Rect) -> Option<Rect> {
-        let beside = i32::from(wanted.width.min(2));
-        let area = [
-            (0, 0),
-            (beside, 0),
-            (-beside, 0),
-            (0, -1),
-            (0, 1),
-            (beside, -1),
-            (beside, 1),
-            (0, -2),
-            (0, 2),
-        ]
-        .into_iter()
-        .map(|(x, y)| wanted.offset(ratatui::layout::Offset { x, y }))
-        .find(|area| {
-            bounds.intersection(*area) == *area
-                && !self.0.iter().any(|other| {
-                    // Texts next to each other would read as one.
-                    let wide = Rect {
-                        x: other.x.saturating_sub(1),
-                        width: other.width + 2,
-                        ..*other
-                    };
-                    wide.intersects(*area)
-                })
-        })?;
-        self.0.push(area);
-        Some(area)
-    }
+/// A line of text in the middle.
+fn write(area: Rect, buf: &mut Buffer, y: u16, text: &str, style: Style) -> Rect {
+    let text = fit(text, text.width().min(area.width.into()));
+    let width = text.width() as u16;
+    let place = Rect::new(area.x + (area.width - width) / 2, area.y + y, width, 1);
+    put(buf, place, 0, &text, style);
+    place
 }

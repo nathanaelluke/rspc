@@ -172,7 +172,6 @@ fn invent() -> (Galaxy, History) {
                     track: track.clone(),
                     plays: Some((artist.2 as f32 * rng.random_range(0.2..30.0)) as u64),
                     tags,
-                    tempo: Some(rng.random_range(70.0..170.0)),
                     at: None,
                 },
             );

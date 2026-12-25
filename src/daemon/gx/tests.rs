@@ -57,15 +57,23 @@ impl Fixture {
         let start = queue.iter().position(|(id, _)| Some(*id) == current);
         queue.len() - start.map_or(0, |index| index + 1)
     }
+    /// Nothing but music from an endless queue.
     async fn started() -> Self {
         let fixture = Self::new().await;
-        fixture.send(&["rspc_gx_start"]).await;
+        fixture.send(&["clear"]).await;
+        fixture.send(&["rspc_gx_endless", "1"]).await;
         fixture
             .until("start", async |f: &Fixture| {
-                f.engine.playback().await.playing && f.upcoming().await >= 9
+                f.engine.playback().await.playing && f.upcoming().await >= 5
             })
             .await;
         fixture
+    }
+    async fn add(&self, count: &str) {
+        let before = self.queue().await.len();
+        self.send(&["rspc_gx_add", count]).await;
+        self.until("songs", async |f: &Fixture| f.queue().await.len() > before)
+            .await;
     }
     fn planned(&self) -> Vec<Planned> {
         self.engine.gx.state().saved.planned.clone()
@@ -73,56 +81,233 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn plays_without_end_and_gives_the_old_queue_back() {
+async fn adds_the_songs_that_were_asked_for() {
     let f = Fixture::new().await;
     f.send(&["play", "1"]).await;
     f.send(&["random", "1"]).await;
     let before = f.queue().await;
-    f.send(&["rspc_gx_start"]).await;
-    f.until("start", async |f: &Fixture| f.upcoming().await >= 9)
-        .await;
-    assert!(f.queue().await.iter().all(|(_, planned)| *planned));
-    assert!(f.send(&["status"]).await.contains("random: 0"));
+    let current = f.current().await;
+    f.add("12").await;
+    let queue = f.queue().await;
+    assert_eq!(queue[..before.len()], before);
+    assert_eq!(queue.len(), before.len() + 12);
+    // Nothing else changes.
+    assert_eq!(f.current().await, current);
+    assert!(f.send(&["status"]).await.contains("random: 1"));
     let planned = f.planned();
-    let first: Vec<_> = planned
-        .iter()
-        .take_while(|song| song.batch == planned[0].batch)
-        .collect();
-    assert_eq!(first.len(), 5);
-    assert!(first.iter().any(|song| song.pick.heard));
-    assert!(first.iter().any(|song| !song.pick.heard));
+    let mut sizes = Vec::new();
+    for songs in planned.chunk_by(|a, b| a.batch == b.batch) {
+        sizes.push(songs.len());
+    }
+    // All of them are similar.
+    assert_eq!(sizes, [12]);
+    assert!(planned.iter().any(|song| song.pick.heard));
+    assert!(planned.iter().any(|song| !song.pick.heard));
 
-    let mut played = HashSet::new();
-    for _ in 0..30 {
-        // Far enough into the song that moving on is no judgement.
-        f.send(&["seekcur", "140"]).await;
-        let current = f.current().await.unwrap();
-        assert!(played.insert(current));
+    // The box says how many when the command does not.
+    f.send(&["rspc_gx_set", "songs", "3"]).await;
+    f.send(&["rspc_gx_add"]).await;
+    f.until("three more", async |f: &Fixture| f.planned().len() == 15)
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.queue().await.len(), before.len() + 15);
+    let songs: HashSet<_> = f.planned().into_iter().map(|song| song.pick.uri).collect();
+    assert_eq!(songs.len(), 15);
+    for count in ["0", "501", "many"] {
+        let args = ["rspc_gx_add".to_owned(), count.into()];
+        assert!(protocol::execute(&f.engine, &args).await.is_err());
+    }
+}
+
+/// Play a song from the galaxy. Returns its ID.
+async fn click(f: &Fixture, region: &str) -> u32 {
+    f.send(&["rspc_gx_play", "genre", region]).await;
+    let id = f.current().await.unwrap();
+    assert!(f.engine.playback().await.playing);
+    assert!(f.planned().iter().any(|song| song.id == id));
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_fit_what_was_typed_when_they_were_asked_for() {
+    let f = Fixture::new().await;
+    f.send(&["clear"]).await;
+    for decade in ["80s", "90s", "00s"] {
+        f.send(&["rspc_gx_set", "released", decade]).await;
+        f.send(&["rspc_gx_add", "4"]).await;
+    }
+    f.send(&["rspc_gx_set", "released", ""]).await;
+    f.until("all songs", async |f: &Fixture| f.queue().await.len() == 12)
+        .await;
+    let player = f.engine.player.lock().await;
+    let decades = player.queue.entries.iter().map(|entry| {
+        let year = entry.track.release_date.as_ref().unwrap();
+        year[2..3].to_owned()
+    });
+    assert_eq!(decades.collect::<String>(), "888899990000");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_from_the_galaxy_replaces_the_current_one() {
+    let f = Fixture::new().await;
+    f.send(&["rspc_gx"]).await;
+    f.until("a map", async |f: &Fixture| {
+        f.engine.gx.state().galaxy.is_some()
+    })
+    .await;
+    let own = f.queue().await;
+    f.send(&["play", "1"]).await;
+    f.send(&["seekcur", "120"]).await;
+    let track = f.engine.playback().await.entry.unwrap().track;
+    let mut songs = HashSet::new();
+    let mut last = 0;
+    for option in ["random", "single", "consume", "repeat"].repeat(3) {
+        f.send(&[option, "1"]).await;
+        last = click(&f, "jazz").await;
+        assert_eq!(f.queue().await, [own[0], (last, true), own[2]]);
+        songs.insert(f.planned().pop().unwrap().pick.uri);
+        f.send(&[option, "0"]).await;
+    }
+    assert!(songs.len() > 3);
+    // The song before it was heard once.
+    let key = history::key(&track.name, &track.artists[0]);
+    assert_eq!(
+        f.engine.gx.state().history.as_ref().unwrap().songs()[&key].plays,
+        1
+    );
+    // Nothing happens if there is no such place.
+    for (view, region) in [("genre", "no such region"), ("no such view", "")] {
+        let args = ["rspc_gx_play".to_owned(), view.into(), region.into()];
+        assert!(protocol::execute(&f.engine, &args).await.is_err());
+    }
+    assert_eq!(f.current().await, Some(last));
+    // Other views have other regions.
+    f.send(&["rspc_gx_play", "released", "80s"]).await;
+    last = f.current().await.unwrap();
+    let track = f.engine.playback().await.entry.unwrap().track;
+    assert!(track.release_date.unwrap().starts_with("198"));
+    // Songs that were heard before can be left out, on the map as well.
+    for (share, heard) in [("none", false), ("all", true)] {
+        f.send(&["rspc_gx_set", "heard", share]).await;
+        for _ in 0..5 {
+            f.send(&["rspc_gx_play", "genre", ""]).await;
+            last = f.current().await.unwrap();
+            let right = |song: &Planned| song.id == last && song.pick.heard == heard;
+            assert!(f.planned().iter().any(right));
+        }
+        let map = f.engine.gx.stars();
+        for star in map["stars"].as_array().unwrap() {
+            assert_eq!(star[3] == 1, (star[2] == 1) == heard);
+        }
+    }
+    f.send(&["rspc_gx_set", "heard", ""]).await;
+    // Then the queue goes on.
+    f.send(&["next"]).await;
+    assert_eq!(f.current().await, Some(own[2].0));
+
+    // A paused song is replaced as well.
+    f.send(&["pause", "1"]).await;
+    let paused = click(&f, "").await;
+    assert_eq!(f.queue().await, [own[0], (last, true), (paused, true)]);
+    // While nothing plays, no song has to go.
+    f.send(&["play", "0"]).await;
+    f.send(&["stop"]).await;
+    let id = click(&f, "jazz").await;
+    let all = [own[0], (id, true), (last, true), (paused, true)];
+    assert_eq!(f.queue().await, all);
+    f.send(&["clear"]).await;
+    let id = click(&f, "jazz").await;
+    assert_eq!(f.queue().await, [(id, true)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_from_the_galaxy_that_fails_is_passed() {
+    let f = Fixture::started().await;
+    let next = f.queue().await[1].0;
+    let id = click(&f, "jazz").await;
+    f.engine.gx_failed(Some(id));
+    f.until("the next song", async |f: &Fixture| {
+        f.current().await == Some(next)
+    })
+    .await;
+    assert!(f.queue().await.iter().all(|(other, _)| *other != id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_songs_play_when_nothing_else_does() {
+    let f = Fixture::new().await;
+    f.send(&["stop"]).await;
+    let before = f.queue().await.len();
+    f.add("4").await;
+    f.until("music", async |f: &Fixture| {
+        f.engine.playback().await.playing
+    })
+    .await;
+    assert_eq!(f.current().await, Some(f.queue().await[before].0));
+    // Without an endless queue, it ends.
+    for _ in 0..4 {
         f.send(&["next"]).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!f.engine.playback().await.playing);
+    assert_eq!(f.queue().await.len(), before + 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_song_is_added_twice_when_only_a_few_fit() {
+    let f = Fixture::new().await;
+    f.send(&["rspc_gx_set", "sound", "jazz"]).await;
+    f.send(&["rspc_gx_set", "released", "1990 to 1992"]).await;
+    f.send(&["rspc_gx_add", "500"]).await;
+    f.until("an explanation", async |f: &Fixture| {
+        f.engine.gx.snapshot()["problem"].is_string()
+    })
+    .await;
+    let planned = f.planned();
+    let songs: HashSet<_> = planned.iter().map(|song| &song.pick.uri).collect();
+    assert_eq!(songs.len(), planned.len());
+    assert!(planned.len() < 100);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endless_queue_goes_on_after_the_songs_in_it() {
+    let f = Fixture::new().await;
+    f.send(&["play", "0"]).await;
+    let own = f.queue().await;
+    f.send(&["rspc_gx_endless", "1"]).await;
+    let mut played = HashSet::new();
+    for _ in 0..80 {
+        f.send(&["seekcur", "140"]).await;
+        assert!(played.insert(f.current().await.unwrap()));
         f.until("more songs", async |f: &Fixture| f.upcoming().await >= 5)
             .await;
+        f.send(&["next"]).await;
+        assert!(f.engine.playback().await.playing);
     }
-    assert!(f.queue().await.len() <= 25);
+    // Old songs from GX make room, those of the user do not.
+    let queue = f.queue().await;
+    assert!(queue.len() <= 65);
+    assert_eq!(queue[..own.len()], own);
 
-    let current = f.current().await.unwrap();
-    f.send(&["rspc_gx_stop"]).await;
-    let restored = f.queue().await;
-    let ids: Vec<_> = restored.iter().map(|(id, _)| *id).collect();
-    let mut expected: Vec<_> = before.iter().map(|(id, _)| *id).collect();
-    expected.insert(2, current);
-    assert_eq!(ids, expected);
-    assert_eq!(f.current().await, Some(current));
-    assert!(f.engine.playback().await.playing);
-    assert!(f.send(&["status"]).await.contains("random: 1"));
+    f.send(&["rspc_gx_endless", "0"]).await;
+    let rest = f.upcoming().await;
+    for _ in 0..rest {
+        f.send(&["next"]).await;
+        assert!(f.engine.playback().await.playing);
+    }
     f.send(&["next"]).await;
-    f.until("the borrowed song leaves", async |f: &Fixture| {
-        f.queue().await == before
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!f.engine.playback().await.playing);
+    // Switched on again after the end, it plays at once.
+    f.send(&["rspc_gx_endless", "1"]).await;
+    f.until("music", async |f: &Fixture| {
+        f.engine.playback().await.playing
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn queued_songs_play_before_the_next_choice() {
+async fn queued_songs_play_before_an_endless_queue_goes_on() {
     let f = Fixture::started().await;
     let own = f.send(&["addid", "spotify:track:demo2"]).await;
     let own: u32 = own.trim().strip_prefix("Id: ").unwrap().parse().unwrap();
@@ -136,10 +321,19 @@ async fn queued_songs_play_before_the_next_choice() {
         queue[index + 1] == (own, false)
     })
     .await;
-    f.send(&["rspc_gx_stop"]).await;
-    let queue = f.queue().await;
-    let index = queue.iter().position(|(id, _)| *id == own).unwrap();
-    assert_eq!(Some(queue[index - 1].0), f.current().await);
+    // The same for songs that were asked for.
+    f.send(&["rspc_gx_add", "2"]).await;
+    f.until("added songs move up", async |f: &Fixture| {
+        let planned = f.planned();
+        let asked: Vec<_> = (planned.iter())
+            .filter(|song| !song.endless)
+            .map(|song| song.id)
+            .collect();
+        let queue: Vec<_> = f.queue().await.into_iter().map(|(id, _)| id).collect();
+        let index = queue.iter().position(|id| *id == own).unwrap();
+        asked.len() == 2 && queue[index + 1..index + 3] == asked
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -191,55 +385,6 @@ async fn typed_wishes_replace_what_was_planned() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn skipping_goes_through_the_batch_and_a_new_batch_can_be_requested() {
-    let f = Fixture::started().await;
-    let batch = |f: &Fixture, id: Option<u32>| {
-        let songs = f.planned();
-        songs.iter().find(|song| Some(song.id) == id).unwrap().batch
-    };
-    let first = batch(&f, f.current().await);
-    // Skipping says nothing about the rest of the batch.
-    for _ in 0..4 {
-        f.send(&["next"]).await;
-        assert_eq!(batch(&f, f.current().await), first);
-    }
-    f.send(&["next"]).await;
-    assert_ne!(batch(&f, f.current().await), first);
-    f.until("more songs", async |f: &Fixture| f.upcoming().await >= 5)
-        .await;
-
-    let known: HashSet<_> = f.planned().iter().map(|song| song.id).collect();
-    f.send(&["rspc_gx_next"]).await;
-    f.until("another batch", async |f: &Fixture| {
-        f.current().await.is_some_and(|id| !known.contains(&id))
-    })
-    .await;
-    assert!(f.engine.playback().await.playing);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn starting_again_during_a_song_leaves_no_stray_songs() {
-    let f = Fixture::new().await;
-    f.send(&["play", "1"]).await;
-    let before = f.queue().await;
-    for _ in 0..3 {
-        f.send(&["rspc_gx_start"]).await;
-        f.until("start", async |f: &Fixture| f.upcoming().await >= 9)
-            .await;
-        f.send(&["rspc_gx_stop"]).await;
-        // Only the song that is playing stays, after the one it interrupted.
-        let queue = f.queue().await;
-        assert_eq!(queue.len(), before.len() + 1);
-        assert_eq!(Some(queue[2].0), f.current().await);
-    }
-    f.send(&["next"]).await;
-    f.until("the borrowed song leaves", async |f: &Fixture| {
-        f.queue().await == before
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn skipping_works_with_shuffle() {
     let f = Fixture::started().await;
     f.send(&["random", "1"]).await;
@@ -259,7 +404,7 @@ async fn skipping_works_with_shuffle() {
 async fn playback_goes_on_once_something_fits_again() {
     let f = Fixture::started().await;
     let run_dry = async || {
-        f.send(&["rspc_gx_set", "artists", "Nobody Real"]).await;
+        f.send(&["rspc_gx_set", "sound", "polka"]).await;
         f.until("nothing fits", async |f: &Fixture| {
             f.upcoming().await == 0 && f.engine.gx.snapshot()["problem"].is_string()
         })
@@ -268,7 +413,7 @@ async fn playback_goes_on_once_something_fits_again() {
         assert!(!f.engine.playback().await.playing);
     };
     run_dry().await;
-    f.send(&["rspc_gx_set", "artists", ""]).await;
+    f.send(&["rspc_gx_set", "sound", ""]).await;
     f.until("music", async |f: &Fixture| {
         f.engine.playback().await.playing && f.upcoming().await >= 5
     })
@@ -284,52 +429,59 @@ async fn playback_goes_on_once_something_fits_again() {
     // Silence that the user asked for stays.
     run_dry().await;
     f.send(&["stop"]).await;
-    f.send(&["rspc_gx_set", "artists", ""]).await;
+    f.send(&["rspc_gx_set", "sound", ""]).await;
     f.until("songs", async |f: &Fixture| f.upcoming().await >= 5)
         .await;
     assert!(!f.engine.playback().await.playing);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_queue_from_before_a_crash_does_not_come_back_twice() {
-    for playing in [false, true] {
-        let f = Fixture::new().await;
-        f.send(&["play", "1"]).await;
-        let before = f.queue().await;
-        f.send(&["rspc_gx_start"]).await;
-        f.until("start", async |f: &Fixture| f.upcoming().await >= 9)
-            .await;
-        // The file with the queue was older than the one about GX.
-        let aside = f.engine.gx.state().aside.clone().unwrap();
-        {
-            let mut player = f.engine.player.lock().await;
-            let old = aside.entries.clone();
-            player.queue.entries.splice(0..0, old);
-            if playing {
-                player.queue.current = aside.current;
-            }
-        }
-        f.send(&["rspc_gx_stop"]).await;
-        let mut queue = f.queue().await;
-        if !playing {
-            // The song of GX that still plays.
-            queue.remove(2);
-        }
-        assert_eq!(queue, before);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn clearing_the_queue_ends_the_session() {
+async fn clearing_the_queue_ends_an_endless_one() {
     let f = Fixture::started().await;
     f.send(&["clear"]).await;
     f.send(&["add", "spotify:track:demo1"]).await;
     f.send(&["play", "0"]).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.queue().await.len(), 1);
-    assert_eq!(f.engine.gx.snapshot()["on"], false);
-    f.send(&["rspc_gx_stop"]).await;
-    assert_eq!(f.queue().await.len(), 1);
+    assert_eq!(f.engine.gx.snapshot()["endless"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_that_the_first_beta_set_aside_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx = tokio::sync::mpsc::unbounded_channel().0;
+    let mut engine = Engine::new(true, dir.path().join("queue.json"), tx)
+        .await
+        .unwrap();
+    let path = dir.path().join("queue.gx-queue.json");
+    let all = {
+        let mut player = engine.player.lock().await;
+        let entries = player.queue.entries.clone();
+        // One song of GX plays, and one was saved in both places.
+        let aside = json!({"entries": entries[..2], "current": entries[1].id, "random": true});
+        std::fs::write(&path, aside.to_string()).unwrap();
+        player.queue.entries.remove(0);
+        player.queue.current = Some(entries[2].id);
+        entries.iter().map(|entry| entry.id).collect::<Vec<_>>()
+    };
+    Arc::get_mut(&mut engine).unwrap().gx.files = Some(Files {
+        saved: dir.path().join("queue.gx.json"),
+        queue: path.clone(),
+        plays: dir.path().join("plays.jsonl"),
+        store: dir.path().join("gx.json"),
+    });
+    engine.gx_reunite().await;
+    {
+        let player = engine.player.lock().await;
+        let mut ids: Vec<_> = player.queue.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(player.queue.current, Some(all[2]));
+        assert!(player.random);
+        ids.sort_unstable();
+        assert_eq!(ids, all);
+    }
+    assert!(!path.exists());
+    engine.gx_reunite().await;
+    assert_eq!(engine.player.lock().await.queue.entries.len(), all.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,18 +540,19 @@ async fn plays_are_remembered_and_the_map_is_described() {
         serde_json::from_str(reply.strip_prefix("gx_stars: ").unwrap()).unwrap();
     let stars = map["stars"].as_array().unwrap();
     assert!(stars.len() > 800);
-    assert!(map["labels"].as_array().unwrap().len() > 8);
+    let regions = regions::VIEWS.map(|view| map["regions"][view].as_array().unwrap().len());
+    assert!(regions[0] > 8 && regions.iter().all(|count| *count > 2));
     for star in stars {
         let star: Vec<i32> = serde_json::from_value(star.clone()).unwrap();
-        assert_eq!(star.len(), 12);
+        assert_eq!(star.len(), 8);
         assert!(star[..2].iter().all(|v| (-1000..=1000).contains(v)));
-        assert!(star[4..].iter().all(|v| (-1..=1000).contains(v)));
-        // Only known songs have a place in time.
-        assert_eq!(star[2] == 0, star[7] == -1);
+        for (region, count) in star[4..].iter().zip(regions) {
+            assert!((-1..count as i32).contains(region));
+        }
     }
     let gx: serde_json::Value =
         serde_json::from_str(f.send(&["rspc_gx"]).await.strip_prefix("gx: ").unwrap()).unwrap();
-    assert_eq!(gx["on"], true);
+    assert_eq!(gx["endless"], true);
     // Picks point at their stars.
     for pick in gx["picks"].as_array().unwrap() {
         let star = &stars[pick["star"].as_u64().unwrap() as usize];
@@ -409,22 +562,9 @@ async fn plays_are_remembered_and_the_map_is_described() {
             (pick["at"][0].as_f64().unwrap() * 1000.0).round() as i64
         );
     }
-    for scale in ["released", "plays", "listeners", "listened", "tempo"] {
-        let scale: Vec<i64> = serde_json::from_value(map["scales"][scale].clone()).unwrap();
-        assert!(scale.len() == 5 && scale.is_sorted());
-    }
     assert_eq!(
         gx["heard"].as_u64().unwrap() + gx["new"].as_u64().unwrap(),
         stars.len() as u64
     );
     drop(f.tasks);
-}
-
-#[test]
-fn ranks_spread_values_evenly() {
-    let (places, quarters) = ranks([Some(5), None, Some(1), Some(9)].into_iter());
-    assert_eq!(places, [500, -1, 166, 833]);
-    assert_eq!(quarters, [1, 1, 5, 5, 9]);
-    assert_eq!(ranks([Some(1), Some(1)].into_iter()).0, [500, 500]);
-    assert_eq!(ranks(std::iter::empty()), (vec![], vec![]));
 }

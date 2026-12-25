@@ -42,13 +42,6 @@ impl Direction {
         }
         Self::unit(&sum)
     }
-    /// The way from one place to another.
-    pub fn between(from: &Self, to: &Self) -> Self {
-        let mut way = [0.0; DIMENSIONS];
-        add(&mut way, &to.0, 1.0);
-        add(&mut way, &from.0, -1.0);
-        Self::unit(&way)
-    }
     fn unit(row: &Row) -> Self {
         let mut row = *row;
         if normalize(&mut row) {

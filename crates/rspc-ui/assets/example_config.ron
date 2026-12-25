@@ -138,10 +138,9 @@
             "X":          Shuffle,
         },
         gx: {
-            "m":          NextMap,
-            "M":          PreviousMap,
-            "d":          NextDimension,
-            "u":          NextUpDimension,
+            "m":          NextView,
+            "M":          PreviousView,
+            "d":          NextView,
         },
     ),
     search: (

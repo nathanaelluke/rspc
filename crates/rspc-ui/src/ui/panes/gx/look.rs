@@ -55,11 +55,6 @@ impl Look {
             background: theme.background_color,
         }
     }
-
-    /// From hardly there to the strongest light.
-    pub fn shade(&self, part: f64) -> Color {
-        mix(self.outside, self.bright, part)
-    }
 }
 
 fn is_darker(color: Color, other: Color) -> bool {
@@ -83,6 +78,12 @@ fn between(color: Color, background: Option<Color>) -> Color {
         ),
         _ => color,
     }
+}
+
+/// The nearest of a few steps from 0 to 1. With fewer different colors, less
+/// is sent to the terminal when things move.
+pub fn step(part: f64, steps: u8) -> f64 {
+    (part.clamp(0.0, 1.0) * f64::from(steps)).round() / f64::from(steps)
 }
 
 /// Part of the way from one color to another.
@@ -132,25 +133,6 @@ pub fn rule(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
     put(buf, area, y, &"─".repeat(area.width.into()), style);
 }
 
-/// "1.2M"
-pub fn short(count: i64) -> String {
-    let (value, unit) = if count < 1_000 {
-        return count.to_string();
-    } else if count < 1_000_000 {
-        (count as f64 / 1e3, "K")
-    } else if count < 1_000_000_000 {
-        (count as f64 / 1e6, "M")
-    } else {
-        (count as f64 / 1e9, "B")
-    };
-    if value < 10.0 {
-        let text = format!("{value:.1}");
-        format!("{}{unit}", text.trim_end_matches(".0"))
-    } else {
-        format!("{value:.0}{unit}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,14 +146,5 @@ mod tests {
         for width in 0..12 {
             assert_eq!(fit("音楽 and more", width).width(), width);
         }
-    }
-
-    #[test]
-    fn numbers_are_short() {
-        assert_eq!(short(950), "950");
-        assert_eq!(short(1_000), "1K");
-        assert_eq!(short(1_250_000), "1.2M");
-        assert_eq!(short(71_000_000), "71M");
-        assert_eq!(short(3_000_000_000), "3B");
     }
 }

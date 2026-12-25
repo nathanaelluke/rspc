@@ -7,7 +7,7 @@ mod disk;
 mod gx;
 mod library;
 mod pages;
-pub use gx::GxLibrary;
+pub use gx::{GxLibrary, Played};
 mod people;
 mod playlist_views;
 mod playlists;

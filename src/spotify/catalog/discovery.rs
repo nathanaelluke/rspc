@@ -1,7 +1,7 @@
 //! What GX needs to know about songs, and where it finds unheard ones.
 use super::super::{
     client::Client,
-    protocol::discovery::{AudioAttributes, RelatedArtists, Reputation, TrackDescriptors},
+    protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
 use super::{collection, records};
@@ -17,8 +17,6 @@ use std::collections::HashMap;
 
 /// The most songs or artists for one request.
 pub const BATCH: usize = 100;
-/// The tempo and key of a song. librespot has no name for it yet.
-const AUDIO_ATTRIBUTES: i32 = 222;
 const TRACK: i32 = ExtensionKind::TRACK_V4 as i32;
 const ALBUM: i32 = ExtensionKind::ALBUM_V4 as i32;
 const ARTIST: i32 = ExtensionKind::ARTIST_V4 as i32;
@@ -34,8 +32,6 @@ pub struct Facts {
     pub plays: Option<u64>,
     /// Genres and moods with their weights, strongest first.
     pub tags: Vec<(String, f32)>,
-    /// Beats per minute.
-    pub tempo: Option<f32>,
 }
 
 /// Artists worth trying for someone who likes this one.
@@ -94,14 +90,7 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
     let mut songs = HashMap::new();
     let mut tags = HashMap::new();
     let mut plays = HashMap::new();
-    let mut tempos = HashMap::new();
-    for (kind, uri, data) in extensions(
-        client,
-        uris,
-        &[TRACK, DESCRIPTORS, REPUTATION, AUDIO_ATTRIBUTES],
-    )
-    .await?
-    {
+    for (kind, uri, data) in extensions(client, uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
         match kind {
             TRACK => {
                 if let Some(track) = entity::<Track>(&uri, &data) {
@@ -111,13 +100,6 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
             DESCRIPTORS => {
                 if let Ok(found) = TrackDescriptors::parse_from_bytes(&data) {
                     tags.insert(uri, descriptors(found));
-                }
-            }
-            AUDIO_ATTRIBUTES => {
-                if let Ok(found) = AudioAttributes::parse_from_bytes(&data)
-                    && (20.0..400.0).contains(&found.tempo)
-                {
-                    tempos.insert(uri, found.tempo as f32);
                 }
             }
             _ => {
@@ -137,7 +119,6 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
                 song,
                 plays: plays.remove(&uri),
                 tags: tags.remove(&uri).unwrap_or_default(),
-                tempo: tempos.remove(&uri),
             };
             (uri, facts)
         })

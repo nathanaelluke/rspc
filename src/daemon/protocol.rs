@@ -87,9 +87,9 @@ const COMMANDS: &[&str] = &[
     "rspc_gx",
     "rspc_gx_stars",
     "rspc_gx_set",
-    "rspc_gx_start",
-    "rspc_gx_stop",
-    "rspc_gx_next",
+    "rspc_gx_add",
+    "rspc_gx_endless",
+    "rspc_gx_play",
     "rspc_gx_reload",
     "rspc_diagnostics",
     "rspc_pair",
@@ -449,16 +449,19 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             engine.gx_set(arg(args, 1)?, arg(args, 2)?)?;
             String::new()
         }
-        "rspc_gx_start" => {
-            engine.gx_start().await;
+        "rspc_gx_add" => {
+            let count = args.get(1).map(|count| count.parse()).transpose()?;
+            engine.gx_add(count).await?;
             String::new()
         }
-        "rspc_gx_stop" => {
-            engine.gx_stop().await?;
+        "rspc_gx_endless" => {
+            engine.gx_endless(arg(args, 1)? == "1").await;
             String::new()
         }
-        "rspc_gx_next" => {
-            engine.gx_next();
+        "rspc_gx_play" => {
+            engine
+                .gx_play(arg(args, 1)?, args.get(2).map_or("", String::as_str))
+                .await?;
             String::new()
         }
         "rspc_gx_reload" => {

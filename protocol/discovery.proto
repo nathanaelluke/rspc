@@ -30,14 +30,3 @@ message Reputation {
     int64 total_plays = 3;
     int64 monthly_listeners = 4;
 }
-
-message AudioAttributes {
-    double tempo = 1;
-    Key key = 2;
-}
-
-message Key {
-    string name = 1;
-    // 1 for minor, 2 for major.
-    int32 mode = 2;
-}

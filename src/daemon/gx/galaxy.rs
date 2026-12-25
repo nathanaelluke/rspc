@@ -3,10 +3,14 @@ use super::{
     history::{History, Listening, folded, key, month},
     links::{self, Direction, Ties},
     space::{self, Label, Point, Spot, Vocabulary},
+    vibe::About,
 };
-use crate::{daemon::catalog::GxLibrary, model::TrackInfo};
+use crate::{
+    daemon::catalog::{GxLibrary, Played},
+    model::TrackInfo,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Why a new song is on the map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -28,8 +32,6 @@ pub struct Known {
     pub track: TrackInfo,
     pub plays: Option<u64>,
     pub tags: Vec<(String, f32)>,
-    /// Beats per minute.
-    pub tempo: Option<f32>,
     pub at: Option<Point>,
 }
 
@@ -63,8 +65,10 @@ pub struct Store {
     pub banned: HashSet<String>,
     /// When new songs were last looked for, in seconds since 1970.
     pub explored: i64,
-    /// Artists and terms that were searched for.
+    /// When what was typed was searched for.
     pub searched: HashMap<String, i64>,
+    /// What it means.
+    pub about: HashMap<String, About>,
 }
 
 impl Store {
@@ -92,11 +96,15 @@ pub struct Heard {
     /// When it joined the library.
     pub added: Option<i64>,
     pub listening: Listening,
+    /// Years in which it was one of the songs that the user played most, here
+    /// or anywhere else.
+    pub best: BTreeSet<i32>,
 }
 impl Heard {
     /// The last sign that the user listened to it.
     pub fn last(&self) -> Option<i64> {
-        self.listening.last.max(self.added)
+        let best = self.best.last().map(|year| middle(*year));
+        self.listening.last.max(self.added).max(best)
     }
     /// How much the user likes it, from good signs only. Moving on from a song
     /// can mean anything, so it does not count. Recent signs count more.
@@ -112,11 +120,21 @@ impl Heard {
         let joined = self
             .added
             .map_or(0.0, |at| faded((month(now) - month(at)) as f32));
+        // A year ends with its last month, and this one has not ended.
+        let best = |year: &i32| 0.4 + faded((month(now) - (year * 12 + 11)) as f32);
         1.0 + f32::from(u8::from(self.liked))
             + 0.5 * (self.listening.plays as f32).ln_1p()
             + recent.ln_1p()
             + 0.5 * joined
+            + self.best.iter().map(best).sum::<f32>().ln_1p()
     }
+}
+
+/// The middle of a year, in seconds since 1970.
+pub fn middle(year: i32) -> i64 {
+    chrono::NaiveDate::from_ymd_opt(year, 7, 1)
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .map_or(0, |time| time.and_utc().timestamp())
 }
 
 #[derive(Clone, Debug)]
@@ -131,9 +149,6 @@ pub struct Star {
     pub year: Option<i32>,
     pub plays: Option<u64>,
     pub listeners: Option<u64>,
-    pub tempo: Option<f32>,
-    /// Calm to energetic, dark to bright, and acoustic to electronic.
-    pub feels: [Option<f32>; space::FEELS.len()],
     /// Absent for songs that are new to the user.
     pub heard: Option<Heard>,
     pub origin: Option<Origin>,
@@ -146,6 +161,8 @@ pub struct Galaxy {
     pub words: Vocabulary,
     /// How much the user listens to an artist.
     pub fondness: HashMap<String, f32>,
+    /// What Spotify knows about typed texts.
+    pub about: HashMap<String, About>,
 }
 
 /// Everything the user has and has heard.
@@ -195,6 +212,17 @@ fn heard_songs(library: &GxLibrary, history: &History) -> HashMap<String, (Track
         // Own files sound the same and do not need a connection.
         if is_local(track) && !is_local(&entry.0) {
             entry.0 = track.clone();
+        }
+    }
+    for (track, played) in &library.played {
+        let Some(artist) = track.artists.first() else {
+            continue;
+        };
+        let entry = songs
+            .entry(key(&track.name, artist))
+            .or_insert_with(|| (track.clone(), Heard::default()));
+        if let Played::In(year) = played {
+            entry.1.best.insert(*year);
         }
     }
     for (key, listening) in history.songs() {
@@ -289,8 +317,6 @@ impl Galaxy {
                 plays: known.and_then(|known| known.plays),
                 listeners: artist_uri(&track)
                     .and_then(|uri| store.listeners.get(&uri).copied().flatten()),
-                tempo: known.and_then(|known| known.tempo),
-                feels: Default::default(),
                 heard,
                 origin: store.found.get(uri).cloned(),
                 track,
@@ -358,14 +384,6 @@ impl Galaxy {
                 star.heard.as_ref().and_then(Heard::last),
             );
         }
-        let songs: Vec<_> = stars
-            .iter()
-            .map(|star| (star.tags.as_slice(), &star.spot.direction))
-            .collect();
-        let feels = space::feels(&songs);
-        for (star, feels) in stars.iter_mut().zip(feels) {
-            star.feels = feels;
-        }
         let known: Vec<_> = stars
             .iter()
             .map(|star| Some(star.at).filter(|at| at[0].is_finite()))
@@ -399,6 +417,7 @@ impl Galaxy {
             labels,
             words,
             fondness,
+            about: store.about.clone(),
         }
     }
     /// The songs the user knows that go best with this one, each by another
@@ -539,7 +558,6 @@ pub mod tests {
             track,
             plays: Some(1000),
             tags: vec![(genre.into(), 0.9)],
-            tempo: Some(120.0),
             at: None,
         };
         store.songs.insert(uri, known);
@@ -614,6 +632,39 @@ pub mod tests {
             star.unwrap().at
         };
         assert_eq!(place(&galaxy), place(&again));
+    }
+
+    #[test]
+    fn what_was_played_elsewhere_is_known() {
+        let mut store = Store::default();
+        for id in ["a", "b", "c"] {
+            remember(
+                &mut store,
+                track(id, id, "One"),
+                "folk",
+                Some(Origin::Artist),
+            );
+        }
+        let library = GxLibrary {
+            played: vec![
+                (track("x", "a", "One"), Played::In(2022)),
+                (track("x", "a", "One"), Played::In(2023)),
+                (track("b", "b", "One"), Played::Once),
+            ],
+            ..Default::default()
+        };
+        let collection = Collection::new(library, History::default());
+        let galaxy = Galaxy::assemble(&collection, &mut store, NOW);
+        let heard = |name: &str| {
+            let mut stars = galaxy.stars.iter();
+            let star = stars.find(|star| star.track.name == name).unwrap();
+            star.heard.as_ref()
+        };
+        let (a, b) = (heard("a").unwrap(), heard("b").unwrap());
+        assert!(heard("c").is_none());
+        assert_eq!(a.best, BTreeSet::from([2022, 2023]));
+        assert_eq!((a.last(), b.last()), (Some(middle(2023)), None));
+        assert!(a.taste(NOW) > b.taste(NOW) + 0.3);
     }
 
     #[test]

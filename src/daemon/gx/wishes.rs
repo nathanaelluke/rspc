@@ -1,10 +1,13 @@
 //! Turns what is typed into the text boxes of GX into limits for the picker.
 //! Every box may stay empty.
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
+use super::sentence::Said;
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const DEFAULT_BATCH: usize = 5;
+/// How many similar songs to add at once.
+pub const DEFAULT_SONGS: usize = 5;
+pub const MAX_SONGS: usize = 500;
 const MAX_TEXT: usize = 200;
 
 /// The text boxes, by the names used in the protocol.
@@ -12,29 +15,23 @@ const MAX_TEXT: usize = 200;
 #[serde(default)]
 pub struct Inputs {
     pub sound: String,
-    pub artists: String,
     pub released: String,
-    pub listened: String,
     pub plays: String,
     pub listeners: String,
     pub heard: String,
     pub known: String,
-    pub avoid: String,
-    pub batch: String,
+    pub songs: String,
 }
 impl Inputs {
     pub fn set(&mut self, name: &str, value: &str) -> bool {
         let slot = match name {
             "sound" => &mut self.sound,
-            "artists" => &mut self.artists,
             "released" => &mut self.released,
-            "listened" => &mut self.listened,
             "plays" => &mut self.plays,
             "listeners" => &mut self.listeners,
             "heard" => &mut self.heard,
             "known" => &mut self.known,
-            "avoid" => &mut self.avoid,
-            "batch" => &mut self.batch,
+            "songs" => &mut self.songs,
             _ => return false,
         };
         *slot = value.trim().chars().take(MAX_TEXT).collect();
@@ -57,17 +54,19 @@ pub fn artist_size(listeners: u64) -> usize {
 /// the others.
 pub const SHARES: [f32; 3] = [0.4, 0.4, 0.2];
 
-/// Seconds since 1970, from the first to before the last.
-pub type Period = (i64, i64);
+/// Whether songs of this kind are wanted at all, by the share of heard ones.
+pub fn wants(share: Option<f32>, heard: bool) -> bool {
+    share.is_none_or(|share| if heard { share > 0.0 } else { share < 1.0 })
+}
 
-#[derive(Clone, Debug, PartialEq)]
+/// Which songs fit.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wishes {
-    /// Genres and moods, lowercase.
-    pub sounds: Vec<String>,
-    pub artists: Vec<String>,
-    pub avoid: Vec<String>,
+    /// Genres, artists or anything else, lowercase.
+    pub vibes: Vec<String>,
+    /// The same for what must not come.
+    pub without: Vec<String>,
     pub released: Option<(i32, i32)>,
-    pub listened: Option<Period>,
     /// How often a song was played on Spotify.
     pub plays: Option<Range>,
     /// How many people listen to its artist each month.
@@ -76,7 +75,6 @@ pub struct Wishes {
     pub heard: Option<f32>,
     /// The share of the new songs that are by artists you listen to.
     pub known: Option<f32>,
-    pub batch: usize,
 }
 impl Wishes {
     /// Whether the boxes say how popular the picks should be.
@@ -84,47 +82,28 @@ impl Wishes {
         self.plays.is_some() || self.listeners.is_some()
     }
 }
-impl Default for Wishes {
-    fn default() -> Self {
-        Self {
-            sounds: Vec::new(),
-            artists: Vec::new(),
-            avoid: Vec::new(),
-            released: None,
-            listened: None,
-            plays: None,
-            listeners: None,
-            heard: None,
-            known: None,
-            batch: DEFAULT_BATCH,
-        }
-    }
-}
 
 /// What the inputs ask for, and why some of them could not be used.
 pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static str, String>) {
     let mut problems = BTreeMap::new();
+    let said = Said::read(&inputs.sound);
     let mut wishes = Wishes {
-        sounds: list(&inputs.sound),
-        artists: list(&inputs.artists),
-        avoid: list(&inputs.avoid),
+        vibes: said.vibes,
+        without: said.without,
         ..Default::default()
     };
     let mut explain = |name, text: &str, help: &str| {
         problems.insert(name, format!("\"{text}\" is not understood. Try {help}"));
     };
-    let released = inputs.released.trim().to_lowercase();
+    let released = tidy(&inputs.released);
     if !released.is_empty() {
-        wishes.released = years(&released, now.year());
+        wishes.released = with_ends(&released, |text| years(text, now.year()));
         if wishes.released.is_none() {
-            explain("released", &released, "90s, 2015-2020 or before 2000");
-        }
-    }
-    let listened = inputs.listened.trim().to_lowercase();
-    if !listened.is_empty() {
-        wishes.listened = period(&listened, now);
-        if wishes.listened.is_none() {
-            explain("listened", &listened, "2023, summer 2022 or last 3 months");
+            explain(
+                "released",
+                inputs.released.trim(),
+                "90s, 2015-2020 or before 2000",
+            );
         }
     }
     for (name, text, sizes, slot) in [
@@ -136,9 +115,9 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static s
             &mut wishes.listeners,
         ),
     ] {
-        let text = text.trim().to_lowercase();
+        let text = tidy(text);
         if !text.is_empty() {
-            *slot = counts(&text, sizes);
+            *slot = with_ends(&text, |text| counts(text, sizes));
             if slot.is_none() {
                 explain(name, &text, "niche, hits, under 1m or 10k-200k");
             }
@@ -148,7 +127,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static s
         ("heard", &inputs.heard, &mut wishes.heard),
         ("known", &inputs.known, &mut wishes.known),
     ] {
-        let text = text.trim().to_lowercase();
+        let text = tidy(text);
         if !text.is_empty() {
             *slot = share(&text);
             if slot.is_none() {
@@ -156,74 +135,224 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static s
             }
         }
     }
-    let batch = inputs.batch.trim();
-    if !batch.is_empty() {
-        match batch.parse::<usize>() {
-            Ok(size @ 1..=20) => wishes.batch = size,
-            _ => explain("batch", batch, "a number from 1 to 20"),
-        }
+    // A box of its own says it better.
+    if inputs.released.trim().is_empty() {
+        wishes.released = said.released;
+    }
+    if said.obscure && !wishes.sized() {
+        wishes.listeners = Some((0, ARTIST_SIZES.0));
+    }
+    if inputs.heard.trim().is_empty() {
+        wishes.heard = said.heard.map(|heard| f32::from(u8::from(heard)));
     }
     (wishes, problems)
 }
 
-fn list(text: &str) -> Vec<String> {
-    text.split([',', ';'])
-        .map(|item| item.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|item| !item.is_empty())
-        .map(|item| item.to_lowercase())
-        .collect()
+/// How many songs to add, and why the text in the box could not be used.
+pub fn songs(inputs: &Inputs) -> (usize, Option<String>) {
+    let text = inputs.songs.trim();
+    match amount(text) {
+        Some(count @ 1..=MAX_SONGS) => (count, None),
+        _ if text.is_empty() => (DEFAULT_SONGS, None),
+        _ => {
+            let help = format!("\"{text}\" is not understood. Try a number up to {MAX_SONGS}");
+            (DEFAULT_SONGS, Some(help))
+        }
+    }
+}
+
+/// Whole songs: "12" or "12 songs".
+fn amount(text: &str) -> Option<usize> {
+    let count = count(&tidy(text))?;
+    usize::try_from(count).ok()
+}
+
+/// One spelling for what means the same.
+fn tidy(text: &str) -> String {
+    let mut text = text.to_lowercase();
+    for (from, to) in [
+        ("’", "'"),
+        ("‘", "'"),
+        ("—", "–"),
+        ("−", "-"),
+        ("..", " to "),
+        ("≥", " at least "),
+        (">=", " at least "),
+        ("≤", " at most "),
+        ("<=", " at most "),
+    ] {
+        text = text.replace(from, to);
+    }
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "the" | "about" | "around" | "roughly"))
+        .collect();
+    let text = words.join(" ");
+    let text = text.trim_start_matches('~');
+    if let Some((least, most)) = text
+        .strip_prefix("between ")
+        .and_then(|text| text.split_once(" and "))
+    {
+        // An empty second box leaves its mark behind the last word.
+        let most = most.strip_suffix(" to").unwrap_or(most);
+        return format!("{least} to {most}");
+    }
+    text.to_owned()
 }
 
 fn share(text: &str) -> Option<f32> {
     let percent = match text {
         "all" | "only" | "always" | "yes" => 100.0,
-        "most" | "mostly" => 75.0,
-        "half" => 50.0,
-        "some" | "few" | "a few" => 25.0,
-        "none" | "never" | "no" => 0.0,
+        "everything" => 100.0,
+        "most" | "mostly" | "many" | "lots" | "a lot" => 75.0,
+        "half" | "a half" => 50.0,
+        "third" | "a third" => 100.0 / 3.0,
+        "some" | "few" | "a few" | "quarter" | "a quarter" => 25.0,
+        "none" | "never" | "no" | "nothing" => 0.0,
         _ => {
-            if let Some((part, whole)) = text.split_once('/') {
-                let part: f32 = part.trim().parse().ok()?;
-                let whole: f32 = whole.trim().parse().ok()?;
-                part / whole * 100.0
-            } else {
-                text.trim_end_matches('%').trim().parse().ok()?
+            let number = |text: &str| -> Option<f32> {
+                let text = text.trim_end_matches("percent").trim_end_matches('%');
+                text.trim().replace(',', ".").parse().ok()
+            };
+            let sides = ["/", " out of ", " of ", " in "]
+                .iter()
+                .find_map(|between| text.split_once(between));
+            match sides {
+                Some((part, whole)) => {
+                    let (part, whole) = (number(part)?, number(whole)?);
+                    // "70/30" are the shares of both kinds.
+                    let both = part + whole;
+                    part / if both == 100.0 { both } else { whole } * 100.0
+                }
+                None => match number(text)? {
+                    // "0.7" is a share already.
+                    share if share > 0.0 && share < 1.0 && !text.contains('%') => share * 100.0,
+                    percent => percent,
+                },
             }
         }
     };
     (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
 }
 
+/// Boxes come in pairs, and "a to" means that the second one is empty. Texts
+/// like "last 3 months" say everything in one box.
+fn with_ends<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let whole = || text.strip_suffix(" to").or(text.strip_prefix("to "));
+    read(text).or_else(|| read(whole()?.trim()))
+}
 /// Both sides of "a-b", "a to b" and similar.
 fn sides(text: &str) -> Option<(&str, &str)> {
     [" - ", "–", " to ", "-"]
         .iter()
         .find_map(|between| text.split_once(between))
         .map(|(a, b)| (a.trim(), b.trim()))
+        // The mark of an empty box is not a side.
+        .filter(|(a, b)| !a.starts_with("to ") && !b.ends_with(" to"))
+}
+/// These leave out what is typed.
+const PAST: [&str; 3] = ["after ", "newer than ", ">"];
+const SHORT_OF: [&str; 4] = ["before ", "older than ", "under ", "<"];
+fn starts(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| text.starts_with(word))
 }
 fn after(text: &str) -> Option<&str> {
-    ["after ", "since ", "from ", ">"]
-        .iter()
+    PAST.iter()
+        .chain(&["since ", "from ", "at least ", "min ", "over "])
         .find_map(|word| text.strip_prefix(word))
-        .or_else(|| text.strip_suffix(['+', '-']))
+        .or_else(|| {
+            let ends = [
+                " or later",
+                " or newer",
+                " or more",
+                " or higher",
+                " and later",
+                " and newer",
+                " and more",
+                " and up",
+                " and above",
+                " onwards",
+                " onward",
+                " min",
+                " to",
+                "+",
+                "-",
+            ];
+            ends.iter().find_map(|word| text.strip_suffix(word))
+        })
         .map(str::trim)
 }
 fn before(text: &str) -> Option<&str> {
-    ["before ", "until ", "under ", "<", "-"]
+    SHORT_OF
         .iter()
+        .chain(&["until ", "up to ", "at most ", "max ", "to ", "-"])
         .find_map(|word| text.strip_prefix(word))
+        .or_else(|| {
+            let ends = [
+                " or earlier",
+                " or older",
+                " or less",
+                " or fewer",
+                " or lower",
+                " and earlier",
+                " and older",
+                " and less",
+                " and below",
+                " max",
+            ];
+            ends.iter().find_map(|word| text.strip_suffix(word))
+        })
         .map(str::trim)
 }
 
+/// Years have four digits here, or an apostrophe and two.
+fn long_year(text: &str) -> Option<i32> {
+    let short = text.strip_prefix('\'').filter(|short| short.len() == 2);
+    let year = match short {
+        Some(short) => short_year(short)?,
+        None => text.parse().ok()?,
+    };
+    (1900..=2100).contains(&year).then_some(year)
+}
+/// "88" is 1988 and "05" is 2005.
+fn short_year(text: &str) -> Option<i32> {
+    let digits = text.len() == 2 && text.bytes().all(|b| b.is_ascii_digit());
+    let year: i32 = text.parse().ok().filter(|_| digits)?;
+    Some(if year < 30 { 2000 } else { 1900 } + year)
+}
 fn year(text: &str) -> Option<i32> {
-    text.parse()
-        .ok()
-        .filter(|year| (1900..=2100).contains(year))
+    long_year(text).or_else(|| short_year(text))
 }
 /// One year or a decade.
 fn years_of(text: &str) -> Option<(i32, i32)> {
     if let Some(year) = year(text) {
         return Some((year, year));
+    }
+    // The early and late years of a decade are part of it.
+    for (word, first, last) in [("early", 0, 3), ("mid", 3, 6), ("late", 6, 9)] {
+        if let Some(decade) = text.strip_prefix(word) {
+            let decade = decade.trim_start_matches([' ', '-']);
+            let (start, end) = years_of(decade).filter(|(start, end)| start < end)?;
+            return Some((start + first, end - 9 + last));
+        }
+    }
+    let names = [
+        "twenties",
+        "thirties",
+        "forties",
+        "fifties",
+        "sixties",
+        "seventies",
+        "eighties",
+        "nineties",
+    ];
+    if let Some(index) = names.iter().position(|name| *name == text) {
+        let start = if index == 0 {
+            2020
+        } else {
+            1920 + 10 * index as i32
+        };
+        return Some((start, start + 9));
     }
     let decade: i32 = text
         .strip_suffix('s')?
@@ -239,153 +368,126 @@ fn years_of(text: &str) -> Option<(i32, i32)> {
     };
     Some((start, start + 9))
 }
+/// "80s", "late 90s" or "seventies".
+pub fn decade(text: &str) -> Option<(i32, i32)> {
+    years_of(text).filter(|(first, last)| first < last)
+}
 fn years(text: &str, this_year: i32) -> Option<(i32, i32)> {
-    if let Some(found) = years_of(text) {
+    // What can be the beginning or the end of something longer.
+    let moment = |text: &str| match text {
+        "this year" | "now" | "today" | "present" => Some((this_year, this_year)),
+        "last year" => Some((this_year - 1, this_year - 1)),
+        _ => match span(text) {
+            Some((count, true)) => {
+                let year = this_year - i32::try_from(count).ok()?;
+                Some((year, year))
+            }
+            _ => years_of(text),
+        },
+    };
+    if let Some(found) = moment(text) {
         return Some(found);
     }
     match text {
         "new" | "recent" | "new releases" => return Some((this_year - 1, i32::MAX)),
         "old" | "classic" | "classics" => return Some((i32::MIN, 1999)),
-        "this year" => return Some((this_year, this_year)),
-        "last year" => return Some((this_year - 1, this_year - 1)),
         _ => {}
     }
-    if let Some((count, "year" | "years")) = text
-        .strip_prefix("last ")
-        .and_then(|rest| rest.split_once(' '))
-    {
-        let count: i32 = count
-            .parse()
-            .ok()
-            .filter(|count| (1..=200).contains(count))?;
-        return Some((this_year + 1 - count, i32::MAX));
+    if let Some((count, false)) = span(text) {
+        return Some((this_year + 1 - i32::try_from(count).ok()?, i32::MAX));
     }
-    let since = text.starts_with("after ") || text.starts_with('>');
-    if let Some(start) = after(text).and_then(years_of) {
+    let since = starts(text, &PAST);
+    if let Some(start) = after(text).and_then(moment) {
         return Some((if since { start.1 + 1 } else { start.0 }, i32::MAX));
     }
-    let through = text.starts_with("until ") || text.starts_with('-');
-    if let Some(end) = before(text).and_then(years_of) {
-        return Some((i32::MIN, if through { end.1 } else { end.0 - 1 }));
+    if let Some(end) = before(text).and_then(moment) {
+        let short = starts(text, &SHORT_OF);
+        return Some((i32::MIN, if short { end.0 - 1 } else { end.1 }));
     }
-    let (start, end) = sides(text)?;
-    let (start, end) = (years_of(start)?, years_of(end)?);
-    (start.0 <= end.1).then_some((start.0, end.1))
+    let (first, last) = sides(text)?;
+    let (start, end) = (years(first, this_year)?, years(last, this_year)?);
+    if start.0 > end.1 {
+        // The wrong way around, unless "2015-03" is a month.
+        let month = first.len() == 4 && last.len() == 2;
+        return (!month && end.0 <= start.1).then_some((end.0, start.1));
+    }
+    Some((start.0, end.1))
 }
 
-const MONTHS: [&str; 12] = [
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-];
-fn first_day(year: i32, month: u32) -> Option<NaiveDate> {
-    NaiveDate::from_ymd_opt(year, month, 1)
-}
-/// The days that "2023", "june 2023", "2023-06" or "summer 2023" cover.
-fn days(text: &str) -> Option<(NaiveDate, NaiveDate)> {
-    if let Some((start, end)) = years_of(text) {
-        return Some((first_day(start, 1)?, first_day(end + 1, 1)?));
-    }
-    let (start, months) = if let Some((y, m)) = text.split_once(['-', '/'])
-        && let (Some(y), Ok(m @ 1..=12)) = (year(y), m.parse::<u32>())
-    {
-        (first_day(y, m)?, 1)
-    } else {
-        let (name, y) = text.rsplit_once(' ')?;
-        let y = year(y)?;
-        match name.trim() {
-            "winter" => (first_day(y - 1, 12)?, 3),
-            "spring" => (first_day(y, 3)?, 3),
-            "summer" => (first_day(y, 6)?, 3),
-            "autumn" | "fall" => (first_day(y, 9)?, 3),
-            name => {
-                let index = MONTHS
-                    .iter()
-                    .position(|month| name.len() >= 3 && month.starts_with(name))?;
-                (first_day(y, index as u32 + 1)?, 1)
-            }
-        }
+/// "last 5 years", "past year", "a decade" or "5 years ago": how many years, and
+/// whether it is one moment.
+fn span(text: &str) -> Option<(u32, bool)> {
+    let rest = ["last ", "past "]
+        .iter()
+        .find_map(|word| text.strip_prefix(word));
+    let ago = text.strip_suffix(" ago").filter(|_| rest.is_none());
+    let what = rest.or(ago).unwrap_or(text).trim();
+    let digits = what.bytes().take_while(u8::is_ascii_digit).count();
+    let (count, unit) = what.split_at(digits);
+    let (count, unit) = match (count, unit.split_once(' ')) {
+        ("", Some(("a" | "an" | "one", unit))) => (1, unit),
+        ("", Some(("two" | "couple" | "few", unit))) if !unit.starts_with("of ") => (2, unit),
+        ("", None) if unit == "decade" => (1, unit),
+        // "last year" is a year by its name.
+        ("", _) => (u32::from(text.starts_with("past ")), unit),
+        _ => (count.parse().ok()?, unit.trim()),
     };
-    Some((start, start.checked_add_months(Months::new(months))?))
-}
-fn seconds(day: NaiveDate) -> i64 {
-    day.and_hms_opt(0, 0, 0)
-        .unwrap_or_default()
-        .and_utc()
-        .timestamp()
-}
-fn period(text: &str, now: DateTime<Utc>) -> Option<Period> {
-    if let Some((start, end)) = days(text) {
-        return Some((seconds(start), seconds(end)));
-    }
-    let today = now.date_naive();
-    let this_month = first_day(now.year(), now.month())?;
-    let through = |start: NaiveDate| Some((seconds(start), i64::MAX));
-    match text {
-        "today" => return through(today),
-        "this week" => {
-            return through(today - Duration::days(today.weekday().num_days_from_monday().into()));
-        }
-        "this month" => return through(this_month),
-        "this year" => return through(first_day(now.year(), 1)?),
-        "last year" => {
-            return Some((
-                seconds(first_day(now.year() - 1, 1)?),
-                seconds(first_day(now.year(), 1)?),
-            ));
-        }
-        "last month" => {
-            let start = this_month.checked_sub_months(Months::new(1))?;
-            return Some((seconds(start), seconds(this_month)));
-        }
-        "last week" => return through(today - Duration::days(7)),
-        "recent" | "recently" => return through(today.checked_sub_months(Months::new(3))?),
-        _ => {}
-    }
-    if let Some((count, unit)) = text
-        .strip_prefix("last ")
-        .and_then(|rest| rest.split_once(' '))
-    {
-        let count: u32 = count
-            .parse()
-            .ok()
-            .filter(|count| (1..=1200).contains(count))?;
-        return through(match unit {
-            "day" | "days" => today - Duration::days(count.into()),
-            "week" | "weeks" => today - Duration::weeks(count.into()),
-            "month" | "months" => today.checked_sub_months(Months::new(count))?,
-            "year" | "years" => today.checked_sub_months(Months::new(count * 12))?,
-            _ => return None,
-        });
-    }
-    let past = text.starts_with("after ") || text.starts_with('>');
-    if let Some((start, end)) = after(text).and_then(days) {
-        return Some((seconds(if past { end } else { start }), i64::MAX));
-    }
-    let through_end = text.starts_with("until ") || text.starts_with('-');
-    if let Some((start, end)) = before(text).and_then(days) {
-        return Some((i64::MIN, seconds(if through_end { end } else { start })));
-    }
-    let (start, end) = sides(text)?;
-    // "june - august 2023" gives the year only once.
-    let end = days(end)?;
-    let start =
-        days(start).or_else(|| days(&format!("{start} {}", (end.1 - Duration::days(1)).year())))?;
-    (start.0 < end.1).then_some((seconds(start.0), seconds(end.1)))
+    let years = match unit {
+        "y" | "yr" | "yrs" | "year" | "years" => 1,
+        "decade" | "decades" => 10,
+        _ => return None,
+    };
+    let count = count.checked_mul(years)?;
+    (1..=1200)
+        .contains(&count)
+        .then_some((count, ago.is_some()))
 }
 
 /// "25000", "25k" or "1.5m".
 fn count(text: &str) -> Option<u64> {
-    let mut text = text.trim().replace(['_', ' '], "");
+    let mut text = text.trim();
+    for word in [
+        "monthly listeners",
+        "listeners",
+        "streams",
+        "plays",
+        "songs",
+        "song",
+        "tracks",
+        "times",
+    ] {
+        text = text.strip_suffix(word).unwrap_or(text).trim_end();
+    }
+    let mut text = text.replace(['_', ' ', '\''], "");
+    for (word, letter) in [
+        ("thousand", "k"),
+        ("million", "m"),
+        ("mio", "m"),
+        ("mn", "m"),
+        ("bn", "b"),
+        ("mil", "m"),
+        ("billion", "b"),
+    ] {
+        if let Some(number) = text.strip_suffix(word) {
+            let number = if matches!(number, "" | "a" | "one") {
+                "1"
+            } else {
+                number
+            };
+            text = format!("{number}{letter}");
+            break;
+        }
+    }
+    // "10.000" has a thousands separator, because nothing counts in parts.
+    let mut groups = text.split('.');
+    if groups
+        .next()
+        .is_some_and(|first| (1..=3).contains(&first.len()) && first != "0")
+        && text.contains('.')
+        && groups.all(|group| group.len() == 3 && group.bytes().all(|b| b.is_ascii_digit()))
+    {
+        text = text.replace('.', "");
+    }
     // "1,5m" is one and a half million, but "1,500k" has a thousands separator.
     if let Some((whole, rest)) = text.split_once(',')
         && let digits = rest.chars().take_while(char::is_ascii_digit).count()
@@ -409,49 +511,61 @@ fn count(text: &str) -> Option<u64> {
     let value = number.parse::<f64>().ok()? * factor;
     (0.0..=1e12).contains(&value).then_some(value as u64)
 }
-fn counts(text: &str, (small, large): Range) -> Option<Range> {
+/// Sizes with a name.
+fn size(text: &str, (small, large): Range) -> Option<Range> {
     match text {
         "niche" | "small" | "obscure" | "unknown" | "underground" | "rare" | "deep cuts"
-        | "hidden gems" => return Some((0, small)),
-        "medium" | "mid" | "middle" => return Some((small, large)),
+        | "hidden gems" => Some((0, small)),
+        "medium" | "mid" | "middle" => Some((small, large)),
         "hits" | "hit" | "big" | "popular" | "famous" | "mainstream" | "large" => {
-            return Some((large, u64::MAX));
+            Some((large, u64::MAX))
         }
-        _ => {}
+        _ => None,
     }
-    for word in ["over ", "above ", "more than ", "at least "] {
+}
+fn counts(text: &str, sizes: Range) -> Option<Range> {
+    if let Some(size) = size(text, sizes) {
+        return Some(size);
+    }
+    for word in ["above ", "more than "] {
         if let Some(least) = text.strip_prefix(word) {
             return Some((count(least)?, u64::MAX));
         }
     }
-    for word in ["below ", "less than ", "at most ", "up to "] {
+    for word in ["below ", "less than ", "fewer than "] {
         if let Some(most) = text.strip_prefix(word) {
             return Some((0, count(most)?));
         }
     }
-    if let Some(least) = after(text) {
-        return Some((count(least)?, u64::MAX));
+    if let Some(least) = after(text).and_then(count) {
+        return Some((least, u64::MAX));
     }
-    if let Some(most) = before(text) {
-        return Some((0, count(most)?));
+    if let Some(most) = before(text).and_then(count) {
+        return Some((0, most));
     }
     // One number is the limit for how well known it may be.
     if let Some(most) = count(text) {
         return Some((0, most));
     }
-    let (least, most) = sides(text)?;
-    let most = count(most)?;
-    // "10-200k" means thousands on both sides.
-    let least = count(least).map(|value| match most {
-        1_000_000.. if value < 1000 && text.ends_with('m') && !least.contains(['k', 'm']) => {
-            value * 1_000_000
-        }
-        1000.. if value < 1000 && text.ends_with('k') && !least.contains(['k', 'm']) => {
-            value * 1000
-        }
-        _ => value,
-    })?;
-    (least <= most).then_some((least, most))
+    let (first, last) = sides(text)?;
+    let most = count(last).or_else(|| Some(size(last, sizes)?.1))?;
+    let least = size(first, sizes)
+        .map(|size| size.0)
+        .or_else(|| count(first))?;
+    // "10-200k" means thousands on both sides, but "500-1k" does not.
+    let factor = match last.chars().last() {
+        Some('k') => 1000,
+        Some('m') => 1_000_000,
+        _ => 1,
+    };
+    let plain = first.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let scaled = least.saturating_mul(factor);
+    let least = if plain && least < 1000 && scaled <= most {
+        scaled
+    } else {
+        least
+    };
+    Some((least.min(most), least.max(most)))
 }
 
 #[cfg(test)]
@@ -461,16 +575,29 @@ mod tests {
     fn now() -> DateTime<Utc> {
         "2026-12-22T12:00:00Z".parse().unwrap()
     }
-    fn day(text: &str) -> i64 {
-        seconds(text.parse().unwrap())
-    }
 
     #[test]
     fn empty_boxes_ask_for_nothing() {
         let (wishes, problems) = read(&Inputs::default(), now());
         assert_eq!(wishes, Wishes::default());
         assert!(problems.is_empty());
-        assert_eq!(wishes.batch, 5);
+        assert_eq!(songs(&Inputs::default()), (5, None));
+    }
+
+    #[test]
+    fn the_number_of_songs_has_limits() {
+        let songs = |text: &str| {
+            let mut inputs = Inputs::default();
+            assert!(inputs.set("songs", text));
+            songs(&inputs)
+        };
+        assert_eq!(songs("7"), (7, None));
+        assert_eq!(songs(" 500 "), (500, None));
+        assert_eq!(songs("12 songs"), (12, None));
+        for text in ["0", "501", "-1", "many"] {
+            let (count, problem) = songs(text);
+            assert!(count == DEFAULT_SONGS && problem.unwrap().contains(text));
+        }
     }
 
     #[test]
@@ -491,44 +618,63 @@ mod tests {
             ("last 5 years", (2022, i32::MAX)),
             ("new", (2025, i32::MAX)),
             ("this year", (2026, 2026)),
+            // One of the two boxes is empty.
+            ("2010 to", (2010, i32::MAX)),
+            ("90s to", (1990, i32::MAX)),
+            ("to 90s", (i32::MIN, 1999)),
+            ("to 2000", (i32::MIN, 2000)),
+            ("last 5 years to", (2022, i32::MAX)),
+            ("2015-2020 to", (2015, 2020)),
+            // Two digits.
+            ("88", (1988, 1988)),
+            ("'88", (1988, 1988)),
+            ("05", (2005, 2005)),
+            ("88 to", (1988, i32::MAX)),
+            ("to 88", (i32::MIN, 1988)),
+            ("88 to 95", (1988, 1995)),
+            ("88-95 to", (1988, 1995)),
+            ("1988-95", (1988, 1995)),
+            ("98-02", (1998, 2002)),
+            ("before 88", (i32::MIN, 1987)),
+            // Many ways to say it.
+            ("1990's", (1990, 1999)),
+            ("The 90’s", (1990, 1999)),
+            ("nineties", (1990, 1999)),
+            ("early 90s to", (1990, i32::MAX)),
+            ("mid-90s", (1993, 1996)),
+            ("late 80s to early 90s", (1986, 1993)),
+            ("1990 to now", (1990, 2026)),
+            (">= 2000", (2000, i32::MAX)),
+            (">2000", (2001, i32::MAX)),
+            ("<=2000", (i32::MIN, 2000)),
+            ("2000 or later", (2000, i32::MAX)),
+            ("2000 and older", (i32::MIN, 2000)),
+            ("between 1990 and 2000 to", (1990, 2000)),
+            ("1990..2000", (1990, 2000)),
+            ("1990 — 2000", (1990, 2000)),
+            ("past 5 years", (2022, i32::MAX)),
+            ("5 years to", (2022, i32::MAX)),
+            ("last decade", (2017, i32::MAX)),
+            ("10 years ago to", (2016, i32::MAX)),
+            ("last year to", (2025, i32::MAX)),
+            ("to last year", (i32::MIN, 2025)),
+            ("2020-2015", (2015, 2020)),
         ] {
-            assert_eq!(years(text, 2026), Some(expected), "{text}");
-        }
-        for text in ["soon", "95s", "2020-2015", "2015-", "20155"] {
-            if text != "2015-" {
-                assert_eq!(years(text, 2026), None, "{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn listening_periods_accept_common_spellings() {
-        for (text, start, end) in [
-            ("2023", day("2023-01-01"), day("2024-01-01")),
-            ("2021-2022", day("2021-01-01"), day("2023-01-01")),
-            ("2023-06", day("2023-06-01"), day("2023-07-01")),
-            ("june 2023", day("2023-06-01"), day("2023-07-01")),
-            ("summer 2023", day("2023-06-01"), day("2023-09-01")),
-            ("winter 2023", day("2022-12-01"), day("2023-03-01")),
-            ("jun - aug 2023", day("2023-06-01"), day("2023-09-01")),
-            ("last 3 months", day("2026-09-22"), i64::MAX),
-            ("last month", day("2026-11-01"), day("2026-12-01")),
-            ("last year", day("2025-01-01"), day("2026-01-01")),
-            ("this week", day("2026-12-21"), i64::MAX),
-            ("since 2022", day("2022-01-01"), i64::MAX),
-            ("after 2022", day("2023-01-01"), i64::MAX),
-            ("before summer 2022", i64::MIN, day("2022-06-01")),
-        ] {
-            assert_eq!(period(text, now()), Some((start, end)), "{text}");
+            let text = &tidy(text);
+            let found = with_ends(text, |text| years(text, 2026));
+            assert_eq!(found, Some(expected), "{text}");
         }
         for text in [
-            "never",
-            "summer",
-            "2023-13",
-            "aug 2023 - jun 2023",
-            "last 0 days",
+            "soon",
+            "95s",
+            "20155",
+            "988",
+            "8",
+            "2015-03",
+            "early",
+            "last 0 years",
         ] {
-            assert_eq!(period(text, now()), None, "{text}");
+            assert_eq!(years(text, 2026), None, "{text}");
         }
     }
 
@@ -541,10 +687,20 @@ mod tests {
             ("none", 0.0),
             ("half", 0.5),
             ("all", 1.0),
+            ("70 %", 0.7),
+            ("70 percent", 0.7),
+            ("0.7", 0.7),
+            ("0,7", 0.7),
+            ("0.5%", 0.005),
+            ("1", 0.01),
+            ("50/50", 0.5),
+            ("70/30", 0.7),
+            ("7 out of 10", 0.7),
+            ("lots", 0.75),
         ] {
             assert_eq!(share(text), Some(expected), "{text}");
         }
-        for text in ["-5", "101", "1/0", "nan", "lots"] {
+        for text in ["-5", "101", "1/0", "nan", "plenty"] {
             assert_eq!(share(text), None, "{text}");
         }
         for (text, expected) in [
@@ -562,29 +718,113 @@ mod tests {
             ("10-200k", (10_000, 200_000)),
             ("1 - 5m", (1_000_000, 5_000_000)),
             ("500k to 2m", (500_000, 2_000_000)),
+            ("10k to", (10_000, u64::MAX)),
+            ("to 200k", (0, 200_000)),
+            ("niche to", (0, 1_000_000)),
+            ("niche to 5m", (0, 5_000_000)),
+            ("50k to hits", (50_000, u64::MAX)),
+            ("88", (0, 88)),
+            ("1K to", (1000, u64::MAX)),
+            ("5M", (0, 5_000_000)),
+            ("5 M", (0, 5_000_000)),
+            ("1.5M to 10m", (1_500_000, 10_000_000)),
+            ("500K to 1B", (500_000, 1_000_000_000)),
+            // Two boxes with numbers of different sizes.
+            ("500 to 1k", (500, 1000)),
+            ("500 to 5m", (500, 5_000_000)),
+            ("88 to 1k", (88, 1000)),
+            ("1 to 5k", (1000, 5000)),
+            ("0 to 5k", (0, 5000)),
+            ("1.5 to 5m", (1_000_000, 5_000_000)),
+            ("5m to 1m", (1_000_000, 5_000_000)),
+            // Many ways to say it.
+            ("1 million to", (1_000_000, u64::MAX)),
+            ("a million", (0, 1_000_000)),
+            ("2.5 mil", (0, 2_500_000)),
+            ("200 thousand", (0, 200_000)),
+            ("10.000 to", (10_000, u64::MAX)),
+            ("1.250.000", (0, 1_250_000)),
+            ("1'500", (0, 1500)),
+            ("0.125m", (0, 125_000)),
+            ("1k plays", (0, 1000)),
+            ("5k monthly listeners to", (5000, u64::MAX)),
+            (">= 1k", (1000, u64::MAX)),
+            ("1k or more", (1000, u64::MAX)),
+            ("max 5k", (0, 5000)),
+            ("5k max to", (0, 5000)),
+            ("between 1k and 5k to", (1000, 5000)),
+            ("~50k", (0, 50_000)),
         ] {
-            assert_eq!(counts(text, SONG_SIZES), Some(expected), "{text}");
+            let text = &tidy(text);
+            let found = with_ends(text, |text| counts(text, SONG_SIZES));
+            assert_eq!(found, Some(expected), "{text}");
         }
         assert_eq!(counts("niche", ARTIST_SIZES), Some((0, 100_000)));
-        for text in ["plenty", "5m-1m", "under", "-", "1e99", "k"] {
+        for text in ["plenty", "under", "-", "1e99", "k", "to", "5x"] {
             assert_eq!(counts(text, SONG_SIZES), None, "{text}");
         }
+    }
+
+    #[test]
+    fn every_box_forgives() {
+        let mut inputs = Inputs::default();
+        for (name, text) in [
+            ("released", " 88 to 95"),
+            ("plays", "500 to 1K"),
+            ("listeners", "to 1.5M"),
+            ("heard", "70 %"),
+            ("known", "50/50"),
+            ("songs", "0.1k"),
+        ] {
+            assert!(inputs.set(name, text));
+        }
+        let (wishes, problems) = read(&inputs, now());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(wishes.released, Some((1988, 1995)));
+        assert_eq!(wishes.plays, Some((500, 1000)));
+        assert_eq!(wishes.listeners, Some((0, 1_500_000)));
+        assert_eq!((wishes.heard, wishes.known), (Some(0.7), Some(0.5)));
+        assert_eq!(songs(&inputs), (100, None));
+    }
+
+    #[test]
+    fn boxes_say_it_better_than_the_vibe() {
+        let mut inputs = Inputs::default();
+        assert!(inputs.set("sound", "obscure 80s jazz i've never heard, no rap"));
+        let (wishes, _) = read(&inputs, now());
+        assert_eq!(
+            (wishes.vibes, wishes.without),
+            (vec!["jazz".into()], vec!["rap".into()])
+        );
+        assert_eq!(wishes.released, Some((1980, 1989)));
+        assert_eq!(
+            (wishes.listeners, wishes.heard),
+            (Some((0, 100_000)), Some(0.0))
+        );
+        for (name, text) in [("released", "90s"), ("plays", "hits"), ("heard", "half")] {
+            assert!(inputs.set(name, text));
+        }
+        let (wishes, _) = read(&inputs, now());
+        assert_eq!(wishes.released, Some((1990, 1999)));
+        assert_eq!((wishes.listeners, wishes.heard), (None, Some(0.5)));
     }
 
     #[test]
     fn unusable_text_is_explained_and_ignored() {
         let mut inputs = Inputs::default();
         assert!(inputs.set("released", " someday "));
-        assert!(inputs.set("batch", "50"));
-        assert!(inputs.set("sound", "Indie  Folk, chill,,"));
-        assert!(!inputs.set("volume", "11"));
+        assert!(inputs.set("plays", "plenty"));
+        assert!(inputs.set("sound", "Indie  Folk, chill,, RnB"));
+        for name in ["volume", "artists", "avoid", "batch", "listened"] {
+            assert!(!inputs.set(name, "11"));
+        }
         let (wishes, problems) = read(&inputs, now());
         assert_eq!(wishes.released, None);
-        assert_eq!(wishes.batch, 5);
-        assert_eq!(wishes.sounds, ["indie folk", "chill"]);
+        assert_eq!(wishes.plays, None);
+        assert_eq!(wishes.vibes, ["indie folk", "chill", "r&b"]);
         assert_eq!(
             problems.keys().copied().collect::<Vec<_>>(),
-            ["batch", "released"]
+            ["plays", "released"]
         );
         assert!(problems["released"].contains("someday"));
         assert!(inputs.set("sound", &"é".repeat(5000)));
