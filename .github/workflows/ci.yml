@@ -30,7 +30,6 @@ jobs:
     timeout-minutes: 40
     env:
       CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,7 +51,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked -j2 --workspace --all-targets -- -D warnings
       - run: cargo build --release --locked -j2 -p rspc -p rspc-ui
-      - run: cargo test --locked -j2 --workspace
+      - run: cargo test --locked -j2 --workspace --lib
+      - run: cargo test --locked -j2 --workspace --bins --test '*' -- --test-threads=1
       - run: cargo run --locked -j2 -p xtask -- check-release --history
 
   portability:
@@ -64,7 +64,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 1
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,7 +93,9 @@ jobs:
           rustup default stable
           cargo build --release --locked -j2 -p rspc -p rspc-ui
       - name: Test native build
-        run: cargo test --locked -j2 --workspace
+        run: |
+          cargo test --locked -j2 --workspace --lib
+          cargo test --locked -j2 --workspace --bins --test '*' -- --test-threads=1
 
   nix:
     runs-on: ubuntu-24.04

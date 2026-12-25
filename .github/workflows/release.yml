@@ -22,7 +22,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 1
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,7 +55,8 @@ jobs:
           RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
           cargo build --release --locked -j2 -p rspc -p rspc-ui
-          cargo test --locked -j2 --workspace
+          cargo test --locked -j2 --workspace --lib
+          cargo test --locked -j2 --workspace --bins --test '*' -- --test-threads=1
           version=$(target/debug/xtask version)
           test -s "release-notes/v$version.md"
           if [ "$RELEASE_REF_TYPE" = tag ] && [ "$RELEASE_TAG" != "v$version" ]; then
