@@ -1079,6 +1079,26 @@ async fn a_player_that_cannot_be_paused_for_a_handoff_is_not_left_unwatched() {
 }
 
 #[tokio::test]
+async fn a_player_that_is_silent_for_20_seconds_can_still_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
+    let waited = async |seconds| {
+        {
+            let mut p = engine.player.lock().await;
+            p.queue.current = Some(1);
+            p.stopped = false;
+            p.loading = Some(Instant::now() - Duration::from_secs(seconds));
+        }
+        engine.tick().await.unwrap();
+        engine.playback().await
+    };
+    let state = waited(25).await;
+    assert!(!state.stopped && state.error.is_empty());
+    let state = waited(31).await;
+    assert!(state.stopped && state.error.contains("30 seconds"));
+}
+
+#[tokio::test]
 async fn a_selection_is_saved_even_if_its_player_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _updates) = real_engine(&dir, ["mpd:one.flac", "mpd:two.flac"]).await;

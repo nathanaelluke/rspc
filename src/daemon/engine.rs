@@ -74,6 +74,9 @@ struct Shuffle {
     queue_version: Option<u32>,
 }
 const MAX_SHUFFLE_HISTORY: usize = 1000;
+/// Soloist sometimes does nothing for 20 seconds when a song ends, and then plays
+/// what it was asked for. Giving up at that moment would stop the music.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 impl Shuffle {
     fn sync(&mut self, queue: &Queue, repeat: bool) {
         use rand::seq::SliceRandom;
@@ -1425,8 +1428,12 @@ impl Engine {
         } else {
             let _control = self.control.lock().await;
             let loading = self.player.lock().await.loading;
-            if loading.is_some_and(|at| at.elapsed() > Duration::from_secs(20)) {
-                self.fail_inner("Audio did not start within 20 seconds. Check rspc doctor; retry play to reconnect.".into()).await;
+            if loading.is_some_and(|at| at.elapsed() > START_TIMEOUT) {
+                self.fail_inner(format!(
+                    "Audio did not start within {} seconds. Check rspc doctor; retry play to reconnect.",
+                    START_TIMEOUT.as_secs()
+                ))
+                .await;
             } else if loading.is_some() {
                 let soloist = self.soloist.read().await.clone();
                 if let Some(soloist) = soloist
