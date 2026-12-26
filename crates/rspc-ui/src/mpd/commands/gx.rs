@@ -10,8 +10,8 @@ pub struct GxSession {
     pub endless: bool,
     /// The map is there.
     pub ready: bool,
-    /// What is being prepared.
-    pub working: Option<String>,
+    /// The map or new songs are being prepared.
+    pub busy: bool,
     pub problem: Option<String>,
     /// The text boxes by name.
     pub inputs: HashMap<String, String>,

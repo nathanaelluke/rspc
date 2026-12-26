@@ -1,11 +1,10 @@
-mod support;
+use crate::support::{self, Harness, Protocol, TuiStep, quote, state_is, wait};
 use anyhow::Result;
 use serde_json::json;
 use std::{
     fs, thread,
     time::{Duration, Instant},
 };
-use support::{Harness, Protocol, TuiStep, quote, state_is, wait};
 
 #[test]
 fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> Result<()> {

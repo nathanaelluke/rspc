@@ -479,7 +479,7 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
         .unwrap();
     let before = catalog.cache_key("me/playlists", &[]);
     let albums = catalog.cache_key("me/albums", &[]);
-    *catalog.playlist_fetched.lock().await = Some(std::time::Instant::now());
+    *catalog.playlists.lock().await = Some((std::time::Instant::now(), BTreeMap::new()));
     std::fs::write(&config, "(spotify:(exclude_playlists:[\"Old Mix\"]),)").unwrap();
     std::fs::File::open(&config)
         .unwrap()
@@ -488,7 +488,7 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
     assert!(catalog.reload_playlist_settings().await.unwrap());
     assert_ne!(catalog.cache_key("me/playlists", &[]), before);
     assert_eq!(catalog.cache_key("me/albums", &[]), albums);
-    assert!(catalog.playlist_fetched.lock().await.is_none());
+    assert!(catalog.playlists.lock().await.is_none());
 }
 #[tokio::test]
 async fn songs_that_arrive_with_an_album_are_not_requested_again() {
@@ -915,6 +915,163 @@ async fn malformed_library_entries_are_skipped() {
     );
     assert_eq!(catalog.saved_albums().await.unwrap().len(), total);
     assert_eq!(catalog.albums.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn artists_with_the_same_name_are_both_kept_and_repeated_cursors_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    let twins = vec![
+        json!({"id":"one","name":"Twin"}),
+        json!({"id":"two","name":"Twin"}),
+    ];
+    cache_following(&catalog, None, twins.clone(), Some("two"));
+    cache_following(&catalog, Some("two"), twins, None);
+    let catalog = Arc::new(catalog);
+    assert_eq!(
+        catalog.artists().await.unwrap(),
+        [("one".into(), "Twin".into()), ("two".into(), "Twin".into())]
+    );
+    let items = catalog
+        .library_items("path", "spotify:artist:one")
+        .await
+        .unwrap();
+    assert!(items[0].saved);
+
+    // An artist who was unfollowed in between sends the list back to its start.
+    cache_following(&catalog, Some("two"), vec![json!(1)], Some("one"));
+    cache_following(&catalog, Some("one"), vec![json!(1)], Some("two"));
+    catalog.cache.lock().await.clear();
+    let error = tokio::time::timeout(Duration::from_secs(5), catalog.artists())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("did not advance"), "{error}");
+}
+
+#[tokio::test]
+async fn releases_listed_without_songs_are_completed_for_an_artists_songs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    *catalog.cooldown.get_mut() = Some(std::time::Instant::now() + Duration::from_secs(60));
+    cache_following(
+        &catalog,
+        None,
+        vec![json!({"id":"artist1","name":"Playlist Artist"})],
+        None,
+    );
+    let song = playlist_track(0);
+    let mut album = song["album"].clone();
+    album["rspc_partial"] = json!(true);
+    cache_page(
+        &catalog,
+        "artists/artist1/albums",
+        0,
+        vec![
+            album.clone(),
+            json!({"id":"album2","name":"Unavailable","rspc_partial":true}),
+        ],
+        2,
+    );
+    album["rspc_partial"] = Value::Null;
+    album["rspc_track_uris"] = json!([song["uri"]]);
+    album["rspc_tracks"] = json!([song]);
+    crate::paths::write_private_file_atomic(
+        &catalog.disk(&catalog.cache_key("albums/album1", &[])),
+        &serde_json::to_vec(&Cached::new(&album).unwrap()).unwrap(),
+    )
+    .unwrap();
+    // One release must not cost a request for each of the others.
+    let name = album["name"].as_str().unwrap();
+    let catalog = Arc::new(catalog);
+    let tracks = catalog.artist_release_tracks("Playlist Artist", name).await;
+    assert_eq!(tracks.unwrap().len(), 1);
+    assert!(catalog.artist_tracks("Playlist Artist").await.is_err());
+}
+
+#[tokio::test]
+async fn clearing_the_cache_does_not_reset_the_versions_of_edited_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    let catalog = Arc::new(catalog);
+    catalog.invalidate_resource("me/tracks").await.unwrap();
+    catalog.invalidate().await;
+    let saved = std::fs::read(catalog.disk_root.join(VERSIONS)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<HashMap<String, u64>>(&saved).unwrap(),
+        *catalog.versions.lock().unwrap()
+    );
+    assert_eq!(catalog.versions.lock().unwrap()["me/tracks"], 1);
+}
+
+#[tokio::test]
+async fn a_failed_edit_has_the_playlist_requested_again_without_losing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    let mix = json!({"id":"mix","name":"Mix"});
+    cache_page(&catalog, "me/playlists", 0, vec![mix], 1);
+    let path = "playlists/mix/tracks";
+    let row = json!({"item":playlist_track(0)});
+    cache_page(&catalog, path, 0, vec![row], 1);
+    let catalog = Arc::new(catalog);
+    assert_eq!(catalog.playlist_tracks("Mix").await.unwrap().len(), 1);
+    // Tests have no connection to Spotify.
+    assert!(catalog.playlist_remove("Mix", 0, 1).await.is_err());
+    let query = [("limit", "100".into()), ("offset", "0".into())];
+    let key = catalog.cache_key(path, &query);
+    assert_eq!(catalog.cache.lock().await.get(&key).unwrap().fetched, 0);
+    assert!(catalog.playlist_views.lock().await.is_empty());
+    assert!(catalog.playlists.lock().await.is_none());
+    assert_eq!(catalog.playlist_tracks("Mix").await.unwrap().len(), 1);
+}
+
+/// Run `read` with an answer that Spotify gave before `path` was edited.
+async fn read_during_an_edit<T: Send + 'static>(
+    catalog: &Arc<Catalog>,
+    (path, query, answer): (&str, &[(&str, String)], Value),
+    read: impl Future<Output = Result<T>> + Send + 'static,
+) -> T {
+    let key = catalog.cache_key(path, query);
+    let gate = catalog.request_gate(&key).await;
+    let request = gate.lock().await;
+    let reader = tokio::spawn(read);
+    while Arc::strong_count(&gate) < 2 {
+        tokio::task::yield_now().await;
+    }
+    catalog
+        .refresh_library(path, None::<std::iter::Empty<_>>)
+        .await
+        .unwrap();
+    let answer = Arc::new(Cached::new(&answer).unwrap());
+    catalog.cache.lock().await.insert(key, answer);
+    drop(request);
+    reader.await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn lists_requested_before_an_edit_are_not_kept_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    let catalog = Arc::new(catalog);
+    let query = [("limit", "100".into()), ("offset", "0".into())];
+    let answer = json!({"items":[{"id":"old","name":"Old"}],"total":1});
+    let reader = Arc::clone(&catalog);
+    let read = async move { reader.playlist_names().await };
+    let names = read_during_an_edit(&catalog, ("me/playlists", &query, answer), read).await;
+    assert_eq!(names["Old"], "old");
+    assert!(catalog.playlists.lock().await.is_none());
+
+    let answer = json!({"artists":{"items":[{"id":"old","name":"Old"}],"next":null}});
+    let reader = Arc::clone(&catalog);
+    let read = async move { reader.spotify_tags("Artist", "").await };
+    let names = read_during_an_edit(&catalog, ("me/following", &query[..1], answer), read).await;
+    assert_eq!(names, ["Old"]);
+    assert!(catalog.tag_cache.lock().await.is_empty());
 }
 
 fn cache_following(catalog: &Catalog, after: Option<&str>, items: Vec<Value>, next: Option<&str>) {

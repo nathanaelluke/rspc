@@ -4,8 +4,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use strum::Display;
 
-use super::defaults;
-
 #[derive(Debug, Default, Clone)]
 pub struct Cava {
     pub framerate: u16,
@@ -61,14 +59,22 @@ pub enum CavaInputMethod {
     Shmem,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct CavaSmoothingFile {
-    #[serde(default)]
     monstercat: bool,
-    #[serde(default)]
     waves: bool,
-    #[serde(default = "defaults::u8::<77>")]
     noise_reduction: u8,
+}
+
+impl Default for CavaSmoothingFile {
+    fn default() -> Self {
+        Self {
+            monstercat: false,
+            waves: false,
+            noise_reduction: 77,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -146,7 +152,10 @@ impl Cava {
 
         writeln!(buf, "[input]")?;
         writeln!(buf, "method = {}", self.input.method)?;
-        writeln!(buf, "source = {}", self.input.source)?;
+        // Cava picks a source itself when none is set, but an empty one fails
+        if !self.input.source.is_empty() {
+            writeln!(buf, "source = {}", self.input.source)?;
+        }
         if let Some(val) = self.input.sample_rate {
             writeln!(buf, "sample_rate = {val}")?;
         }
@@ -178,5 +187,21 @@ impl Cava {
         }
 
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_smoothing_and_source_leave_cava_at_its_defaults() {
+        let file: CavaFile = ron::from_str("(framerate: 30)").unwrap();
+
+        let config = Cava::from(file).to_cava_config_file(10).unwrap();
+
+        assert!(config.contains("noise_reduction = 77\n"));
+        assert!(!config.contains("source ="));
     }
 }

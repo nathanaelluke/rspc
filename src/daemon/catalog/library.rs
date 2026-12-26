@@ -3,7 +3,7 @@ use crate::{model::LibraryItem, spotify::CollectionEdit};
 use std::collections::HashSet;
 
 impl Catalog {
-    async fn refresh_library<'a>(
+    pub(super) async fn refresh_library<'a>(
         self: &Arc<Self>,
         resource: &str,
         removed: Option<impl Iterator<Item = &'a str>>,
@@ -17,8 +17,8 @@ impl Catalog {
                 dates.remove(uri);
             }
         }
-        self.tag_cache.lock().await.clear();
         self.content_revision.fetch_add(1, Ordering::Relaxed);
+        self.tag_cache.lock().await.clear();
         Ok(())
     }
 
@@ -75,11 +75,11 @@ impl Catalog {
             liked.splice(0..0, tracks);
             (count, removed)
         } else {
-            match edit {
-                CollectionEdit::Remove => (0, crate::spotify::remove_liked_tracks(uris).await?),
-                CollectionEdit::Add => (crate::spotify::add_liked_tracks(uris).await?, 0),
-                CollectionEdit::Toggle => crate::spotify::toggle_liked_tracks(uris).await?,
+            let result = crate::spotify::edit_liked_tracks(uris, edit).await;
+            if result.is_err() {
+                self.expire_resource("me/tracks").await;
             }
+            result?
         };
         if added + removed > 0 {
             self.refresh_library(
@@ -272,7 +272,11 @@ impl Catalog {
             }
             1
         } else {
-            crate::spotify::update_saved_item(uri, remove).await?
+            let result = crate::spotify::update_saved_item(uri, remove).await;
+            if result.is_err() {
+                self.expire_resource(resource).await;
+            }
+            result?
         };
         if count > 0 {
             self.refresh_library(resource, remove.then(|| std::iter::once(uri)))

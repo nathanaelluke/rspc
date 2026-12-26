@@ -10,11 +10,10 @@ fn encoded(value: &str) -> String {
 impl Catalog {
     async fn people(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
         let mut cache = self.people_cache.lock().await;
-        if let Some((at, people)) = cache
+        if let Some((_, people)) = cache
             .as_ref()
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
         {
-            let _ = at;
             return Ok(people.clone());
         }
         let mut people = BTreeMap::new();
@@ -24,21 +23,21 @@ impl Catalog {
             let mut names = BTreeMap::<String, String>::new();
             // Followed people have display names. Owners of saved playlists
             // are also discoverable when they are not followed themselves.
-            if let Ok(following) = self.get("me/following/users", &[]).await {
-                for person in following["items"].as_array().into_iter().flatten() {
-                    if let Some(uri) = person["uri"]
+            let following = self.get("me/following/users", &[]).await;
+            let following = following.unwrap_or_else(|error| {
+                log::debug!("followed people are unavailable: {error:#}");
+                Value::Null
+            });
+            for person in following["items"].as_array().into_iter().flatten() {
+                if let Some(id) = person["uri"]
+                    .as_str()
+                    .and_then(|uri| uri.strip_prefix("spotify:user:"))
+                {
+                    let name = person["name"]
                         .as_str()
-                        .and_then(|uri| uri.strip_prefix("spotify:user:"))
-                    {
-                        names.insert(
-                            uri.into(),
-                            person["name"]
-                                .as_str()
-                                .or(person["display_name"].as_str())
-                                .unwrap_or(uri)
-                                .into(),
-                        );
-                    }
+                        .or_else(|| person["display_name"].as_str())
+                        .unwrap_or(id);
+                    names.insert(id.into(), name.into());
                 }
             }
             for playlist in self.pages("me/playlists").await? {

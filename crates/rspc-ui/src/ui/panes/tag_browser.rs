@@ -1,8 +1,4 @@
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 mod artist_pages;
 
@@ -25,7 +21,8 @@ use crate::{
         mpd_client::{Filter, FilterKind, MpdClient, Tag},
     },
     shared::{
-        cmp::StringCompare, keys::ActionEvent, mouse_event::MouseEvent, string_util::StringExt,
+        cmp::StringCompare, keys::ActionEvent, macros::status_warn, mouse_event::MouseEvent,
+        string_util::StringExt,
     },
     ui::{
         UiEvent,
@@ -41,8 +38,7 @@ use crate::{
 pub struct TagBrowserPane {
     stack: DirStack<DirOrSong, ListState>,
     root_tag: Tag,
-    separator: Option<Arc<str>>,
-    unescaped_separator: Option<String>,
+    separator: Option<String>,
     target_pane: PaneType,
     browser: Browser<DirOrSong>,
     initialized: bool,
@@ -69,10 +65,7 @@ impl TagBrowserPane {
             loaded_albums: HashSet::new(),
             root_tag,
             target_pane,
-            separator: separator
-                .as_ref()
-                .map(|sep| sep.escape_regex_chars().into()),
-            unescaped_separator: separator,
+            separator,
             stack: DirStack::default(),
             browser: Browser::new(),
             initialized: false,
@@ -81,12 +74,40 @@ impl TagBrowserPane {
     }
 
     pub fn navigate_to(&mut self, name: String, ctx: &Ctx) -> Result<()> {
-        self.artist_pages.clear();
-        self.album_sources.clear();
-        self.loaded_albums.clear();
         self.navigation = Some(name);
         self.initialized = false;
         self.before_show(ctx)
+    }
+
+    fn request_root(&self, ctx: &Ctx) {
+        let root_tag = self.root_tag.clone();
+        let separator = self.separator.clone();
+        let config = ctx.config.clone();
+        ctx.query()
+            .id(INIT)
+            .replace_id(INIT)
+            .target(self.target_pane.clone())
+            .query(move |client| {
+                let names = client
+                    .list_tag(root_tag, None)
+                    .context("Cannot list artists")?
+                    .0;
+                let mut names = match separator {
+                    Some(separator) => names
+                        .iter()
+                        .flat_map(|name| name.split(separator.as_str()))
+                        .unique()
+                        .map(str::to_owned)
+                        .collect(),
+                    None => names,
+                };
+                let order = StringCompare::from(config.browser_song_sort.as_ref());
+                names.sort_by(|a, b| order.compare(a, b));
+                Ok(MpdQueryResult::DirOrSong {
+                    data: names.into_iter().map(DirOrSong::name_only).collect(),
+                    path: None,
+                })
+            });
     }
 
     fn root_tag_filter<'value>(
@@ -97,15 +118,16 @@ impl TagBrowserPane {
         match separator {
             None => Filter::new(root_tag, value),
             Some(_) if value.is_empty() => Filter::new(root_tag, value),
-            // Exact match search cannot be used when separator is present because a single item in
-            // the list might be only part of the whole tag value. Thus we search for the value
-            // prependend by either start of the line or *anything* followed by the separator and
-            // followed by either end of the line or *anything* followed by the separator again.
-            Some(separator) => Filter::new_with_kind(
-                root_tag,
-                format!("(^|.*{separator}){value}($|{separator}.*)"),
-                FilterKind::Regex,
-            ),
+            // Match a whole tag component, including literal punctuation in artist names.
+            Some(separator) => {
+                let separator = separator.to_owned().escape_regex_chars();
+                let value = value.to_owned().escape_regex_chars();
+                Filter::new_with_kind(
+                    root_tag,
+                    format!("(^|.*{separator}){value}($|{separator}.*)"),
+                    FilterKind::Regex,
+                )
+            }
         }
     }
 
@@ -139,11 +161,8 @@ impl TagBrowserPane {
             .into_iter()
             .sorted_by(
                 |((album_a, date_a), _), ((album_b, date_b), _)| match sort_mode {
-                    AlbumSortMode::Name => match album_a.cmp(album_b) {
-                        Ordering::Equal => date_a.cmp(date_b),
-                        ordering => ordering,
-                    },
-                    AlbumSortMode::Date => date_a.cmp(date_b),
+                    AlbumSortMode::Name => album_a.cmp(album_b).then_with(|| date_a.cmp(date_b)),
+                    AlbumSortMode::Date => date_a.cmp(date_b).then_with(|| album_a.cmp(album_b)),
                 },
             )
             .map(|((album, date), mut songs)| {
@@ -216,22 +235,7 @@ impl Pane for TagBrowserPane {
 
     fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
         if !self.initialized {
-            let root_tag = self.root_tag.clone();
-            let target = self.target_pane.clone();
-            ctx.query()
-                .id(INIT)
-                .replace_id(INIT)
-                .target(target)
-                .query(move |client| {
-                    let result = client
-                        .list_tag(root_tag, None)
-                        .context("Cannot list artists")?;
-                    Ok(MpdQueryResult::LsInfo {
-                        data: result.0,
-                        path: None,
-                    })
-                });
-
+            self.request_root(ctx);
             self.initialized = true;
         } else if self.paged_artists {
             self.fetch_data_internal(ctx)?;
@@ -246,34 +250,14 @@ impl Pane for TagBrowserPane {
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::Database => {
-                let root_tag = self.root_tag.clone();
-                let target = self.target_pane.clone();
                 self.stack = DirStack::default();
-                self.artist_pages.clear();
-                self.album_sources.clear();
-                self.loaded_albums.clear();
-                ctx.query()
-                    .id(INIT)
-                    .replace_id(INIT)
-                    .target(target)
-                    .query(move |client| {
-                        let result = client
-                            .list_tag(root_tag, None)
-                            .context("Cannot list artists")?;
-                        Ok(MpdQueryResult::LsInfo {
-                            data: result.0,
-                            path: None,
-                        })
-                    });
+                self.request_root(ctx);
             }
             UiEvent::Reconnected => {
                 self.paged_artists = self.root_tag == Tag::Artist
                     && ctx.supported_commands.contains("rspc_artist_albums");
-                self.artist_pages.clear();
-                self.album_sources.clear();
-                self.loaded_albums.clear();
-                self.initialized = false;
-                self.before_show(ctx)?;
+                self.initialized = true;
+                self.request_root(ctx);
             }
             _ => {}
         }
@@ -347,24 +331,12 @@ impl Pane for TagBrowserPane {
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
-            (INIT, MpdQueryResult::LsInfo { data, path: _ }) => {
-                let sort_opts = ctx.config.browser_song_sort.as_ref();
-
-                let data = if let Some(sep) = &self.unescaped_separator {
-                    data.into_iter()
-                        .flat_map(|item| item.split(sep.as_str()).map(str::to_string).collect_vec())
-                        .unique()
-                        .sorted_by(|a, b| StringCompare::from(sort_opts).compare(a, b))
-                        .map(DirOrSong::name_only)
-                        .collect_vec()
-                } else {
-                    data.into_iter()
-                        .sorted_by(|a, b| StringCompare::from(sort_opts).compare(a, b))
-                        .map(DirOrSong::name_only)
-                        .collect_vec()
-                };
-
+            (INIT, MpdQueryResult::DirOrSong { data, path: None }) => {
                 self.stack = DirStack::new(data);
+                // Pages that arrived before belong to the old stack.
+                self.artist_pages.clear();
+                self.album_sources.clear();
+                self.loaded_albums.clear();
                 if let Some(name) = self.navigation.take() {
                     if let Some(idx) = self
                         .stack
@@ -381,9 +353,7 @@ impl Pane for TagBrowserPane {
                         }
                         self.stack.enter();
                     } else {
-                        crate::shared::macros::status_warn!(
-                            "Artist is not in your library: {name}"
-                        );
+                        status_warn!("Artist is not in your library: {name}");
                     }
                 }
                 if let Some(sel) = self.stack.current().selected() {
@@ -500,10 +470,8 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
                 .map(|dir| {
                     dir.items
                         .iter()
-                        .filter_map(|item| match item {
-                            DirOrSong::Dir { .. } => None,
-                            DirOrSong::Song(song) => Some(song.clone()),
-                        })
+                        .filter_map(DirStackItem::as_song)
+                        .cloned()
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -513,20 +481,7 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
         move |client| {
             Ok(match item {
                 DirOrSong::Dir { name, .. } => match path.as_slice() {
-                    [_artist] if paged => {
-                        let mut songs = Vec::new();
-                        for source in sources {
-                            songs.extend(client.lsinfo(Some(&source))?.0.into_iter().filter_map(
-                                |item| match item {
-                                    crate::mpd::commands::lsinfo::LsInfoEntry::File(song) => {
-                                        Some(song)
-                                    }
-                                    _ => None,
-                                },
-                            ));
-                        }
-                        songs
-                    }
+                    [_artist] if paged => artist_pages::list_sources(client, sources)?,
                     [_artist] => album_songs,
                     [] => client.with_read_timeout(
                         paged.then_some(std::time::Duration::from_secs(300)),
@@ -540,7 +495,7 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
                     )?,
                     _ => Vec::new(),
                 },
-                DirOrSong::Song(song) => vec![song.clone()],
+                DirOrSong::Song(song) => vec![song],
             })
         }
     }
@@ -601,45 +556,30 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
             self.fetch_paged_data(selected, ctx);
             return Ok(());
         }
-        match self.stack.path().as_slice() {
-            [_artist, _album] => {
-                ctx.render()?;
-            }
-            [_artist] => {
-                ctx.render()?;
-            }
-            [] => {
-                let current = selected.as_path();
-                let root_tag = self.root_tag.clone();
-                let separator = self.separator.clone();
-                let target = self.target_pane.clone();
-                let current = current.to_owned();
-
-                ctx.query()
-                    .id(FETCH_SONGS)
-                    .replace_id(FETCH_SONGS)
-                    .target(target)
-                    .query(move |client| {
-                        let separator = separator.map(|v| v.as_ref().to_owned());
-                        let separator = separator.as_deref();
-                        let all_songs: Vec<Song> =
-                            client.find(&[Self::root_tag_filter(root_tag, separator, &current)])?;
-                        Ok(MpdQueryResult::SongsList {
-                            data: all_songs,
-                            path: Some(current.into()),
-                        })
-                    });
-            }
-            _ => {}
+        if !self.stack.path().is_empty() {
+            ctx.render()?;
+            return Ok(());
         }
+        let artist = selected.as_path().to_owned();
+        let root_tag = self.root_tag.clone();
+        let separator = self.separator.clone();
+        ctx.query()
+            .id(FETCH_SONGS)
+            .replace_id(FETCH_SONGS)
+            .target(self.target_pane.clone())
+            .query(move |client| {
+                let filter = Self::root_tag_filter(root_tag, separator.as_deref(), &artist);
+                Ok(MpdQueryResult::SongsList {
+                    data: client.find(&[filter])?,
+                    path: Some(artist.into()),
+                })
+            });
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use rstest::rstest;
 
     use super::*;
@@ -648,6 +588,12 @@ mod tests {
         tests::fixtures::{config, ctx},
     };
 
+    #[test]
+    fn split_tags_match_literal_artist_names() {
+        let filter = TagBrowserPane::root_tag_filter(Tag::Artist, Some("; "), "A+B (Live)");
+        assert_eq!(filter.value, r"(^|.*; )A\+B \(Live\)($|; .*)");
+    }
+
     #[rstest]
     fn navigation_enters_the_selected_artist_after_loading_the_root(ctx: Ctx) {
         let mut pane = TagBrowserPane::new(Tag::AlbumArtist, PaneType::AlbumArtists, None, &ctx);
@@ -655,8 +601,11 @@ mod tests {
             .expect("select artist");
         pane.on_query_finished(
             INIT,
-            MpdQueryResult::LsInfo {
-                data: vec!["Another Artist".into(), "Album Leader".into()],
+            MpdQueryResult::DirOrSong {
+                data: vec![
+                    DirOrSong::name_only("Another Artist".into()),
+                    DirOrSong::name_only("Album Leader".into()),
+                ],
                 path: None,
             },
             true,

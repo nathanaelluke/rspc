@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::SubAssign};
+use std::collections::BTreeSet;
 
 use ratatui::widgets::ScrollbarState;
 
@@ -14,7 +14,6 @@ pub struct DirState<T: ScrollingState> {
     range_anchor: Option<usize>,
 }
 
-#[allow(dead_code)]
 impl<T: ScrollingState> DirState<T> {
     pub fn viewport_len(&self) -> Option<usize> {
         self.viewport_len
@@ -59,6 +58,12 @@ impl<T: ScrollingState> DirState<T> {
         self.content_len = Some(content_len);
         self.viewport_len = Some(viewport_len);
 
+        // Shrunken content must not leave blank rows below the last item.
+        let max_offset = content_len.saturating_sub(viewport_len);
+        if self.offset() > max_offset {
+            self.set_offset(max_offset);
+        }
+
         if content_len <= viewport_len {
             self.scrollbar_state = self
                 .scrollbar_state
@@ -90,8 +95,7 @@ impl<T: ScrollingState> DirState<T> {
         let max_offset = content_len.saturating_sub(viewport_len) as f64;
         let new_offset = (perc * max_offset).floor() as usize;
 
-        self.inner.set_offset(new_offset);
-        self.scrollbar_state = self.scrollbar_state.position(new_offset);
+        self.set_offset(new_offset);
         self.clamp_to_offset(scrolloff);
     }
 
@@ -100,23 +104,12 @@ impl<T: ScrollingState> DirState<T> {
     }
 
     pub fn first(&mut self) {
-        if self.content_len.is_some_and(|v| v > 0) {
-            self.select(Some(0), 0);
-        } else {
-            self.select(None, 0);
-        }
+        let has_content = self.content_len.is_some_and(|len| len > 0);
+        self.select(has_content.then_some(0), 0);
     }
 
     pub fn last(&mut self) {
-        if let Some(item_count) = self.content_len {
-            if item_count > 0 {
-                self.select(Some(item_count.saturating_sub(1)), 0);
-            } else {
-                self.select(None, 0);
-            }
-        } else {
-            self.select(None, 0);
-        }
+        self.select(self.content_len.and_then(|len| len.checked_sub(1)), 0);
     }
 
     pub fn next(&mut self, scrolloff: usize, wrap: bool) {
@@ -206,82 +199,39 @@ impl<T: ScrollingState> DirState<T> {
     }
 
     pub fn next_half_viewport(&mut self, scrolloff: usize) {
-        if let Some(item_count) = self.content_len {
-            if let Some(viewport) = self.viewport_len {
-                self.select(
-                    self.get_selected().map(|i| {
-                        i.saturating_add(viewport / 2)
-                            .min(item_count.saturating_sub(1))
-                    }),
-                    scrolloff,
-                );
-            } else {
-                self.select(None, scrolloff);
-            }
-        } else {
-            self.select(None, scrolloff);
-        }
+        self.shift_selection(scrolloff, |i, viewport| i.saturating_add(viewport / 2));
     }
 
     pub fn prev_half_viewport(&mut self, scrolloff: usize) {
-        if self.content_len.is_some() {
-            if let Some(viewport) = self.viewport_len {
-                self.select(
-                    self.get_selected().map(|i| i.saturating_sub(viewport / 2)),
-                    scrolloff,
-                );
-            } else {
-                self.select(None, scrolloff);
-            }
-        } else {
-            self.select(None, scrolloff);
-        }
+        self.shift_selection(scrolloff, |i, viewport| i.saturating_sub(viewport / 2));
     }
 
     pub fn next_viewport(&mut self, scrolloff: usize) {
-        if let Some(item_count) = self.content_len {
-            if let Some(viewport) = self.viewport_len {
-                self.select(
-                    self.get_selected()
-                        .map(|i| i.saturating_add(viewport).min(item_count.saturating_sub(1))),
-                    scrolloff,
-                );
-            } else {
-                self.select(None, scrolloff);
-            }
-        } else {
-            self.select(None, scrolloff);
-        }
+        self.shift_selection(scrolloff, usize::saturating_add);
     }
 
     pub fn prev_viewport(&mut self, scrolloff: usize) {
-        if self.content_len.is_some() {
-            if let Some(viewport) = self.viewport_len {
-                self.select(
-                    self.get_selected().map(|i| i.saturating_sub(viewport)),
-                    scrolloff,
-                );
-            } else {
-                self.select(None, scrolloff);
-            }
-        } else {
-            self.select(None, scrolloff);
-        }
+        self.shift_selection(scrolloff, usize::saturating_sub);
+    }
+
+    /// Selects the row that `shift` returns for the selected row and the
+    /// viewport height.
+    fn shift_selection(&mut self, scrolloff: usize, shift: impl Fn(usize, usize) -> usize) {
+        let row = match (self.content_len, self.viewport_len) {
+            (Some(_), Some(viewport)) => self.get_selected().map(|i| shift(i, viewport)),
+            _ => None,
+        };
+        self.select(row, scrolloff);
     }
 
     pub fn scroll_up(&mut self, amount: usize, scrolloff: usize) {
-        let Some(_content_len) = self.content_len else {
-            return;
-        };
-
         let old_offset = self.offset();
-        let new_offset = self.offset().saturating_sub(amount);
-        if old_offset == new_offset && new_offset == 0 {
+        let new_offset = old_offset.saturating_sub(amount);
+        if self.content_len.is_none() || new_offset == old_offset {
             return;
         }
 
-        self.inner.set_offset(new_offset);
-        self.scrollbar_state = self.scrollbar_state.position(new_offset);
+        self.set_offset(new_offset);
         self.clamp_to_offset(scrolloff);
     }
 
@@ -301,8 +251,7 @@ impl<T: ScrollingState> DirState<T> {
             return;
         }
 
-        self.inner.set_offset(new_offset);
-        self.scrollbar_state = self.scrollbar_state.position(new_offset);
+        self.set_offset(new_offset);
         self.clamp_to_offset(scrolloff);
     }
 
@@ -392,34 +341,6 @@ impl<T: ScrollingState> DirState<T> {
         }
     }
 
-    #[allow(clippy::comparison_chain)]
-    pub fn remove(&mut self, idx: usize) {
-        self.finish_range_selection();
-        match self.content_len {
-            Some(len) if idx >= len => return,
-            None => return,
-            Some(ref mut len) => {
-                self.marked = std::mem::take(&mut self.marked)
-                    .into_iter()
-                    .filter_map(|val| {
-                        if val < idx {
-                            Some(val)
-                        } else if val > idx {
-                            Some(val - 1)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                len.sub_assign(1);
-                let len: usize = *len;
-                if self.get_selected().is_some_and(|selected| selected >= len) {
-                    self.last();
-                }
-            }
-        }
-    }
-
     pub fn unmark_all(&mut self) {
         self.finish_range_selection();
         self.marked.clear();
@@ -430,20 +351,11 @@ impl<T: ScrollingState> DirState<T> {
         self.marked.insert(idx)
     }
 
-    pub fn unmark(&mut self, idx: usize) -> bool {
-        self.finish_range_selection();
-        self.marked.remove(&idx)
-    }
-
     pub fn toggle_mark(&mut self, idx: usize) -> bool {
         if self.finish_range_selection() {
             return self.marked.contains(&idx);
         }
-        if self.marked.contains(&idx) {
-            self.marked.remove(&idx)
-        } else {
-            self.marked.insert(idx)
-        }
+        self.marked.remove(&idx) || self.marked.insert(idx)
     }
 
     pub fn invert_marked(&mut self) {
@@ -452,12 +364,9 @@ impl<T: ScrollingState> DirState<T> {
             log::warn!("Failed to invert marked items because content length is None");
             return;
         };
-        let all = (0..content_len).collect::<BTreeSet<usize>>();
-        self.marked = all.difference(&self.marked).copied().collect();
-    }
-
-    pub fn get_marked(&self) -> &BTreeSet<usize> {
-        &self.marked
+        self.marked = (0..content_len)
+            .filter(|index| !self.marked.contains(index))
+            .collect();
     }
 
     pub fn toggle_range_selection(&mut self) {
@@ -495,11 +404,9 @@ impl<T: ScrollingState> DirState<T> {
         let idx_to_select = row + offset;
 
         // to not select last song if clicking on an empty space after table
-        if self.content_len().is_some_and(|len| idx_to_select < len) {
-            Some(idx_to_select)
-        } else {
-            None
-        }
+        self.content_len
+            .is_some_and(|len| idx_to_select < len)
+            .then_some(idx_to_select)
     }
 
     pub fn offset(&self) -> usize {
@@ -537,6 +444,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shrinking_content_or_a_growing_viewport_leaves_no_blank_rows() {
+        let mut state = DirState::<ListState>::default();
+        state.set_content_and_viewport_len(100, 10);
+        state.select(Some(99), 0);
+        assert_eq!(state.offset(), 90);
+
+        state.set_content_and_viewport_len(100, 30);
+        assert_eq!(state.offset(), 70);
+        state.set_content_and_viewport_len(35, 30);
+        assert_eq!(state.offset(), 5);
+        state.set_content_and_viewport_len(3, 30);
+        assert_eq!(state.offset(), 0);
     }
 
     #[test]
@@ -886,83 +808,6 @@ mod tests {
             subject.select(Some(150), 0);
 
             assert_eq!(subject.get_selected(), Some(99));
-        }
-    }
-
-    mod remove {
-        use std::collections::BTreeSet;
-
-        use ratatui::widgets::ListState;
-
-        use crate::ui::dirstack::DirState;
-
-        #[test]
-        fn does_nothing_when_no_content() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.set_content_len(Some(100));
-            subject.select(Some(50), 0);
-            subject.mark(5);
-            assert_eq!(subject.get_selected(), Some(50));
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-            subject.set_content_len(None);
-
-            subject.remove(5);
-
-            assert_eq!(subject.get_selected(), Some(50));
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-        }
-
-        #[test]
-        fn does_nothing_when_removing_outside_range() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.set_content_len(Some(100));
-            subject.select(Some(50), 0);
-            subject.mark(5);
-            assert_eq!(subject.get_selected(), Some(50));
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-
-            subject.remove(101);
-
-            assert_eq!(subject.get_selected(), Some(50));
-            assert_eq!(subject.marked, BTreeSet::from([5]));
-        }
-
-        #[test]
-        fn properly_filters_marked_elements() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.set_content_len(Some(100));
-            subject.select(Some(50), 0);
-            (0..100).step_by(10).for_each(|v| {
-                subject.mark(v);
-            });
-
-            subject.remove(50);
-
-            assert_eq!(
-                subject.marked,
-                BTreeSet::from([0, 10, 20, 30, 40, 59, 69, 79, 89])
-            );
-        }
-
-        #[test]
-        fn selects_last_element_when_last_was_selected() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.set_content_len(Some(100));
-            subject.select(Some(99), 0);
-
-            subject.remove(51);
-
-            assert_eq!(subject.get_selected(), Some(98));
-        }
-
-        #[test]
-        fn changes_length_properly() {
-            let mut subject: DirState<ListState> = DirState::default();
-            subject.set_content_len(Some(100));
-
-            subject.remove(51);
-
-            assert_eq!(subject.content_len, Some(99));
         }
     }
 

@@ -1,7 +1,7 @@
 rspc third-party licenses
 Generated with cargo-about 0.9.0
-Inputs SHA256: 933bd486cc9f1a6d849bb17507915f7806065f4e33a6eef85e0d74f2a2995f58
-Text SHA256: b900d82ba36b22156dbac518f07eb7337dc598f22537ad6079c42c083bab7871
+Inputs SHA256: f19280ee9f474bfecb8e06016dd23bc94a6e127db33d7b25fc1ee1b2d0bb079c
+Text SHA256: 00d4179c2f88c4265bce2ee6cbb70cf8bd758e5ff3de7bbd6428ab6f562bf763
 
 These notices cover Rust dependencies for all three supported release targets,
 including build tools. rspc's own licenses are distributed separately.
@@ -9,8 +9,8 @@ including build tools. rspc's own licenses are distributed separately.
 Corresponding source and rebuilding
 ===================================
 The complete application and vendored Cargo dependency sources are provided in
-rspc-0.2.0-beta.2-source.tar.gz alongside the binaries at:
-https://github.com/nathanaelluke/rspc/releases/tag/v0.2.0-beta.2
+rspc-0.2.0-beta.3-source.tar.gz alongside the binaries at:
+https://github.com/nathanaelluke/rspc/releases/tag/v0.2.0-beta.3
 
 You may modify and relink the LGPL-covered dependency under the terms below.
 To do so, extract the source archive, copy the dependency out of vendor/, and
@@ -16022,7 +16022,6 @@ SOFTWARE.
 ==============================================================================
 MIT / Original upstream notices
   sysinfo 0.36.1 (authors: Guillaume Gomez <guillaume1.gomez@gmail.com>)
-  sysinfo 0.37.2 (authors: Guillaume Gomez <guillaume1.gomez@gmail.com>)
 
 The MIT License (MIT)
 

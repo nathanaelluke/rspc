@@ -5,7 +5,6 @@ use crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-// maybe make the timeout configurable?
 const DOUBLE_CLICK_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -19,7 +18,11 @@ impl MouseEventTracker {
         self.crossterm_ev_to_mouse_event(event)
             .inspect(|ev| match ev.kind {
                 MouseEventKind::LeftClick => {
-                    self.last_left_click = (*ev).into();
+                    self.last_left_click = Some(TimedMouseEvent {
+                        x: ev.x,
+                        y: ev.y,
+                        time: Instant::now(),
+                    });
                     self.drag_start_position = Some((*ev).into());
                 }
                 MouseEventKind::DoubleClick => {
@@ -35,59 +38,32 @@ impl MouseEventTracker {
             })
     }
 
-    pub fn crossterm_ev_to_mouse_event(&self, value: CTMouseEvent) -> Option<MouseEvent> {
+    fn crossterm_ev_to_mouse_event(&self, value: CTMouseEvent) -> Option<MouseEvent> {
         let x = value.column;
         let y = value.row;
 
-        match value.kind {
-            CTMouseEventKind::Down(MouseButton::Left) => {
-                if self.last_left_click.is_some_and(|c| c.is_doubled(x, y)) {
-                    Some(MouseEvent {
-                        x,
-                        y,
-                        kind: MouseEventKind::DoubleClick,
-                    })
-                } else {
-                    Some(MouseEvent {
-                        x,
-                        y,
-                        kind: MouseEventKind::LeftClick,
-                    })
-                }
+        let kind = match value.kind {
+            CTMouseEventKind::Down(MouseButton::Left)
+                if self.last_left_click.is_some_and(|c| c.is_doubled(x, y)) =>
+            {
+                MouseEventKind::DoubleClick
             }
-            CTMouseEventKind::Down(MouseButton::Right) => Some(MouseEvent {
-                x,
-                y,
-                kind: MouseEventKind::RightClick,
-            }),
-            CTMouseEventKind::Down(MouseButton::Middle) => Some(MouseEvent {
-                x,
-                y,
-                kind: MouseEventKind::MiddleClick,
-            }),
-            CTMouseEventKind::ScrollDown => Some(MouseEvent {
-                x,
-                y,
-                kind: MouseEventKind::ScrollDown,
-            }),
-            CTMouseEventKind::ScrollUp => Some(MouseEvent {
-                x,
-                y,
-                kind: MouseEventKind::ScrollUp,
-            }),
-            CTMouseEventKind::Up(_) => None,
-            CTMouseEventKind::Drag(MouseButton::Left) => Some(MouseEvent {
-                x,
-                y,
-                kind: MouseEventKind::Drag {
-                    drag_start_position: self.drag_start_position.unwrap_or(Position { x, y }),
-                },
-            }),
-            CTMouseEventKind::Drag(_) => None,
-            CTMouseEventKind::Moved => None,
-            CTMouseEventKind::ScrollLeft => None,
-            CTMouseEventKind::ScrollRight => None,
-        }
+            CTMouseEventKind::Down(MouseButton::Left) => MouseEventKind::LeftClick,
+            CTMouseEventKind::Down(MouseButton::Right) => MouseEventKind::RightClick,
+            CTMouseEventKind::Down(MouseButton::Middle) => MouseEventKind::MiddleClick,
+            CTMouseEventKind::ScrollDown => MouseEventKind::ScrollDown,
+            CTMouseEventKind::ScrollUp => MouseEventKind::ScrollUp,
+            CTMouseEventKind::Drag(MouseButton::Left) => MouseEventKind::Drag {
+                drag_start_position: self.drag_start_position.unwrap_or(Position { x, y }),
+            },
+            CTMouseEventKind::Up(_)
+            | CTMouseEventKind::Drag(_)
+            | CTMouseEventKind::Moved
+            | CTMouseEventKind::ScrollLeft
+            | CTMouseEventKind::ScrollRight => return None,
+        };
+
+        Some(MouseEvent { x, y, kind })
     }
 }
 
@@ -110,28 +86,14 @@ pub enum MouseEventKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct TimedMouseEvent {
+struct TimedMouseEvent {
     x: u16,
     y: u16,
     time: Instant,
 }
 
-impl From<MouseEvent> for Option<TimedMouseEvent> {
-    fn from(value: MouseEvent) -> Option<TimedMouseEvent> {
-        if matches!(value.kind, MouseEventKind::LeftClick) {
-            Some(TimedMouseEvent {
-                time: Instant::now(),
-                x: value.x,
-                y: value.y,
-            })
-        } else {
-            None
-        }
-    }
-}
-
 impl TimedMouseEvent {
-    pub fn is_doubled(&self, x: u16, y: u16) -> bool {
+    fn is_doubled(&self, x: u16, y: u16) -> bool {
         if self.x != x || self.y != y {
             return false;
         }
@@ -149,9 +111,8 @@ impl From<MouseEvent> for Position {
     }
 }
 
-/// Calculates the percentage of how far down the viewport is scrolled
-/// returns `None` if the event is not considered a scrollbar interaction
-/// meaning it
+/// Calculates how far down the viewport is scrolled, from 0.0 to 1.0. Returns
+/// `None` if the event is not considered a scrollbar interaction.
 pub fn calculate_scrollbar_position(event: MouseEvent, scrollbar_area: Rect) -> Option<f64> {
     if !is_scrollbar_interaction(event, scrollbar_area) {
         return None;

@@ -35,6 +35,13 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_private_file(path, |file| file.write_all(bytes))
+}
+
+fn replace_private_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("path has no parent")?;
     ensure_private_dir(parent)?;
     let tmp = parent.join(format!(
@@ -48,7 +55,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .mode(0o600)
         .open(&tmp)?;
     let result = (|| {
-        f.write_all(bytes)?;
+        write(&mut f)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -71,12 +78,16 @@ pub fn limit_log(path: &Path, max_bytes: u64) -> Result<()> {
     }
     let mut old = path.as_os_str().to_os_string();
     old.push(".old");
-    // Copying keeps the mode, so the old part stays private too.
-    std::fs::copy(path, PathBuf::from(old))?;
-    std::fs::OpenOptions::new()
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    // Replace the backup itself, even if the old name is a link.
+    replace_private_file(Path::new(&old), |backup| {
+        std::io::copy(&mut log, backup).map(|_| ())
+    })?;
+    log.set_len(0)?;
     Ok(())
 }
 
@@ -129,6 +140,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         let old = temp.path().join("daemon.log.old");
         assert_eq!(std::fs::read(&old).unwrap(), b"12345");
+        assert_eq!(old.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn rotating_a_log_replaces_a_backup_link_without_touching_its_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("daemon.log");
+        let old = temp.path().join("daemon.log.old");
+        let other = temp.path().join("other");
+        std::fs::write(&other, b"keep").unwrap();
+        std::fs::write(&log, b"rotate").unwrap();
+        symlink(&other, &old).unwrap();
+        limit_log(&log, 4).unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&old).unwrap(), b"rotate");
         assert_eq!(old.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 

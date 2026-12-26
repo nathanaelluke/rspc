@@ -168,7 +168,7 @@ pub enum Command {
         keep_state: bool,
     },
     /// Sets volume, relative if prefixed by + or -. Prints current volume if no
-    /// arguments is given.
+    /// argument is given.
     Volume {
         #[arg(allow_negative_numbers(true))]
         value: Option<String>,
@@ -238,8 +238,8 @@ pub enum Command {
         #[arg(short, long, allow_negative_numbers = true)]
         position: Option<QueuePosition>,
     },
-    /// Search and add the first match to the current queue (youTube by
-    /// default).
+    /// Search and add the first match to the current queue. Searches youtube by
+    /// default.
     SearchYt {
         /// Search query (song/artist/title…)
         #[arg(value_name = "QUERY")]
@@ -250,7 +250,7 @@ pub enum Command {
         /// Show an interactive list to pick a result
         #[arg(short = 'i', long = "interactive")]
         interactive: bool,
-        /// How many results to show with --list
+        /// How many results to show with --interactive
         #[arg(
             short = 'l',
             long = "limit",
@@ -280,17 +280,17 @@ pub enum Command {
     Outputs,
     /// Toggle MPD output on or off
     ToggleOutput {
-        // Id of the output to toggle
+        /// Id of the output to toggle
         id: u32,
     },
     /// Enable MPD output
     EnableOutput {
-        // Id of the output to enable
+        /// Id of the output to enable
         id: u32,
     },
     /// Disable MPD output
     DisableOutput {
-        // Id of the output to disable
+        /// Id of the output to disable
         id: u32,
     },
     /// List MPD decoder plugins
@@ -408,7 +408,7 @@ pub enum SetCommand {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Parser, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 pub enum Level {
     Info,
     Error,
@@ -439,7 +439,7 @@ pub enum StickerCmd {
         /// Path to a song, relative to music directory root
         uri: String,
     },
-    /// Find all stickers of given name in  the specified directory
+    /// Find all stickers of given name in the specified directory
     Find {
         /// Path to a directory, relative to music directory root
         uri: String,
@@ -450,7 +450,7 @@ pub enum StickerCmd {
     Delete {
         /// Path to a song, relative to music directory root
         uri: String,
-        /// Sticker key to search delete
+        /// Sticker key to delete
         key: String,
     },
     /// Delete all stickers in a song
@@ -460,7 +460,7 @@ pub enum StickerCmd {
     },
 }
 
-#[derive(Parser, ValueEnum, Copy, Clone, Debug, PartialEq)]
+#[derive(ValueEnum, Copy, Clone, Debug, PartialEq)]
 pub enum OnOff {
     /// Enable
     On,
@@ -468,13 +468,13 @@ pub enum OnOff {
     Off,
 }
 
-#[derive(Parser, ValueEnum, Copy, Clone, Debug, PartialEq)]
+#[derive(ValueEnum, Copy, Clone, Debug, PartialEq)]
 pub enum OnOffOneshot {
     /// Enable
     On,
     /// Disable
     Off,
-    /// Track get removed from playlist after it has been played
+    /// Tracks get removed from playlist after it has been played
     Oneshot,
 }
 
@@ -486,35 +486,34 @@ impl Args {
     /// # Errors
     /// Returns `Err` if the input contains an **unclosed quote** or a
     /// **dangling backslash** escape at the end of the string.
-    ///
-    /// # Examples
-    /// ```
-    /// let v = Args::split_command_line(r#"addyt --name "rick astley""#).unwrap();
-    /// assert_eq!(v, ["addyt", "--name", "rick astley"]);
-    /// ```
     fn split_command_line(s: &str) -> Result<Vec<String>, &'static str> {
         let mut args = Vec::new();
-        let mut token = String::new();
+        // None between arguments, so that an empty quoted one is not lost
+        let mut token: Option<String> = None;
         let mut in_single_quote = false;
         let mut in_double_quote = false;
         let mut escaped = false;
 
         for ch in s.chars() {
             if escaped {
-                token.push(ch);
+                token.get_or_insert_default().push(ch);
                 escaped = false;
                 continue;
             }
             match ch {
                 '\\' if !in_single_quote => escaped = true,
-                '\'' if !in_double_quote => in_single_quote = !in_single_quote,
-                '"' if !in_single_quote => in_double_quote = !in_double_quote,
-                c if c.is_whitespace() && !in_single_quote && !in_double_quote => {
-                    if !token.is_empty() {
-                        args.push(std::mem::take(&mut token));
-                    }
+                '\'' if !in_double_quote => {
+                    in_single_quote = !in_single_quote;
+                    token.get_or_insert_default();
                 }
-                c => token.push(c),
+                '"' if !in_single_quote => {
+                    in_double_quote = !in_double_quote;
+                    token.get_or_insert_default();
+                }
+                c if c.is_whitespace() && !in_single_quote && !in_double_quote => {
+                    args.extend(token.take());
+                }
+                c => token.get_or_insert_default().push(c),
             }
         }
 
@@ -524,9 +523,7 @@ impl Args {
         if in_single_quote || in_double_quote {
             return Err("unclosed quote");
         }
-        if !token.is_empty() {
-            args.push(token);
-        }
+        args.extend(token);
         Ok(args)
     }
 
@@ -541,15 +538,6 @@ impl Args {
     /// - the input is **empty**,
     /// - or Clap rejects the arguments (e.g., unknown subcommand/flag, missing
     ///   required args).
-    ///
-    /// # Examples
-    /// ```
-    /// let a = Args::parse_cli_line(r#"addyt --name "rick astley""#).unwrap();
-    /// match a.command {
-    ///     Some(Command::AddYt { name, url, .. }) => { assert!(name.is_some()); assert!(url.is_none()); }
-    ///     _ => unreachable!(),
-    /// }
-    /// ```
     pub fn parse_cli_line(s: &str) -> Result<Self, clap::Error> {
         let mut argv = Self::split_command_line(s)
             .map_err(|e| clap::Error::raw(clap::error::ErrorKind::InvalidValue, e))?;

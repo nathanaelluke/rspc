@@ -42,6 +42,8 @@ struct Spotify {
     access: String,
     refresh: String,
     refreshes: usize,
+    /// How long the answer to a sign-in takes.
+    delay: Duration,
     clock: usize,
 }
 
@@ -369,6 +371,11 @@ async fn serve(mut stream: TcpStream, spotify: Shared) -> Option<()> {
     let pairs = |text: &[u8]| -> HashMap<String, String> {
         url::form_urlencoded::parse(text).into_owned().collect()
     };
+    let delay = if address.path() == "/token" {
+        spotify.lock().unwrap().delay
+    } else {
+        Duration::ZERO
+    };
     let (status, wait, answer) = {
         let mut spotify = spotify.lock().unwrap();
         if address.path() == "/token" {
@@ -395,6 +402,7 @@ async fn serve(mut stream: TcpStream, spotify: Shared) -> Option<()> {
             }
         }
     };
+    tokio::time::sleep(delay).await;
     let body = if answer.is_null() {
         String::new()
     } else {
@@ -821,6 +829,40 @@ async fn a_new_playlist_that_cannot_be_filled_does_not_stay() {
 }
 
 #[tokio::test]
+async fn malformed_library_answers_cannot_trigger_edits_or_unbounded_allocation() {
+    let f = Fixture::new().await;
+    f.with(|spotify| spotify.refuse.push((200, None, json!([null]))));
+    assert!(
+        f.api
+            .edit_library(&[track(1)], "track", CollectionEdit::Toggle)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.log(), ["GET me/library/contains"]);
+
+    f.with(|spotify| {
+        spotify
+            .refuse
+            .push((200, None, json!({"total": u64::MAX, "items": []})))
+    });
+    assert!(f.try_get("me/tracks", &[]).await.is_err());
+    f.like(1);
+    assert_eq!(f.page("me/tracks", 0).await["total"], 1);
+}
+
+#[tokio::test]
+async fn library_pages_from_different_snapshots_are_not_combined() {
+    let f = Fixture::new().await;
+    f.like(120);
+    f.page("me/tracks", 0).await;
+    f.like(110);
+    assert!(f.try_get("me/tracks", &[("offset", "100")]).await.is_err());
+    let page = f.page("me/tracks", 100).await;
+    assert_eq!(page["total"], 110);
+    assert_eq!(page["items"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
 async fn limits_are_waited_for_or_reported_but_never_ignored() {
     let f = Fixture::new().await;
     let limited = |reason: Value| json!({"error": {"status": 429, "message": "Too many requests", "reason": reason}});
@@ -918,6 +960,22 @@ async fn tokens_are_renewed_and_an_ended_approval_steps_aside() {
     assert_eq!(f.api.description().await, "unofficial");
 }
 
+#[tokio::test]
+async fn a_renewal_is_finished_for_a_request_that_was_given_up() {
+    let f = Fixture::new().await;
+    let path = format!("tracks/{}", id(1));
+    f.with(|spotify| {
+        spotify.access = "other".into();
+        spotify.delay = Duration::from_millis(500);
+    });
+    let request = tokio::time::timeout(Duration::from_millis(250), f.get(&path, &[]));
+    assert!(request.await.is_err());
+    // The old refresh token is spent, so only the new one can still be used.
+    f.get(&path, &[]).await;
+    assert_eq!(f.with(|spotify| spotify.refreshes), 1);
+    assert!(f.api.usable().await);
+}
+
 async fn login(f: &Fixture) -> (Login, String, url::Url) {
     let file = f.dir.path().join("private/spotify-app.json");
     let login = Login::new(
@@ -1000,4 +1058,25 @@ async fn a_sign_in_can_be_declined_or_finished_by_pasting() {
         pasted.finish(std::future::ready(address)),
     );
     assert_eq!(user.await.unwrap().unwrap(), "listener");
+}
+
+#[tokio::test]
+async fn a_song_that_spotify_counts_but_leaves_out_does_not_block_the_others() {
+    let f = Fixture::new().await;
+    f.like(120);
+    f.page("me/tracks", 0).await;
+    let rest: Vec<_> = (0..19)
+        .map(|i| json!({"added_at": "2025-01-01T00:00:00Z", "track": song(&track(i))}))
+        .collect();
+    f.with(|spotify| {
+        let answer = json!({"items": rest, "total": 120});
+        spotify.refuse.push((200, None, answer));
+    });
+    let page = f.page("me/tracks", 100).await;
+    assert_eq!(page["total"], 120);
+    let songs = uris(&page, "track");
+    assert_eq!(songs.len(), 19);
+    f.log();
+    assert_eq!(uris(&f.page("me/tracks", 100).await, "track"), songs);
+    assert!(f.log().is_empty());
 }

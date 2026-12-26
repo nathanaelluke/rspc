@@ -14,11 +14,8 @@ use crate::{
     AppEvent,
     config::theme::UiConfig,
     shared::{
-        config_read::{
-            ConfigReadError, find_first_existing_path, read_config_file, read_theme_file,
-        },
+        config_read::{ConfigReadError, read_config_file, read_theme},
         macros::try_skip,
-        paths::theme_paths,
     },
 };
 
@@ -27,7 +24,8 @@ pub const ERROR_CONFIG_MODAL_ID: &str = "config_error_modal";
 #[must_use = "Returns a drop guard for the config directory watcher"]
 pub(crate) fn init(
     config_path: PathBuf,
-    theme_name: Option<String>,
+    cli_arg_theme: Option<PathBuf>,
+    mut theme_name: Option<String>,
     event_tx: Sender<AppEvent>,
 ) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>> {
     if !config_path.exists() {
@@ -43,7 +41,6 @@ pub(crate) fn init(
         .with_context(|| format!("Invalid config directory {}", config_path.display()))?
         .to_owned();
 
-    let mut theme_name = theme_name;
     let mut watcher = new_debouncer(
         Duration::from_millis(500),
         None,
@@ -77,75 +74,29 @@ pub(crate) fn init(
                 let config = match read_config_file(&config_path) {
                     Ok(cfg) => cfg,
                     Err(err) => {
-                        try_skip!(
-                            event_tx.send(AppEvent::InfoModal {
-                                message: vec![
-                                    "Error: Failed to read config file".to_string(),
-                                    "Caused by:".to_string(),
-                                    format!("  {err}"),
-                                ],
-                                replacement_id: Some(ERROR_CONFIG_MODAL_ID.into()),
-                                title: None,
-                                size: None,
-                            }),
-                            "Failed to send info modal request"
-                        );
+                        show_error(&event_tx, "Failed to read config file", &err);
                         continue;
                     }
                 };
 
-                let theme = match &config.theme {
-                    Some(theme_name) => {
-                        let theme_paths = theme_paths(None, &config_path, theme_name);
-                        let chosen_theme_path = find_first_existing_path(theme_paths);
-
-                        let result = if let Some(theme_path) = chosen_theme_path {
-                            read_theme_file(&theme_path).and_then(|theme| {
-                                UiConfig::try_from(theme).map_err(ConfigReadError::Conversion)
-                            })
-                        } else {
-                            Err(ConfigReadError::ThemeNotFound)
-                        };
-                        match result {
-                            Ok(theme) => theme,
-                            Err(err) => {
-                                try_skip!(
-                                    event_tx.send(AppEvent::InfoModal {
-                                        message: vec![
-                                            "Error: Failed to read theme file".to_string(),
-                                            "Caused by:".to_string(),
-                                            format!("  {err}"),
-                                        ],
-                                        replacement_id: Some(ERROR_CONFIG_MODAL_ID.into()),
-                                        title: None,
-                                        size: None,
-                                    }),
-                                    "Failed to send info modal request"
-                                );
-                                continue;
-                            }
-                        }
+                let theme = read_theme(
+                    cli_arg_theme.as_deref(),
+                    config.theme.as_deref(),
+                    &config_path,
+                )
+                .and_then(|theme| UiConfig::try_from(theme).map_err(ConfigReadError::Conversion));
+                let theme = match theme {
+                    Ok(theme) => theme,
+                    Err(err) => {
+                        show_error(&event_tx, "Failed to read theme file", &err);
+                        continue;
                     }
-                    // No theme set in the config file, this is OK, use the default theme
-                    None => UiConfig::default(),
                 };
 
                 let Ok(config) = config
                     .into_config(theme, None, None, true)
                     .inspect_err(|err| {
-                        try_skip!(
-                            event_tx.send(AppEvent::InfoModal {
-                                message: vec![
-                                    "Error: Failed to convert config file".to_string(),
-                                    "Caused by:".to_string(),
-                                    format!("  {err}"),
-                                ],
-                                replacement_id: Some(ERROR_CONFIG_MODAL_ID.into()),
-                                title: None,
-                                size: None,
-                            }),
-                            "Failed to send info modal request"
-                        );
+                        show_error(&event_tx, "Failed to convert config file", &err);
                     })
                 else {
                     continue;
@@ -177,4 +128,20 @@ pub(crate) fn init(
     log::info!(config_directory:? = config_directory.to_str(); "Watching for changes");
 
     Ok(watcher)
+}
+
+fn show_error(event_tx: &Sender<AppEvent>, problem: &str, cause: &impl std::fmt::Display) {
+    try_skip!(
+        event_tx.send(AppEvent::InfoModal {
+            message: vec![
+                format!("Error: {problem}"),
+                "Caused by:".to_string(),
+                format!("  {cause:#}"),
+            ],
+            replacement_id: Some(ERROR_CONFIG_MODAL_ID.into()),
+            title: None,
+            size: None,
+        }),
+        "Failed to send info modal request"
+    );
 }

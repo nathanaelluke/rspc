@@ -62,35 +62,25 @@ pub enum TcpOrUnixStream {
 }
 
 impl TcpOrUnixStream {
-    fn set_write_timeout(&mut self, duration: Option<std::time::Duration>) -> std::io::Result<()> {
+    fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
         match self {
-            TcpOrUnixStream::Unix(s) => {
-                s.set_write_timeout(duration)?;
-            }
-            TcpOrUnixStream::Tcp(s) => {
-                s.set_write_timeout(duration)?;
-            }
+            Self::Unix(s) => s.set_write_timeout(duration),
+            Self::Tcp(s) => s.set_write_timeout(duration),
         }
-        Ok(())
     }
 
-    fn read_timeout(&self) -> std::io::Result<Option<std::time::Duration>> {
+    fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
         match self {
             Self::Unix(stream) => stream.read_timeout(),
             Self::Tcp(stream) => stream.read_timeout(),
         }
     }
 
-    fn set_read_timeout(&mut self, duration: Option<std::time::Duration>) -> std::io::Result<()> {
+    fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
         match self {
-            TcpOrUnixStream::Unix(s) => {
-                s.set_read_timeout(duration)?;
-            }
-            TcpOrUnixStream::Tcp(s) => {
-                s.set_read_timeout(duration)?;
-            }
+            Self::Unix(s) => s.set_read_timeout(duration),
+            Self::Tcp(s) => s.set_read_timeout(duration),
         }
-        Ok(())
     }
 
     pub fn try_clone(&self) -> std::io::Result<Self> {
@@ -133,7 +123,6 @@ impl std::io::Write for TcpOrUnixStream {
     }
 }
 
-#[allow(dead_code)]
 impl<'name> Client<'name> {
     pub fn init(
         addr: MpdAddress,
@@ -224,11 +213,7 @@ impl<'name> Client<'name> {
         Ok(client)
     }
 
-    pub fn reconnect(
-        &mut self,
-        read_timeout: Duration,
-        write_timeout: Duration,
-    ) -> MpdResult<&Client<'_>> {
+    pub fn reconnect(&mut self, read_timeout: Duration, write_timeout: Duration) -> MpdResult<()> {
         debug!(name = self.name, addr:? = self.addr; "trying to reconnect");
         *self = Self::init(
             self.addr.clone(),
@@ -238,20 +223,17 @@ impl<'name> Client<'name> {
             self.autocreate_partition,
             (read_timeout, write_timeout),
         )?;
-        Ok(self)
+        Ok(())
     }
 
-    pub fn set_read_timeout(
-        &mut self,
-        timeout: Option<std::time::Duration>,
-    ) -> std::io::Result<()> {
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.stream.set_read_timeout(timeout)
     }
 
     /// Give a catalog operation its own deadline without changing normal MPD reads.
     pub fn with_read_timeout<T>(
         &mut self,
-        timeout: Option<std::time::Duration>,
+        timeout: Option<Duration>,
         operation: impl FnOnce(&mut Self) -> MpdResult<T>,
     ) -> MpdResult<T> {
         let Some(timeout) = timeout else {
@@ -265,19 +247,6 @@ impl<'name> Client<'name> {
         self.set_read_timeout(previous)?;
         result
     }
-
-    pub fn set_write_timeout(
-        &mut self,
-        timeout: Option<std::time::Duration>,
-    ) -> std::io::Result<()> {
-        self.stream.set_write_timeout(timeout)
-    }
-
-    fn clear_read_buf(&mut self) -> Result<()> {
-        log::trace!("Reinitialized read buffer");
-        self.rx = BufReader::new(self.stream.try_clone()?);
-        Ok(())
-    }
 }
 
 impl SocketClient for Client<'_> {
@@ -290,7 +259,13 @@ impl SocketClient for Client<'_> {
     }
 
     fn clear_read_buf(&mut self) -> Result<()> {
-        self.clear_read_buf()
+        log::trace!("Reinitialized read buffer");
+        self.rx = BufReader::new(self.stream.try_clone()?);
+        Ok(())
+    }
+
+    fn close(&mut self) -> std::io::Result<()> {
+        self.stream.shutdown_both()
     }
 
     fn version(&self) -> Version {
@@ -301,7 +276,10 @@ impl SocketClient for Client<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpd::mpd_client::LikedSongsEdit;
+    use crate::{
+        mpd::mpd_client::{AlbumArtOrder, LikedSongsEdit},
+        shared::mpd_client_ext::MpdClientExt,
+    };
 
     fn pair() -> (Client<'static>, UnixStream) {
         let (stream, peer) = UnixStream::pair().expect("socket pair");
@@ -319,6 +297,122 @@ mod tests {
             supported_commands: HashSet::new(),
         };
         (client, peer)
+    }
+
+    #[test]
+    fn failed_idle_setup_releases_the_request_worker() {
+        let (client, _peer) = pair();
+        let (_request_tx, request_rx) = crossbeam::channel::unbounded();
+        let (event_tx, event_rx) = crossbeam::channel::unbounded();
+        // Unix sockets reject zero timeouts before the initial idle command.
+        let config = crate::config::Config {
+            mpd_idle_read_timeout_ms: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let _worker = crate::core::client::init(request_rx, event_tx, client, config.into())
+            .expect("start client");
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(crate::AppEvent::LostConnection)
+        ));
+    }
+
+    #[test]
+    fn a_late_cover_reconnects_instead_of_answering_the_next_command() {
+        let (mut client, _peer) = pair();
+        client
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .expect("set timeout");
+        assert!(matches!(
+            client.find_album_art("fixture.flac", AlbumArtOrder::EmbeddedFirst),
+            Err(MpdError::TimedOut(_))
+        ));
+    }
+
+    #[test]
+    fn album_art_falls_back_to_the_other_source_when_missing() {
+        let (mut client, mut peer) = pair();
+        peer.write_all(b"ACK [50@0] {readpicture} No such file\nsize: 3\nbinary: 3\nabc\nOK\n")
+            .expect("artwork responses");
+        assert_eq!(
+            client
+                .find_album_art("fixture.flac", AlbumArtOrder::EmbeddedFirst)
+                .expect("read artwork"),
+            Some(b"abc".to_vec())
+        );
+        peer.write_all(b"OK\n").expect("no artwork");
+        assert_eq!(
+            client
+                .find_album_art("fixture.flac", AlbumArtOrder::EmbeddedOnly)
+                .expect("read artwork"),
+            None
+        );
+    }
+
+    #[test]
+    fn every_decoder_is_sorted() {
+        let (mut client, mut peer) = pair();
+        peer.write_all(
+            b"plugin: mad\nsuffix: mp3\nsuffix: mp2\nplugin: ogg\nsuffix: oga\nsuffix: ogg\nsuffix: abc\nOK\n",
+        )
+        .expect("decoders");
+        let decoders = client.decoders().expect("read decoders").0;
+        assert_eq!(decoders[0].suffixes, ["mp2", "mp3"]);
+        assert_eq!(decoders[1].suffixes, ["abc", "oga", "ogg"]);
+    }
+
+    #[test]
+    fn stickers_of_unknown_songs_are_empty_but_a_timeout_is_an_error() {
+        let (mut client, mut peer) = pair();
+        peer.write_all(
+            b"sticker: like=2\nlist_OK\nACK [50@1] {sticker} no such song\nsticker: rating=8\nlist_OK\nOK\n",
+        )
+        .expect("sticker responses");
+        let uris = ["a", "b", "c"].map(str::to_owned);
+        let stickers = client.fetch_song_stickers(uris.to_vec()).expect("stickers");
+        assert_eq!(stickers["a"]["like"], "2");
+        assert!(stickers["b"].is_empty());
+        assert_eq!(stickers["c"]["rating"], "8");
+
+        client
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .expect("set timeout");
+        assert!(matches!(
+            client.fetch_song_stickers(uris.to_vec()),
+            Err(MpdError::TimedOut(_))
+        ));
+    }
+
+    #[test]
+    fn absolute_paths_join_the_playlist_within_the_command_list() {
+        let (mut client, mut peer) = pair();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set timeout");
+        peer.write_all(b"OK\n").expect("one answer for the list");
+        client
+            .add_to_playlist_multiple("mix", vec!["/music/a.flac".into(), "b.flac".into()])
+            .expect("add songs");
+        drop(client);
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert_eq!(
+            sent,
+            "command_list_begin\nplaylistadd \"mix\" \"file:///music/a.flac\"\n\
+             playlistadd \"mix\" \"b.flac\"\ncommand_list_end\n"
+        );
+    }
+
+    #[test]
+    fn a_rejected_command_abandons_its_command_list() {
+        let (mut client, mut peer) = pair();
+        client
+            .add_to_playlist_multiple("mix", vec!["a.flac".into(), "b\nclear".into()])
+            .expect_err("a path on two lines");
+        assert!(client.clear().is_err(), "the list must not go on");
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert_eq!(sent, "command_list_begin\nplaylistadd \"mix\" \"a.flac\"\n");
     }
 
     #[test]

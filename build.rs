@@ -1,13 +1,17 @@
+const PROTOCOLS: [&str; 3] = [
+    "protocol/collection.proto",
+    "protocol/discovery.proto",
+    "protocol/soloist_session.proto",
+];
+
 fn main() {
-    println!("cargo:rerun-if-changed=protocol/collection.proto");
-    println!("cargo:rerun-if-changed=protocol/discovery.proto");
-    println!("cargo:rerun-if-changed=protocol/soloist_session.proto");
+    for file in PROTOCOLS {
+        println!("cargo:rerun-if-changed={file}");
+    }
     protobuf_codegen::Codegen::new()
         .pure()
         .cargo_out_dir("spotify-protocol")
         .include("protocol")
-        .input("protocol/collection.proto")
-        .input("protocol/discovery.proto")
-        .input("protocol/soloist_session.proto")
+        .inputs(PROTOCOLS)
         .run_from_script();
 }

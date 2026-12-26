@@ -164,7 +164,7 @@ pub fn add_song_collection_actions(
 }
 
 fn replace_items(section: &mut ListSection, items: Vec<MenuItem>) {
-    let selected = section.state.get_selected();
+    let selected = section.rows.state.get_selected();
     let label = selected
         .and_then(|index| section.items.get(index))
         .map(|item| item.label.clone());
@@ -174,12 +174,15 @@ fn replace_items(section: &mut ListSection, items: Vec<MenuItem>) {
         .items
         .splice(request.index..request.index + request.len, items);
     request.len = count;
-    section.state.set_content_len(Some(section.items.len()));
+    section
+        .rows
+        .state
+        .set_content_len(Some(section.items.len()));
     if let Some(selected) = selected {
         let index = label
             .and_then(|label| section.items.iter().position(|item| item.label == label))
             .or_else(|| (!section.items.is_empty()).then(|| selected.min(section.items.len() - 1)));
-        section.state.select(index, 0);
+        section.rows.state.select(index, 0);
     }
 }
 
@@ -619,25 +622,38 @@ mod save_action_tests {
         let mut section = ListSection::default();
         add_song_collection_actions(&mut section, &ctx, |_| Ok(Vec::new()));
         section.add_item("Cancel", |_| Ok(()));
-        section.state.set_content_len(Some(section.items.len()));
-        section.state.select(Some(1), 0);
+        section
+            .rows
+            .state
+            .set_content_len(Some(section.items.len()));
+        section.rows.state.select(Some(1), 0);
         start_loading(&mut section, &ctx, id::new(), 0);
         assert_eq!(
-            section.items[section.state.get_selected().expect("selected menu item")].label,
+            section.items[section
+                .rows
+                .state
+                .get_selected()
+                .expect("selected menu item")]
+            .label,
             "Cancel"
         );
         let request = section.library.as_ref().expect("library request");
         let LoadState::Loading(id) = request.state else {
             panic!("request");
         };
-        section.state.select(Some(request.index), 0);
+        section.rows.state.select(Some(request.index), 0);
         assert!(
             !super::super::Section::confirm(&mut section, &ctx).expect("disabled loading item")
         );
-        section.state.select(Some(section.items.len() - 1), 0);
+        section.rows.state.select(Some(section.items.len() - 1), 0);
         apply(&mut section, &mut reply(id, "spotify:track:fixture"), &ctx);
         assert_eq!(
-            section.items[section.state.get_selected().expect("selected menu item")].label,
+            section.items[section
+                .rows
+                .state
+                .get_selected()
+                .expect("selected menu item")]
+            .label,
             "Cancel"
         );
         assert_eq!(

@@ -47,7 +47,7 @@ mod sorting {
 
     #[rstest]
     fn deleting_multiple_sorted_songs_removes_only_the_marked_songs(ctx: Ctx) {
-        let mut screen = PlaylistsPane::new(&ctx);
+        let mut screen = PlaylistsPane::new();
         screen.stack = DirStack::new(vec![dir("Mix")]);
         let original = vec![row("Zulu", 10), row("Middle", 20), row("Alpha", 30)];
         screen.stack.insert("Mix".into(), original.clone());
@@ -79,7 +79,7 @@ mod sorting {
             work_request_channel,
             client_request_channel.clone(),
         );
-        let mut screen = PlaylistsPane::new(&ctx);
+        let mut screen = PlaylistsPane::new();
         screen.stack = DirStack::new(vec![dir("First"), dir("Second")]);
         screen.stack.insert(
             Path::new().join("First"),
@@ -157,6 +157,23 @@ mod on_idle_event {
             data: names.iter().map(|name| dir(name)).collect(),
             path: None,
         }
+    }
+
+    #[rstest]
+    fn refresh_handles_an_empty_library_and_the_first_playlist(
+        mut screen: PlaylistsPane,
+        ctx: Ctx,
+    ) {
+        screen
+            .on_query_finished(REINIT, playlists(&["New"]), true, &ctx)
+            .unwrap();
+        assert_eq!(screen.stack.current().selected(), Some(&dir("New")));
+        screen.stack.enter();
+        screen
+            .on_query_finished(REINIT, playlists(&[]), true, &ctx)
+            .unwrap();
+        assert!(screen.stack.path().is_empty());
+        assert!(screen.stack.current().is_empty());
     }
 
     #[rstest]
@@ -277,7 +294,7 @@ fn dir(name: &str) -> DirOrSong {
 
 #[fixture]
 fn screen(ctx: Ctx) -> PlaylistsPane {
-    let mut screen = PlaylistsPane::new(&ctx);
+    let mut screen = PlaylistsPane::new();
     screen.before_show(&ctx).unwrap();
     screen
 }

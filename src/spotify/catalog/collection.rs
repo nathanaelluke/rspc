@@ -39,19 +39,12 @@ pub(crate) enum CollectionEdit {
     Toggle,
 }
 
-pub async fn add_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
-    let (added, _) = update_items(client, uris, CollectionKind::Track, CollectionEdit::Add).await?;
-    Ok(added)
-}
-
-pub async fn remove_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
-    let (_, removed) =
-        update_items(client, uris, CollectionKind::Track, CollectionEdit::Remove).await?;
-    Ok(removed)
-}
-
-pub async fn toggle_tracks(client: &Client, uris: &[String]) -> anyhow::Result<(usize, usize)> {
-    update_items(client, uris, CollectionKind::Track, CollectionEdit::Toggle).await
+pub async fn edit_tracks(
+    client: &Client,
+    uris: &[String],
+    edit: CollectionEdit,
+) -> anyhow::Result<(usize, usize)> {
+    update_items(client, uris, CollectionKind::Track, edit).await
 }
 
 pub async fn update_saved(client: &Client, uri: &str, remove: bool) -> anyhow::Result<usize> {
@@ -179,7 +172,7 @@ async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<Col
     let mut latest = HashMap::new();
     loop {
         anyhow::ensure!(
-            seen.len() < 200 && seen.insert(token.clone()),
+            seen.len() < 400 && seen.insert(token.clone()),
             "Collection pagination did not terminate"
         );
         let page = request::read(|| client.collection_page(name, &token, 300))

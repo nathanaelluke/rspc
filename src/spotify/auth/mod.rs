@@ -12,7 +12,7 @@ use protobuf::{Message, MessageField};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Mutex;
 
@@ -20,6 +20,8 @@ const CLIENT_ID: &str = "334d00fed24f4e7b9abbe02ee28e0b5f";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const FAILURE_DELAY: Duration = Duration::from_secs(30);
+/// A login that Spotify refuses again this soon is not at fault.
+const REPLACE_DELAY: Duration = Duration::from_secs(60);
 
 pub(super) enum Authentication {
     Catalog(Session),
@@ -29,23 +31,32 @@ pub(super) enum Authentication {
 pub(super) struct RequestAuth {
     pub access: String,
     pub client: Option<String>,
-    pub public: bool,
+    pub source: Source,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Catalog,
+    Soloist,
+    /// Without an account.
+    Public,
 }
 
 struct Grant {
     token: String,
-    until: Instant,
+    /// Wall-clock time, because `Instant` stands still while a laptop sleeps.
+    until: SystemTime,
 }
 impl Grant {
     fn new(token: String, seconds: u64) -> Self {
         Self {
             token,
-            until: Instant::now()
+            until: SystemTime::now()
                 + Duration::from_secs(seconds.min(14 * 24 * 3600).saturating_sub(30)),
         }
     }
     fn fresh(&self) -> bool {
-        Instant::now() < self.until
+        SystemTime::now() < self.until
     }
 }
 
@@ -53,7 +64,22 @@ impl Grant {
 struct PrivateState {
     client: Option<Grant>,
     access: Option<Grant>,
+    renewed: Option<Instant>,
     retry_at: Option<Instant>,
+}
+
+impl PrivateState {
+    /// Give up a refused token, unless another one has replaced it already.
+    /// Returns false for a new token, whose refusal must have another reason.
+    fn discard(&mut self, refused: &str) -> bool {
+        if self.access.as_ref().is_some_and(|it| it.token == refused) {
+            if self.renewed.is_some_and(|at| at.elapsed() < REPLACE_DELAY) {
+                return false;
+            }
+            self.access = None;
+        }
+        true
+    }
 }
 
 pub(super) struct SoloistAuth {
@@ -88,7 +114,7 @@ impl SoloistAuth {
         let version = crate::soloist::version(&crate::soloist::binary()).await?;
         Ok(Some(Self {
             data,
-            username: stored.username.clone(),
+            username: stored.username,
             version,
             private: Mutex::new(PrivateState::default()),
             public: public::PublicSession::new(),
@@ -103,12 +129,29 @@ impl SoloistAuth {
         Ok(RequestAuth {
             access: self.public.token(client).await?,
             client: None,
-            public: true,
+            source: Source::Public,
         })
     }
 
-    pub async fn invalidate_public(&self, rejected: &str) {
-        self.public.invalidate(rejected).await;
+    /// Another login in place of one that Spotify refused before it expired.
+    /// `None` if there is nothing else to try.
+    pub async fn replace(
+        &self,
+        client: &Client,
+        refused: &RequestAuth,
+    ) -> Result<Option<RequestAuth>, Error> {
+        match refused.source {
+            Source::Catalog => return Ok(None),
+            Source::Public => {
+                self.public.invalidate(&refused.access).await;
+                return self.public(client).await.map(Some);
+            }
+            Source::Soloist => {}
+        }
+        if !self.private.lock().await.discard(&refused.access) {
+            return Ok(None);
+        }
+        self.private(client).await.map(Some)
     }
 
     pub async fn private(&self, http: &Client) -> Result<RequestAuth, Error> {
@@ -120,7 +163,7 @@ impl SoloistAuth {
             return Ok(RequestAuth {
                 access: access.token.clone(),
                 client: Some(client.token.clone()),
-                public: false,
+                source: Source::Soloist,
             });
         }
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -228,10 +271,11 @@ impl SoloistAuth {
                 return Err(Error::data_loss("Unsupported Spotify access grant"));
             }
             state.access = Some(Grant::new(grant.access_token.clone(), grant.expires_in));
+            state.renewed = Some(Instant::now());
             return Ok(RequestAuth {
                 access: grant.access_token,
                 client: Some(client.clone()),
-                public: false,
+                source: Source::Soloist,
             });
         }
         Err(Error::unauthenticated("Spotify refused the login nonce"))
@@ -391,6 +435,22 @@ mod tests {
             nonces
         });
         (endpoint, task)
+    }
+
+    #[test]
+    fn a_refused_token_is_replaced_once_and_keeps_the_client_token() {
+        let mut state = client_grant();
+        state.access = Some(Grant::new("current".into(), 3600));
+        // Another request has already replaced the refused one.
+        assert!(state.discard("previous"));
+        assert!(state.access.is_some());
+        assert!(state.discard("current"));
+        assert!(state.access.is_none() && state.client.is_some());
+
+        state.access = Some(Grant::new("renewed".into(), 3600));
+        state.renewed = Some(Instant::now());
+        assert!(!state.discard("renewed"));
+        assert!(state.access.is_some());
     }
 
     #[tokio::test]

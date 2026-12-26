@@ -1,6 +1,11 @@
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use itertools::Itertools;
 
 use crate::{
@@ -12,7 +17,7 @@ use crate::{
     mpd::{
         QueuePosition,
         client::Client,
-        commands::{IdleEvent, State, mpd_config::MpdConfig, volume::Bound},
+        commands::{IdleEvent, State, Update, mpd_config::MpdConfig, volume::Bound},
         mpd_client::{AlbumArtOrder, Filter, MpdClient, MpdCommand, Tag, ValueChange},
         proto_client::ProtoClient,
         version::Version,
@@ -25,6 +30,24 @@ use crate::{
         ytdlp::{self, YtDlp, YtDlpHost},
     },
 };
+
+/// A command that worked, but had nothing to show. The command line only tells
+/// by its exit code. The TUI runs the same commands, so they must not exit.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct NoResult {
+    message: &'static str,
+    pub exit_code: i32,
+}
+
+impl NoResult {
+    fn new(message: &'static str) -> Self {
+        Self {
+            message,
+            exit_code: 1,
+        }
+    }
+}
 
 impl Command {
     pub fn execute(
@@ -41,7 +64,7 @@ impl Command {
             Command::AddRandom { tag, count } => Ok(Box::new(move |client| {
                 match tag {
                     AddRandom::Song => {
-                        client.add_random_songs(count, None)?;
+                        client.add_random_songs(count)?;
                     }
                     AddRandom::Artist => {
                         client.add_random_tag(count, Tag::Artist)?;
@@ -61,28 +84,14 @@ impl Command {
             Command::Update { ref mut path, wait } | Command::Rescan { ref mut path, wait } => {
                 let path = path.take();
                 Ok(Box::new(move |client| {
-                    let crate::mpd::commands::Update { job_id } =
-                        if matches!(self, Command::Update { .. }) {
-                            client.update(path.as_deref())?
-                        } else {
-                            client.rescan(path.as_deref())?
-                        };
+                    let Update { job_id } = if matches!(self, Command::Update { .. }) {
+                        client.update(path.as_deref())?
+                    } else {
+                        client.rescan(path.as_deref())?
+                    };
 
                     if wait {
-                        loop {
-                            client.idle(Some(IdleEvent::Update))?;
-                            log::trace!("issuing update");
-                            let crate::mpd::commands::Status { updating_db, .. } =
-                                client.get_status()?;
-                            log::trace!("update done");
-                            match updating_db {
-                                Some(current_id) if current_id > job_id => {
-                                    break;
-                                }
-                                Some(_id) => {}
-                                None => break,
-                            }
-                        }
+                        client.wait_for_update(job_id)?;
                     }
                     Ok(())
                 }))
@@ -102,12 +111,9 @@ impl Command {
             }
             Command::Queue => Ok(Box::new(|client| {
                 let queue = client.playlist_info()?;
-                if let Some(queue) = queue {
-                    println!("{}", serde_json::ser::to_string(&queue)?);
-                    Ok(())
-                } else {
-                    std::process::exit(1);
-                }
+                let queue = queue.ok_or(NoResult::new("The queue is empty"))?;
+                println!("{}", serde_json::ser::to_string(&queue)?);
+                Ok(())
             })),
             Command::ListAll { files } => Ok(Box::new(|client| {
                 let result = if files.is_empty() {
@@ -209,7 +215,7 @@ impl Command {
             })),
             Command::Clear => Ok(Box::new(|client| Ok(client.clear()?))),
             Command::Add {
-                files,
+                mut files,
                 skip_ext_check,
                 position,
             } if files.iter().any(|path| path.is_absolute()) => Ok(Box::new(move |client| {
@@ -221,9 +227,7 @@ impl Command {
                     return Ok(());
                 };
 
-                let dir = music_directory.clone();
-
-                let mut files = files;
+                let dir = PathBuf::from(music_directory);
 
                 if !skip_ext_check {
                     let supported_extensions = client
@@ -232,36 +236,21 @@ impl Command {
                         .flat_map(|decoder| decoder.suffixes)
                         .collect_vec();
 
-                    files = files
-                        .into_iter()
-                        .filter(|path| {
-                            path.to_string_lossy() == "/"
-                                || path.extension().and_then(|ext| ext.to_str()).is_some_and(
-                                    |ext| {
-                                        supported_extensions
-                                            .iter()
-                                            .any(|supported_ext| supported_ext == ext)
-                                    },
-                                )
-                        })
-                        .collect_vec();
+                    files.retain(|path| {
+                        path.as_os_str() == "/"
+                            || path.extension().is_some_and(|ext| {
+                                supported_extensions
+                                    .iter()
+                                    .any(|supported_ext| ext == supported_ext.as_str())
+                            })
+                    });
                 }
 
-                if let Some(QueuePosition::Absolute(_) | QueuePosition::RelativeAdd(_)) = position {
+                if position.is_some_and(QueuePosition::reverses_additions) {
                     files.reverse();
                 }
                 for file in files {
-                    if file.starts_with(&dir) {
-                        client.add(
-                            file.to_string_lossy()
-                                .trim_start_matches(&dir)
-                                .trim_start_matches('/')
-                                .trim_end_matches('/'),
-                            position,
-                        )?;
-                    } else {
-                        client.add(&file.to_string_lossy(), position)?;
-                    }
+                    client.add(&relative_uri(&file, &dir), position)?;
                 }
 
                 Ok(())
@@ -271,7 +260,7 @@ impl Command {
                 position,
                 ..
             } => Ok(Box::new(move |client| {
-                if let Some(QueuePosition::Absolute(_) | QueuePosition::RelativeAdd(_)) = position {
+                if position.is_some_and(QueuePosition::reverses_additions) {
                     files.reverse();
                 }
                 for file in files {
@@ -283,25 +272,7 @@ impl Command {
             Command::AddYt { url, position } => {
                 let config = config.clone();
                 Ok(Box::new(move |client| {
-                    // Idle with message subsystem, the cli client is never subscribed to any
-                    // channels so this will idle indefinitely
-                    client.enter_idle(Some(IdleEvent::Message))?;
-
-                    ytdlp::init_and_download(&config, &url, |path| {
-                        client.noidle()?;
-                        if let Err(err) = client.add_downloaded_file_to_queue(
-                            path,
-                            config.cache_dir.as_deref(),
-                            position,
-                        ) {
-                            eprintln!("Failed to add downloaded file to queue: {err}");
-                        }
-                        client.enter_idle(Some(IdleEvent::Message))?;
-                        Ok(())
-                    })?;
-
-                    client.noidle()?;
-                    Ok(())
+                    download_and_add(client, &config, &url, position)
                 }))
             }
             Command::SearchYt {
@@ -318,29 +289,13 @@ impl Command {
                     YtDlp::search(kind, query.trim(), 1)?
                         .into_iter()
                         .next()
-                        .ok_or_else(|| anyhow::anyhow!("No results found for query '{query}'"))
-                        .map(|item| item.url)?
+                        .with_context(|| format!("No results found for query '{query}'"))?
+                        .url
                 };
 
                 let config = config.clone();
                 Ok(Box::new(move |client| {
-                    // Idle with message subsystem, the cli client is never subscribed to any
-                    // channels so this will idle indefinitely
-                    client.enter_idle(Some(IdleEvent::Message))?;
-
-                    ytdlp::init_and_download(&config, &chosen_url, |path| {
-                        client.noidle()?;
-                        client.add_downloaded_file_to_queue(
-                            path,
-                            config.cache_dir.as_deref(),
-                            position,
-                        )?;
-                        client.enter_idle(Some(IdleEvent::Message))?;
-                        Ok(())
-                    })?;
-
-                    client.noidle()?;
-                    Ok(())
+                    download_and_add(client, &config, &chosen_url, position)
                 }))
             }
             Command::Save { name } => Ok(Box::new(move |client| {
@@ -385,7 +340,7 @@ impl Command {
                         Ok(())
                     } else {
                         println!("Song with path '{path}' not found.");
-                        std::process::exit(1);
+                        Err(NoResult::new("Song not found").into())
                     }
                 }))
             }
@@ -396,20 +351,18 @@ impl Command {
                         songs.push(song);
                     } else {
                         println!("Song with path '{path}' not found.");
-                        std::process::exit(1);
+                        return Err(NoResult::new("Song not found").into());
                     }
                 }
                 println!("{}", serde_json::ser::to_string(&songs)?);
                 Ok(())
             })),
             Command::Song { path: None } => Ok(Box::new(|client| {
-                let current_song = client.get_current_song()?;
-                if let Some(song) = current_song {
-                    println!("{}", serde_json::ser::to_string(&song)?);
-                    Ok(())
-                } else {
-                    std::process::exit(1);
-                }
+                let song = client
+                    .get_current_song()?
+                    .ok_or(NoResult::new("No song is playing"))?;
+                println!("{}", serde_json::ser::to_string(&song)?);
+                Ok(())
             })),
             Command::Mount { name, path } => {
                 Ok(Box::new(move |client| Ok(client.mount(&name, &path)?)))
@@ -427,29 +380,25 @@ impl Command {
                 Ok(())
             })),
             Command::AlbumArt { output } => Ok(Box::new(move |client| {
-                let Some(song) = client.get_current_song()? else {
-                    std::process::exit(3);
-                };
+                let song = client.get_current_song()?.ok_or(NoResult {
+                    message: "No song is playing",
+                    exit_code: 3,
+                })?;
+                let album_art = client
+                    .find_album_art(&song.file, AlbumArtOrder::EmbeddedFirst)?
+                    .ok_or(NoResult {
+                        message: "No album art found",
+                        exit_code: 2,
+                    })?;
 
-                let album_art = client.find_album_art(&song.file, AlbumArtOrder::EmbeddedFirst)?;
-
-                let Some(album_art) = album_art else {
-                    std::process::exit(2);
-                };
-
-                if &output == "-" {
-                    std::io::stdout().write_all(&album_art)?;
-                    std::io::stdout().flush()?;
-                    Ok(())
+                if output == "-" {
+                    let mut stdout = std::io::stdout();
+                    stdout.write_all(&album_art)?;
+                    stdout.flush()?;
                 } else {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(output)?
-                        .write_all(&album_art)?;
-                    Ok(())
+                    std::fs::write(output, &album_art)?;
                 }
+                Ok(())
             })),
             Command::Sticker {
                 cmd: StickerCmd::Set { uri, key, value },
@@ -460,14 +409,10 @@ impl Command {
             Command::Sticker {
                 cmd: StickerCmd::Get { uri, key },
             } => Ok(Box::new(move |client| {
-                match client.sticker(&uri, &key)? {
-                    Some(sticker) => {
-                        println!("{}", serde_json::ser::to_string(&sticker)?);
-                    }
-                    None => {
-                        std::process::exit(1);
-                    }
-                }
+                let sticker = client
+                    .sticker(&uri, &key)?
+                    .ok_or(NoResult::new("Sticker not found"))?;
+                println!("{}", serde_json::ser::to_string(&sticker)?);
                 Ok(())
             })),
             Command::Sticker {
@@ -504,6 +449,13 @@ impl Command {
     }
 }
 
+/// Songs below the music directory are known by their path in it.
+fn relative_uri<'a>(file: &'a Path, music_directory: &Path) -> Cow<'a, str> {
+    file.strip_prefix(music_directory)
+        .unwrap_or(file)
+        .to_string_lossy()
+}
+
 impl From<Provider> for YtDlpHost {
     fn from(p: Provider) -> Self {
         match p {
@@ -532,12 +484,9 @@ where
     log::debug!(command:?; "Running external command");
     log::trace!(command:?, envs:? = cmd.get_envs(); "Running external command");
 
-    let out = match cmd.output() {
-        Ok(out) => out,
-        Err(err) => {
-            bail!("Unexpected error when executing external command: {err:?}");
-        }
-    };
+    let out = cmd
+        .output()
+        .context("Unexpected error when executing external command")?;
 
     if !out.status.success() {
         bail!(
@@ -551,6 +500,26 @@ where
     }
 
     Ok(())
+}
+
+/// Always leaves idle again, since the TUI goes on using the same connection.
+fn download_and_add(
+    client: &mut Client<'_>,
+    config: &CliConfig,
+    url: &str,
+    position: Option<QueuePosition>,
+) -> Result<()> {
+    // Nothing is subscribed to any channel, so this idles until it is ended.
+    client.enter_idle(Some(IdleEvent::Message))?;
+    let downloaded = ytdlp::init_and_download(config, url, |path| {
+        client.noidle()?;
+        let added =
+            client.add_downloaded_file_to_queue(path, config.cache_dir.as_deref(), position);
+        client.enter_idle(Some(IdleEvent::Message))?;
+        added.context("Failed to add downloaded file to queue")
+    });
+    client.noidle()?;
+    downloaded
 }
 
 pub fn run_external<K: Into<String>, V: Into<String>>(
@@ -567,7 +536,7 @@ pub fn run_external<K: Into<String>, V: Into<String>>(
             command.as_slice(),
             envs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         ) {
-            status_error!("{}", err);
+            status_error!("{err:#}");
         }
     });
 }
@@ -602,18 +571,7 @@ pub fn create_env<'a>(
     }
     result.push(("PID".to_owned(), std::process::id().to_string()));
 
-    let songs =
-        selected_songs_paths
-            .into_iter()
-            .enumerate()
-            .fold(String::new(), |mut acc, (idx, val)| {
-                if idx > 0 {
-                    acc.push('\n');
-                }
-                acc.push_str(val);
-                acc
-            });
-
+    let songs = selected_songs_paths.into_iter().join("\n");
     if !songs.is_empty() {
         result.push(("SELECTED_SONGS".to_owned(), songs));
     }
@@ -622,4 +580,28 @@ pub fn create_env<'a>(
     result.push(("STATE".to_owned(), ctx.status.state.to_string()));
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_music_directory_itself_is_cut_from_a_path() {
+        let music = Path::new("/music");
+        for (file, uri) in [
+            ("/music/a.flac", "a.flac"),
+            ("/music/album/", "album"),
+            ("/music/music/a.flac", "music/a.flac"),
+            ("/musical/a.flac", "/musical/a.flac"),
+            ("/", "/"),
+        ] {
+            assert_eq!(relative_uri(Path::new(file), music), uri);
+            assert_eq!(
+                relative_uri(Path::new(file), Path::new("/music/")),
+                uri,
+                "a trailing slash changes nothing"
+            );
+        }
+    }
 }

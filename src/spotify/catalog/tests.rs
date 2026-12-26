@@ -1,5 +1,6 @@
 //! Fixtures exercise the real catalog transport and protobuf codecs, without accounts.
 use super::*;
+use collection::CollectionEdit;
 use librespot_protocol::{
     entity_extension_data::EntityExtensionData, extended_metadata as extended,
     extension_kind::ExtensionKind, metadata as wire,
@@ -34,9 +35,13 @@ async fn toggling_tracks_sends_each_membership_change_in_one_write() {
     ])
     .await;
     assert_eq!(
-        collection::toggle_tracks(&client, &[liked.clone(), unliked.clone(), liked.clone()])
-            .await
-            .unwrap(),
+        collection::edit_tracks(
+            &client,
+            &[liked.clone(), unliked.clone(), liked.clone()],
+            CollectionEdit::Toggle
+        )
+        .await
+        .unwrap(),
         (1, 1)
     );
     let requests = task.await.unwrap();
@@ -84,13 +89,13 @@ async fn liking_tracks_preserves_existing_addition_dates_and_refreshes_membershi
     ])
     .await;
     assert_eq!(
-        collection::add_tracks(&client, &[old, new.clone(), new.clone()])
+        add_tracks(&client, &[old, new.clone(), new.clone()])
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        collection::add_tracks(&client, std::slice::from_ref(&new))
+        add_tracks(&client, std::slice::from_ref(&new))
             .await
             .unwrap(),
         0
@@ -142,7 +147,7 @@ async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
     ])
     .await;
     assert_eq!(
-        collection::remove_tracks(
+        remove_tracks(
             &client,
             &[removed.clone(), removed.clone(), uri("track", 3)]
         )
@@ -151,12 +156,12 @@ async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
         1
     );
     assert_eq!(
-        collection::remove_tracks(&client, std::slice::from_ref(&removed))
+        remove_tracks(&client, std::slice::from_ref(&removed))
             .await
             .unwrap(),
         0
     );
-    assert_eq!(collection::add_tracks(&client, &[kept]).await.unwrap(), 0);
+    assert_eq!(add_tracks(&client, &[kept]).await.unwrap(), 0);
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[1].path.starts_with("POST /collection/v2/write "));
@@ -294,9 +299,9 @@ async fn library_writes_reject_local_files_and_bad_ids_before_requesting_the_lib
     ] {
         for remove in [false, true] {
             let result = if remove {
-                collection::remove_tracks(&client, &uris).await
+                remove_tracks(&client, &uris).await
             } else {
-                collection::add_tracks(&client, &uris).await
+                add_tracks(&client, &uris).await
             };
             let error = result.unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
@@ -314,8 +319,8 @@ async fn a_failed_like_is_not_retried_and_does_not_change_cached_membership() {
     ])
     .await;
     let uris = vec![uri("track", 1)];
-    assert!(collection::add_tracks(&client, &uris).await.is_err());
-    assert_eq!(collection::add_tracks(&client, &uris).await.unwrap(), 1);
+    assert!(add_tracks(&client, &uris).await.is_err());
+    assert_eq!(add_tracks(&client, &uris).await.unwrap(), 1);
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[1].path.starts_with("POST /collection/v2/write "));
@@ -345,8 +350,8 @@ async fn a_failed_unlike_is_not_retried_and_preserves_cached_membership() {
     ])
     .await;
     let uris = vec![track];
-    assert!(collection::remove_tracks(&client, &uris).await.is_err());
-    assert_eq!(collection::remove_tracks(&client, &uris).await.unwrap(), 1);
+    assert!(remove_tracks(&client, &uris).await.is_err());
+    assert_eq!(remove_tracks(&client, &uris).await.unwrap(), 1);
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[1].path.starts_with("POST /collection/v2/write "));
@@ -408,6 +413,28 @@ async fn rootlist_metadata_stays_aligned_when_a_page_has_no_decorations() {
 }
 
 #[tokio::test]
+async fn creating_a_playlist_lists_the_new_id_privately_and_refreshes_the_root() {
+    use librespot_protocol::playlist4_external::ListChanges;
+    let empty = playlist_page(0, 1, &[]).write_to_bytes().unwrap();
+    let (client, task) = server(vec![(200, empty); 4]).await;
+    let id = playlists::create(&client, "A mix").await.unwrap();
+    playlists::user_playlists(&client, &[], &Default::default())
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert!(
+        requests[0]
+            .path
+            .contains(&format!("/playlist/{id}/changes"))
+    );
+    let root = ListChanges::parse_from_bytes(&requests[2].body).unwrap();
+    let item = &root.deltas[0].ops[0].add.items[0];
+    assert_eq!(item.uri(), format!("spotify:playlist:{id}"));
+    assert_eq!(item.attributes.public, Some(false));
+    assert!(requests[3].path.contains("/rootlist?"));
+}
+
+#[tokio::test]
 async fn adding_to_a_large_playlist_reads_only_its_header() {
     use librespot_protocol::playlist4_external::ListChanges;
     let first = playlist_page(5000, 1, &["fixture-existing"]);
@@ -461,6 +488,16 @@ async fn a_revision_change_between_pages_prevents_an_edit() {
             .iter()
             .all(|request| request.path.starts_with("GET "))
     );
+}
+async fn add_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
+    let (added, removed) = collection::edit_tracks(client, uris, CollectionEdit::Add).await?;
+    assert_eq!(removed, 0);
+    Ok(added)
+}
+async fn remove_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
+    let (added, removed) = collection::edit_tracks(client, uris, CollectionEdit::Remove).await?;
+    assert_eq!(added, 0);
+    Ok(removed)
 }
 async fn server(replies: Vec<(u16, Vec<u8>)>) -> (Client, tokio::task::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

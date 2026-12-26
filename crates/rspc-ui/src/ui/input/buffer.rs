@@ -1,5 +1,3 @@
-use std::ops::Range;
-
 use ratatui::{
     style::{Style, Stylize},
     text::Span,
@@ -12,24 +10,24 @@ use crate::ui::input::{InputEvent, InputResultEvent};
 #[derive(Debug, Default, Clone)]
 pub(super) struct InputBuffer {
     value: String,
+    /// Byte offset, always on a grapheme boundary.
     cursor: usize,
-    visible_slice: Range<usize>,
-    available_columns: usize,
+    /// Byte offset of the first grapheme shown when the value is too wide.
+    view_start: usize,
 }
 
 #[derive(Default)]
-pub(super) struct Grapheme {
+struct Grapheme {
     offset: usize,
     len: usize,
 }
 
 impl InputBuffer {
-    pub(super) fn new(initial_value: Option<&str>) -> Self {
+    pub(super) fn new(initial_value: &str) -> Self {
         Self {
-            value: initial_value.unwrap_or_default().to_owned(),
-            cursor: initial_value.map_or(0, |s| s.len()),
-            visible_slice: 0..initial_value.map_or(0, |s| s.len()),
-            available_columns: 0,
+            value: initial_value.to_owned(),
+            cursor: initial_value.len(),
+            view_start: 0,
         }
     }
 
@@ -40,16 +38,16 @@ impl InputBuffer {
     pub(super) fn set_value(&mut self, new_value: String) {
         self.cursor = new_value.len();
         self.value = new_value;
-        self.visible_slice = 0..0;
+        self.view_start = 0;
     }
 
     pub(super) fn clear(&mut self) {
         self.value.clear();
         self.cursor = 0;
-        self.visible_slice = 0..0;
+        self.view_start = 0;
     }
 
-    pub fn as_spans(
+    pub(super) fn as_spans(
         &mut self,
         prefix: Option<&'static str>,
         available_width: impl Into<usize>,
@@ -57,58 +55,32 @@ impl InputBuffer {
         is_active: bool,
     ) -> Vec<Span<'static>> {
         let value = &self.value;
-        let value_len = value.len();
         let cursor = self.cursor;
+        let cursor_at_end = cursor == value.len();
 
-        self.available_columns = available_width.into();
-
-        // Reserve width for prefix and caret block
-        let reserved_for_prefix = prefix.map_or(0, |p| p.width() + 1 /* +1 space */);
-        let reserved_for_caret = (is_active && self.cursor == value_len) as usize;
-        let cols = self
-            .available_columns
-            .saturating_sub(reserved_for_prefix)
-            .saturating_sub(reserved_for_caret);
-
-        if cols == 0 {
-            self.visible_slice = 0..0;
+        let columns = available_width
+            .into()
+            .saturating_sub(prefix.map_or(0, |p| p.width() + 1 /* the space after it */));
+        if columns == 0 {
             return Vec::new();
         }
+        let columns = columns.saturating_sub(usize::from(is_active && cursor_at_end));
 
-        let mut start = snap_to_grapheme_start(value, self.visible_slice.start.min(value_len));
-        let mut end = fill_to_end(value, start, cols);
-
-        if cursor < start {
-            // Snap start to cursor if it is before the start and simply fill to the end of
-            // the available space
-            start = snap_to_grapheme_start(value, cursor);
-            end = fill_to_end(value, start, cols);
-        } else if cursor >= end {
-            // Snap end to after the grapheme at the cursor and fill to available space to
-            // the left
-            let target_end = next_grapheme_end(value, cursor);
-            let mut remaining = cols;
-            let mut new_start = target_end;
-
-            for (i, g) in value
-                .grapheme_indices(true)
-                .rev()
-                .skip_while(|(i, _)| *i >= target_end)
-            {
-                let w = g.width();
-                if w > remaining {
-                    break;
-                }
-                remaining = remaining.saturating_sub(w);
-                new_start = i;
-                if remaining == 0 {
-                    break;
-                }
-            }
-
-            start = new_start;
-            end = target_end;
-        }
+        // At the end, scroll back as far as possible so that deleting text brings the
+        // hidden beginning back into view.
+        let earliest_start = if cursor_at_end {
+            0
+        } else {
+            grapheme_start(value, self.view_start).min(cursor)
+        };
+        let start = start_of_fitting_tail(
+            value,
+            earliest_start,
+            next_grapheme_boundary(value, cursor + 1),
+            columns,
+        );
+        let end = end_of_fitting_head(value, start, columns);
+        self.view_start = start;
 
         let mut result = Vec::new();
         if let Some(p) = prefix {
@@ -117,12 +89,8 @@ impl InputBuffer {
         }
 
         let mut buf = String::new();
-        for (idx, g) in value
-            .grapheme_indices(true)
-            .skip_while(|(i, _)| *i < start)
-            .take_while(|(i, _)| *i < end)
-        {
-            if idx == cursor {
+        for (idx, g) in value[start..end].grapheme_indices(true) {
+            if is_active && start + idx == cursor {
                 if !buf.is_empty() {
                     result.push(Span::styled(std::mem::take(&mut buf), style));
                 }
@@ -135,23 +103,16 @@ impl InputBuffer {
             result.push(Span::styled(buf, style));
         }
 
-        if is_active && cursor == value_len {
+        if is_active && cursor_at_end {
             result.push(Span::styled("█", style));
         }
 
-        self.visible_slice = start..end;
         result
     }
 
-    pub fn handle_input(&mut self, ev: Option<InputEvent>) -> InputResultEvent {
-        let old_cursor = self.cursor;
+    pub(super) fn handle_input(&mut self, ev: Option<InputEvent>) -> InputResultEvent {
         let result = match ev {
             Some(InputEvent::Push(c)) => {
-                let g = self.current_grapheme();
-                if g.len > 0 && g.offset < self.cursor && self.cursor < g.offset + g.len {
-                    self.cursor = g.offset;
-                }
-
                 self.value.insert(self.cursor, c);
                 self.cursor += c.len_utf8();
 
@@ -286,69 +247,20 @@ impl InputBuffer {
             None => InputResultEvent::NoChange,
         };
 
-        // If cursor moved outside the current window, recompute the window based on
-        // existing width
-        if !self.visible_slice.contains(&self.cursor) {
-            if old_cursor > self.cursor {
-                let start = self.cursor;
-                let mut end = start;
-                let mut remaining = self.available_columns;
-
-                for (i, g) in self
-                    .value
-                    .grapheme_indices(true)
-                    .skip_while(|(i, _)| *i < start)
-                {
-                    let w = g.width();
-                    if w > remaining {
-                        break;
-                    }
-                    remaining -= w;
-                    end = i + g.len();
-                }
-                self.visible_slice = start..end.min(self.value.len());
-            } else {
-                let mut end = self.cursor;
-                if let Some((i, g)) = self
-                    .value
-                    .grapheme_indices(true)
-                    .take_while(|(i, _)| *i <= self.cursor)
-                    .last()
-                {
-                    end = i + g.len();
-                }
-                let mut start = end;
-                let mut remaining = self.available_columns;
-                for (i, g) in self
-                    .value
-                    .grapheme_indices(true)
-                    .rev()
-                    .skip_while(|(i, _)| *i >= end)
-                {
-                    let w = g.width();
-                    if w > remaining {
-                        break;
-                    }
-                    remaining -= w;
-                    start = i;
-                }
-                self.visible_slice = start.min(self.value.len())..end.min(self.value.len());
-            }
-        }
+        // An edit can join the text on both sides of the cursor into one grapheme.
+        self.cursor = next_grapheme_boundary(&self.value, self.cursor);
 
         result
     }
 
-    #[inline]
-    pub fn next_word_boundary(&self) -> usize {
+    fn next_word_boundary(&self) -> usize {
         self.value
             .unicode_word_indices()
             .find(|(idx, _)| idx > &self.cursor)
             .map_or(self.value.len(), |(idx, _)| idx)
     }
 
-    #[inline]
-    pub fn prev_word_boundary(&self) -> usize {
+    fn prev_word_boundary(&self) -> usize {
         self.value
             .unicode_word_indices()
             .take_while(|(idx, _)| idx < &self.cursor)
@@ -356,8 +268,7 @@ impl InputBuffer {
             .map_or(0, |(idx, _)| idx)
     }
 
-    #[inline]
-    pub fn current_grapheme(&self) -> Grapheme {
+    fn current_grapheme(&self) -> Grapheme {
         self.value
             .grapheme_indices(true)
             .take_while(|(idx, _)| idx < &self.cursor)
@@ -368,8 +279,7 @@ impl InputBuffer {
             })
     }
 
-    #[inline]
-    pub fn next_grapheme(&self) -> Grapheme {
+    fn next_grapheme(&self) -> Grapheme {
         self.value
             .grapheme_indices(true)
             .take_while(|(idx, _)| idx <= &self.cursor)
@@ -381,46 +291,139 @@ impl InputBuffer {
     }
 }
 
-#[inline]
-fn snap_to_grapheme_start(value: &str, pos: usize) -> usize {
+/// Start of the grapheme that contains `pos`.
+fn grapheme_start(value: &str, pos: usize) -> usize {
     value
         .grapheme_indices(true)
-        .take_while(|(i, _)| *i <= pos)
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= pos)
         .last()
-        .map_or(0, |(i, _)| i)
+        .unwrap_or(0)
 }
 
-#[inline]
-fn next_grapheme_end(value: &str, pos: usize) -> usize {
-    let value_len = value.len();
-    if pos >= value_len {
-        return value_len;
-    }
+/// First grapheme boundary at or after `pos`.
+fn next_grapheme_boundary(value: &str, pos: usize) -> usize {
     value
         .grapheme_indices(true)
-        .find(|(i, _)| *i > pos)
-        .map_or(value_len, |(i, g)| i + g.len())
+        .map(|(i, _)| i)
+        .find(|i| *i >= pos)
+        .unwrap_or(value.len())
 }
 
-fn fill_to_end(value: &str, start: usize, available_cols: usize) -> usize {
-    let mut used = 0usize;
-    let mut end = start;
-    for (i, g) in value.grapheme_indices(true).skip_while(|(i, _)| *i < start) {
-        let w = g.width();
-        if w > available_cols.saturating_sub(used) {
-            break;
-        }
-        used += w;
-        end = i + g.len();
-        if used >= available_cols {
-            break;
-        }
-    }
-    end
+/// Earliest start, not before `earliest`, from which the text up to `end` fits.
+fn start_of_fitting_tail(value: &str, earliest: usize, end: usize, columns: usize) -> usize {
+    let mut used = 0;
+    value[earliest..end]
+        .grapheme_indices(true)
+        .rev()
+        .take_while(|(_, g)| {
+            used += g.width();
+            used <= columns
+        })
+        .last()
+        .map_or(end, |(i, _)| earliest + i)
 }
+
+/// End of the text from `start` that fits.
+fn end_of_fitting_head(value: &str, start: usize, columns: usize) -> usize {
+    let mut used = 0;
+    value[start..]
+        .grapheme_indices(true)
+        .take_while(|(_, g)| {
+            used += g.width();
+            used <= columns
+        })
+        .last()
+        .map_or(start, |(i, g)| start + i + g.len())
+}
+
 #[cfg(test)]
 mod test {
+    use rstest::rstest;
+
     use super::*;
+
+    mod view {
+        use super::*;
+
+        fn draw(
+            input: &mut InputBuffer,
+            width: usize,
+            is_active: bool,
+        ) -> (String, Option<String>) {
+            let spans = input.as_spans(None, width, Style::default(), is_active);
+            let cursor = spans
+                .iter()
+                .find(|span| **span == (*span).clone().reversed())
+                .map(|span| span.content.to_string());
+            (
+                spans.iter().map(|span| span.content.as_ref()).collect(),
+                cursor,
+            )
+        }
+
+        #[rstest]
+        #[case("hello world")]
+        #[case("日本語のテキスト")]
+        #[case("y̆es 👍🏽 no 👩‍👩‍👧 end")]
+        fn the_cursor_is_always_visible(#[case] value: &str) {
+            for width in 2..12 {
+                let mut input = InputBuffer::new(value);
+                for movement in [InputEvent::Back, InputEvent::Forward] {
+                    for _ in 0..value.len() {
+                        input.handle_input(Some(movement));
+                        let (text, cursor) = draw(&mut input, width, true);
+                        assert!(text.width() <= width, "{text:?} is wider than {width}");
+                        if input.cursor == value.len() {
+                            assert!(text.ends_with('█'), "{text:?}");
+                        } else {
+                            let expected = value[input.cursor..].graphemes(true).next();
+                            assert_eq!(cursor.as_deref(), expected, "{text:?} at {width}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_inactive_input_has_no_cursor() {
+            assert_eq!(
+                draw(&mut make_input("hello", 2), 10, false),
+                ("hello".into(), None)
+            );
+        }
+
+        #[test]
+        fn one_column_still_shows_the_cursor_at_the_end() {
+            assert_eq!(draw(&mut make_input("hello", 5), 1, true).0, "█");
+        }
+
+        #[test]
+        fn deleting_at_the_end_scrolls_the_beginning_back() {
+            let mut input = InputBuffer::new("hello world");
+            assert_eq!(draw(&mut input, 6, true).0, "world█");
+            input.handle_input(Some(InputEvent::PopWordLeft));
+            assert_eq!(draw(&mut input, 6, true).0, "ello █");
+        }
+    }
+
+    #[test]
+    fn an_edit_never_leaves_the_cursor_inside_a_grapheme() {
+        // Without the zero width space, the accent belongs to the e.
+        let mut input = make_input("e\u{200b}\u{301}z", 1);
+        input.handle_input(Some(InputEvent::PopRight));
+        assert_eq!(
+            input.cursor,
+            next_grapheme_boundary(&input.value, input.cursor)
+        );
+
+        // The two halves of a flag become one grapheme.
+        let mut input = make_input("🇪", 0);
+        input.handle_input(Some(InputEvent::Push('🇩')));
+        assert_eq!(input.cursor, "🇩🇪".len());
+        input.handle_input(Some(InputEvent::PopLeft));
+        assert_eq!(input.value, "");
+    }
 
     fn make_input(s: &str, pos: usize) -> InputBuffer {
         InputBuffer {

@@ -1,10 +1,11 @@
 //! Finds out what a typed text means: a genre or mood, an artist, a song, an
 //! album, or whatever people name their playlists after.
-use super::{Answer, DAY, Finds, TOGETHER, keep, learn, meet, songs_by};
+use super::{Answer, Finds, TOGETHER, keep, learn, meet, songs_by};
 use crate::{
     daemon::{
         catalog::{Catalog, track_from_json},
         gx::{
+            DAY,
             galaxy::{Origin, Store, artist_uri},
             history::key,
             sentence::{gist, overlap},
@@ -23,18 +24,21 @@ use std::{
 
 /// An artist with fewer listeners may not be what was meant.
 const LISTENERS: u64 = 10_000;
-/// The same for a song that was played less.
+/// Minimum play count for an ambiguous song title.
 const PLAYS: u64 = 10_000_000;
-/// An album by an artist with so many listeners is meant by its name.
+/// Minimum artist audience for matching an album by title alone.
 const FAMOUS: u64 = 1_000_000;
 /// A song with more plays than this for every listener of an artist with the
 /// same name is meant instead.
 const PLAYS_EACH: u64 = 100;
 
+/// Playlists with the same name that share this many songs are about one kind of
+/// music.
+const SHARED: usize = 3;
+
 /// Playlists must have at least this share of what was typed in their titles.
 const HALF: f32 = 0.5;
 
-/// How long an answer counts.
 pub const WEEK: i64 = 7 * DAY;
 
 pub fn is_known(
@@ -46,14 +50,15 @@ pub fn is_known(
     about.contains_key(term) && searched.get(term).is_some_and(|at| now - at < WEEK)
 }
 
-/// Look up what was typed. Its songs are known after this, before the longer
-/// search goes on from the playlists in the result.
+/// Resolve each search term before expanding the matching playlists. The error is
+/// why some terms have no answer yet.
 pub async fn look_up(
     catalog: &Arc<Catalog>,
     wishes: &Wishes,
     store: &mut Store,
     now: i64,
-) -> Result<Vec<Answer>> {
+) -> (Vec<Answer>, Option<anyhow::Error>) {
+    let mut unanswered = None;
     let mut finds = Finds::default();
     let mut playlists = Vec::new();
     let mut meanings: HashMap<&String, Meaning> = HashMap::new();
@@ -63,16 +68,16 @@ pub async fn look_up(
         }
         match search(catalog, term, store).await {
             Ok(meaning) => {
-                for (uri, origin) in &meaning.finds.songs {
-                    finds.add([uri.clone()], origin);
-                }
+                finds.merge(meaning.finds.songs.clone());
                 playlists.extend(meaning.playlists.iter().cloned());
                 meanings.insert(term, meaning);
             }
-            Err(error) => finds.problem = Some(error),
+            Err(error) => unanswered = Some(error),
         }
     }
-    keep(catalog, store, finds).await?;
+    if let Err(error) = keep(catalog, store, finds).await {
+        return (Vec::new(), Some(error));
+    }
     for (term, meaning) in meanings {
         let songs = meaning.finds.songs.keys();
         let songs = songs
@@ -89,17 +94,17 @@ pub async fn look_up(
         store.about.insert(term.clone(), about);
         store.searched.insert(term.clone(), now);
     }
-    Ok(playlists)
+    (playlists, unanswered)
 }
 
 #[derive(Default)]
 struct Meaning {
     artist: Option<String>,
-    /// What was searched for instead of the whole sentence.
+    /// Shortened query used when the original sentence had no matches.
     means: Option<String>,
     finds: Finds,
     playlists: Vec<Answer>,
-    /// Songs that anything about this artist or title has some of.
+    /// Track URIs used to disambiguate playlist titles.
     core: HashSet<String>,
 }
 
@@ -170,12 +175,21 @@ async fn search_for(
                     // Others make the same mistake.
                     (false, false) => 10 * LISTENERS,
                 };
-                add_artist(catalog, uri, plays, &lists, least, store, &mut meaning).await?
+                Box::pin(add_artist(
+                    catalog,
+                    uri,
+                    plays,
+                    &lists,
+                    least,
+                    store,
+                    &mut meaning,
+                ))
+                .await?
             }
             None => false,
         };
         if !found && let Some(title) = title {
-            add_title(catalog, title, store, &mut meaning).await?;
+            Box::pin(add_title(catalog, title, store, &mut meaning)).await?;
         }
     }
     // Playlists with other names are only better than nothing.
@@ -187,7 +201,7 @@ async fn search_for(
         // "Queen" is also what people call other things.
         let about =
             |songs: &Vec<String>| core.is_empty() || songs.iter().any(|uri| core.contains(uri));
-        for songs in lists.into_iter().filter(about).collect::<Vec<_>>() {
+        for songs in lists.into_iter().filter(about) {
             meaning.finds.add(songs.iter().cloned(), &origin);
             store.add_list(songs.clone());
             meaning.playlists.push(Answer {
@@ -214,8 +228,7 @@ fn songs_in(page: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The artist with this name, or with nearly the same if nothing else has the
-/// name. True if it is exactly the same.
+/// Prefer an exact artist name. The flag distinguishes exact and fuzzy matches.
 fn artist_called(page: &Value, term: &str) -> Option<(bool, String)> {
     let named = |wanted: &dyn Fn(&str) -> bool| {
         items(page, "artists")
@@ -245,7 +258,6 @@ fn artists_of(item: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Songs by these artists.
 async fn others(catalog: &Catalog, artists: &[String], origin: &Origin) -> Result<Finds> {
     let mut finds = Finds::default();
     if !artists.is_empty() {
@@ -300,9 +312,7 @@ async fn add_artist(
     let (own, others, alike) = tokio::join!(own, others, alike);
     own?;
     meaning.core = finds.songs.keys().cloned().collect();
-    for (uri, origin) in others?.songs {
-        finds.add([uri], &origin);
-    }
+    finds.merge(others?.songs);
     let alike = alike?;
     finds.add(alike.iter().cloned(), &origin);
     if !alike.is_empty() {
@@ -329,6 +339,9 @@ async fn title_called(
     sure: bool,
     store: &mut Store,
 ) -> Result<Option<Title>> {
+    let listed = |uri: &String| lists.iter().any(|songs| songs.contains(uri));
+    // "City Pop" is a well known album, but not to those who listen to city pop.
+    let kind = !sure && agree(lists);
     // Many songs share a name, and the best known one is meant.
     let songs: Vec<(bool, String, String)> = items(page, "tracks")
         .filter_map(track_from_json)
@@ -338,7 +351,7 @@ async fn title_called(
         })
         .collect();
     let uris = songs.iter().map(|(_, uri, _)| uri.clone());
-    learn(catalog, store, uris, |_, _| ()).await?;
+    learn(catalog, store, uris).await?;
     let known = &*store;
     let plays = |uri: &str| known.songs.get(uri).and_then(|song| song.plays);
     let song = (songs.into_iter().rev()).max_by_key(|(_, uri, _)| plays(uri));
@@ -362,15 +375,12 @@ async fn title_called(
     let fame = album.as_ref().map_or(0, |(_, listeners, ..)| *listeners);
     if let Some((certain, plays, uri, name)) = song
         && plays.unwrap_or(0) >= fame
-        && (certain
-            || sure
-            || plays.is_some_and(|plays| plays >= PLAYS)
-            || lists.iter().any(|songs| songs.contains(&uri)))
+        && (certain || sure || !kind && plays.is_some_and(|plays| plays >= PLAYS) || listed(&uri))
     {
         let songs = vec![uri];
         return Ok(Some(Title { name, songs, plays }));
     }
-    let Some((_, _, uri, name)) =
+    let Some((certain, _, uri, name)) =
         album.filter(|(certain, listeners, ..)| *certain || sure || *listeners >= FAMOUS)
     else {
         return Ok(None);
@@ -378,6 +388,9 @@ async fn title_called(
     let albums = discover::album_songs(std::slice::from_ref(&uri));
     let songs = catalog.discover(albums).await?.remove(&uri);
     let songs = songs.unwrap_or_default();
+    if kind && !certain && !songs.iter().any(listed) {
+        return Ok(None);
+    }
     let plays = None;
     Ok((!songs.is_empty()).then_some(Title { name, songs, plays }))
 }
@@ -394,7 +407,7 @@ async fn add_title(
     };
     let best: Vec<String> = title.songs.iter().take(TOGETHER).cloned().collect();
     // What goes with an album is mostly by the same artist.
-    learn(catalog, store, best.iter().cloned(), |_, _| ()).await?;
+    learn(catalog, store, best.iter().cloned()).await?;
     let artist = best.first().and_then(|uri| store.songs.get(uri));
     let artist = artist.and_then(|song| artist_uri(&song.track));
     let related = artist.and_then(|uri| store.related.get(&uri).cloned());
@@ -403,9 +416,7 @@ async fn add_title(
         catalog.discover(discover::more_like(&best)),
         others(catalog, &related, &origin),
     );
-    for (uri, origin) in others?.songs {
-        meaning.finds.add([uri], &origin);
-    }
+    meaning.finds.merge(others?.songs);
     meaning.core = title.songs.iter().cloned().collect();
     let all: Vec<String> = title.songs.into_iter().chain(alike?).collect();
     store.add_list(all.clone());
@@ -416,6 +427,17 @@ async fn add_title(
         songs: all,
     });
     Ok(())
+}
+
+/// Whether these playlists have several songs in common.
+fn agree(lists: &[Vec<String>]) -> bool {
+    let mut seen = HashMap::new();
+    for songs in lists {
+        for uri in songs.iter().collect::<HashSet<_>>() {
+            *seen.entry(uri).or_insert(0) += 1;
+        }
+    }
+    seen.values().filter(|times| **times > 1).count() >= SHARED
 }
 
 /// Whether this title was typed, with nothing else but its artists. True if
@@ -443,9 +465,8 @@ fn names(term: &str, title: &str, artists: &[String]) -> Option<bool> {
     })
 }
 
-/// The first playlists whose title or description has the most of what was
-/// typed, and which share of it. For "jun" Spotify also answers "junko", which
-/// is about something else.
+/// Return the highest fraction of matching query words and up to four
+/// playlists with that score. Match whole words so "jun" excludes "junko".
 fn playlists_about(page: &Value, term: &str) -> (f32, Vec<String>) {
     let mut playlists: Vec<(f32, String)> = items(page, "playlists")
         .filter_map(|playlist| {
@@ -473,6 +494,16 @@ fn playlists_about(page: &Value, term: &str) -> (f32, Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn playlists_agree_when_several_songs_are_in_more_than_one() {
+        let list = |songs: &str| songs.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(agree(&[list("a b c d"), list("a b x"), list("c y")]));
+        assert!(!agree(&[list("a b c d"), list("a b x"), list("y z")]));
+        // The same song twice in one playlist says nothing.
+        assert!(!agree(&[list("a a b b c c"), list("x")]));
+        assert!(!agree(&[]));
+    }
 
     #[test]
     fn playlists_must_have_every_typed_word_unless_none_does() {

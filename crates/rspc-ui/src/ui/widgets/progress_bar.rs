@@ -29,10 +29,12 @@ impl Widget for ProgressBar<'_> {
         let top = area.top();
         let len = area.width;
 
-        buf.set_string(
+        // Shows through where one of the other symbols is empty.
+        buf.set_stringn(
             left,
             top,
             self.track_char.repeat(len as usize),
+            len as usize,
             self.track_style,
         );
 
@@ -75,7 +77,7 @@ impl Widget for ProgressBar<'_> {
                 (self.track_char, self.track_style)
             };
 
-            buf.set_string(x, top, char, style);
+            buf.set_stringn(x, top, char, (len - i) as usize, style);
         }
     }
 }
@@ -99,6 +101,18 @@ impl Default for ProgressBar<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wide_symbols_stay_inside_the_bar() {
+        let bar = ProgressBar {
+            track_char: "━━",
+            end_char: "->",
+            ..Default::default()
+        };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        bar.render(Rect::new(0, 0, 5, 1), &mut buf);
+        assert!((5..8).all(|x| buf[(x, 0)].symbol() == " "), "{buf:?}");
+    }
+
     use ratatui::{
         buffer::Cell,
         prelude::{Buffer, Rect},

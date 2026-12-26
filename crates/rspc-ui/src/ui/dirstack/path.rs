@@ -41,54 +41,36 @@ impl std::fmt::Display for Path {
 
 impl From<String> for Path {
     fn from(value: String) -> Self {
-        let mut res = Path::new();
-        res.push(value);
-        res
+        Self(vec![value])
     }
 }
 
 impl From<&String> for Path {
     fn from(value: &String) -> Self {
-        let mut res = Path::new();
-        res.push(value);
-        res
+        Self(vec![value.clone()])
     }
 }
 
 impl From<&str> for Path {
     fn from(value: &str) -> Self {
-        let mut res = Path::new();
-        res.push(value);
-        res
+        Self(vec![value.to_owned()])
     }
 }
 
 impl From<Vec<String>> for Path {
     fn from(value: Vec<String>) -> Self {
-        let mut res = Path::new();
-        for val in value {
-            res.push(val);
-        }
-        res
+        Self(value)
     }
 }
 
 impl From<&[&str]> for Path {
     fn from(value: &[&str]) -> Self {
-        let mut res = Path::new();
-        for val in value {
-            res.push(val.to_owned());
-        }
-        res
+        Self(value.iter().map(|&segment| segment.to_owned()).collect())
     }
 }
 
 impl<const N: usize> From<[&str; N]> for Path {
     fn from(value: [&str; N]) -> Self {
-        let mut res = Path::new();
-        for val in value {
-            res.push(val.to_owned());
-        }
-        res
+        Self::from(value.as_slice())
     }
 }

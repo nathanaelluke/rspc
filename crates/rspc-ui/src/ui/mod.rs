@@ -119,10 +119,6 @@ impl<'ui> Ui<'ui> {
             .try_collect()
     }
 
-    fn calc_areas(&mut self, area: Rect, _ctx: &Ctx) {
-        self.area = area;
-    }
-
     pub fn change_tab(&mut self, new_tab: TabName, ctx: &mut Ctx) -> Result<()> {
         self.layout.for_each_pane(
             self.area,
@@ -163,8 +159,8 @@ impl<'ui> Ui<'ui> {
         Ok(())
     }
 
-    pub fn finish_frame(&mut self, ctx: &Ctx) -> Result<()> {
-        self.panes.album_art.finish_frame(ctx)
+    pub fn finish_frame(&mut self) -> Result<()> {
+        self.panes.album_art.finish_frame()
     }
 
     pub fn render(&mut self, frame: &mut Frame, ctx: &mut Ctx) -> Result<()> {
@@ -180,6 +176,12 @@ impl<'ui> Ui<'ui> {
             self.area,
             &mut *frame,
             &mut |pane, pane_area, block, block_area, bg_color, frame| {
+                if let Some(bg_color) = bg_color {
+                    frame.render_widget(
+                        Block::default().style(Style::default().bg(bg_color)),
+                        pane_area,
+                    );
+                }
                 match self.panes.get_mut(&pane.pane, ctx)? {
                     Panes::TabContent => {
                         active_tab_call!(self, ctx, render(frame, pane_area, ctx))?;
@@ -187,12 +189,6 @@ impl<'ui> Ui<'ui> {
                     mut pane_instance => {
                         pane_call!(pane_instance, render(frame, pane_area, ctx))?;
                     }
-                }
-                if let Some(bg_color) = bg_color {
-                    frame.render_widget(
-                        Block::default().style(Style::default().bg(bg_color)),
-                        pane_area,
-                    );
                 }
                 let border_style = pane
                     .border_style
@@ -371,18 +367,17 @@ impl<'ui> Ui<'ui> {
 
                     modal!(ctx, modal);
                 }
-                GlobalAction::Command { command, .. } => {
-                    let cmd = command.parse();
-                    log::debug!("executing {cmd:?}");
-
-                    if let Ok(Args {
-                        command: Some(cmd), ..
-                    }) = cmd
-                        && ctx.work_sender.send(WorkRequest::Command(cmd)).is_err()
-                    {
-                        log::error!("Failed to send command");
+                GlobalAction::Command { command, .. } => match Args::parse_cli_line(command) {
+                    Ok(Args {
+                        command: Some(command),
+                        ..
+                    }) => {
+                        log::debug!(command:?; "Running a bound command");
+                        ctx.work_sender.send(WorkRequest::Command(command))?;
                     }
-                }
+                    Ok(_) => status_error!("Not a command: {command}"),
+                    Err(err) => status_error!(err:?; "Not a command: {command}"),
+                },
                 GlobalAction::CommandMode => {
                     let modal =
                         InputModal::new(ctx)
@@ -450,13 +445,10 @@ impl<'ui> Ui<'ui> {
                                     Ok(())
                                 }
 
-                                Ok(_) => {
-                                    log::warn!("No subcommand provided");
-                                    Ok(())
-                                }
+                                Ok(_) => Ok(()),
 
-                                Err(e) => {
-                                    log::error!("Parse error: {e}");
+                                Err(err) => {
+                                    status_error!(err:?; "Not a command: {value}");
                                     Ok(())
                                 }
                             });
@@ -660,7 +652,7 @@ impl<'ui> Ui<'ui> {
                 }
                 GlobalAction::Quit => return Ok(KeyHandleResult::Quit),
                 GlobalAction::ShowHelp => {
-                    let modal = KeybindsModal::new(ctx);
+                    let modal = KeybindsModal::new();
                     modal!(ctx, modal);
                 }
                 GlobalAction::ShowOutputs => {
@@ -823,7 +815,7 @@ impl<'ui> Ui<'ui> {
     }
 
     pub fn before_show(&mut self, area: Rect, ctx: &mut Ctx) -> Result<()> {
-        self.calc_areas(area, ctx);
+        self.area = area;
 
         self.layout.for_each_pane(
             self.area,
@@ -888,6 +880,19 @@ impl<'ui> Ui<'ui> {
         Ok(())
     }
 
+    fn retain_modals(&mut self, keep: impl Fn(&dyn Modal) -> bool, ctx: &mut Ctx) -> Result<()> {
+        let original_len = self.modals.len();
+        self.modals.retain(|modal| keep(modal.as_ref()));
+        if self.modals.len() == original_len {
+            return Ok(());
+        }
+        if self.modals.is_empty() {
+            self.on_event(UiEvent::ModalClosed, ctx)?;
+        }
+        ctx.render()?;
+        Ok(())
+    }
+
     pub fn on_ui_app_event(&mut self, event: UiAppEvent, ctx: &mut Ctx) -> Result<()> {
         match event {
             UiAppEvent::Modal(modal) => {
@@ -907,29 +912,17 @@ impl<'ui> Ui<'ui> {
                 ctx.render()?;
             }
             UiAppEvent::PopConfigErrorModal => {
-                let original_len = self.modals.len();
-                self.modals.retain(|m| {
-                    m.replacement_id()
-                        .is_none_or(|id| id != ERROR_CONFIG_MODAL_ID)
-                });
-                let new_len = self.modals.len();
-                if new_len == 0 {
-                    self.on_event(UiEvent::ModalClosed, ctx)?;
-                }
-                if original_len != new_len {
-                    ctx.render()?;
-                }
+                self.retain_modals(
+                    |modal| {
+                        modal
+                            .replacement_id()
+                            .is_none_or(|id| id != ERROR_CONFIG_MODAL_ID)
+                    },
+                    ctx,
+                )?;
             }
             UiAppEvent::PopModal(id) => {
-                let original_len = self.modals.len();
-                self.modals.retain(|m| m.id() != id);
-                let new_len = self.modals.len();
-                if new_len == 0 {
-                    self.on_event(UiEvent::ModalClosed, ctx)?;
-                }
-                if original_len != new_len {
-                    ctx.render()?;
-                }
+                self.retain_modals(|modal| modal.id() != id, ctx)?;
             }
             UiAppEvent::ChangeTab(tab_name) => {
                 self.change_tab(tab_name, ctx)?;
@@ -964,7 +957,7 @@ impl<'ui> Ui<'ui> {
 
     pub fn resize(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
         log::trace!(area:?; "Terminal was resized");
-        self.calc_areas(area, ctx);
+        self.area = area;
 
         self.layout.for_each_pane(
             self.area,
@@ -1149,7 +1142,8 @@ impl<'ui> Ui<'ui> {
                     ctx.render()?;
                 }
                 (id, mut data) => {
-                    // TODO a proper modal target
+                    // Results do not say which modal asked. Each one ignores what is not
+                    // its own.
                     for modal in &mut self.modals {
                         modal.on_query_finished(id, &mut data, ctx)?;
                     }
@@ -1214,13 +1208,13 @@ mod tests {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum UiEvent {
     Player,
     QueueChanged,
     Database,
     Output,
     StoredPlaylist,
+    #[cfg(debug_assertions)]
     LogAdded(Vec<u8>),
     ModalOpened,
     ModalClosed,
@@ -1233,8 +1227,12 @@ pub enum UiEvent {
     Hidden,
     ConfigChanged,
     PlaybackStateChanged,
-    ImageEncoded { data: EncodeData },
-    ImageEncodeFailed { err: anyhow::Error },
+    ImageEncoded {
+        data: EncodeData,
+    },
+    ImageEncodeFailed {
+        err: anyhow::Error,
+    },
     DownloadsUpdated,
     Gx,
 }
@@ -1285,39 +1283,31 @@ impl Level {
 
 impl Config {
     fn next_screen(&self, current_screen: &TabName) -> TabName {
-        let names = &self.tabs.names;
-        names
-            .iter()
-            .enumerate()
-            .find(|(_, s)| *s == current_screen)
-            .and_then(|(idx, _)| names.get((idx + 1) % names.len()))
-            .unwrap_or(current_screen)
-            .clone()
+        self.screen_after(current_screen, 1)
     }
 
     fn prev_screen(&self, current_screen: &TabName) -> TabName {
+        self.screen_after(current_screen, self.tabs.names.len().saturating_sub(1))
+    }
+
+    fn screen_after(&self, current_screen: &TabName, steps: usize) -> TabName {
         let names = &self.tabs.names;
-        self.tabs
-            .names
+        names
             .iter()
-            .enumerate()
-            .find(|(_, s)| *s == current_screen)
-            .and_then(|(idx, _)| {
-                names.get((if idx == 0 { names.len() - 1 } else { idx - 1 }) % names.len())
-            })
-            .unwrap_or(current_screen)
+            .position(|name| name == current_screen)
+            .map_or(current_screen, |idx| &names[(idx + steps) % names.len()])
             .clone()
     }
 
-    fn as_border_style(&self) -> ratatui::style::Style {
+    fn as_border_style(&self) -> Style {
         self.theme.borders_style
     }
 
-    fn as_focused_border_style(&self) -> ratatui::style::Style {
+    fn as_focused_border_style(&self) -> Style {
         self.theme.highlight_border_style
     }
 
-    fn as_text_style(&self) -> ratatui::style::Style {
+    fn as_text_style(&self) -> Style {
         self.theme
             .text_color
             .map(|color| Style::default().fg(color))
@@ -1327,25 +1317,14 @@ impl Config {
     fn as_styled_scrollbar(&self) -> Option<ratatui::widgets::Scrollbar<'_>> {
         let scrollbar = self.theme.scrollbar.as_ref()?;
         let symbols = &scrollbar.symbols;
+        let optional = |symbol| Some(symbol).filter(|symbol: &&str| !symbol.is_empty());
         Some(
             ratatui::widgets::Scrollbar::default()
                 .orientation(ratatui::widgets::ScrollbarOrientation::VerticalRight)
-                .track_symbol(if symbols[0].is_empty() {
-                    None
-                } else {
-                    Some(&symbols[0])
-                })
-                .thumb_symbol(&scrollbar.symbols[1])
-                .begin_symbol(if symbols[2].is_empty() {
-                    None
-                } else {
-                    Some(&symbols[2])
-                })
-                .end_symbol(if symbols[3].is_empty() {
-                    None
-                } else {
-                    Some(&symbols[3])
-                })
+                .track_symbol(optional(&symbols[0]))
+                .thumb_symbol(&symbols[1])
+                .begin_symbol(optional(&symbols[2]))
+                .end_symbol(optional(&symbols[3]))
                 .track_style(scrollbar.track_style)
                 .begin_style(scrollbar.ends_style)
                 .end_style(scrollbar.ends_style)

@@ -1,4 +1,3 @@
-#![allow(deprecated)] // TODO remove after cleanup
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
@@ -23,16 +22,16 @@ use crate::{
     config::{
         defaults,
         theme::{
-            ConfigColor, StyleFile,
+            StyleFile,
             borders::{BorderSetInherited, BorderSetLib, BorderSymbols, BorderSymbolsFile},
-            properties::{Alignment, PropertyKindFileOrText, StatusPropertyFile},
-            style::ToConfigOr,
+            properties::{Alignment, StatusPropertyFile},
+            style::{ToConfigOr, parse_color},
         },
     },
     shared::id::{self, Id},
 };
 
-#[derive(Debug, Into, Deref, Display)]
+#[derive(Debug, Clone, Into, Deref, Display)]
 pub struct TabName(pub std::sync::Arc<String>);
 
 impl From<String> for TabName {
@@ -44,12 +43,6 @@ impl From<String> for TabName {
 impl From<&str> for TabName {
     fn from(value: &str) -> Self {
         Self(value.to_owned().into())
-    }
-}
-
-impl Clone for TabName {
-    fn clone(&self) -> Self {
-        TabName(std::sync::Arc::clone(&self.0))
     }
 }
 
@@ -159,45 +152,29 @@ const fn property_vertical_align() -> super::album_art::VerticalAlignFile {
     super::album_art::VerticalAlignFile::Top
 }
 
-pub const PANES_ALLOWED_IN_BOTH_TAB_AND_LAYOUT: [PaneTypeDiscriminants; 2] = [
+const PANES_ALLOWED_IN_BOTH_TAB_AND_LAYOUT: [PaneTypeDiscriminants; 2] = [
     PaneTypeDiscriminants::Property,
-    PaneTypeDiscriminants::Empty,
-];
-
-#[cfg(debug_assertions)]
-pub const UNFOSUSABLE_TABS: [PaneTypeDiscriminants; 12] = [
-    PaneTypeDiscriminants::AlbumArt,
-    PaneTypeDiscriminants::Lyrics,
-    PaneTypeDiscriminants::ProgressBar,
-    PaneTypeDiscriminants::Volume,
-    PaneTypeDiscriminants::Header,
-    PaneTypeDiscriminants::Tabs,
-    PaneTypeDiscriminants::TabContent,
-    PaneTypeDiscriminants::FrameCount,
-    PaneTypeDiscriminants::Property,
-    PaneTypeDiscriminants::Cava,
-    PaneTypeDiscriminants::QueueHeader,
-    PaneTypeDiscriminants::Empty,
-];
-
-#[cfg(not(debug_assertions))]
-pub const UNFOSUSABLE_TABS: [PaneTypeDiscriminants; 11] = [
-    PaneTypeDiscriminants::AlbumArt,
-    PaneTypeDiscriminants::Lyrics,
-    PaneTypeDiscriminants::ProgressBar,
-    PaneTypeDiscriminants::Volume,
-    PaneTypeDiscriminants::Header,
-    PaneTypeDiscriminants::Tabs,
-    PaneTypeDiscriminants::TabContent,
-    PaneTypeDiscriminants::Property,
-    PaneTypeDiscriminants::Cava,
-    PaneTypeDiscriminants::QueueHeader,
     PaneTypeDiscriminants::Empty,
 ];
 
 impl Pane {
     pub fn is_focusable(&self) -> bool {
-        !UNFOSUSABLE_TABS.contains(&PaneTypeDiscriminants::from(&self.pane))
+        match self.pane {
+            PaneType::AlbumArt
+            | PaneType::Lyrics
+            | PaneType::ProgressBar
+            | PaneType::Volume { .. }
+            | PaneType::Header
+            | PaneType::Tabs
+            | PaneType::TabContent
+            | PaneType::Property { .. }
+            | PaneType::Cava
+            | PaneType::QueueHeader()
+            | PaneType::Empty => false,
+            #[cfg(debug_assertions)]
+            PaneType::FrameCount => false,
+            _ => true,
+        }
     }
 }
 
@@ -239,8 +216,8 @@ impl TryFrom<PaneTypeFile> for PaneType {
             } => PaneType::Property {
                 content: properties
                     .into_iter()
-                    .map(|prop| prop.try_into().expect(""))
-                    .collect_vec(),
+                    .map(Property::try_from)
+                    .try_collect()?,
                 align: align.into(),
                 scroll_speed,
                 wrap,
@@ -323,7 +300,7 @@ pub struct Tab {
     pub panes: SizedPaneOrSplit,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DirectionFile {
     Horizontal,
     Vertical,
@@ -338,15 +315,6 @@ impl From<DirectionFile> for Direction {
     }
 }
 
-impl From<&DirectionFile> for Direction {
-    fn from(value: &DirectionFile) -> Self {
-        match value {
-            DirectionFile::Horizontal => Direction::Horizontal,
-            DirectionFile::Vertical => Direction::Vertical,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum PaneOrSplitFile {
@@ -354,7 +322,6 @@ pub enum PaneOrSplitFile {
     Component(String),
     Split {
         direction: DirectionFile,
-        // Maybe these should be deprecated in favor of using the SubPaneFile borders?
         #[serde(default)]
         borders: BordersFile,
         panes: Vec<SubPaneFile>,
@@ -367,45 +334,26 @@ impl Default for PaneOrSplitFile {
             direction: DirectionFile::Vertical,
             borders: BordersFile::NONE,
             panes: vec![
-                SubPaneFile {
-                    size: "4".to_string(),
-                    background_color: None,
-                    borders: BordersFile::NONE,
-                    border_style: None,
-                    border_active_style: None,
-                    border_title: Vec::new(),
-                    border_title_position: BorderTitlePosition::Top,
-                    border_title_alignment: Alignment::Left,
-                    border_symbols: BorderSymbolsFile::default(),
-                    pane: PaneOrSplitFile::Split {
+                SubPaneFile::new(
+                    "4",
+                    PaneOrSplitFile::Split {
                         direction: DirectionFile::Horizontal,
                         borders: BordersFile::NONE,
                         panes: vec![
                             SubPaneFile {
-                                size: "35".to_string(),
-                                background_color: None,
                                 borders: BordersFile::LEFT | BordersFile::TOP | BordersFile::BOTTOM,
-                                border_style: None,
-                                border_active_style: None,
-                                border_title: Vec::new(),
-                                border_title_position: BorderTitlePosition::Top,
-                                border_title_alignment: Alignment::Left,
                                 border_symbols: BorderSymbolsFile::Inherited(BorderSetInherited {
                                     parent: Box::new(BorderSymbolsFile::Rounded),
                                     bottom_left: Some("├".to_string()),
                                     ..Default::default()
                                 }),
-                                pane: PaneOrSplitFile::Component("header_left".to_string()),
+                                ..SubPaneFile::new(
+                                    "35",
+                                    PaneOrSplitFile::Component("header_left".to_string()),
+                                )
                             },
                             SubPaneFile {
-                                size: "100%".to_string(),
-                                background_color: None,
                                 borders: BordersFile::ALL,
-                                border_style: None,
-                                border_active_style: None,
-                                border_title: Vec::new(),
-                                border_title_position: BorderTitlePosition::Top,
-                                border_title_alignment: Alignment::Left,
                                 border_symbols: BorderSymbolsFile::Inherited(BorderSetInherited {
                                     parent: Box::new(BorderSymbolsFile::Rounded),
                                     top_left: Some("┬".to_string()),
@@ -414,142 +362,81 @@ impl Default for PaneOrSplitFile {
                                     bottom_right: Some("┴".to_string()),
                                     ..Default::default()
                                 }),
-                                pane: PaneOrSplitFile::Component("header_center".to_string()),
+                                ..SubPaneFile::new(
+                                    "100%",
+                                    PaneOrSplitFile::Component("header_center".to_string()),
+                                )
                             },
                             SubPaneFile {
-                                size: "35".to_string(),
-                                background_color: None,
                                 borders: BordersFile::RIGHT
                                     | BordersFile::TOP
                                     | BordersFile::BOTTOM,
-                                border_style: None,
-                                border_active_style: None,
-                                border_title: Vec::new(),
-                                border_title_position: BorderTitlePosition::Top,
-                                border_title_alignment: Alignment::Left,
                                 border_symbols: BorderSymbolsFile::Inherited(BorderSetInherited {
                                     parent: Box::new(BorderSymbolsFile::Rounded),
                                     bottom_right: Some("┤".to_string()),
                                     ..Default::default()
                                 }),
-                                pane: PaneOrSplitFile::Component("header_right".to_string()),
+                                ..SubPaneFile::new(
+                                    "35",
+                                    PaneOrSplitFile::Component("header_right".to_string()),
+                                )
                             },
                         ],
                     },
-                },
+                ),
                 SubPaneFile {
-                    size: "2".to_string(),
-                    background_color: None,
                     borders: BordersFile::LEFT | BordersFile::RIGHT | BordersFile::BOTTOM,
-                    border_style: None,
-                    border_active_style: None,
-                    border_title: Vec::new(),
-                    border_title_position: BorderTitlePosition::Top,
-                    border_title_alignment: Alignment::Left,
                     border_symbols: BorderSymbolsFile::Rounded,
-                    pane: PaneOrSplitFile::Pane(PaneTypeFile::Tabs),
+                    ..SubPaneFile::new("2", PaneOrSplitFile::Pane(PaneTypeFile::Tabs))
                 },
-                SubPaneFile {
-                    size: "100%".to_string(),
-                    background_color: None,
-                    borders: BordersFile::NONE,
-                    border_style: None,
-                    border_active_style: None,
-                    border_title: Vec::new(),
-                    border_title_position: BorderTitlePosition::Top,
-                    border_title_alignment: Alignment::Left,
-                    border_symbols: BorderSymbolsFile::default(),
-                    pane: PaneOrSplitFile::Pane(PaneTypeFile::TabContent),
-                },
-                SubPaneFile {
-                    size: "3".to_string(),
-                    background_color: None,
-                    borders: BordersFile::NONE,
-                    border_style: None,
-                    border_active_style: None,
-                    border_title_position: BorderTitlePosition::Top,
-                    border_title_alignment: Alignment::Left,
-                    border_title: Vec::new(),
-                    border_symbols: BorderSymbolsFile::default(),
-                    pane: PaneOrSplitFile::Split {
+                SubPaneFile::new("100%", PaneOrSplitFile::Pane(PaneTypeFile::TabContent)),
+                SubPaneFile::new(
+                    "3",
+                    PaneOrSplitFile::Split {
                         direction: DirectionFile::Horizontal,
                         borders: BordersFile::NONE,
                         panes: vec![
                             SubPaneFile {
-                                size: "12".to_string(),
-                                background_color: None,
                                 borders: BordersFile::ALL,
-                                border_style: None,
-                                border_active_style: None,
-                                border_title: Vec::new(),
-                                border_title_position: BorderTitlePosition::Top,
-                                border_title_alignment: Alignment::Left,
                                 border_symbols: BorderSymbolsFile::Inherited(BorderSetInherited {
                                     parent: Box::new(BorderSymbolsFile::Rounded),
                                     top_right: Some("┬".to_string()),
                                     bottom_right: Some("┴".to_string()),
                                     ..Default::default()
                                 }),
-                                pane: PaneOrSplitFile::Component("input_mode".to_string()),
+                                ..SubPaneFile::new(
+                                    "12",
+                                    PaneOrSplitFile::Component("input_mode".to_string()),
+                                )
                             },
                             SubPaneFile {
-                                size: "100%".to_string(),
-                                background_color: None,
                                 borders: BordersFile::TOP
                                     | BordersFile::BOTTOM
                                     | BordersFile::RIGHT,
-                                border_style: None,
-                                border_active_style: None,
                                 border_title_alignment: Alignment::Right,
                                 border_symbols: BorderSymbolsFile::Rounded,
-                                border_title_position: BorderTitlePosition::Top,
                                 border_title: vec![
-                                    PropertyFile {
-                                        kind: PropertyKindFileOrText::Text(" ".to_string()),
-                                        style: None,
-                                        default: None,
-                                    },
-                                    PropertyFile {
-                                        kind: PropertyKindFileOrText::Property(
-                                            PropertyKindFile::Status(
-                                                StatusPropertyFile::QueueLength {
-                                                    thousands_separator:
-                                                        defaults::default_thousands_separator(),
-                                                },
-                                            ),
-                                        ),
-                                        style: None,
-                                        default: None,
-                                    },
-                                    PropertyFile {
-                                        kind: PropertyKindFileOrText::Text(" songs / ".to_string()),
-                                        style: None,
-                                        default: None,
-                                    },
-                                    PropertyFile {
-                                        kind: PropertyKindFileOrText::Property(
-                                            PropertyKindFile::Status(
-                                                StatusPropertyFile::QueueTimeTotal {
-                                                    separator: None,
-                                                },
-                                            ),
-                                        ),
-                                        style: None,
-                                        default: None,
-                                    },
-                                    PropertyFile {
-                                        kind: PropertyKindFileOrText::Text(
-                                            " total time ".to_string(),
-                                        ),
-                                        style: None,
-                                        default: None,
-                                    },
+                                    PropertyFile::text(" "),
+                                    PropertyFile::property(PropertyKindFile::Status(
+                                        StatusPropertyFile::QueueLength {
+                                            thousands_separator:
+                                                defaults::default_thousands_separator(),
+                                        },
+                                    )),
+                                    PropertyFile::text(" songs / "),
+                                    PropertyFile::property(PropertyKindFile::Status(
+                                        StatusPropertyFile::QueueTimeTotal { separator: None },
+                                    )),
+                                    PropertyFile::text(" total time "),
                                 ],
-                                pane: PaneOrSplitFile::Component("progress_bar".to_string()),
+                                ..SubPaneFile::new(
+                                    "100%",
+                                    PaneOrSplitFile::Component("progress_bar".to_string()),
+                                )
                             },
                         ],
                     },
-                },
+                ),
             ],
         }
     }
@@ -594,6 +481,23 @@ pub struct SubPaneFile {
     pub border_title_alignment: Alignment,
     pub border_symbols: BorderSymbolsFile,
     pub pane: PaneOrSplitFile,
+}
+
+impl SubPaneFile {
+    pub fn new(size: &str, pane: PaneOrSplitFile) -> Self {
+        Self {
+            size: size.to_owned(),
+            background_color: None,
+            borders: BordersFile::NONE,
+            border_style: None,
+            border_active_style: None,
+            border_title: Vec::new(),
+            border_title_position: BorderTitlePosition::Top,
+            border_title_alignment: Alignment::Left,
+            border_symbols: BorderSymbolsFile::default(),
+            pane,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -673,7 +577,7 @@ impl PaneOrSplitFile {
         clippy::too_many_arguments,
         reason = "Recursive function, used only here. More trouble than it is worth to refactor at this point"
     )]
-    pub fn convert_recursive(
+    fn convert_recursive(
         &self,
         bg_col: Option<Color>,
         b: Borders,
@@ -708,7 +612,7 @@ impl PaneOrSplitFile {
                     v.borders = b;
                     v.border_style = b_style;
                     v.border_active_style = b_active_style;
-                    v.border_title.clone_from(&b_title);
+                    v.border_title = b_title;
                     v.border_symbols = b_symbols;
                     v.border_title_alignment = b_alignment;
                     v.border_title_position = b_pos;
@@ -731,7 +635,7 @@ impl PaneOrSplitFile {
                     border_title: b_title,
                     border_title_position: b_pos,
                     border_title_alignment: b_alignment,
-                    border_symbols: b_symbols.clone(),
+                    border_symbols: b_symbols,
                     direction: *direction,
                     panes: panes.clone(),
                 },
@@ -742,7 +646,7 @@ impl PaneOrSplitFile {
                 borders,
                 panes,
             } => SizedPaneOrSplit::Split {
-                direction: direction.into(),
+                direction: (*direction).into(),
                 background_color: bg_col,
                 borders: Into::<Borders>::into(*borders) | b,
                 border_style: b_style,
@@ -776,12 +680,7 @@ impl PaneOrSplitFile {
                             .map(|s| s.to_config_or(None, None))
                             .transpose()?;
 
-                        let background_color = sub_pane
-                            .background_color
-                            .as_ref()
-                            .map(|c| c.as_bytes().try_into())
-                            .transpose()?
-                            .map(|c: ConfigColor| c.into());
+                        let background_color = parse_color(sub_pane.background_color.as_deref())?;
                         let b_pos = match sub_pane.border_title_position {
                             BorderTitlePosition::Top => TitlePosition::Top,
                             BorderTitlePosition::Bottom => TitlePosition::Bottom,
@@ -843,7 +742,7 @@ impl PaneOrSplitFile {
     }
 }
 
-pub struct PaneIter<'a> {
+struct PaneIter<'a> {
     queue: Vec<&'a SizedPaneOrSplit>,
 }
 
@@ -865,13 +764,24 @@ impl<'a> Iterator for PaneIter<'a> {
 }
 
 impl SizedPaneOrSplit {
-    pub fn panes_iter(&self) -> PaneIter<'_> {
-        PaneIter {
-            queue: match self {
-                p @ SizedPaneOrSplit::Pane { .. } => vec![p],
-                SizedPaneOrSplit::Split {
-                    panes: sub_panes, ..
-                } => sub_panes.iter().map(|v| &v.pane).collect(),
+    pub fn panes_iter(&self) -> impl Iterator<Item = &Pane> {
+        PaneIter { queue: vec![self] }
+    }
+}
+
+impl TabFile {
+    fn bordered(name: &str, pane: PaneTypeFile) -> Self {
+        Self {
+            name: name.to_owned(),
+            border_type: BorderTypeFile::None,
+            pane: PaneOrSplitFile::Split {
+                direction: DirectionFile::Vertical,
+                borders: BordersFile::NONE,
+                panes: vec![SubPaneFile {
+                    borders: BordersFile::ALL,
+                    border_symbols: BorderSymbolsFile::Rounded,
+                    ..SubPaneFile::new("100%", PaneOrSplitFile::Pane(pane))
+                }],
             },
         }
     }
@@ -887,49 +797,25 @@ impl Default for TabsFile {
                     direction: DirectionFile::Horizontal,
                     borders: BordersFile::NONE,
                     panes: vec![
-                        SubPaneFile {
-                            size: "35%".to_string(),
-                            background_color: None,
-                            borders: BordersFile::NONE,
-                            border_style: None,
-                            border_active_style: None,
-                            border_title: Vec::new(),
-                            border_title_position: BorderTitlePosition::Top,
-                            border_title_alignment: Alignment::Left,
-                            border_symbols: BorderSymbolsFile::default(),
-                            pane: PaneOrSplitFile::Split {
+                        SubPaneFile::new(
+                            "35%",
+                            PaneOrSplitFile::Split {
                                 direction: DirectionFile::Vertical,
                                 borders: BordersFile::NONE,
                                 panes: vec![
                                     SubPaneFile {
-                                        pane: PaneOrSplitFile::Pane(PaneTypeFile::AlbumArt),
-                                        background_color: None,
-                                        size: "100%".to_string(),
                                         borders: BordersFile::TOP
                                             | BordersFile::LEFT
                                             | BordersFile::RIGHT,
-                                        border_style: None,
-                                        border_active_style: None,
-                                        border_title_position: BorderTitlePosition::Top,
-                                        border_title_alignment: Alignment::Left,
                                         border_symbols: BorderSymbolsFile::Rounded,
-                                        border_title: Vec::new(),
+                                        ..SubPaneFile::new(
+                                            "100%",
+                                            PaneOrSplitFile::Pane(PaneTypeFile::AlbumArt),
+                                        )
                                     },
                                     SubPaneFile {
-                                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Lyrics),
-                                        background_color: None,
-                                        size: "7".to_string(),
-                                        border_title: vec![PropertyFile {
-                                            kind: PropertyKindFileOrText::Text(
-                                                " Lyrics ".to_string(),
-                                            ),
-                                            style: None,
-                                            default: None,
-                                        }],
+                                        border_title: vec![PropertyFile::text(" Lyrics ")],
                                         borders: BordersFile::ALL,
-                                        border_style: None,
-                                        border_active_style: None,
-                                        border_title_position: BorderTitlePosition::Top,
                                         border_title_alignment: Alignment::Right,
                                         border_symbols: BorderSymbolsFile::Inherited(
                                             BorderSetInherited {
@@ -939,33 +825,22 @@ impl Default for TabsFile {
                                                 ..Default::default()
                                             },
                                         ),
+                                        ..SubPaneFile::new(
+                                            "7",
+                                            PaneOrSplitFile::Pane(PaneTypeFile::Lyrics),
+                                        )
                                     },
                                 ],
                             },
-                        },
-                        SubPaneFile {
-                            size: "65%".to_string(),
-                            background_color: None,
-                            borders: BordersFile::NONE,
-                            border_style: None,
-                            border_active_style: None,
-                            border_title: Vec::new(),
-                            border_title_position: BorderTitlePosition::Top,
-                            border_title_alignment: Alignment::Left,
-                            border_symbols: BorderSymbolsFile::default(),
-                            pane: PaneOrSplitFile::Split {
+                        ),
+                        SubPaneFile::new(
+                            "65%",
+                            PaneOrSplitFile::Split {
                                 direction: DirectionFile::Vertical,
                                 borders: BordersFile::NONE,
                                 panes: vec![
                                     SubPaneFile {
-                                        size: "3".to_string(),
-                                        background_color: None,
                                         borders: BordersFile::ALL,
-                                        border_style: None,
-                                        border_active_style: None,
-                                        border_title: Vec::new(),
-                                        border_title_position: BorderTitlePosition::Top,
-                                        border_title_alignment: Alignment::Left,
                                         border_symbols: BorderSymbolsFile::Inherited(
                                             BorderSetInherited {
                                                 parent: Box::new(BorderSymbolsFile::Rounded),
@@ -974,241 +849,69 @@ impl Default for TabsFile {
                                                 ..Default::default()
                                             },
                                         ),
-                                        pane: PaneOrSplitFile::Split {
-                                            direction: DirectionFile::Horizontal,
-                                            borders: BordersFile::NONE,
-                                            panes: vec![
-                                                SubPaneFile {
-                                                    pane: PaneOrSplitFile::Pane(
-                                                        PaneTypeFile::Empty(),
+                                        ..SubPaneFile::new(
+                                            "3",
+                                            PaneOrSplitFile::Split {
+                                                direction: DirectionFile::Horizontal,
+                                                borders: BordersFile::NONE,
+                                                panes: vec![
+                                                    SubPaneFile::new(
+                                                        "1",
+                                                        PaneOrSplitFile::Pane(PaneTypeFile::Empty()),
                                                     ),
-                                                    background_color: None,
-                                                    size: "1".to_string(),
-                                                    borders: BordersFile::NONE,
-                                                    border_style: None,
-                                                    border_active_style: None,
-                                                    border_title: Vec::new(),
-                                                    border_title_position: BorderTitlePosition::Top,
-                                                    border_title_alignment: Alignment::Left,
-                                                    border_symbols: BorderSymbolsFile::default(),
-                                                },
-                                                SubPaneFile {
-                                                    size: "100%".to_string(),
-                                                    background_color: None,
-                                                    borders: BordersFile::NONE,
-                                                    border_style: None,
-                                                    border_active_style: None,
-                                                    border_title: Vec::new(),
-                                                    border_title_position: BorderTitlePosition::Top,
-                                                    border_title_alignment: Alignment::Left,
-                                                    border_symbols: BorderSymbolsFile::default(),
-                                                    pane: PaneOrSplitFile::Pane(
-                                                        PaneTypeFile::QueueHeader(),
+                                                    SubPaneFile::new(
+                                                        "100%",
+                                                        PaneOrSplitFile::Pane(
+                                                            PaneTypeFile::QueueHeader(),
+                                                        ),
                                                     ),
-                                                },
-                                            ],
-                                        },
+                                                ],
+                                            },
+                                        )
                                     },
                                     SubPaneFile {
-                                        size: "100%".to_string(),
-                                        background_color: None,
                                         borders: BordersFile::LEFT
                                             | BordersFile::RIGHT
                                             | BordersFile::BOTTOM,
-                                        border_style: None,
-                                        border_active_style: None,
-                                        border_title: Vec::new(),
-                                        border_title_position: BorderTitlePosition::Top,
-                                        border_title_alignment: Alignment::Left,
                                         border_symbols: BorderSymbolsFile::Rounded,
-                                        pane: PaneOrSplitFile::Split {
-                                            direction: DirectionFile::Horizontal,
-                                            borders: BordersFile::NONE,
-                                            panes: vec![
-                                                SubPaneFile {
-                                                    pane: PaneOrSplitFile::Pane(
-                                                        PaneTypeFile::Empty(),
+                                        ..SubPaneFile::new(
+                                            "100%",
+                                            PaneOrSplitFile::Split {
+                                                direction: DirectionFile::Horizontal,
+                                                borders: BordersFile::NONE,
+                                                panes: vec![
+                                                    SubPaneFile::new(
+                                                        "1",
+                                                        PaneOrSplitFile::Pane(PaneTypeFile::Empty()),
                                                     ),
-                                                    background_color: None,
-                                                    size: "1".to_string(),
-                                                    borders: BordersFile::NONE,
-                                                    border_style: None,
-                                                    border_active_style: None,
-                                                    border_title: Vec::new(),
-                                                    border_title_position: BorderTitlePosition::Top,
-                                                    border_title_alignment: Alignment::Left,
-                                                    border_symbols: BorderSymbolsFile::default(),
-                                                },
-                                                SubPaneFile {
-                                                    size: "100%".to_string(),
-                                                    background_color: None,
-                                                    borders: BordersFile::NONE,
-                                                    border_style: None,
-                                                    border_active_style: None,
-                                                    border_title: Vec::new(),
-                                                    border_title_position: BorderTitlePosition::Top,
-                                                    border_title_alignment: Alignment::Left,
-                                                    border_symbols: BorderSymbolsFile::default(),
-                                                    pane: PaneOrSplitFile::Pane(
-                                                        PaneTypeFile::Queue,
+                                                    SubPaneFile::new(
+                                                        "100%",
+                                                        PaneOrSplitFile::Pane(PaneTypeFile::Queue),
                                                     ),
-                                                },
-                                            ],
-                                        },
+                                                ],
+                                            },
+                                        )
                                     },
                                 ],
                             },
-                        },
+                        ),
                     ],
                 },
             },
             #[cfg(debug_assertions)]
             #[cfg(not(test))]
-            TabFile {
-                name: "Logs".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Logs),
-                    }],
-                },
-            },
-            TabFile {
-                name: "GX".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Gx),
-                    }],
-                },
-            },
-            TabFile {
-                name: "Artists".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Artists),
-                    }],
-                },
-            },
+            TabFile::bordered("Logs", PaneTypeFile::Logs),
+            TabFile::bordered("GX", PaneTypeFile::Gx),
+            TabFile::bordered("Artists", PaneTypeFile::Artists),
             TabFile {
                 name: "Liked Songs".to_owned(),
                 border_type: BorderTypeFile::None,
                 pane: PaneOrSplitFile::Pane(PaneTypeFile::LikedSongs),
             },
-            TabFile {
-                name: "Albums".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Albums),
-                    }],
-                },
-            },
-            TabFile {
-                name: "Playlists".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Playlists),
-                    }],
-                },
-            },
-            TabFile {
-                name: "Directories".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Directories),
-                    }],
-                },
-            },
-            TabFile {
-                name: "Search".to_string(),
-                border_type: BorderTypeFile::None,
-                pane: PaneOrSplitFile::Split {
-                    borders: BordersFile::NONE,
-                    direction: DirectionFile::Vertical,
-                    panes: vec![SubPaneFile {
-                        size: "100%".to_string(),
-                        background_color: None,
-                        borders: BordersFile::ALL,
-                        border_style: None,
-                        border_active_style: None,
-                        border_title: Vec::new(),
-                        border_title_position: BorderTitlePosition::Top,
-                        border_title_alignment: Alignment::Left,
-                        border_symbols: BorderSymbolsFile::Rounded,
-                        pane: PaneOrSplitFile::Pane(PaneTypeFile::Search),
-                    }],
-                },
-            },
+            TabFile::bordered("Albums", PaneTypeFile::Albums),
+            TabFile::bordered("Playlists", PaneTypeFile::Playlists),
+            TabFile::bordered("Directories", PaneTypeFile::Directories),
+            TabFile::bordered("Search", PaneTypeFile::Search),
         ])
     }
 }
@@ -1231,11 +934,6 @@ pub enum VolumeType {
 
 pub(crate) fn validate_tabs(layout: &SizedPaneOrSplit, tabs: &Tabs) -> Result<()> {
     let layout_panes = layout.panes_iter().collect_vec();
-    ensure!(
-        !layout_panes.iter().all(|pane| pane.is_focusable()),
-        "Only non-focusable panes are supported in the layout. Possible values: {}",
-        UNFOSUSABLE_TABS.iter().join(", ")
-    );
     ensure!(
         layout_panes
             .iter()

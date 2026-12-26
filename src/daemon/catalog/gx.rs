@@ -42,6 +42,14 @@ impl Played {
     }
 }
 
+/// GX makes do without a part of the library that cannot be read.
+fn or_nothing<T: Default>(part: &str, result: Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        log::debug!("GX: {part}: {error:#}");
+        T::default()
+    })
+}
+
 impl Catalog {
     /// What Spotify knows about what the user plays, on this computer or not.
     async fn played(self: &Arc<Self>) -> Vec<(TrackInfo, Played)> {
@@ -57,10 +65,7 @@ impl Catalog {
                 ("limit", "10".into()),
             ];
             let page = self.get("search", &query).await;
-            page.unwrap_or_else(|error| {
-                log::debug!("GX: top songs: {error:#}");
-                Value::Null
-            })
+            or_nothing("top songs", page)
         });
         let mut found: HashMap<String, Played> = HashMap::new();
         for page in futures::future::join_all(searches).await {
@@ -77,7 +82,7 @@ impl Catalog {
         }
         let lists = found.into_iter().map(|(id, played)| async move {
             let tracks = self.playlist_view(&format!("playlists/{id}/tracks")).await;
-            let tracks = tracks.unwrap_or_default();
+            let tracks = or_nothing("top songs", tracks);
             let songs = tracks.iter().map(|track| (track.clone(), played));
             songs.collect::<Vec<_>>()
         });
@@ -108,28 +113,23 @@ impl Catalog {
             Ok(tracks) => library.liked = tracks,
             Err(error) => problem = Some(error),
         }
-        match albums {
-            Ok(tracks) => library.saved.extend(tracks),
-            Err(error) => log::debug!("GX: saved albums: {error:#}"),
-        }
-        library.saved.extend(recent.unwrap_or_default());
-        if let Ok(local) = local {
-            library.saved.extend(local.iter().cloned());
-        }
-        let user = crate::spotify::discover::username().await.ok();
-        for playlist in playlists.unwrap_or_default() {
+        library.saved.extend(or_nothing("saved albums", albums));
+        library.saved.extend(or_nothing("recent songs", recent));
+        let local = or_nothing("local files", local);
+        library.saved.extend(local.iter().cloned());
+        let user = crate::spotify::discover::username().await.map(Some);
+        let user = or_nothing("user name", user);
+        for playlist in or_nothing("playlists", playlists) {
             let Some(id) = playlist["id"].as_str() else {
                 continue;
             };
             let own = playlist["collaborative"] == true
                 || user.is_some() && playlist["owner"]["id"].as_str() == user.as_deref();
-            let tracks = match self.playlist_view(&format!("playlists/{id}/tracks")).await {
-                Ok(tracks) => tracks,
-                Err(error) => {
-                    log::debug!("GX: playlist: {error:#}");
-                    continue;
-                }
-            };
+            let tracks = self.playlist_view(&format!("playlists/{id}/tracks")).await;
+            let tracks = or_nothing("playlist", tracks);
+            if tracks.is_empty() {
+                continue;
+            }
             let keys = tracks
                 .iter()
                 .filter_map(|track| Some(song_key(&track.name, track.artists.first()?)))

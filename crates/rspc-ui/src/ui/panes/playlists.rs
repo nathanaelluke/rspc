@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use enum_map::EnumMap;
@@ -50,12 +50,33 @@ const REINIT: &str = "reinit";
 const FETCH_DATA: &str = "fetch_data";
 
 impl PlaylistsPane {
-    pub fn new(_ctx: &Ctx) -> Self {
+    pub fn new() -> Self {
         Self {
             stack: DirStack::default(),
             browser: Browser::new(),
             initialized: false,
         }
+    }
+
+    fn request_playlists(ctx: &Ctx, id: &'static str) {
+        let compare = StringCompare::from(ctx.config.browser_song_sort.as_ref());
+        ctx.query()
+            .id(id)
+            .target(PaneType::Playlists)
+            .replace_id(id)
+            .query(move |client| {
+                let result: Vec<_> = client
+                    .list_playlists()
+                    .context("Cannot list playlists")?
+                    .into_iter()
+                    .sorted_by(|a, b| compare.compare(&a.name, &b.name))
+                    .map(|playlist| DirOrSong::playlist_name_only(playlist.name))
+                    .collect();
+                Ok(MpdQueryResult::DirOrSong {
+                    data: result,
+                    path: None,
+                })
+            });
     }
 }
 
@@ -74,25 +95,7 @@ impl Pane for PlaylistsPane {
 
     fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
         if !self.initialized {
-            let compare = StringCompare::from(ctx.config.browser_song_sort.as_ref());
-            ctx.query()
-                .id(INIT)
-                .target(PaneType::Playlists)
-                .replace_id(INIT)
-                .query(move |client| {
-                    let result: Vec<_> = client
-                        .list_playlists()
-                        .context("Cannot list playlists")?
-                        .into_iter()
-                        .sorted_by(|a, b| compare.compare(&a.name, &b.name))
-                        .map(|playlist| DirOrSong::playlist_name_only(playlist.name))
-                        .collect();
-                    Ok(MpdQueryResult::DirOrSong {
-                        data: result,
-                        path: None,
-                    })
-                });
-
+            Self::request_playlists(ctx, INIT);
             self.initialized = true;
         }
         Ok(())
@@ -100,41 +103,11 @@ impl Pane for PlaylistsPane {
 
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
-            UiEvent::Database | UiEvent::StoredPlaylist => {
-                let id = match event {
-                    UiEvent::Database => INIT,
-                    UiEvent::StoredPlaylist => REINIT,
-                    _ => return Ok(()),
-                };
-
-                let sort_opts = ctx.config.browser_song_sort.clone();
-                ctx.query()
-                    .id(id)
-                    .replace_id(id)
-                    .target(PaneType::Playlists)
-                    .query(move |client| {
-                        let result: Vec<_> = client
-                            .list_playlists()
-                            .context("Cannot list playlists")?
-                            .into_iter()
-                            .sorted_by(|a, b| {
-                                StringCompare::from(sort_opts.as_ref()).compare(&a.name, &b.name)
-                            })
-                            .map(|playlist| DirOrSong::playlist_name_only(playlist.name))
-                            .collect();
-                        Ok(MpdQueryResult::DirOrSong {
-                            data: result,
-                            path: None,
-                        })
-                    });
-            }
-            UiEvent::Reconnected => {
-                self.initialized = false;
-                self.before_show(ctx)?;
-            }
-            _ => {}
+            UiEvent::Database | UiEvent::Reconnected => Self::request_playlists(ctx, INIT),
+            UiEvent::StoredPlaylist => Self::request_playlists(ctx, REINIT),
+            _ => return Ok(()),
         }
-
+        self.initialized = true;
         Ok(())
     }
 
@@ -161,17 +134,18 @@ impl Pane for PlaylistsPane {
         ctx: &Ctx,
     ) -> Result<()> {
         match (id, mpd_command) {
-            (FETCH_DATA, MpdQueryResult::DirOrSong { data, path }) => {
-                let Some(path) = path else {
-                    log::error!(path:?, current_path:? = self.stack().path(); "Cannot insert data because path is not provided");
-                    return Ok(());
-                };
-
+            (
+                FETCH_DATA,
+                MpdQueryResult::DirOrSong {
+                    data,
+                    path: Some(path),
+                },
+            ) => {
                 self.stack_mut().insert(path, data);
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
-            (INIT, MpdQueryResult::DirOrSong { data, path: _ }) => {
+            (INIT, MpdQueryResult::DirOrSong { data, .. }) => {
                 self.stack = DirStack::new(data);
                 if let Some(sel) = self.stack.current().selected() {
                     self.fetch_data(sel, ctx)?;
@@ -180,119 +154,40 @@ impl Pane for PlaylistsPane {
             }
             (REINIT, MpdQueryResult::DirOrSong { data, .. }) => {
                 let mut new_stack = DirStack::new(data);
-                let old_viewport_len = self.stack.current().state.viewport_len();
-                let old_content_len = self.stack.current().state.content_len();
-                match self.stack.path().as_slice() {
-                    [playlist_name] => {
-                        let Some((selected_idx, selected_playlist)) =
-                            self.stack().previous().map(|prev| {
-                                prev.selected_with_idx()
-                                    .map_or((0, playlist_name.as_str()), |(idx, playlist)| {
-                                        (idx, playlist.as_path())
-                                    })
-                            })
-                        else {
-                            log::error!(stack:? = self.stack(); "Reinitializing playlists. Current path sugsests that we are inside a playlist but previous is None");
-                            return Ok(());
-                        };
+                let previous = self.stack.previous();
+                let root = previous.unwrap_or_else(|| self.stack.current());
+                new_stack
+                    .current_mut()
+                    .restore_selection(root, ctx.config.scrolloff);
 
-                        let idx_to_select = new_stack
-                            .current()
-                            .items
-                            .iter()
-                            .find_position(|item| item.as_path() == selected_playlist)
-                            .map_or(selected_idx, |(idx, _)| idx);
-
-                        new_stack
-                            .current_mut()
-                            .state
-                            .set_viewport_len(old_viewport_len); // is this needed?
-                        new_stack
-                            .current_mut()
-                            .state
-                            .select(Some(idx_to_select), ctx.config.scrolloff);
-
-                        log::debug!(stack:? = new_stack; "Reinitializing playlist stack");
-
-                        // Get the actually selected playlist after the resolution. If none is
-                        // selected then it means that we have no more playlists to go into so we
-                        // end here
-                        let Some(new_playlist) = new_stack.current().selected() else {
-                            return Ok(());
-                        };
-
-                        let playlist = new_playlist.as_path().to_owned();
-                        let sort = ctx
-                            .collection_sorts
-                            .borrow()
-                            .get(&format!("playlist:{playlist}"));
-                        new_stack
-                            .current_mut()
-                            .state
-                            .set_content_len(old_content_len);
-                        new_stack
-                            .current_mut()
-                            .state
-                            .set_viewport_len(old_viewport_len);
-
-                        let songs = ctx.query_sync(move |client| {
-                            Ok(client.list_playlist_info(&playlist, None)?)
-                        })?;
-
-                        // Calculate next path based on the playlist that was selected, can be
-                        // either the same playlist by name or the same index. If no playllist is
-                        // selected, ie the stack is empty, we end here
-                        let Some(next_path) = new_stack.next_path() else {
-                            log::debug!(stack:? = new_stack; "No playlist selected after reinit, not entering");
-                            return Ok(());
-                        };
-                        new_stack
-                            .insert(next_path, songs.into_iter().map(DirOrSong::Song).collect());
-                        new_stack.enter();
-                        new_stack
-                            .current_mut()
-                            .sort_songs(sort, ctx.config.scrolloff);
-                        new_stack
-                            .current_mut()
-                            .restore_selection(self.stack.current(), ctx.config.scrolloff);
-
-                        self.stack = new_stack;
-                        ctx.render()?;
-                    }
-                    [] => {
-                        let Some((selected_idx, selected_playlist)) = self
-                            .stack()
-                            .current()
-                            .selected_with_idx()
-                            .map(|(idx, playlist)| (idx, playlist.as_path()))
-                        else {
-                            log::warn!(stack:? = self.stack(); "Expected playlist to be selected");
-                            return Ok(());
-                        };
-                        let idx_to_select = new_stack
-                            .current()
-                            .items
-                            .iter()
-                            .find_position(|item| item.as_path() == selected_playlist)
-                            .map_or(selected_idx, |(idx, _)| idx);
-                        new_stack
-                            .current_mut()
-                            .state
-                            .set_viewport_len(old_viewport_len);
-                        new_stack
-                            .current_mut()
-                            .state
-                            .select(Some(idx_to_select), ctx.config.scrolloff);
-
-                        self.stack = new_stack;
-                        if let Some(sel) = self.stack.current().selected() {
-                            self.fetch_data(sel, ctx)?;
-                        }
-                    }
-                    _ => {
-                        log::error!(stack:? = self.stack; "Invalid playlist stack state");
-                    }
+                if previous.is_some()
+                    && let Some(next_path) = new_stack.next_path()
+                {
+                    let playlist = next_path.to_string();
+                    let sort = ctx
+                        .collection_sorts
+                        .borrow()
+                        .get(&format!("playlist:{playlist}"));
+                    let songs = ctx.query_sync(move |client| {
+                        Ok(client.list_playlist_info(&playlist, None)?)
+                    })?;
+                    new_stack.insert(next_path, songs.into_iter().map(DirOrSong::Song).collect());
+                    new_stack.enter();
+                    new_stack
+                        .current_mut()
+                        .sort_songs(sort, ctx.config.scrolloff);
+                    new_stack
+                        .current_mut()
+                        .restore_selection(self.stack.current(), ctx.config.scrolloff);
                 }
+
+                self.stack = new_stack;
+                if self.stack.path().is_empty()
+                    && let Some(sel) = self.stack.current().selected()
+                {
+                    self.fetch_data(sel, ctx)?;
+                }
+                ctx.render()?;
             }
             _ => {}
         }
@@ -344,7 +239,7 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
         move |client| {
             Ok(match item {
                 DirOrSong::Dir { name, .. } => client.list_playlist_info(&name, None)?,
-                DirOrSong::Song(song) => vec![song.clone()],
+                DirOrSong::Song(song) => vec![song],
             })
         }
     }
@@ -510,19 +405,14 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
                 Ok(())
             })?;
 
-            let mut new_marked = BTreeSet::new();
-            for marked in self.stack().current().marked() {
-                match direction {
-                    MoveDirection::Up => {
-                        new_marked.insert(marked.saturating_sub(1));
-                    }
-                    MoveDirection::Down => {
-                        new_marked.insert(*marked + 1);
-                    }
-                }
-            }
-
-            *self.stack_mut().current_mut().marked_mut() = new_marked;
+            let marked = self.stack.current_mut().marked_mut();
+            *marked = marked
+                .iter()
+                .map(|index| match direction {
+                    MoveDirection::Up => index.saturating_sub(1),
+                    MoveDirection::Down => index + 1,
+                })
+                .collect();
 
             return Ok(());
         }

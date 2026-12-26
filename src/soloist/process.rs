@@ -1,9 +1,8 @@
 //! Keep Soloist's lifetime tied to the daemon that started it. A force-killed
 //! daemon cannot clean up, so its player would keep running without control.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -44,10 +43,11 @@ fn record_file(data: &Path) -> PathBuf {
 
 /// Remember which daemon started which player.
 pub(super) fn record(data: &Path, player: u32) -> Result<()> {
-    let line = |pid| identity(pid).unwrap_or_default();
+    let owner = identity(std::process::id()).context("cannot identify the daemon")?;
+    let player = identity(player).context("cannot identify the player")?;
     crate::paths::write_private_file_atomic(
         &record_file(data),
-        format!("{}\n{}\n", line(std::process::id()), line(player)).as_bytes(),
+        format!("{owner}\n{player}\n").as_bytes(),
     )
 }
 
@@ -66,12 +66,18 @@ pub(super) fn stop_orphan(data: &Path) {
     let Some(player_pid) = pid(player).and_then(|pid| i32::try_from(pid).ok()) else {
         return;
     };
-    if player_pid <= 1 || alive(owner) || !alive(player) {
+    if pid(owner).is_none_or(|pid| pid <= 1 || pid > i32::MAX as u32)
+        || !owner.contains(' ')
+        || lines.next().is_some()
+        || player_pid <= 1
+        || alive(owner)
+        || !alive(player)
+    {
         return;
     }
     log::warn!("stopping a Soloist left behind by an earlier rspc daemon");
     for (signal, wait) in [(libc::SIGTERM, 3), (libc::SIGKILL, 2)] {
-        // The start time was just checked, so this is still that player.
+        // SAFETY: The PID is positive and matches the recorded player identity.
         unsafe {
             libc::kill(player_pid, signal);
         }
@@ -85,13 +91,20 @@ pub(super) fn stop_orphan(data: &Path) {
     }
 }
 
-/// Start the player so that it stops together with the daemon.
-///
-/// What Linux waits for is the end of the thread that started the player, not
-/// of the daemon. Tokio may end any of its threads, so this has one of its own.
+#[cfg(not(target_os = "linux"))]
 pub(super) async fn start(
     mut command: tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
+    command.spawn()
+}
+
+/// Linux sends the parent-death signal when the spawning thread exits.
+/// Keep that thread alive even if Tokio retires the worker that requested playback.
+#[cfg(target_os = "linux")]
+pub(super) async fn start(
+    mut command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    use std::sync::LazyLock;
     type Job = Box<dyn FnOnce() + Send>;
     static STARTER: LazyLock<std::sync::mpsc::Sender<Job>> = LazyLock::new(|| {
         let (jobs, waiting) = std::sync::mpsc::channel::<Job>();
@@ -110,26 +123,21 @@ pub(super) async fn start(
     child.await.map_err(|_| gone())?
 }
 
-/// On Linux the kernel stops the player as soon as the daemon dies. Elsewhere
-/// the next daemon does it with `stop_orphan`.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[cfg(target_os = "linux")]
 fn die_with_daemon(command: &mut tokio::process::Command) {
-    #[cfg(target_os = "linux")]
-    {
-        let daemon = std::process::id();
-        // Only async-signal-safe calls run between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // The daemon may have died before the request took effect.
-                if libc::getppid() as u32 != daemon {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
+    let daemon = std::process::id();
+    // SAFETY: The hook captures only the PID and uses no locks or allocations after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The daemon may have died before the request took effect.
+            if libc::getppid() as u32 != daemon {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
@@ -189,6 +197,11 @@ mod tests {
         }
         assert!(child.try_wait().unwrap().is_none());
 
+        for damaged in ["", "not a pid", "999999999"] {
+            write(dir.path(), damaged, &player);
+            stop_orphan(dir.path());
+            assert!(child.try_wait().unwrap().is_none());
+        }
         write(dir.path(), "999999999 0 gone", &player);
         stop_orphan(dir.path());
         assert!(!child.wait().unwrap().success());

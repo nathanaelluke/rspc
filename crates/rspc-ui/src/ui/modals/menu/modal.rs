@@ -13,7 +13,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Section, SectionType, input_section::InputSection, list_section::ListSection,
+    SectionType, input_section::InputSection, list_section::ListSection,
     multi_action_section::MultiActionSection,
 };
 use crate::{
@@ -73,18 +73,15 @@ impl Modal for MenuModal<'_> {
             return Ok(());
         }
         self.displayed = true;
-        let needed_height: usize = self
+        let needed_height = self
             .sections
             .iter()
-            .map(|section| section.preferred_height() as usize)
-            .sum::<usize>()
-            + 1
-            + self.sections.len();
+            .map(|section| section.preferred_height())
+            .fold(self.sections.len() as u16 + 1, u16::saturating_add);
 
-        let popup_area = frame.area().centered(
-            constraint!(==self.width),
-            constraint!(==needed_height as u16),
-        );
+        let popup_area = frame
+            .area()
+            .centered(constraint!(==self.width), constraint!(==needed_height));
         frame.render_widget(Clear, popup_area);
         if let Some(bg_color) = ctx.config.theme.modal_background_color {
             frame.render_widget(
@@ -109,31 +106,23 @@ impl Modal for MenuModal<'_> {
 
         let areas = Layout::vertical(Itertools::intersperse(
             self.sections
-                .iter_mut()
+                .iter()
                 .map(|s| Constraint::Length(s.preferred_height())),
             Constraint::Length(1),
         ))
         .split(content_area);
 
-        let mut section_idx = 0;
-        for (idx, area) in areas.iter().enumerate() {
-            if idx % 2 == 0 {
-                self.sections[section_idx].render(
-                    *area,
-                    frame.buffer_mut(),
-                    self.filter.as_deref(),
-                    ctx,
-                );
-                self.areas[section_idx] = *area;
-                section_idx += 1;
-            } else {
-                let buf = frame.buffer_mut();
-                for x in area.left()..area.right() {
-                    buf[(x, area.y)]
-                        .set_symbol(ratatui::symbols::border::PLAIN.horizontal_bottom)
-                        .set_style(ctx.config.as_border_style());
-                }
-            }
+        let filter = self.filter.as_deref().map(str::to_lowercase);
+        for (section_idx, area) in areas.iter().step_by(2).enumerate() {
+            self.sections[section_idx].render(*area, frame.buffer_mut(), filter.as_deref(), ctx);
+            self.areas[section_idx] = *area;
+        }
+        for separator in areas.iter().skip(1).step_by(2) {
+            let block = Block::default()
+                .borders(Borders::BOTTOM)
+                .border_set(border::PLAIN)
+                .border_style(ctx.config.as_border_style());
+            frame.render_widget(block, *separator);
         }
 
         frame.render_widget(block, popup_area);
@@ -167,8 +156,7 @@ impl Modal for MenuModal<'_> {
                 return Ok(());
             }
             match kind {
-                InputResultEvent::Push => {}
-                InputResultEvent::Pop => {}
+                InputResultEvent::Push | InputResultEvent::Pop | InputResultEvent::NoChange => {}
                 InputResultEvent::Confirm => {
                     if self.sections[self.current_section_idx].confirm(ctx)? {
                         self.destroy(ctx)?;
@@ -177,7 +165,6 @@ impl Modal for MenuModal<'_> {
                 InputResultEvent::Cancel => {
                     self.sections[self.current_section_idx].unfocus(ctx);
                 }
-                InputResultEvent::NoChange => {}
             }
         }
         ctx.render()?;
@@ -281,7 +268,7 @@ impl Modal for MenuModal<'_> {
             MouseEventKind::DoubleClick => {
                 if let Some(idx) = self.section_idx_at_position(event.into()) {
                     let close = self.sections[idx].double_click(event.into(), ctx)?;
-                    if close && !ctx.input.is_insert_mode() {
+                    if close {
                         self.destroy(ctx)?;
                     } else {
                         ctx.render()?;
@@ -383,11 +370,10 @@ impl<'a> MenuModal<'a> {
 
     pub fn destroy(&mut self, ctx: &Ctx) -> Result<()> {
         for s in &mut self.sections {
-            s.on_close(ctx)?;
+            s.on_close(ctx);
         }
         ctx.input.destroy_buffer(self.filter_buffer_id);
-        self.hide(ctx)?;
-        Ok(())
+        self.hide(ctx)
     }
 
     fn next_result(&mut self, ctx: &Ctx) {
@@ -428,7 +414,7 @@ impl<'a> MenuModal<'a> {
         }
     }
 
-    fn prev_result(&mut self, ctx: &mut Ctx) {
+    fn prev_result(&mut self, ctx: &Ctx) {
         let Some(filter) = self.filter.as_deref().map(str::to_lowercase) else {
             return;
         };
@@ -495,7 +481,7 @@ impl<'a> MenuModal<'a> {
         let label_width = self
             .sections
             .iter()
-            .flat_map(Section::item_labels_iter)
+            .flat_map(|section| section.item_labels_iter())
             .map(|label| label.width().saturating_add(4).min(80) as u16)
             .max()
             .unwrap_or(0);
@@ -529,7 +515,10 @@ impl<'a> MenuModal<'a> {
         let section = ListSection::new(ctx.config.theme.current_item_style);
         let section = cb(section);
         if let Some(mut section) = section {
-            section.state.set_content_len(Some(section.items.len()));
+            section
+                .rows
+                .state
+                .set_content_len(Some(section.items.len()));
             self.sections.push(SectionType::Menu(section));
             self.areas.push(Rect::default());
         }
@@ -574,7 +563,10 @@ impl<'a> MenuModal<'a> {
         let section = SelectSection::new(ctx.config.theme.current_item_style);
         let section = cb(section);
         if let Some(mut section) = section {
-            section.state.set_content_len(Some(section.items.len()));
+            section
+                .rows
+                .state
+                .set_content_len(Some(section.items.len()));
             self.sections.push(SectionType::Select(section));
             self.areas.push(Rect::default());
         }
@@ -611,19 +603,57 @@ impl<'a> MenuModal<'a> {
     }
 
     fn section_idx_at_position(&self, position: Position) -> Option<usize> {
-        self.areas
-            .iter()
-            .enumerate()
-            .find(|(_, a)| a.contains(position))
-            .map(|(i, _)| i)
+        self.areas.iter().position(|area| area.contains(position))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+    use rstest::rstest;
+
     use super::*;
     use crate::tests::fixtures::ctx;
-    use rstest::rstest;
+
+    #[rstest]
+    fn tiny_terminals_do_not_panic(
+        mut ctx: Ctx,
+        #[values(0, 1, 2, 5)] width: u16,
+        #[values(0, 1, 2, 3, 4)] height: u16,
+    ) {
+        let mut modal = MenuModal::new(&ctx)
+            .input_section(&ctx, "New playlist", |section| Some(section))
+            .list_section(&ctx, |section| Some(section.item("One", |_| Ok(()))))
+            .multi_section(&ctx, |section| {
+                Some(section.add_action("Go", |_, _| {}).add_item("Two"))
+            })
+            .list_section(&ctx, |section| Some(section.item("Cancel", |_| Ok(()))))
+            .build();
+        Terminal::new(TestBackend::new(width, height))
+            .expect("terminal")
+            .draw(|frame| modal.render(frame, &mut ctx).expect("render"))
+            .expect("draw");
+    }
+
+    #[rstest]
+    fn double_clicking_an_input_starts_typing_and_keeps_the_menu(mut ctx: Ctx) {
+        let mut modal = MenuModal::new(&ctx)
+            .input_section(&ctx, "New playlist", |section| Some(section))
+            .build();
+        Terminal::new(TestBackend::new(40, 5))
+            .expect("terminal")
+            .draw(|frame| modal.render(frame, &mut ctx).expect("render"))
+            .expect("draw");
+        let Position { x, y } = modal.areas[0].as_position();
+        let kind = MouseEventKind::DoubleClick;
+        modal
+            .handle_mouse_event(MouseEvent { x, y, kind }, &mut ctx)
+            .expect("double click");
+        let SectionType::Input(input) = &modal.sections[0] else {
+            panic!("not an input");
+        };
+        assert!(ctx.input.is_active(input.buffer_id));
+    }
 
     #[rstest]
     fn empty_playlist_sections_do_not_trap_keyboard_navigation(mut ctx: Ctx) {
@@ -664,7 +694,7 @@ mod tests {
     }
 
     #[rstest]
-    fn mixed_case_search_finds_and_cycles_matches_across_sections(mut ctx: Ctx) {
+    fn mixed_case_search_finds_and_cycles_matches_across_sections(ctx: Ctx) {
         let mut modal = MenuModal::new(&ctx)
             .list_section(&ctx, |mut section| {
                 section.add_item("Keep playing", |_| Ok(()));
@@ -685,9 +715,9 @@ mod tests {
         assert_eq!(modal.sections[1].selected(), Some(0));
         modal.next_result(&ctx);
         assert_eq!(modal.current_section_idx, 0);
-        modal.prev_result(&mut ctx);
+        modal.prev_result(&ctx);
         assert_eq!(modal.current_section_idx, 1);
-        modal.prev_result(&mut ctx);
+        modal.prev_result(&ctx);
         assert_eq!(modal.current_section_idx, 0);
         assert_eq!(modal.sections[0].selected(), Some(1));
         assert_eq!(modal.filter.as_deref(), Some("LiKeD SoNgS"));

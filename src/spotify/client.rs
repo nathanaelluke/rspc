@@ -1,6 +1,6 @@
 //! Spotify catalog transport. Reads, edits and search share one authenticated
 //! session, HTTP pool, response limit and rate-limit deadline.
-use super::auth::{Authentication, RequestAuth, SoloistAuth};
+use super::auth::{Authentication, RequestAuth, SoloistAuth, Source};
 use super::protocol::collection::{PageRequest, PageResponse, WriteRequest};
 use librespot_core::{Error, SpotifyId, error::ErrorKind, session::Session};
 use librespot_protocol::playlist4_external::{ListChanges, SelectedListContent};
@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const COLLECTION_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
-const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-/// How many requests there were since the start, and how many of them Spotify
-/// refused because there were too many.
+// Catalog requests and HTTP 429 responses across reconnects.
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -53,24 +52,18 @@ impl Client {
         client
     }
     pub fn new(session: Session) -> Self {
-        Self {
-            #[cfg(test)]
-            fixture_endpoint: None,
-            auth: Authentication::Catalog(session),
-            entities: Default::default(),
-            collections: Default::default(),
-            playlists: Default::default(),
-            search: Default::default(),
-            fallback: Mutex::new(Fallback::default()),
-            cooldown: Mutex::new(None),
-        }
+        Self::with_auth(Authentication::Catalog(session))
     }
 
     pub(super) fn paired(auth: SoloistAuth) -> Self {
+        Self::with_auth(Authentication::Soloist(Box::new(auth)))
+    }
+
+    fn with_auth(auth: Authentication) -> Self {
         Self {
             #[cfg(test)]
             fixture_endpoint: None,
-            auth: Authentication::Soloist(Box::new(auth)),
+            auth,
             entities: Default::default(),
             collections: Default::default(),
             playlists: Default::default(),
@@ -199,13 +192,13 @@ impl Client {
         &self,
         changes: &ListChanges,
     ) -> Result<SelectedListContent, Error> {
-        let username: String =
-            url::form_urlencoded::byte_serialize(self.username().as_bytes()).collect();
-        self.list_changes(
-            &format!("/playlist/v2/user/{username}/rootlist/changes"),
-            changes,
-        )
-        .await
+        let path = format!("{}/changes", self.rootlist_path());
+        self.list_changes(&path, changes).await
+    }
+
+    pub(super) fn rootlist_path(&self) -> String {
+        let username = super::request::segment(&self.username());
+        format!("/playlist/v2/user/{username}/rootlist")
     }
 
     async fn list_changes(
@@ -294,7 +287,7 @@ impl Client {
             _ if self.fixture_endpoint.is_some() => RequestAuth {
                 access: "fixture-access".into(),
                 client: None,
-                public: false,
+                source: Source::Catalog,
             },
             Authentication::Catalog(session) => Self::catalog_auth(session).await?,
             Authentication::Soloist(auth) if search || public_profile(url) => {
@@ -325,13 +318,11 @@ impl Client {
                 &credentials,
             )
             .await;
-        if (search || public_profile(url))
-            && credentials.public
-            && matches!(&result, Err(error) if error.kind == ErrorKind::Unauthenticated)
+        // A 401 refuses the login before anything happens, so writes are safe too.
+        if matches!(&result, Err(error) if error.kind == ErrorKind::Unauthenticated)
             && let Authentication::Soloist(auth) = &self.auth
+            && let Some(refreshed) = auth.replace(self, &credentials).await?
         {
-            auth.invalidate_public(&credentials.access).await;
-            let refreshed = auth.public(self).await?;
             result = self
                 .send_authenticated(
                     method.clone(),
@@ -361,8 +352,13 @@ impl Client {
     async fn catalog_auth(session: &Session) -> Result<RequestAuth, Error> {
         Ok(RequestAuth {
             access: session.login5().auth_token().await?.access_token,
-            client: session.spclient().client_token().await.ok(),
-            public: false,
+            client: session
+                .spclient()
+                .client_token()
+                .await
+                .inspect_err(|error| log::debug!("Spotify client token: {error}"))
+                .ok(),
+            source: Source::Catalog,
         })
     }
 
@@ -405,7 +401,7 @@ impl Client {
             request = request
                 .header(
                     "app-platform",
-                    if auth.public {
+                    if auth.source == Source::Public {
                         "WebPlayer"
                     } else {
                         "Win32_x86_64"
@@ -495,7 +491,11 @@ pub(super) async fn read_body(
         return Err(Error::data_loss("Spotify response exceeds its size limit"));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::unavailable)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::unavailable(error.without_url()))?
+    {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(Error::data_loss("Spotify response exceeds its size limit"));
         }
@@ -513,7 +513,7 @@ fn following_list(url: &str) -> bool {
         .is_some_and(|path| path.ends_with("/following") || path.ends_with("/followers"))
 }
 
-fn retry_after(header: &str) -> Option<Duration> {
+pub(super) fn retry_after(header: &str) -> Option<Duration> {
     if let Ok(seconds) = header.parse() {
         return Some(Duration::from_secs(seconds));
     }
@@ -614,6 +614,18 @@ mod tests {
             .execute(super::super::http().get(url))
             .await
             .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(error.kind, ErrorKind::DataLoss);
+    }
+
+    #[tokio::test]
+    async fn chunked_responses_respect_the_same_body_limit() {
+        let (url, server) = response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        )
+        .await;
+        let reply = super::super::http().get(url).send().await.unwrap();
+        let error = read_body(reply, 4).await.unwrap_err();
         server.await.unwrap();
         assert_eq!(error.kind, ErrorKind::DataLoss);
     }

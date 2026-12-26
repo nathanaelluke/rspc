@@ -1,10 +1,10 @@
 use anyhow::{Context, anyhow};
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 use serde::Serialize;
 
 use crate::mpd::{FromMpd, LineHandled, errors::MpdError};
 
-#[derive(Debug, Serialize, Default, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Serialize, Default, IntoIterator)]
 pub struct Decoders(pub Vec<Decoder>);
 
 #[derive(Debug, Default, Serialize)]
@@ -14,19 +14,9 @@ pub struct Decoder {
     pub mime_types: Vec<String>,
 }
 
-impl Decoder {
-    fn sort(&mut self) {
-        self.suffixes.sort();
-        self.mime_types.sort();
-    }
-}
-
 impl FromMpd for Decoders {
     fn next_internal(&mut self, key: &str, value: String) -> Result<LineHandled, MpdError> {
         if key == "plugin" {
-            if let Some(last_decoder) = self.0.last_mut() {
-                last_decoder.sort();
-            }
             self.0.push(Decoder::default());
         }
 

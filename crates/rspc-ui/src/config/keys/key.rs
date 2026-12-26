@@ -3,9 +3,9 @@ use std::{fmt::Display, str::FromStr};
 use crossterm::event::{KeyCode, KeyEvent as CKeyEvent, KeyModifiers};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use winnow::{
-    Parser, Result,
-    combinator::{alt, dispatch, empty, fail, opt, permutation, repeat, seq, trace},
-    token::{any, literal},
+    Parser,
+    combinator::{alt, delimited, dispatch, empty, fail, repeat, trace},
+    token::any,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
@@ -51,28 +51,25 @@ pub struct KeySequence(pub Vec<Key>);
 
 impl KeySequence {
     pub fn iter(&self) -> impl Iterator<Item = &Key> {
-        let mut iter = self.0.iter();
-        std::iter::from_fn(move || iter.next())
+        self.0.iter()
     }
 
     pub fn new() -> Self {
         Self(Vec::new())
     }
 
-    pub fn char(mut self, c: char) -> Self {
-        let key = if c.is_uppercase() {
-            Key {
-                key: KeyCode::Char(c.to_ascii_uppercase()),
-                modifiers: KeyModifiers::SHIFT,
-            }
-        } else {
-            Key {
-                key: KeyCode::Char(c),
-                modifiers: KeyModifiers::NONE,
-            }
-        };
-        self.0.push(key);
+    fn push(mut self, key: KeyCode, modifiers: KeyModifiers) -> Self {
+        self.0.push(Key { key, modifiers });
         self
+    }
+
+    pub fn char(self, c: char) -> Self {
+        let modifiers = if c.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        self.push(KeyCode::Char(c), modifiers)
     }
 
     pub fn ctrl(mut self) -> Self {
@@ -94,76 +91,40 @@ impl KeySequence {
         self
     }
 
-    pub fn tab(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Tab,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn tab(self) -> Self {
+        self.push(KeyCode::Tab, KeyModifiers::NONE)
     }
 
-    pub fn cr(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Enter,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn cr(self) -> Self {
+        self.push(KeyCode::Enter, KeyModifiers::NONE)
     }
 
-    pub fn up(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Up,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn up(self) -> Self {
+        self.push(KeyCode::Up, KeyModifiers::NONE)
     }
 
-    pub fn down(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Down,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn down(self) -> Self {
+        self.push(KeyCode::Down, KeyModifiers::NONE)
     }
 
-    pub fn left(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Left,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn left(self) -> Self {
+        self.push(KeyCode::Left, KeyModifiers::NONE)
     }
 
-    pub fn right(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Right,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn right(self) -> Self {
+        self.push(KeyCode::Right, KeyModifiers::NONE)
     }
 
-    pub fn esc(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::Esc,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn esc(self) -> Self {
+        self.push(KeyCode::Esc, KeyModifiers::NONE)
     }
 
-    pub fn page_up(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::PageUp,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn page_up(self) -> Self {
+        self.push(KeyCode::PageUp, KeyModifiers::NONE)
     }
 
-    pub fn page_down(mut self) -> Self {
-        self.0.push(Key {
-            key: KeyCode::PageDown,
-            modifiers: KeyModifiers::NONE,
-        });
-        self
+    pub fn page_down(self) -> Self {
+        self.push(KeyCode::PageDown, KeyModifiers::NONE)
     }
 }
 
@@ -283,66 +244,46 @@ fn parse_sequence(input: &mut &str) -> winnow::error::Result<Vec<Key>> {
 }
 
 fn parse_key(input: &mut &str) -> winnow::error::Result<Key> {
-    let ((modifiers, key),) = alt((
-        trace("with modifiers or special key", seq! {
-            _: '<',
-            |input: &mut &str| {
-                let mut mods = parse_modifier.parse_next(input)?;
-                match alt((parse_special_key, trace("char", parse_char_key))).parse_next(input) {
-                    Ok((mods2, mut key)) => {
-                        mods |= mods2;
-
-                        if mods.contains(KeyModifiers::SHIFT) && matches!(key, KeyCode::Tab){
-                            key = KeyCode::BackTab;
-                        }
-
-                        Ok((mods, key))
-                    },
-                    Err(err) => {
-                        return Err(err);
-                    },
-                }
-            },
-            _: '>'
-        }),
-        trace("single char key", parse_char_key.map(|v| (v,))),
+    let (mut modifiers, mut key) = alt((
+        trace(
+            "with modifiers or special key",
+            delimited('<', parse_modified_key, '>'),
+        ),
+        trace(
+            "single char key",
+            any.map(|c| (KeyModifiers::NONE, KeyCode::Char(c))),
+        ),
     ))
     .parse_next(input)?;
+
+    // Same form as `Key::from` gives to the events of the terminal
+    match key {
+        KeyCode::Char(c) if c.is_uppercase() || modifiers.contains(KeyModifiers::SHIFT) => {
+            modifiers.insert(KeyModifiers::SHIFT);
+            key = KeyCode::Char(c.to_ascii_uppercase());
+        }
+        KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => key = KeyCode::BackTab,
+        _ => {}
+    }
 
     Ok(Key { key, modifiers })
 }
 
-fn parse_modifier(input: &mut &str) -> winnow::error::Result<KeyModifiers> {
-    let mods = permutation((
-        opt(literal("C-").value(KeyModifiers::CONTROL)),
-        opt(literal("A-").value(KeyModifiers::ALT)),
-        opt(literal("S-").value(KeyModifiers::SHIFT)),
-    ))
-    .parse_next(input)?;
+fn parse_modified_key(input: &mut &str) -> winnow::error::Result<(KeyModifiers, KeyCode)> {
+    let modifiers = repeat(
+        0..,
+        alt((
+            "C-".value(KeyModifiers::CONTROL),
+            "A-".value(KeyModifiers::ALT),
+            "S-".value(KeyModifiers::SHIFT),
+        )),
+    )
+    .fold(|| KeyModifiers::NONE, |acc, modifier| acc | modifier);
 
-    let mut modifiers = KeyModifiers::NONE;
-    for modifier in [mods.0, mods.1, mods.2] {
-        match modifier {
-            Some(KeyModifiers::CONTROL) => modifiers |= KeyModifiers::CONTROL,
-            Some(KeyModifiers::ALT) => modifiers |= KeyModifiers::ALT,
-            Some(KeyModifiers::SHIFT) => modifiers |= KeyModifiers::SHIFT,
-            _ => {}
-        }
-    }
-
-    Ok(modifiers)
+    (modifiers, alt((parse_special_key, any.map(KeyCode::Char)))).parse_next(input)
 }
 
-fn parse_char_key(input: &mut &str) -> Result<(KeyModifiers, KeyCode)> {
-    let c = any.parse_next(input)?;
-    if c.is_uppercase() {
-        Ok((KeyModifiers::SHIFT, KeyCode::Char(c.to_ascii_uppercase())))
-    } else {
-        Ok((KeyModifiers::NONE, KeyCode::Char(c)))
-    }
-}
-
-fn parse_special_key(input: &mut &str) -> winnow::error::Result<(KeyModifiers, KeyCode)> {
+fn parse_special_key(input: &mut &str) -> winnow::error::Result<KeyCode> {
     let mut parser = alt((
         alt((
             "BS",
@@ -395,13 +336,10 @@ fn parse_special_key(input: &mut &str) -> winnow::error::Result<(KeyModifiers, K
         "F7" => empty.value(KeyCode::F(7)),
         "F8" => empty.value(KeyCode::F(8)),
         "F9" => empty.value(KeyCode::F(9)),
-        "" => empty.value(KeyCode::Null),
         _ => fail,
     };
 
-    parser
-        .parse_next(input)
-        .map(|key| (KeyModifiers::NONE, key))
+    parser.parse_next(input)
 }
 
 #[cfg(test)]
@@ -470,6 +408,24 @@ mod tests {
     }
 
     #[rstest]
+    #[case("<S-a>", Key { key: KeyCode::Char('A'), modifiers: KeyModifiers::SHIFT })]
+    #[case("<C-S-a>", Key { key: KeyCode::Char('A'), modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT })]
+    #[case("<S-C-a>", Key { key: KeyCode::Char('A'), modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT })]
+    #[case("<A-C-Left>", Key { key: KeyCode::Left, modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT })]
+    #[case("<S-A-C-Tab>", Key { key: KeyCode::BackTab, modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT })]
+    fn parsed_modifiers_match_what_the_terminal_reports(
+        #[case] input: &str,
+        #[case] expected: Key,
+    ) {
+        let parsed: KeySequence = input.parse().unwrap();
+        assert_eq!(parsed.0, [expected]);
+        assert_eq!(
+            Key::from(CKeyEvent::new(expected.key, expected.modifiers)),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case("acd",                  vec![Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::NONE }, Key { key: KeyCode::Char('c'), modifiers: KeyModifiers::NONE }, Key { key: KeyCode::Char('d'), modifiers: KeyModifiers::NONE }].into())]
     #[case("d<C-A>f",              vec![Key { key: KeyCode::Char('d'), modifiers: KeyModifiers::NONE }, Key { key: KeyCode::Char('A'), modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT }, Key { key: KeyCode::Char('f'), modifiers: KeyModifiers::NONE } ].into())]
     #[case("<C-<><C-a><C->>",      vec![Key { key: KeyCode::Char('<'), modifiers: KeyModifiers::CONTROL }, Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL }, Key { key: KeyCode::Char('>'), modifiers: KeyModifiers::CONTROL } ].into())]
@@ -512,9 +468,9 @@ mod tests {
     #[case("F7")]
     #[case("F8")]
     #[case("F9")]
-    fn lone_special_keys_without_brackets_should_deser_as_sequence(#[case] mut input: &str) {
+    fn lone_special_keys_without_brackets_should_deser_as_sequence(#[case] input: &str) {
         let input_len = input.chars().count();
-        let deserialized = parse_sequence(&mut input).unwrap();
+        let deserialized = parse_sequence(&mut &*input).unwrap();
         assert_eq!(deserialized.len(), input_len);
 
         for (i, mut c) in input.chars().enumerate() {

@@ -67,14 +67,9 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
 /// Approve rspc in the browser and save the resulting login.
 pub async fn catalog() -> Result<()> {
     let login = spotify::login::begin_login().await?;
-    let opened = open_browser(login.url());
     println!(
         "{} to approve rspc:\n  {}",
-        if opened {
-            "Use the page that just opened in your browser"
-        } else {
-            "Open this page"
-        },
+        open_page(login.url(), "Use the page that just opened in your browser"),
         login.url()
     );
     println!("If it asks for a code, enter {}", login.code());
@@ -97,14 +92,12 @@ pub async fn official() -> Result<()> {
         None => ask_for_client_id()?,
     };
     let approval = login::begin(&client_id).await?;
-    let opened = open_browser(approval.url());
     println!(
         "{} to approve your app:\n  {}",
-        if opened {
+        open_page(
+            approval.url(),
             "Use the page that just opened in your browser"
-        } else {
-            "Open this page"
-        },
+        ),
         approval.url()
     );
     let terminal = std::io::stdin().is_terminal();
@@ -114,22 +107,27 @@ pub async fn official() -> Result<()> {
         );
     }
     println!("Waiting for your approval...");
-    let (send, mut pasted) = tokio::sync::mpsc::unbounded_channel();
+    let (send, pasted) = tokio::sync::oneshot::channel();
     if terminal {
         // A thread instead of a task, so that waiting for input cannot keep
         // the program open once the browser has answered.
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if !line.trim().is_empty() && send.send(line).is_err() {
-                    break;
-                }
+            if let Some(line) = std::io::stdin()
+                .lock()
+                .lines()
+                .map_while(Result::ok)
+                .find(|line| !line.trim().is_empty())
+            {
+                let _ = send.send(line);
             }
         });
+    } else {
+        drop(send);
     }
     let pasted = async move {
-        match pasted.recv().await {
-            Some(address) => address,
-            None => std::future::pending().await,
+        match pasted.await {
+            Ok(address) => address,
+            Err(_) => std::future::pending().await,
         }
     };
     let user = tokio::time::timeout(std::time::Duration::from_secs(600), approval.finish(pasted))
@@ -156,16 +154,9 @@ fn ask_for_client_id() -> Result<String> {
     let input = std::io::stdin();
     let terminal = input.is_terminal();
     if terminal {
-        let opened = open_browser(APP_PAGE);
+        let invitation = open_page(APP_PAGE, "Sign in on the page that just opened");
         println!("Spotify's official API needs an app of your own. It is free with Premium.");
-        println!(
-            "{} and create an app:\n  {APP_PAGE}",
-            if opened {
-                "Sign in on the page that just opened"
-            } else {
-                "Open this page"
-            }
-        );
+        println!("{invitation} and create an app:\n  {APP_PAGE}");
         println!("  Name and description: anything, for example rspc");
         println!("  Redirect URI:         {}", login::REDIRECT);
         println!("  API to use:           Web API");
@@ -202,16 +193,9 @@ fn ask_for_key(optional: bool) -> Result<Option<Zeroizing<String>>> {
         );
         return Ok(Some(key));
     }
-    let opened = open_browser(KEY_PAGE);
+    let invitation = open_page(KEY_PAGE, "Sign in on the page that just opened");
     println!("Spotify needs a personal Soloist key from your own Premium account.");
-    println!(
-        "{}, create a key and copy it:\n  {KEY_PAGE}",
-        if opened {
-            "Sign in on the page that just opened"
-        } else {
-            "Open this page"
-        }
-    );
+    println!("{invitation}, create a key and copy it:\n  {KEY_PAGE}");
     loop {
         print!(
             "Paste the key here (it stays hidden){}: ",
@@ -301,6 +285,15 @@ fn edit_line(input: &mut impl BufRead, text: &mut Vec<u8>) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// How to invite the user to a page: `opened` if the browser could show it.
+fn open_page(url: &str, opened: &'static str) -> &'static str {
+    if open_browser(url) {
+        opened
+    } else {
+        "Open this page"
+    }
 }
 
 /// Best effort; the address is always printed as well.

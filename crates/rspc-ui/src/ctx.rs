@@ -1,8 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    ops::AddAssign,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -44,18 +44,18 @@ pub const RATING_STICKER: &str = "rating";
 #[derive(derive_more::Debug)]
 pub struct Ctx {
     pub(crate) mpd_version: Version,
-    pub(crate) config: std::sync::Arc<Config>,
+    pub(crate) config: Arc<Config>,
     pub(crate) status: Status,
     pub(crate) queue: Vec<Song>,
-    #[cfg(test)]
     pub(crate) stickers: HashMap<String, HashMap<String, String>>,
-    #[cfg(not(test))]
-    stickers: HashMap<String, HashMap<String, String>>,
     pub(crate) active_tab: TabName,
     pub(crate) supported_commands: HashSet<String>,
     pub(crate) db_update_start: Option<Instant>,
     #[debug(skip)]
     pub(crate) app_event_sender: Sender<AppEvent>,
+    #[cfg(test)]
+    #[debug(skip)]
+    pub(crate) _fixture_receiver: Option<crossbeam::channel::Receiver<AppEvent>>,
     #[debug(skip)]
     pub(crate) work_sender: Sender<WorkRequest>,
     #[debug(skip)]
@@ -77,7 +77,7 @@ pub struct Ctx {
     pub(crate) cached_queue_time_total: Duration,
     pub(crate) collection_sorts: RefCell<crate::shared::collection_sort::CollectionSorts>,
     #[debug(skip)]
-    pub(crate) liked_song_uris: RefCell<Option<std::sync::Arc<HashSet<String>>>>,
+    pub(crate) liked_song_uris: RefCell<Option<Arc<HashSet<String>>>>,
 }
 
 #[bon]
@@ -91,11 +91,7 @@ impl Ctx {
         mut scheduler: Scheduler<(Sender<AppEvent>, Sender<ClientRequest>), DefaultTimeProvider>,
     ) -> Result<Self> {
         let supported_commands: HashSet<String> = client.supported_commands.clone();
-        let stickers_supported = if supported_commands.contains("sticker") {
-            StickersSupport::Supported
-        } else {
-            StickersSupport::Unsupported
-        };
+        let stickers_supported = StickersSupport::of_server(&supported_commands);
         log::info!(supported_commands:? = supported_commands; "Supported commands by server");
 
         let status = client.get_status()?;
@@ -124,7 +120,7 @@ impl Ctx {
             ytdlp_manager: YtDlpManager::new(work_sender.clone()),
             mpd_version: client.version(),
             lrc_index: LrcIndex::default(),
-            config: std::sync::Arc::new(config),
+            config: Arc::new(config),
             status,
             queue,
             stickers: HashMap::new(),
@@ -132,6 +128,8 @@ impl Ctx {
             supported_commands,
             db_update_start: None,
             app_event_sender,
+            #[cfg(test)]
+            _fixture_receiver: None,
             work_sender,
             scheduler,
             client_request_sender,
@@ -156,32 +154,29 @@ impl Ctx {
         commands: HashSet<String>,
     ) {
         self.mpd_version = version;
-        self.stickers_supported = if commands.contains("sticker") {
-            StickersSupport::Supported
-        } else {
-            StickersSupport::Unsupported
-        };
+        self.stickers_supported = StickersSupport::of_server(&commands);
         self.supported_commands = commands;
         self.stickers.clear();
         self.stickers_to_fetch.borrow_mut().clear();
         self.liked_song_uris.borrow_mut().take();
     }
 
-    // TODO: Error comes from crossebeam, try to remove later if it gets solved
-    // upstream
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "crossbeam returns the unsent event"
+    )]
     pub(crate) fn render(&self) -> Result<(), SendError<AppEvent>> {
         if self.needs_render.get() {
             return Ok(());
         }
 
-        self.needs_render.replace(true);
+        self.needs_render.set(true);
         self.app_event_sender.send(AppEvent::RequestRender)
     }
 
     pub(crate) fn finish_frame(&mut self) {
-        self.needs_render.replace(false);
-        self.rendered_frames.add_assign(1);
+        self.needs_render.set(false);
+        self.rendered_frames += 1;
 
         let stickers = self.stickers_to_fetch.take();
         if !stickers.is_empty() {
@@ -311,12 +306,9 @@ impl Ctx {
                     .map(|(path, _)| path.to_path_buf())
             });
 
-        let artist = song.metadata.get("artist").map(|v| v.last())?;
-        let title = song.metadata.get("title").map(|v| v.last())?;
-        let album = song.metadata.get("album").map(|v| v.last());
         match &path {
-            Some(path) => log::debug!(artist, title, album; "Lyrics found at {}", path.display()),
-            None => log::debug!(artist, title, album; "No lyrics found"),
+            Some(path) => log::debug!(song:?; "Lyrics found at {}", path.display()),
+            None => log::debug!(song:?; "No lyrics found"),
         }
 
         path
@@ -352,30 +344,11 @@ impl Ctx {
         if !matches!(self.stickers_supported, StickersSupport::Supported) {
             return None;
         }
-
-        let stickers = self.stickers.get(uri);
-
-        if stickers.is_none() {
-            self.stickers_to_fetch.borrow_mut().insert(uri.to_owned());
-        }
-
-        stickers
+        self.song_stickers(uri)
     }
 
-    pub(crate) fn set_song_stickers(
-        &mut self,
-        uri: String,
-        stickers: HashMap<String, String>,
-    ) -> Option<HashMap<String, String>> {
-        self.stickers.insert(uri, stickers)
-    }
-
-    pub(crate) fn set_stickers(&mut self, stickers: HashMap<String, HashMap<String, String>>) {
-        self.stickers = stickers;
-    }
-
-    pub(crate) fn stickers(&self) -> &HashMap<String, HashMap<String, String>> {
-        &self.stickers
+    pub(crate) fn set_song_stickers(&mut self, uri: String, stickers: HashMap<String, String>) {
+        self.stickers.insert(uri, stickers);
     }
 }
 
@@ -386,13 +359,19 @@ pub enum StickersSupport {
     UnsupportedAndChecked,
 }
 
+impl StickersSupport {
+    fn of_server(commands: &HashSet<String>) -> Self {
+        if commands.contains("sticker") {
+            Self::Supported
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
 impl From<StickersSupport> for bool {
     fn from(value: StickersSupport) -> Self {
-        match value {
-            StickersSupport::Supported => true,
-            StickersSupport::Unsupported => false,
-            StickersSupport::UnsupportedAndChecked => false,
-        }
+        matches!(value, StickersSupport::Supported)
     }
 }
 
@@ -432,5 +411,26 @@ mod tests {
         ctx.status.state = State::Stop;
         ctx.status.songid = Some(2);
         assert!(ctx.find_current_song_in_queue().is_none());
+    }
+
+    #[rstest]
+    fn untagged_songs_have_lyrics_too(mut ctx: Ctx) {
+        let lyrics = tempfile::tempdir().expect("lyrics directory");
+        std::fs::write(lyrics.path().join("song.lrc"), "[00:01.00]line").expect("write lyrics");
+        ctx.config = Arc::new(Config {
+            lyrics_dir: Some(format!("{}/", lyrics.path().display())),
+            ..Config::default()
+        });
+        ctx.queue = vec![Song {
+            id: 1,
+            file: "song.flac".into(),
+            ..Song::default()
+        }];
+        ctx.status.state = State::Play;
+        ctx.status.songid = Some(1);
+        assert_eq!(
+            ctx.find_current_lyrics_path(),
+            Some(lyrics.path().join("song.lrc"))
+        );
     }
 }

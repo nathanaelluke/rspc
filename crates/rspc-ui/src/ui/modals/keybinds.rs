@@ -8,7 +8,6 @@ use ratatui::{
     macros::constraint,
     style::Style,
     symbols::border,
-    text::{Line, Text},
     widgets::{Block, Borders, Cell, Clear, Row, Table, TableState},
 };
 use strum::{IntoDiscriminant, VariantArray};
@@ -147,7 +146,8 @@ impl KeybindsModal {
         };
         self.scrolling_state.select(next, scrolloff);
     }
-    pub fn new(_ctx: &mut Ctx) -> Self {
+
+    pub fn new() -> Self {
         let mut scrolling_state = DirState::default();
         scrolling_state.select(Some(0), 0);
 
@@ -161,145 +161,63 @@ impl KeybindsModal {
         }
     }
 
-    pub fn jump_forward(&mut self, scrolloff: usize, ctx: &Ctx) {
-        if !self.filter_active {
-            status_warn!("No filter set");
-            return;
-        }
-        let filter = ctx.input.value(self.filter_buffer_id);
-        let Some(selected) = self.scrolling_state.get_selected() else {
-            log::error!(state:? = self.scrolling_state; "No song selected");
-            return;
-        };
-
+    fn jump_forward(&mut self, ctx: &Ctx) {
+        let selected = self.scrolling_state.get_selected().unwrap_or(0);
         let length = self.filter_rows.len();
-        for i in selected + 1..length + selected {
-            let i = i % length;
-            if let Some(row) = &self.filter_rows[i]
-                && !row.is_empty()
-                && row.contains(&filter)
-            {
-                self.scrolling_state.select(Some(i), scrolloff);
-                break;
-            }
-        }
+        self.jump((selected + 1..length + selected).map(|i| i % length), ctx);
     }
 
-    pub fn jump_back(&mut self, scrolloff: usize, ctx: &Ctx) {
-        if !self.filter_active {
-            status_warn!("No filter set");
-            return;
-        }
-        let Some(selected) = self.scrolling_state.get_selected() else {
-            log::error!(state:? = self.scrolling_state; "No song selected");
-            return;
-        };
-
-        let filter = ctx.input.value(self.filter_buffer_id);
+    fn jump_back(&mut self, ctx: &Ctx) {
+        let selected = self.scrolling_state.get_selected().unwrap_or(0);
         let length = self.filter_rows.len();
-        for i in (0..length).rev() {
-            let i = (i + selected) % length;
-            if let Some(row) = &self.filter_rows[i]
-                && !row.is_empty()
-                && row.contains(&filter)
-            {
-                self.scrolling_state.select(Some(i), scrolloff);
-                break;
-            }
-        }
+        self.jump((0..length).rev().map(|i| (i + selected) % length), ctx);
     }
 
-    pub fn jump_first(&mut self, scrolloff: usize, ctx: &Ctx) {
+    /// Selects the first of `rows` that matches the filter.
+    fn jump(&mut self, mut rows: impl Iterator<Item = usize>, ctx: &Ctx) {
         if !self.filter_active {
             status_warn!("No filter set");
             return;
         }
-
-        let filter = ctx.input.value(self.filter_buffer_id);
-        self.filter_rows
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.as_ref().is_some_and(|item| item.contains(&filter)))
-            .inspect(|(idx, _)| self.scrolling_state.select(Some(*idx), scrolloff));
-    }
-}
-fn row_header<'a>(
-    keys: &'a [(String, String, Cow<'a, str>)],
-    name: &'a str,
-    header_style: Style,
-) -> Option<Row<'a>> {
-    if keys.is_empty() {
-        None
-    } else {
-        Some(Row::new(vec![
-            Line::raw(Cow::<str>::Borrowed(name)).patch_style(header_style),
-            Line::raw(Cow::<str>::Borrowed(" ")).patch_style(header_style),
-            Line::raw(Cow::<str>::Borrowed(" ")).patch_style(header_style),
-        ]))
+        let filter = ctx.input.value(self.filter_buffer_id).to_lowercase();
+        let found = rows.find(|&i| {
+            self.filter_rows[i]
+                .as_ref()
+                .is_some_and(|row| !row.is_empty() && row.contains(&filter))
+        });
+        if found.is_some() {
+            self.scrolling_state.select(found, ctx.config.scrolloff);
+        }
     }
 }
 
-fn row<'a>(
+/// Table rows with the lowercase text to search them by. Only the first row of
+/// a wrapped binding has that text.
+fn rows<'a>(
     keys: &'a [(String, String, Cow<'a, str>)],
-    key_width: u16,
-    action_width: u16,
-    description_width: u16,
+    [key_width, action_width, description_width]: [u16; 3],
     filter: Option<&str>,
     match_style: Style,
 ) -> impl Iterator<Item = (String, Row<'a>)> {
     keys.iter().flat_map(move |(key, action, description)| {
-        let matches = if let Some(filter) = filter {
-            key.to_lowercase().contains(&filter.to_lowercase())
-                || action.to_lowercase().contains(&filter.to_lowercase())
-                || description.to_lowercase().contains(&filter.to_lowercase())
+        let mut search = [key, action, description.as_ref()]
+            .map(str::to_lowercase)
+            .join("\n");
+        let style = if filter.is_some_and(|filter| search.contains(filter)) {
+            match_style
         } else {
-            false
+            Style::default()
         };
 
-        let key = textwrap::wrap(key, key_width as usize);
-        let action = textwrap::wrap(action, action_width as usize);
-        let description = textwrap::wrap(description, description_width as usize);
-
-        key.into_iter()
-            .zip_longest2(action.into_iter(), description.into_iter())
-            .enumerate()
-            .map(move |(idx, (key, action, description))| {
-                let mut result = if idx == 0 && filter.is_some() {
-                    (
-                        [
-                            key.as_ref().map(|v| v.to_lowercase()).unwrap_or_default(),
-                            action
-                                .as_ref()
-                                .map(|v| v.to_lowercase())
-                                .unwrap_or_default(),
-                            description
-                                .as_ref()
-                                .map(|v| v.to_lowercase())
-                                .unwrap_or_default(),
-                        ]
-                        .join(""),
-                        Row::new([
-                            Cell::from(Text::from(key.unwrap_or_default())),
-                            Cell::from(Text::from(action.unwrap_or_default())),
-                            Cell::from(Text::from(description.unwrap_or_default())),
-                        ]),
-                    )
-                } else {
-                    (
-                        String::new(),
-                        Row::new([
-                            Cell::from(Text::from(key.unwrap_or_default())),
-                            Cell::from(Text::from(action.unwrap_or_default())),
-                            Cell::from(Text::from(description.unwrap_or_default())),
-                        ]),
-                    )
-                };
-
-                if matches {
-                    result.1 = result.1.style(match_style);
-                }
-
-                result
+        textwrap::wrap(key, usize::from(key_width))
+            .into_iter()
+            .zip_longest2(
+                textwrap::wrap(action, usize::from(action_width)).into_iter(),
+                textwrap::wrap(description, usize::from(description_width)).into_iter(),
+            )
+            .map(move |(key, action, description)| {
+                let cells = [key, action, description].map(Option::unwrap_or_default);
+                (std::mem::take(&mut search), Row::new(cells).style(style))
             })
     })
 }
@@ -387,32 +305,28 @@ impl Modal for KeybindsModal {
             ("GX", keybinds.gx.sort_by_action(|_| true).collect_vec()),
         ];
 
-        let mut rows = Vec::new();
+        let widths = [key_area, action_area, desc_area].map(|area| area.width);
+        let lowercase_filter = self.filter_active.then(|| filter.to_lowercase());
+        let mut table_rows = Vec::new();
         self.filter_rows.clear();
         for (label, keys) in &sections {
-            let (search, bindings): (Vec<_>, Vec<_>) = row(
-                keys,
-                key_area.width,
-                action_area.width,
-                desc_area.width,
-                self.filter_active.then_some(filter.as_str()),
-                header_style,
-            )
-            .unzip();
-            if let Some(header) = row_header(keys, label, header_style) {
-                if !rows.is_empty() {
-                    rows.push(Row::new(["", "", ""]));
-                    self.filter_rows.push(None);
-                }
-                rows.push(header.style(header_style));
+            if keys.is_empty() {
+                continue;
+            }
+            if !table_rows.is_empty() {
+                table_rows.push(Row::new([""]));
                 self.filter_rows.push(None);
             }
-            rows.extend(bindings);
-            self.filter_rows.extend(search.into_iter().map(Some));
+            table_rows.push(Row::new([*label]).style(header_style));
+            self.filter_rows.push(None);
+            for (search, row) in rows(keys, widths, lowercase_filter.as_deref(), header_style) {
+                table_rows.push(row);
+                self.filter_rows.push(Some(search));
+            }
         }
 
         self.scrolling_state
-            .set_content_and_viewport_len(rows.len(), table_area.height.into());
+            .set_content_and_viewport_len(table_rows.len(), table_area.height.into());
         self.skip_headers(true, ctx.config.scrolloff, false);
 
         let header_table = Table::new(
@@ -430,7 +344,7 @@ impl Modal for KeybindsModal {
                 .border_style(ctx.config.as_border_style()),
         );
 
-        let table = Table::new(rows, constraints)
+        let table = Table::new(table_rows, constraints)
             .column_spacing(2)
             .style(ctx.config.as_text_style())
             .row_highlight_style(ctx.config.theme.current_item_style);
@@ -455,21 +369,19 @@ impl Modal for KeybindsModal {
             );
         }
 
-        return Ok(());
+        Ok(())
     }
 
     fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
         match kind {
             InputResultEvent::Push => {
-                self.jump_first(ctx.config.scrolloff, ctx);
+                self.jump(0..self.filter_rows.len(), ctx);
             }
-            InputResultEvent::Pop => {}
-            InputResultEvent::Confirm => {}
             InputResultEvent::Cancel => {
                 ctx.input.clear_buffer(self.filter_buffer_id);
                 self.filter_active = false;
             }
-            InputResultEvent::NoChange => {}
+            InputResultEvent::Pop | InputResultEvent::Confirm | InputResultEvent::NoChange => {}
         }
         ctx.render()?;
         Ok(())
@@ -530,12 +442,12 @@ impl Modal for KeybindsModal {
                     ctx.render()?;
                 }
                 CommonAction::NextResult => {
-                    self.jump_forward(ctx.config.scrolloff, ctx);
+                    self.jump_forward(ctx);
 
                     ctx.render()?;
                 }
                 CommonAction::PreviousResult => {
-                    self.jump_back(ctx.config.scrolloff, ctx);
+                    self.jump_back(ctx);
 
                     ctx.render()?;
                 }
@@ -586,11 +498,33 @@ impl Modal for KeybindsModal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::tests::fixtures::ctx;
+    use std::sync::Arc;
+
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use rstest::rstest;
-    use std::sync::Arc;
+
+    use super::*;
+    use crate::tests::fixtures::ctx;
+
+    #[rstest]
+    fn search_ignores_case_and_finds_text_that_wrapped(mut ctx: Ctx) {
+        let mut modal = KeybindsModal::new();
+        let mut terminal = Terminal::new(TestBackend::new(60, 200)).expect("test terminal");
+        terminal
+            .draw(|frame| modal.render(frame, &mut ctx).expect("render help"))
+            .expect("draw help");
+        modal.filter_active = true;
+
+        // Too long for a column of this width, so it is only on the first line in part.
+        let description = CommonAction::ReverseSort.to_description().to_uppercase();
+        ctx.input
+            .set_buffer(description.clone(), modal.filter_buffer_id);
+        modal.jump_forward(&ctx);
+
+        let selected = modal.scrolling_state.get_selected().expect("a selection");
+        let row = modal.filter_rows[selected].as_ref().expect("a binding");
+        assert!(row.contains(&description.to_lowercase()), "{row}");
+    }
 
     #[rstest]
     fn custom_library_and_sorting_bindings_appear_in_their_own_sections(mut ctx: Ctx) {
@@ -617,7 +551,7 @@ mod tests {
                 CommonAction::AddToLikedSongs { current: true },
             ),
         ]);
-        let mut modal = KeybindsModal::new(&mut ctx);
+        let mut modal = KeybindsModal::new();
         let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("test terminal");
         terminal
             .draw(|frame| modal.render(frame, &mut ctx).expect("render help"))
@@ -644,6 +578,21 @@ mod tests {
         assert!(position(" or ") > sorting && position(" or ") < library);
         assert!(position("<C-s>l") > library);
         assert!(position("<C-s>L") > library);
+        assert!(!lines[selection - 1].chars().any(char::is_alphanumeric));
+
+        modal
+            .handle_mouse_event(
+                MouseEvent {
+                    x: modal.table_area.x,
+                    y: u16::try_from(library + 1).expect("a row on the screen"),
+                    kind: MouseEventKind::LeftClick,
+                },
+                &mut ctx,
+            )
+            .expect("click a binding");
+        let selected = modal.scrolling_state.get_selected().expect("a selection");
+        let row = modal.filter_rows[selected].as_ref().expect("a binding");
+        assert!(row.contains("<c-s>l"), "{row}");
     }
 
     #[rstest]
@@ -654,7 +603,7 @@ mod tests {
         config.theme.background_color = Some(Color::Rgb(16, 16, 16));
         config.theme.modal_background_color = Some(Color::Rgb(30, 30, 30));
         config.theme.current_item_style = Style::default().bg(Color::Rgb(58, 58, 58));
-        let mut modal = KeybindsModal::new(&mut ctx);
+        let mut modal = KeybindsModal::new();
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("test terminal");
         terminal
             .draw(|frame| modal.render(frame, &mut ctx).expect("render keybinds"))
@@ -727,7 +676,7 @@ mod tests {
         config.keybinds.navigation.clear();
         config.keybinds.queue.clear();
         config.keybinds.gx.clear();
-        let mut modal = KeybindsModal::new(&mut ctx);
+        let mut modal = KeybindsModal::new();
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("test terminal");
         terminal
             .draw(|frame| {

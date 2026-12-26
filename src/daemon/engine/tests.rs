@@ -1,5 +1,19 @@
 use super::*;
 
+impl Engine {
+    async fn finished(&self) -> Result<()> {
+        let _control = self.control.lock().await;
+        let result = self.finish_queue().await;
+        if let Err(error) = &result {
+            self.fail_inner(format!("{error:#}")).await;
+        }
+        result
+    }
+    async fn soloist_event(&self, epoch: u64, event: AudioEvent) -> Result<()> {
+        self.audio_event(Backend::Spotify, epoch, event).await
+    }
+}
+
 async fn fixture() -> (tempfile::TempDir, Arc<Engine>) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(true, dir.path().join("q.json"), mpsc::unbounded_channel().0)
@@ -485,6 +499,16 @@ async fn initial_remote_snapshot_updates_real_mpd_status_and_preserves_the_queue
     assert_eq!(engine.playback().await.entry.unwrap().id, id);
     assert_eq!(engine.player.lock().await.queue.version, version);
     engine.flush().await.unwrap();
+    let mut again = super::super::catalog::demo_tracks().remove(0);
+    again.uri = Some("spotify:track:phone".into());
+    engine
+        .soloist_event(1, external(again, false))
+        .await
+        .unwrap();
+    assert!(
+        !engine.dirty.load(Ordering::Relaxed),
+        "progress alone must not rewrite the queue file"
+    );
     assert_eq!(
         Queue::load(&dir.path().join("q.json")).unwrap().current,
         Some(id)
@@ -976,6 +1000,159 @@ async fn previous_in_random_mode_skips_deleted_tracks_and_crosses_cycles() {
         engine.next(true).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
     }
+}
+
+/// An engine with real players instead of the demo.
+async fn real_engine(
+    dir: &tempfile::TempDir,
+    uris: [&str; 2],
+) -> (Arc<Engine>, mpsc::UnboundedReceiver<AudioUpdate>) {
+    let path = dir.path().join("q.json");
+    let mut tracks = super::super::catalog::demo_tracks();
+    tracks.truncate(uris.len());
+    for (track, uri) in tracks.iter_mut().zip(uris) {
+        track.uri = Some(uri.into());
+    }
+    let mut queue = Queue::default();
+    queue.add(tracks, 0).unwrap();
+    queue.save(&path).unwrap();
+    let (tx, updates) = mpsc::unbounded_channel();
+    (Engine::new(false, path, tx).await.unwrap(), updates)
+}
+
+#[tokio::test]
+async fn a_player_that_cannot_be_paused_for_a_handoff_is_not_left_unwatched() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for message in [
+            json!({"type":"auth_state", "logged_in":true, "is_active":true}),
+            json!({"type":"playback_state", "status":"playing", "is_active":true,
+                "item":{"uri":"spotify:track:one"}}),
+        ] {
+            let text = message.to_string();
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            if request["command"] == "pause" {
+                let refusal = json!({"type":"error", "message":"no"}).to_string();
+                socket.send(Message::Text(refusal.into())).await.unwrap();
+            }
+        }
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
+    let soloist = Arc::new(Soloist::test_connection(socket, engine.tx.clone()));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !soloist.is_playing() {
+        assert!(Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    *engine.soloist.write().await = Some(soloist);
+    *engine.local_audio.write().await =
+        Some(super::super::local::tests::unreachable_player(dir.path()));
+    {
+        let mut p = engine.player.lock().await;
+        p.queue.current = Some(1);
+        p.backend = Some(Backend::Spotify);
+        p.request = Some(1);
+        p.stopped = false;
+        p.playing = true;
+    }
+    assert!(engine.play_id(2).await.is_err());
+    let state = engine.playback().await;
+    assert!(state.stopped && !state.playing);
+    assert!(state.error.contains("no"));
+    assert_eq!(state.entry.unwrap().id, 1);
+    engine.shutdown_audio().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_selection_is_saved_even_if_its_player_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _updates) = real_engine(&dir, ["mpd:one.flac", "mpd:two.flac"]).await;
+    *engine.local_audio.write().await =
+        Some(super::super::local::tests::unreachable_player(dir.path()));
+    assert!(engine.play_id(2).await.is_err());
+    assert!(engine.playback().await.stopped);
+    engine.flush().await.unwrap();
+    assert_eq!(Queue::load(&engine.queue_path).unwrap().current, Some(2));
+}
+
+#[tokio::test]
+async fn pausing_while_stopped_does_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _updates) = real_engine(&dir, ["mpd:one.flac", "mpd:two.flac"]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(stream).await.unwrap()
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    // Nobody has logged in to Spotify, which must not matter here.
+    let soloist = Soloist::test_connection(socket, engine.tx.clone());
+    *engine.soloist.write().await = Some(Arc::new(soloist));
+    engine.pause(Some(true)).await.unwrap();
+    let state = engine.playback().await;
+    assert!(state.stopped && state.error.is_empty());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn next_begins_with_the_first_song_when_none_was_selected() {
+    let (_dir, engine) = fixture().await;
+    engine.next(false).await.unwrap();
+    assert_eq!(engine.playback().await.entry.unwrap().id, 1);
+    engine.clear_queue().await;
+    engine.next(false).await.unwrap();
+    assert!(engine.playback().await.stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_stopped_queue_does_not_make_an_endless_one_play() {
+    let (_dir, engine) = fixture().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(Arc::clone(&engine).gx_feeder());
+    tasks.spawn(Arc::clone(&engine).gx_mapper());
+    engine.play(0).await.unwrap();
+    engine.stop().await;
+    engine.gx_endless(true).await;
+    let longer_than = async |count: usize| {
+        for _ in 0..6000 {
+            let queue = &engine.player.lock().await.queue;
+            if queue.entries.len() > count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("GX added no songs");
+    };
+    longer_than(3).await;
+    let kept = engine
+        .edit_queue(|queue| {
+            let end = queue.entries.len();
+            queue.delete(0, end - 1)?;
+            Ok(1)
+        })
+        .await
+        .unwrap();
+    longer_than(kept).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(engine.playback().await.stopped);
 }
 
 #[tokio::test]

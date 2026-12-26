@@ -15,7 +15,7 @@ pub enum InputMode {
     Insert(BufferId),
 }
 
-#[derive(derive_more::Debug, Default)]
+#[derive(Debug, Default)]
 pub struct InputManager {
     mode: Cell<InputMode>,
     buffers: RefCell<HashMap<BufferId, InputBuffer>>,
@@ -23,20 +23,20 @@ pub struct InputManager {
 
 macro_rules! buffer {
     ($self:expr, $id:expr) => {
-        $self
-            .buffers
-            .borrow_mut()
-            .entry($id)
-            .or_insert(InputBuffer::default())
+        $self.buffers.borrow_mut().entry($id).or_default()
     };
 }
 
 impl InputManager {
     pub fn value(&self, id: BufferId) -> String {
-        buffer!(self, id).value().to_owned()
+        self.buffers
+            .borrow()
+            .get(&id)
+            .map(|buffer| buffer.value().to_owned())
+            .unwrap_or_default()
     }
 
-    pub fn create_buffer(&self, id: BufferId, initial_value: Option<&str>) {
+    pub fn create_buffer(&self, id: BufferId, initial_value: &str) {
         self.buffers
             .borrow_mut()
             .insert(id, InputBuffer::new(initial_value));
@@ -82,7 +82,9 @@ impl InputManager {
     }
 
     pub fn clear_buffer(&self, id: BufferId) {
-        buffer!(self, id).clear();
+        if let Some(buffer) = self.buffers.borrow_mut().get_mut(&id) {
+            buffer.clear();
+        }
     }
 
     pub fn retain_buffers(&self, keep: impl Fn(BufferId) -> bool) {
@@ -107,11 +109,11 @@ impl InputManager {
     }
 
     pub fn insert_mode(&self, id: BufferId) {
-        self.mode.replace(InputMode::Insert(id));
+        self.mode.set(InputMode::Insert(id));
     }
 
     pub fn normal_mode(&self) {
-        self.mode.replace(InputMode::Normal);
+        self.mode.set(InputMode::Normal);
     }
 
     pub fn handle_input(&self, ev: Option<InputEvent>) -> Option<InputResultEvent> {

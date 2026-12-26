@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use crossbeam::channel::{Receiver, Sender};
 
 use crate::{
@@ -43,7 +43,7 @@ fn handle_work_request(
 ) -> Result<WorkDone> {
     match request {
         WorkRequest::Command(command) => {
-            let callback = command.execute(config)?; // TODO log
+            let callback = command.execute(config)?;
             try_skip!(
                 client_tx.send(ClientRequest::Command(QueryCmd { callback })),
                 "Failed to send client request to complete command"
@@ -66,9 +66,10 @@ fn handle_work_request(
             interactive,
             position,
         } => {
-            if ytdlp.is_none() {
-                anyhow::bail!("Youtube support requires 'cache_dir' to be configured")
-            }
+            ensure!(
+                ytdlp.is_some(),
+                "Youtube support requires 'cache_dir' to be configured"
+            );
 
             let limit = if interactive { limit } else { 1 };
             let items = YtDlp::search(kind, &query, limit)?;
@@ -93,12 +94,10 @@ fn handle_work_request(
             Ok(WorkDone::YtDlpDownloaded { id, result })
         }
         WorkRequest::YtDlpResolvePlaylist { playlist } => {
-            let Some(ytdlp) = ytdlp else {
-                anyhow::bail!("Youtube support requires 'cache_dir' to be configured")
-            };
-
-            let result = ytdlp.resolve_playlist_urls(&playlist)?;
-            Ok(WorkDone::YtDlpPlaylistResolved { urls: result })
+            let urls = ytdlp
+                .context("Youtube support requires 'cache_dir' to be configured")?
+                .resolve_playlist_urls(&playlist)?;
+            Ok(WorkDone::YtDlpPlaylistResolved { urls })
         }
     }
 }

@@ -181,16 +181,19 @@ impl Map {
 
     /// Give every star its place in this view.
     fn arrange(&mut self) {
+        self.names.clear();
         let regions = self.data.regions.get(self.view.id());
         let regions = regions.map_or(&[][..], Vec::as_slice);
         // Genres are where their songs are. Everything else has sections.
-        let sections = (self.view != View::Genre).then_some(regions.len());
+        let sections = (self.view != View::Genre && !regions.is_empty()).then_some(regions.len());
         let stars = &self.data.stars;
         self.stars = (unroll(stars.iter().map(|star| [star[0], star[1]])).into_iter())
             .zip(stars)
             .enumerate()
             .map(|(index, (at, star))| {
-                let region = usize::try_from(star[FIRST_VIEW + self.view as usize]).ok();
+                let region = usize::try_from(star[FIRST_VIEW + self.view as usize])
+                    .ok()
+                    .filter(|&index| index < regions.len());
                 // Always the same for a song.
                 let above = (index as f64 * 0.618).fract() * 2.0 - 1.0;
                 Star {
@@ -246,20 +249,18 @@ impl Map {
     /// moves.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) -> Option<Duration> {
         self.names.clear();
-        self.area = area;
         if area.height < 4 || area.width < 20 {
+            self.area = Rect::default();
             return None;
         }
+        self.area = area;
         let Scene { session, look, .. } = *scene;
-        let news = match (&session.working, &session.problem) {
-            (Some(working), _) => Some((working, look.dim)),
-            (None, Some(problem)) => Some((problem, look.text)),
-            (None, None) => None,
-        };
+        // The galaxy itself shows that a search goes on.
+        let problem = session.problem.as_ref().filter(|_| !session.busy);
         let empty = self.stars.is_empty() || self.dust.is_some();
-        let busy = session.working.is_some() || empty && session.problem.is_none();
+        let busy = session.busy || empty && session.problem.is_none();
         if empty && !busy {
-            let text = news.map_or("", |(text, _)| text);
+            let text = problem.map_or("", String::as_str);
             write(area, buf, area.height / 2, text, look.dim);
             self.stars.clear();
             self.dust = None;
@@ -300,7 +301,7 @@ impl Map {
         if let Some(at) = playing {
             buf.set_string(at.x, at.y, "●", look.strong);
         }
-        let message = news.map(|(text, style)| write(area, buf, area.height - 1, text, style));
+        let message = problem.map(|text| write(area, buf, area.height - 1, text, look.text));
         // Names that move would be in the way.
         if busy || self.flight.is_some() || self.pace > 1.0 {
             return Some(FLIGHT_FRAME);

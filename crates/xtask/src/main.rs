@@ -78,7 +78,7 @@ enum Action {
 async fn main() -> Result<()> {
     let root = xtask::root();
     match Args::parse().command {
-        Action::Version => println!("{}", env!("CARGO_PKG_VERSION")),
+        Action::Version => println!("{}", xtask::release::VERSION),
         Action::Licenses => xtask::licenses::generate(&root).await?,
         Action::CheckRelease { history } => {
             xtask::licenses::check(&root)?;

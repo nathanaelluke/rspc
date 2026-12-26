@@ -11,14 +11,7 @@ use ratatui::{
     layout::Rect,
 };
 
-use crate::{
-    config::{
-        Size,
-        album_art::{HorizontalAlign, VerticalAlign},
-    },
-    ctx::Ctx,
-    shared::macros::csi_move,
-};
+use crate::shared::{macros::csi_move, tmux};
 
 pub mod block;
 pub mod facade;
@@ -34,26 +27,18 @@ pub fn invalidate_area(buffer: &mut Buffer, area: Rect) {
     }
 }
 
-#[allow(unused)]
-pub trait Backend {
-    type EncodedData;
-    fn hide(
-        &mut self,
-        w: &mut impl Write,
-        size: Rect,
-        bg_color: Option<crossterm::style::Color>,
-    ) -> Result<()>;
-    fn cleanup(self: Box<Self>, rect: Rect) -> Result<()> {
-        Ok(())
-    }
-    fn display(&mut self, w: &mut impl Write, data: &Self::EncodedData, ctx: &Ctx) -> Result<()>;
-    fn create_data(
-        image_data: &[u8],
-        area: Rect,
-        max_size: Size,
-        halign: HorizontalAlign,
-        valign: VerticalAlign,
-    ) -> Result<Self::EncodedData>;
+/// The 1-based terminal position of the area's corner, for sequences that tmux
+/// passes on without knowing about its panes.
+fn terminal_position(area: Rect) -> (u16, u16) {
+    let (pane_x, pane_y) = if tmux::is_inside_tmux() {
+        tmux::pane_position().unwrap_or_else(|err| {
+            log::error!(err:?; "Failed to get tmux pane position, using the unadjusted one");
+            (0, 0)
+        })
+    } else {
+        (0, 0)
+    };
+    (area.x + 1 + pane_x, area.y + 1 + pane_y)
 }
 
 pub fn clear_area(
@@ -67,19 +52,13 @@ pub fn clear_area(
     };
     queue!(w, SetColors(colors))?;
     queue!(w, SavePosition)?;
-    let capacity: usize = 2usize * area.width as usize * area.height as usize;
-    let mut buf = Vec::with_capacity(capacity);
+    let blank = " ".repeat(area.width.into());
     for y in area.top()..area.bottom() {
-        csi_move!(buf, area.x, y)?;
-        for _ in 0..area.width {
-            write!(buf, " ")?;
-        }
+        csi_move!(w, area.x, y)?;
+        w.write_all(blank.as_bytes())?;
     }
-
-    w.write_all(&buf)?;
+    queue!(w, RestorePosition, ResetColor)?;
     w.flush()?;
-    queue!(w, RestorePosition)?;
-    queue!(w, ResetColor)?;
 
     Ok(())
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path, process::Command, time::Duration};
 
-pub const ARCHIVES: [(&str, &str); 3] = [
+const ARCHIVES: [(&str, &str); 3] = [
     ("x86_64-linux", "x86_64"),
     ("aarch64-linux", "arm64"),
     ("aarch64-darwin", "osx_arm64"),
@@ -10,7 +10,7 @@ pub const ARCHIVES: [(&str, &str); 3] = [
 const HOST: &str = "soloist-builds.spotifycdn.com";
 const LIMIT: usize = 64 * 1024 * 1024;
 
-pub fn changelog_version(text: &str) -> Result<&str> {
+fn changelog_version(text: &str) -> Result<&str> {
     text.lines()
         .find_map(|line| line.strip_prefix("## Release v"))
         .filter(|version| {
@@ -97,14 +97,7 @@ pub async fn update(root: &Path, write: bool, check: bool) -> Result<()> {
         }
     }
     if write {
-        let mut file = tempfile::NamedTempFile::new_in(
-            destination
-                .parent()
-                .context("Missing packaging directory")?,
-        )?;
-        file.write_all(content.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(destination)?;
+        fs::write(destination, &content)?;
     }
     print!("{content}");
     Ok(())

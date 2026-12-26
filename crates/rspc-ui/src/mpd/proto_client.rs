@@ -18,7 +18,6 @@ type MpdResult<T> = Result<T, MpdError>;
 pub struct BinaryMpdResponse {
     pub bytes_read: u64,
     pub size_total: u32,
-    pub mime_type: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +31,7 @@ pub trait SocketClient {
     fn read(&mut self) -> &mut impl BufRead;
     fn version(&self) -> Version;
     fn clear_read_buf(&mut self) -> Result<()>;
+    fn close(&mut self) -> std::io::Result<()>;
 }
 
 pub trait ProtoClient {
@@ -59,6 +59,8 @@ pub trait ProtoClient {
     where
         V: FromMpd + Default;
 
+    /// Runs `command`, which takes the offset as its last argument, until the
+    /// whole file is read.
     fn read_bin(&mut self, command: &str) -> MpdResult<Option<Vec<u8>>>;
 
     fn read_bin_inner(
@@ -80,7 +82,17 @@ impl<T: SocketClient> ProtoClient for T {
     }
 
     fn execute(&mut self, command: &str) -> Result<(), MpdError> {
-        log::trace!(command; "Executing MPD command");
+        if command.contains(['\r', '\n']) {
+            // MPD would add whatever comes next to a command list left open here,
+            // but forgets the list along with the connection.
+            if let Err(err) = self.close() {
+                log::warn!(err:?; "Failed to close the MPD connection");
+            }
+            return Err(MpdError::Generic(
+                "MPD commands must fit on one line".into(),
+            ));
+        }
+        log::trace!(command = command.split_ascii_whitespace().next(); "Executing MPD command");
         Ok(self.write([command, "\n"].concat().as_bytes())?)
     }
 
@@ -105,24 +117,7 @@ impl<T: SocketClient> ProtoClient for T {
     where
         V: FromMpd + Default,
     {
-        let mut result = V::default();
-        let read = self.read();
-
-        loop {
-            match Self::read_line(read) {
-                Ok(MpdLine::Ok) => return Ok(result),
-                Ok(MpdLine::Value(val)) => {
-                    if let Err(e) = result.next(val) {
-                        self.reinit_buffer_if_needed(&e)?;
-                        return Err(e);
-                    }
-                }
-                Err(e) => {
-                    self.reinit_buffer_if_needed(&e)?;
-                    return Err(e);
-                }
-            }
-        }
+        Ok(self.read_opt_response()?.unwrap_or_default())
     }
 
     fn read_opt_response<V>(&mut self) -> Result<Option<V>, MpdError>
@@ -135,11 +130,7 @@ impl<T: SocketClient> ProtoClient for T {
         loop {
             match Self::read_line(read) {
                 Ok(MpdLine::Ok) => {
-                    return if found_any {
-                        Ok(Some(result))
-                    } else {
-                        Ok(None)
-                    };
+                    return Ok(found_any.then_some(result));
                 }
                 Ok(MpdLine::Value(val)) => {
                     found_any = true;
@@ -158,16 +149,14 @@ impl<T: SocketClient> ProtoClient for T {
 
     fn read_bin(&mut self, command: &str) -> MpdResult<Option<Vec<u8>>> {
         let mut buf = Vec::new();
-        let command = command.strip_suffix(" 0").unwrap_or(command);
         loop {
+            self.execute(&format!("{command} {}", buf.len()))?;
             match self.read_bin_inner(&mut buf) {
                 Ok(Some(response)) if buf.len() >= response.size_total as usize => {
                     log::trace!(len = buf.len(); "Finished reading binary response");
                     return Ok(Some(buf));
                 }
-                Ok(Some(response)) if response.bytes_read > 0 => {
-                    self.execute(&format!("{command} {}", buf.len()))?;
-                }
+                Ok(Some(response)) if response.bytes_read > 0 => {}
                 Ok(Some(_)) => return Err(MpdError::Parse("incomplete binary response".into())),
                 Ok(None) => return Ok(None),
                 Err(e) => {
@@ -184,35 +173,40 @@ impl<T: SocketClient> ProtoClient for T {
     ) -> Result<Option<BinaryMpdResponse>, MpdError> {
         let mut result = BinaryMpdResponse::default();
         let read = self.read();
-        {
-            loop {
-                match Self::read_line(read)? {
-                    MpdLine::Ok => {
-                        log::warn!("Expected binary data but got 'OK'");
-                        return Ok(None);
-                    }
-                    MpdLine::Value(val) => {
-                        let (key, value) = split_line(val)?;
-                        match key.to_lowercase().as_ref() {
-                            "size" => result.size_total = value.parse()?,
-                            "type" => result.mime_type = Some(value),
-                            "binary" => {
-                                result.bytes_read = value.parse()?;
-                                break;
-                            }
-                            // MPD 0.25 names the cover file here. Stopping
-                            // early would leave the image in the stream, where
-                            // the next command would read it as text.
-                            key => log::trace!(key; "Ignoring key in binary response"),
+        loop {
+            match Self::read_line(read)? {
+                MpdLine::Ok => {
+                    log::warn!("Expected binary data but got 'OK'");
+                    return Ok(None);
+                }
+                MpdLine::Value(val) => {
+                    let (key, value) = split_line(val)?;
+                    match key.to_lowercase().as_ref() {
+                        "size" => result.size_total = value.parse()?,
+                        "binary" => {
+                            result.bytes_read = value.parse()?;
+                            break;
                         }
+                        // MPD 0.25 names the cover file here. Stopping early
+                        // would leave the image in the stream, where the next
+                        // command would read it as text.
+                        key => log::trace!(key; "Ignoring key in binary response"),
                     }
                 }
             }
         }
 
-        let mut handle = read.take(result.bytes_read);
-        let _ = handle.read_to_end(binary_buf)?;
-        let _ = read.read_line(&mut String::new()); // MPD prints an empty new line at the end of binary response
+        let bytes_read = read.take(result.bytes_read).read_to_end(binary_buf)?;
+        if bytes_read as u64 != result.bytes_read {
+            return Err(MpdError::Parse("truncated binary response".into()));
+        }
+        let mut separator = [0];
+        read.read_exact(&mut separator)?;
+        if separator[0] != b'\n' {
+            return Err(MpdError::Parse(
+                "missing separator after binary data".into(),
+            ));
+        }
         match Self::read_line(read)? {
             MpdLine::Ok => Ok(Some(result)),
             MpdLine::Value(val) => Err(MpdError::Generic(format!("Expected 'OK' but got '{val}'"))),
@@ -258,7 +252,9 @@ impl<T: SocketClient> ProtoClient for T {
             log::error!(line = line.as_str().trim(); "Read MPD line with error");
             return Err(MpdError::Mpd(MpdFailureResponse::from_str(&line)?));
         }
-        line.pop(); // pop the new line
+        if line.ends_with('\n') {
+            line.pop();
+        }
         log::trace!(line = line.as_str().trim(); "Read MPD line");
         Ok(MpdLine::Value(line))
     }
@@ -316,43 +312,33 @@ mod tests {
             Ok(())
         }
 
+        fn close(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
         fn version(&self) -> Version {
             Version::new(0, 25, 0)
         }
     }
 
     mod read_mpd_line {
+        use std::io::BufReader;
 
-        use std::io::{BufReader, Cursor};
-
-        use rstest::rstest;
-
-        use crate::{
-            mpd::{
-                errors::{ErrorCode, MpdError, MpdFailureResponse},
-                proto_client::{MpdLine, ProtoClient, SocketClient},
-            },
-            tests::fixtures::mpd_client::{TestMpdClient, client},
+        use super::TestClient;
+        use crate::mpd::{
+            errors::{ErrorCode, MpdError, MpdFailureResponse},
+            proto_client::{MpdLine, ProtoClient},
         };
 
-        #[rstest]
-        fn returns_ok(mut client: TestMpdClient) {
-            client.set_read_content(Box::new(Cursor::new(b"OK enenene")));
-            let result = TestMpdClient::read_line(client.read());
-
-            assert_eq!(Ok(MpdLine::Ok), result);
+        #[test]
+        fn returns_ok() {
+            for mut line in [b"OK enenene".as_slice(), b"list_OK enenene"] {
+                assert_eq!(TestClient::read_line(&mut line), Ok(MpdLine::Ok));
+            }
         }
 
-        #[rstest]
-        fn returns_ok_for_list_ok(mut client: TestMpdClient) {
-            client.set_read_content(Box::new(Cursor::new(b"list_OK enenene")));
-            let result = TestMpdClient::read_line(client.read());
-
-            assert_eq!(Ok(MpdLine::Ok), result);
-        }
-
-        #[rstest]
-        fn returns_mpd_err(mut client: TestMpdClient) {
+        #[test]
+        fn returns_mpd_err() {
             let err = MpdFailureResponse {
                 code: ErrorCode::PlayerSync,
                 command_list_index: 2,
@@ -360,34 +346,24 @@ mod tests {
                 message: "error message boi".to_string(),
             };
 
-            client.set_read_content(Box::new(Cursor::new(
-                b"ACK [55@2] {some_cmd} error message boi",
-            )));
-            let result = TestMpdClient::read_line(client.read());
+            let mut line = b"ACK [55@2] {some_cmd} error message boi".as_slice();
 
-            assert_eq!(Err(MpdError::Mpd(err)), result);
+            assert_eq!(TestClient::read_line(&mut line), Err(MpdError::Mpd(err)));
         }
 
-        #[rstest]
-        fn returns_client_closed_on_broken_pipe(mut client: TestMpdClient) {
+        #[test]
+        fn returns_client_closed_on_broken_pipe() {
             struct Mock;
-            impl std::io::BufRead for Mock {
-                fn consume(&mut self, _amt: usize) {}
-
-                fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
-                }
-            }
             impl std::io::Read for Mock {
                 fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                    Err(std::io::ErrorKind::BrokenPipe.into())
                 }
             }
 
-            client.set_read(BufReader::new(Box::new(Mock)));
-            let result = TestMpdClient::read_line(client.read());
-
-            assert_eq!(Err(MpdError::ClientClosed), result);
+            assert_eq!(
+                TestClient::read_line(&mut BufReader::new(Mock)),
+                Err(MpdError::ClientClosed)
+            );
         }
     }
 
@@ -400,13 +376,20 @@ mod tests {
         };
 
         #[test]
+        fn rejects_multiline_commands() {
+            let mut client = TestClient::new(b"");
+            assert!(client.execute("add a\nclear").is_err());
+            assert!(client.execute("add a\rclear").is_err());
+        }
+
+        #[test]
         fn reads_covers_that_name_their_file() {
             // MPD 0.25 sends the extra line; the image may contain anything.
             let buf: &[u8] =
                 b"file: cover.jpg\nsize: 6\nbinary: 6\n\xff:\n\xd8OK\nOK\nval_a: 5\nOK\n";
             let mut client = TestClient::new(buf);
             assert_eq!(
-                client.read_bin("albumart \"song\" 0"),
+                client.read_bin("albumart \"song\""),
                 Ok(Some(b"\xff:\n\xd8OK".to_vec()))
             );
             let next = client.read_response::<TestMpdObject>().unwrap();
@@ -582,6 +565,20 @@ mod tests {
         }
 
         #[test]
+        fn rejects_truncated_data_and_malformed_separators() {
+            for buf in [
+                b"size: 3\nbinary: 3\nab".as_slice(),
+                b"size: 3\nbinary: 3\nabcjunk\nOK\n",
+            ] {
+                assert!(
+                    TestClient::new(buf)
+                        .read_bin_inner(&mut Vec::new())
+                        .is_err()
+                );
+            }
+        }
+
+        #[test]
         fn skips_unknown_keys() {
             let buf: &[u8] = b"idc: value\nOK\n";
 
@@ -616,7 +613,6 @@ mod tests {
                 Ok(Some(BinaryMpdResponse {
                     bytes_read: 111,
                     size_total: 222,
-                    mime_type: Some("image/png".to_owned())
                 }))
             );
         }

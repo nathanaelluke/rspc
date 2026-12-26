@@ -8,7 +8,6 @@ use crate::{
     ctx::Ctx,
     shared::{
         events::AppEvent,
-        keys::ActionEvent,
         mouse_event::{MouseEvent, MouseEventKind},
     },
     ui::{UiAppEvent, UiEvent, widgets::tabs::Tabs},
@@ -34,13 +33,11 @@ impl TabsPane<'_> {
         })
     }
 
-    pub fn get_tab_idx_at(&self, position: Position) -> Option<usize> {
+    fn get_tab_idx_at(&self, position: Position) -> Option<usize> {
         self.tabs
             .areas
             .iter()
-            .enumerate()
-            .find(|(_, area)| area.contains(position))
-            .map(|v| v.0)
+            .position(|area| area.contains(position))
     }
 
     fn init_active_tab(ctx: &Ctx) -> Result<TabName> {
@@ -92,9 +89,7 @@ impl Pane for TabsPane<'_> {
                 .tabs
                 .names
                 .iter()
-                .enumerate()
-                .find(|(_, t)| **t == self.active_tab)
-                .map(|(idx, _)| idx)
+                .position(|tab| *tab == self.active_tab)
             else {
                 return Ok(());
             };
@@ -102,10 +97,6 @@ impl Pane for TabsPane<'_> {
             self.tabs.select(selected_tab);
             self.tabs.render(area, frame.buffer_mut());
         }
-        Ok(())
-    }
-
-    fn before_show(&mut self, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
@@ -162,10 +153,6 @@ impl Pane for TabsPane<'_> {
         ctx.app_event_sender
             .send(AppEvent::UiEvent(UiAppEvent::ChangeTab(tab_name.clone())))?;
 
-        Ok(())
-    }
-
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
         Ok(())
     }
 }

@@ -42,7 +42,7 @@ impl<Callback: FnOnce(&Ctx, &str) -> Result<()>> std::fmt::Debug for InputModal<
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "InputModal(message = {}, button_group = {:?}, button_group_state = {:?})",
+            "InputModal(input_label = {}, button_group = {:?}, button_group_state = {:?})",
             self.input_label, self.button_group, self.button_group_state,
         )
     }
@@ -55,10 +55,7 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> InputModal<'a, C> {
 
     pub fn with_value(ctx: &Ctx, value: &str) -> Self {
         let mut button_group_state = ButtonGroupState::default();
-        let buttons = vec![
-            Button::default().label("Save"),
-            Button::default().label("Cancel"),
-        ];
+        let buttons = Self::buttons("Save");
         button_group_state.set_button_count(buttons.len());
 
         let button_group = ButtonGroup::default()
@@ -72,7 +69,7 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> InputModal<'a, C> {
             );
 
         let input_buffer_id = BufferId::new();
-        ctx.input.create_buffer(input_buffer_id, Some(value));
+        ctx.input.create_buffer(input_buffer_id, value);
         ctx.input.insert_mode(input_buffer_id);
 
         Self {
@@ -88,12 +85,15 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> InputModal<'a, C> {
     }
 
     pub fn confirm_label(mut self, label: &'a str) -> Self {
-        let buttons = vec![
-            Button::default().label(label),
-            Button::default().label("Cancel"),
-        ];
-        self.button_group = self.button_group.buttons(buttons);
+        self.button_group = self.button_group.buttons(Self::buttons(label));
         self
+    }
+
+    fn buttons(confirm_label: &'a str) -> Vec<Button<'a>> {
+        vec![
+            Button::default().label(confirm_label),
+            Button::default().label("Cancel"),
+        ]
     }
 
     pub fn on_confirm(mut self, callback: C) -> Self {
@@ -147,10 +147,7 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> Modal for InputModal<'a, C> {
             );
         }
         let [body_area, buttons_area] =
-            *Layout::vertical([Constraint::Length(4), Constraint::Max(3)]).split(popup_area)
-        else {
-            return Ok(());
-        };
+            Layout::vertical([Constraint::Length(4), Constraint::Max(3)]).areas(popup_area);
 
         let input = Input::builder()
             .ctx(ctx)
@@ -182,14 +179,8 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> Modal for InputModal<'a, C> {
     }
 
     fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
-        match kind {
-            InputResultEvent::Push => {}
-            InputResultEvent::Pop => {}
-            InputResultEvent::Confirm => {
-                self.close(ctx, self.button_group_state.selected == 0)?;
-            }
-            InputResultEvent::NoChange => {}
-            InputResultEvent::Cancel => {}
+        if matches!(kind, InputResultEvent::Confirm) {
+            self.close(ctx, self.button_group_state.selected == 0)?;
         }
         ctx.render()?;
         Ok(())
@@ -204,7 +195,7 @@ impl<'a, C: FnOnce(&Ctx, &str) -> Result<()> + 'a> Modal for InputModal<'a, C> {
                     ctx.render()?;
                 }
                 CommonAction::Up => {
-                    self.button_group_state.next();
+                    self.button_group_state.prev();
 
                     ctx.render()?;
                 }

@@ -8,9 +8,11 @@ use oauth2::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+use tokio::sync::OwnedMutexGuard;
 
 pub(super) const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const ENDED: &str = "The approval of your Spotify app has ended; run rspc login --official";
@@ -74,6 +76,10 @@ impl Approval {
     }
 }
 
+fn modified(file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(file).ok()?.modified().ok()
+}
+
 /// The approval as last read. `rspc login` may replace the file at any time.
 #[derive(Default)]
 pub(super) struct Account {
@@ -84,9 +90,7 @@ pub(super) struct Account {
 }
 impl Account {
     fn refresh(&mut self, file: &Path) {
-        let modified = std::fs::metadata(file)
-            .and_then(|file| file.modified())
-            .ok();
+        let modified = modified(file);
         if modified != self.seen {
             *self = Self {
                 seen: modified,
@@ -129,13 +133,16 @@ pub(super) fn player() -> Option<String> {
 
 impl Api {
     pub(super) async fn usable(&self) -> bool {
-        let mut account = self.account.lock().await;
+        let mut account = Arc::clone(&self.account).lock_owned().await;
         account.refresh(&self.file);
         if !account.matches() {
             return false;
         }
+        if self.renew(account, None).await.is_ok() {
+            return true;
+        }
         // Without a connection the approval still counts; the request reports it.
-        let _ = self.renew(&mut account, None).await;
+        let account = self.account.lock().await;
         account.approval.as_ref().is_some_and(|it| !it.ended())
     }
 
@@ -156,56 +163,79 @@ impl Api {
 
     /// An access token other than the `refused` one.
     pub(super) async fn token(&self, refused: Option<&str>) -> Result<String> {
-        let mut account = self.account.lock().await;
+        let mut account = Arc::clone(&self.account).lock_owned().await;
         account.refresh(&self.file);
-        self.renew(&mut account, refused).await
+        self.renew(account, refused).await
     }
 
-    async fn renew(&self, account: &mut Account, refused: Option<&str>) -> Result<String> {
+    async fn renew(
+        &self,
+        account: OwnedMutexGuard<Account>,
+        refused: Option<&str>,
+    ) -> Result<String> {
         let approval = account
             .approval
-            .as_mut()
+            .as_ref()
             .filter(|approval| !approval.ended())
             .context("Your Spotify app is not approved; run rspc login --official")?;
         if !approval.access_token.is_empty()
-            && approval.expires - MARGIN > chrono::Utc::now().timestamp()
+            && approval.expires > chrono::Utc::now().timestamp() + MARGIN
             && refused != Some(&approval.access_token)
         {
             return Ok(approval.access_token.clone());
         }
-        let used = approval.refresh_token.clone();
-        let answer = oauth(&approval.client_id, &self.token_url)?
-            .exchange_refresh_token(&RefreshToken::new(used.clone()))
-            .request_async(&self.http)
-            .await;
-        let news = match answer {
-            Ok(tokens) => {
-                approval.renew(&tokens);
-                Ok(approval.access_token.clone())
-            }
-            Err(RequestTokenError::ServerResponse(error))
-                if *error.error() == BasicErrorResponseType::InvalidGrant =>
-            {
-                // Approvals last six months, or until the user withdraws them.
-                approval.refresh_token.clear();
-                approval.access_token.clear();
-                Err(ENDED)
-            }
-            Err(RequestTokenError::ServerResponse(error)) => {
-                bail!("Spotify refused your app: {error}")
-            }
-            Err(_) => bail!("Spotify's sign-in could not be reached"),
-        };
-        // Keep a newer approval that `rspc login` has saved in the meantime.
-        if Approval::load(&self.file).is_some_and(|saved| saved.refresh_token == used) {
-            match approval.save(&self.file) {
-                Ok(()) => account.seen = std::fs::metadata(&self.file)?.modified().ok(),
-                Err(error) => log::warn!("saving the approval of your Spotify app: {error:#}"),
-            }
-        }
-        news.map_err(|message| {
-            announce(message);
-            anyhow::Error::msg(message)
-        })
+        // The answer brings the only refresh token that is still valid. It has to
+        // be saved even if whoever asked for a song has given up by then.
+        tokio::spawn(exchange(
+            account,
+            self.http.clone(),
+            self.token_url.clone(),
+            self.file.clone(),
+        ))
+        .await?
     }
+}
+
+async fn exchange(
+    mut account: OwnedMutexGuard<Account>,
+    http: reqwest::Client,
+    token_url: String,
+    file: PathBuf,
+) -> Result<String> {
+    let account = &mut *account;
+    let approval = account.approval.as_mut().context(ENDED)?;
+    let used = approval.refresh_token.clone();
+    let answer = oauth(&approval.client_id, &token_url)?
+        .exchange_refresh_token(&RefreshToken::new(used.clone()))
+        .request_async(&http)
+        .await;
+    let news = match answer {
+        Ok(tokens) => {
+            approval.renew(&tokens);
+            Ok(approval.access_token.clone())
+        }
+        Err(RequestTokenError::ServerResponse(error))
+            if *error.error() == BasicErrorResponseType::InvalidGrant =>
+        {
+            // Approvals last six months, or until the user withdraws them.
+            approval.refresh_token.clear();
+            approval.access_token.clear();
+            Err(ENDED)
+        }
+        Err(RequestTokenError::ServerResponse(error)) => {
+            bail!("Spotify refused your app: {error}")
+        }
+        Err(_) => bail!("Spotify's sign-in could not be reached"),
+    };
+    // Keep a newer approval that `rspc login` has saved in the meantime.
+    if Approval::load(&file).is_some_and(|saved| saved.refresh_token == used) {
+        match approval.save(&file) {
+            Ok(()) => account.seen = modified(&file),
+            Err(error) => log::warn!("saving the approval of your Spotify app: {error:#}"),
+        }
+    }
+    news.map_err(|message| {
+        announce(message);
+        anyhow::Error::msg(message)
+    })
 }

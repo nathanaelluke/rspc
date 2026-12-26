@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    fmt::Write as _,
     ops::{Range, RangeInclusive},
     str::FromStr,
 };
@@ -14,7 +13,7 @@ use super::{
     QueuePosition,
     client::Client,
     commands::{
-        IdleEvent, ListFiles, LsInfo, Mounts, Playlist, Song, Status, Update, Volume,
+        IdleEvent, LsInfo, Mounts, Playlist, Song, Status, Update, Volume,
         decoders::Decoders,
         gx::{GxSession, GxStars},
         library::LibraryItem,
@@ -24,9 +23,8 @@ use super::{
         outputs::Outputs,
         status::OnOffOneshot,
         stickers::{Sticker, Stickers, StickersWithFile},
-        volume::Bound,
     },
-    errors::{ErrorCode, MpdError, MpdFailureResponse},
+    errors::MpdError,
     proto_client::{ProtoClient, SocketClient},
     version::Version,
 };
@@ -55,12 +53,7 @@ impl LikedSongsEdit {
 }
 
 #[derive(AsRefStr, Debug)]
-#[allow(dead_code)]
 pub enum SaveMode {
-    #[strum(serialize = "create")]
-    Create,
-    #[strum(serialize = "append")]
-    Append,
     #[strum(serialize = "replace")]
     Replace,
 }
@@ -106,7 +99,6 @@ impl ValueChange {
     }
 }
 
-#[allow(dead_code)]
 pub trait MpdCommand {
     fn send_binary_limit(&mut self, limit: u64) -> MpdResult<()>;
     fn send_password(&mut self, password: &str) -> MpdResult<()>;
@@ -120,7 +112,6 @@ pub trait MpdCommand {
     fn send_start_cmd_list_ok(&mut self) -> MpdResult<()>;
     fn send_execute_cmd_list(&mut self) -> MpdResult<()>;
     fn send_get_volume(&mut self) -> MpdResult<()>;
-    fn send_set_volume(&mut self, volume: Volume) -> MpdResult<()>;
     fn send_volume(&mut self, change: ValueChange) -> MpdResult<()>;
     fn send_crossfade(&mut self, seconds: u32) -> MpdResult<()>;
     fn send_get_current_song(&mut self) -> MpdResult<()>;
@@ -145,7 +136,6 @@ pub trait MpdCommand {
     fn send_add(&mut self, path: &str, position: Option<QueuePosition>) -> MpdResult<()>;
     fn send_clear(&mut self) -> MpdResult<()>;
     fn send_swap_position(&mut self, song1: usize, song2: usize) -> MpdResult<()>;
-    fn send_swap_id(&mut self, id1: u32, id2: u32) -> MpdResult<()>;
     fn send_delete_id(&mut self, id: u32) -> MpdResult<()>;
     fn send_delete_from_queue(&mut self, songs: SingleOrRange) -> MpdResult<()>;
     fn send_playlist_info(&mut self) -> MpdResult<()>;
@@ -158,18 +148,10 @@ pub trait MpdCommand {
         filter: &[Filter<'_>],
         position: Option<QueuePosition>,
     ) -> MpdResult<()>;
-    fn send_search_add(
-        &mut self,
-        filter: &[Filter<'_>],
-        position: Option<QueuePosition>,
-    ) -> MpdResult<()>;
     fn send_list_tag(&mut self, tag: Tag, filter: Option<&[Filter<'_>]>) -> MpdResult<()>;
     fn send_shuffle(&mut self, range: Option<SingleOrRange>) -> MpdResult<()>;
     fn send_list_all(&mut self, path: Option<&str>) -> MpdResult<()>;
     fn send_lsinfo(&mut self, path: Option<&str>) -> MpdResult<()>;
-    fn send_list_files(&mut self, path: Option<&str>) -> MpdResult<()>;
-    fn send_read_picture(&mut self, path: &str) -> MpdResult<String>;
-    fn send_albumart(&mut self, path: &str) -> MpdResult<String>;
     fn send_list_playlists(&mut self) -> MpdResult<()>;
     fn send_list_playlist(&mut self, name: &str) -> MpdResult<()>;
     fn send_list_playlist_info(
@@ -192,12 +174,7 @@ pub trait MpdCommand {
         range: &SingleOrRange,
         target_position: usize,
     ) -> MpdResult<()>;
-    fn send_add_to_playlist(
-        &mut self,
-        playlist_name: &str,
-        uri: &str,
-        target_position: Option<usize>,
-    ) -> MpdResult<()>;
+    fn send_add_to_playlist(&mut self, playlist_name: &str, uri: &str) -> MpdResult<()>;
     fn send_save_queue_as_playlist(&mut self, name: &str, mode: Option<SaveMode>) -> MpdResult<()>;
     fn send_outputs(&mut self) -> MpdResult<()>;
     fn send_toggle_output(&mut self, id: u32) -> MpdResult<()>;
@@ -221,64 +198,30 @@ pub trait MpdCommand {
     fn send_list_partitions(&mut self) -> MpdResult<()>;
     fn send_move_output(&mut self, output_name: &str) -> MpdResult<()>;
     fn send_send_message(&mut self, channel: &str, content: &str) -> MpdResult<()>;
-    fn send_string_normalization_enable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()>;
-    fn send_string_normalization_disable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()>;
-    fn send_string_normalization_all(&mut self) -> MpdResult<()>;
-    fn send_string_normalization_clear(&mut self) -> MpdResult<()>;
 }
 
-#[allow(dead_code)]
 pub trait MpdClient: Sized {
-    fn library_items(&mut self, _kind: &str, _value: &str) -> MpdResult<Vec<LibraryItem>> {
-        Err(MpdError::Generic(
-            "Spotify library actions are not supported by this server".into(),
-        ))
-    }
+    fn library_items(&mut self, kind: &str, value: &str) -> MpdResult<Vec<LibraryItem>>;
 
-    fn gx_session(&mut self) -> MpdResult<GxSession> {
-        Err(MpdError::Generic("GX needs the rspc player".into()))
-    }
+    fn gx_session(&mut self) -> MpdResult<GxSession>;
 
-    fn gx_stars(&mut self) -> MpdResult<GxStars> {
-        Err(MpdError::Generic("GX needs the rspc player".into()))
-    }
+    fn gx_stars(&mut self) -> MpdResult<GxStars>;
 
-    /// Start, stop, next, or set a box to a text.
-    fn gx(&mut self, _action: &str, _args: &[&str]) -> MpdResult<()> {
-        Err(MpdError::Generic("GX needs the rspc player".into()))
-    }
+    /// Runs `rspc_gx_<action>`, such as `add` with a count or `set` with a box
+    /// and its text.
+    fn gx(&mut self, action: &str, args: &[&str]) -> MpdResult<()>;
 
-    fn update_saved_item(&mut self, _uri: &str, _remove: bool) -> MpdResult<usize> {
-        Err(MpdError::Generic(
-            "Spotify library actions are not supported by this server".into(),
-        ))
-    }
+    fn update_saved_item(&mut self, uri: &str, remove: bool) -> MpdResult<usize>;
 
-    fn selection_songs(&mut self, _path: &str) -> MpdResult<Vec<Song>> {
-        Err(MpdError::Generic(
-            "Recursive selections are not supported by this server".into(),
-        ))
-    }
+    fn selection_songs(&mut self, path: &str) -> MpdResult<Vec<Song>>;
 
-    fn selection_info(&mut self, _kind: &str, _value: &str) -> MpdResult<Vec<(String, String)>> {
-        Err(MpdError::Generic(
-            "Selection summaries are not supported by this server".into(),
-        ))
-    }
+    fn selection_info(&mut self, kind: &str, value: &str) -> MpdResult<Vec<(String, String)>>;
 
     /// Bulk catalog actions may resolve many releases; ordinary reads keep their deadline.
     fn with_catalog_timeout<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> MpdResult<T>,
-    ) -> MpdResult<T> {
-        operation(self)
-    }
+    ) -> MpdResult<T>;
 
     fn version(&mut self) -> Version;
     fn config(&mut self) -> Option<&MpdConfig>;
@@ -293,7 +236,6 @@ pub trait MpdClient: Sized {
     fn noidle(&mut self) -> MpdResult<()>;
 
     fn get_volume(&mut self) -> MpdResult<Volume>;
-    fn set_volume(&mut self, volume: Volume) -> MpdResult<()>;
     /// Set playback volume relative to current
     fn volume(&mut self, change: ValueChange) -> MpdResult<()>;
     fn crossfade(&mut self, seconds: u32) -> MpdResult<()>;
@@ -321,10 +263,6 @@ pub trait MpdClient: Sized {
     // Current queue
     fn add(&mut self, path: &str, position: Option<QueuePosition>) -> MpdResult<()>;
     fn clear(&mut self) -> MpdResult<()>;
-    // Swaps the songs at position SONG1 and SONG2 in the current playlist. Zero
-    // based index.
-    fn swap_position(&mut self, song1: usize, song2: usize) -> MpdResult<()>;
-    fn swap_id(&mut self, id1: u32, id2: u32) -> MpdResult<()>;
     fn delete_id(&mut self, id: u32) -> MpdResult<()>;
     fn delete_from_queue(&mut self, songs: SingleOrRange) -> MpdResult<()>;
     fn playlist_info(&mut self) -> MpdResult<Option<Vec<Song>>>;
@@ -333,32 +271,20 @@ pub trait MpdClient: Sized {
     fn move_in_queue(&mut self, from: SingleOrRange, to: QueuePosition) -> MpdResult<()>;
     fn move_id(&mut self, id: u32, to: QueuePosition) -> MpdResult<()>;
     fn find_one(&mut self, filter: &[Filter<'_>]) -> MpdResult<Option<Song>>;
-    fn find_add(&mut self, filter: &[Filter<'_>], position: Option<QueuePosition>)
-    -> MpdResult<()>;
-    fn search_add(
-        &mut self,
-        filter: &[Filter<'_>],
-        position: Option<QueuePosition>,
-    ) -> MpdResult<()>;
     fn list_tag(&mut self, tag: Tag, filter: Option<&[Filter<'_>]>) -> MpdResult<MpdList>;
     /// Shuffles the current queue.
     fn shuffle(&mut self, range: Option<SingleOrRange>) -> MpdResult<()>;
     // Database
-    fn add_random_songs(&mut self, count: usize, filter: Option<&[Filter<'_>]>) -> MpdResult<()>;
+    fn add_random_songs(&mut self, count: usize) -> MpdResult<()>;
     fn add_random_tag(&mut self, count: usize, tag: Tag) -> MpdResult<()>;
     /// Do not use this unless absolutely necessary
     fn list_all(&mut self, path: Option<&str>) -> MpdResult<ListAll>;
     fn lsinfo(&mut self, path: Option<&str>) -> MpdResult<LsInfo>;
     fn artist_album_page(
         &mut self,
-        _artist: &str,
-        _offset: usize,
-    ) -> MpdResult<super::commands::artist_albums::ArtistAlbumPage> {
-        Err(MpdError::Generic(
-            "Artist album paging is not supported by this server".into(),
-        ))
-    }
-    fn list_files(&mut self, path: Option<&str>) -> MpdResult<ListFiles>;
+        artist: &str,
+        offset: usize,
+    ) -> MpdResult<super::commands::artist_albums::ArtistAlbumPage>;
     fn read_picture(&mut self, path: &str) -> MpdResult<Option<Vec<u8>>>;
     fn albumart(&mut self, path: &str) -> MpdResult<Option<Vec<u8>>>;
     // Stored playlists
@@ -369,22 +295,12 @@ pub trait MpdClient: Sized {
         playlist: &str,
         range: Option<SingleOrRange>,
     ) -> MpdResult<Vec<Song>>;
-    fn load_playlist(&mut self, name: &str, position: Option<QueuePosition>) -> MpdResult<()>;
     fn rename_playlist(&mut self, name: &str, new_name: &str) -> MpdResult<()>;
-    fn delete_playlist(&mut self, name: &str) -> MpdResult<()>;
-    fn clear_playlist(&mut self, name: &str) -> MpdResult<()>;
-    fn delete_from_playlist(&mut self, name: &str, songs: &SingleOrRange) -> MpdResult<()>;
     fn move_in_playlist(
         &mut self,
         playlist_name: &str,
         range: &SingleOrRange,
         target_position: usize,
-    ) -> MpdResult<()>;
-    fn add_to_playlist(
-        &mut self,
-        playlist_name: &str,
-        uri: &str,
-        target_position: Option<usize>,
     ) -> MpdResult<()>;
     fn save_queue_as_playlist(&mut self, name: &str, mode: Option<SaveMode>) -> MpdResult<()>;
     fn find_album_art(&mut self, path: &str, order: AlbumArtOrder) -> MpdResult<Option<Vec<u8>>>;
@@ -408,9 +324,8 @@ pub trait MpdClient: Sized {
     fn delete_all_stickers(&mut self, uri: &str) -> MpdResult<()>;
     /// Lists the stickers for the specified object.
     fn list_stickers(&mut self, uri: &str) -> MpdResult<Stickers>;
-    fn list_stickers_multiple(&mut self, uris: &[&str]) -> MpdResult<Vec<Stickers>>;
-    // Searches the sticker database for stickers with the specified name, below
-    // the specified directory (URI).
+    /// Searches the sticker database for stickers with the specified name, below
+    /// the specified directory (URI).
     fn find_stickers(
         &mut self,
         uri: &str,
@@ -426,17 +341,6 @@ pub trait MpdClient: Sized {
     fn move_output(&mut self, output_name: &str) -> MpdResult<()>;
     // Client to client
     fn send_message(&mut self, channel: &str, content: &str) -> MpdResult<()>;
-
-    fn string_normalization_enable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()>;
-    fn string_normalization_disable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()>;
-    fn string_normalization_all(&mut self) -> MpdResult<()>;
-    fn string_normalization_clear(&mut self) -> MpdResult<()>;
 }
 
 impl Client<'_> {
@@ -451,11 +355,6 @@ impl Client<'_> {
             ));
         }
         self.with_catalog_timeout(|client| {
-            let parse_count = |value: &str| {
-                value
-                    .parse::<usize>()
-                    .map_err(|error| MpdError::Parse(error.to_string()))
-            };
             let command = edit.command();
             let (mut added, mut removed) = (0, 0);
             for chunk in uris.chunks(1000) {
@@ -463,11 +362,11 @@ impl Client<'_> {
                 client.execute(&format!("{command} {args}"))?;
                 let values: MpdList = client.read_response()?;
                 match (edit, values.0.as_slice()) {
-                    (LikedSongsEdit::Add, [count]) => added += parse_count(count)?,
-                    (LikedSongsEdit::Remove, [count]) => removed += parse_count(count)?,
+                    (LikedSongsEdit::Add, [count]) => added += count.parse::<usize>()?,
+                    (LikedSongsEdit::Remove, [count]) => removed += count.parse::<usize>()?,
                     (LikedSongsEdit::Toggle, [add_count, remove_count]) => {
-                        added += parse_count(add_count)?;
-                        removed += parse_count(remove_count)?;
+                        added += add_count.parse::<usize>()?;
+                        removed += remove_count.parse::<usize>()?;
                     }
                     _ => return Err(MpdError::Parse("invalid Liked Songs update counts".into())),
                 }
@@ -514,12 +413,7 @@ impl MpdClient for Client<'_> {
                 kind.quote_and_escape(),
                 value.quote_and_escape()
             ))?;
-            let values: MpdList = client.read_response()?;
-            let value = values
-                .0
-                .first()
-                .ok_or_else(|| MpdError::Parse("missing library items".into()))?;
-            serde_json::from_str(value).map_err(|error| MpdError::Parse(error.to_string()))
+            read_json(client)
         })
     }
 
@@ -534,12 +428,11 @@ impl MpdClient for Client<'_> {
                 uri.quote_and_escape()
             ))?;
             let values: MpdList = client.read_response()?;
-            values
+            Ok(values
                 .0
                 .first()
                 .ok_or_else(|| MpdError::Parse("missing library update count".into()))?
-                .parse::<usize>()
-                .map_err(|error| MpdError::Parse(error.to_string()))
+                .parse()?)
         })
     }
 
@@ -557,12 +450,7 @@ impl MpdClient for Client<'_> {
                 kind.quote_and_escape(),
                 value.quote_and_escape()
             ))?;
-            let values: MpdList = client.read_response()?;
-            let value = values
-                .0
-                .first()
-                .ok_or_else(|| MpdError::Parse("missing selection summary".into()))?;
-            serde_json::from_str(value).map_err(|error| MpdError::Parse(error.to_string()))
+            read_json(client)
         })
     }
 
@@ -645,10 +533,6 @@ impl MpdClient for Client<'_> {
 
     fn get_volume(&mut self) -> MpdResult<Volume> {
         self.send_get_volume().and_then(|()| self.read_response())
-    }
-
-    fn set_volume(&mut self, volume: Volume) -> MpdResult<()> {
-        self.send_set_volume(volume).and_then(|()| self.read_ok())
     }
 
     fn volume(&mut self, change: ValueChange) -> MpdResult<()> {
@@ -747,15 +631,6 @@ impl MpdClient for Client<'_> {
         self.send_clear().and_then(|()| self.read_ok())
     }
 
-    fn swap_position(&mut self, song1: usize, song2: usize) -> MpdResult<()> {
-        self.send_swap_position(song1, song2)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn swap_id(&mut self, id1: u32, id2: u32) -> MpdResult<()> {
-        self.send_swap_id(id1, id2).and_then(|()| self.read_ok())
-    }
-
     fn delete_id(&mut self, id: u32) -> MpdResult<()> {
         self.send_delete_id(id).and_then(|()| self.read_ok())
     }
@@ -795,13 +670,9 @@ impl MpdClient for Client<'_> {
         self.with_read_timeout(timeout, |client| {
             if ignore_diacritics && client.supported_commands.contains("stringnormalization") {
                 client.send_start_cmd_list()?;
-                client.send_string_normalization_enable(&[
-                    StringNormalizationFeature::StripDiacritics,
-                ])?;
+                client.execute("stringnormalization enable strip_diacritics")?;
                 client.send_search(filter)?;
-                client.send_string_normalization_disable(&[
-                    StringNormalizationFeature::StripDiacritics,
-                ])?;
+                client.execute("stringnormalization disable strip_diacritics")?;
                 client.send_execute_cmd_list()?;
                 client.read_response()
             } else {
@@ -826,27 +697,6 @@ impl MpdClient for Client<'_> {
         Ok(songs.pop())
     }
 
-    fn find_add(
-        &mut self,
-        filter: &[Filter<'_>],
-        position: Option<QueuePosition>,
-    ) -> MpdResult<()> {
-        self.send_find_add(filter, position)
-            .and_then(|()| self.read_ok())
-    }
-
-    /// Search the database for songs matching FILTER (see Filters) AND add them
-    /// to queue. Parameters have the same meaning as for find, except that
-    /// search is not case sensitive.
-    fn search_add(
-        &mut self,
-        filter: &[Filter<'_>],
-        position: Option<QueuePosition>,
-    ) -> MpdResult<()> {
-        self.send_search_add(filter, position)
-            .and_then(|()| self.read_ok())
-    }
-
     fn list_tag(&mut self, tag: Tag, filter: Option<&[Filter<'_>]>) -> MpdResult<MpdList> {
         self.send_list_tag(tag, filter)
             .and_then(|()| self.read_response())
@@ -856,33 +706,24 @@ impl MpdClient for Client<'_> {
         self.send_shuffle(range).and_then(|()| self.read_ok())
     }
 
-    #[allow(clippy::needless_range_loop)]
-    fn add_random_songs(&mut self, count: usize, filter: Option<&[Filter<'_>]>) -> MpdResult<()> {
-        let mut result = if let Some(filter) = filter {
-            self.find(filter)?
-                .into_iter()
-                .map(|song| song.file)
-                .collect_vec()
-        } else {
-            self.list_all(None)?.into_files().collect_vec()
-        };
+    fn add_random_songs(&mut self, count: usize) -> MpdResult<()> {
+        let mut files = self.list_all(None)?.into_files().collect_vec();
 
-        if result.len() < count {
+        if files.len() < count {
             return Err(MpdError::Generic(format!(
                 "Cannot add {count} songs. The database contains only {} entries.",
-                result.len()
+                files.len()
             )));
         }
-        result.shuffle(&mut rand::rng());
+        files.shuffle(&mut rand::rng());
 
         self.send_start_cmd_list()?;
-        for i in 0..count {
-            self.send_add(&result[i], None)?;
+        for file in &files[..count] {
+            self.send_add(file, None)?;
         }
         self.send_execute_cmd_list().and_then(|()| self.read_ok())
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn add_random_tag(&mut self, count: usize, tag: Tag) -> MpdResult<()> {
         let mut tag_values = self.list_tag(tag.clone(), None)?.0;
 
@@ -892,17 +733,11 @@ impl MpdClient for Client<'_> {
                 tag_values.len()
             )));
         }
-
         tag_values.shuffle(&mut rand::rng());
 
         self.send_start_cmd_list()?;
-        for i in 0..count {
-            let filter = &[Filter::new_with_kind(
-                tag.clone(),
-                std::mem::take(&mut tag_values[i]),
-                FilterKind::Exact,
-            )] as &[_];
-            self.send_find_add(filter, None)?;
+        for value in &tag_values[..count] {
+            self.send_find_add(&[Filter::new(tag.clone(), value)], None)?;
         }
         self.send_execute_cmd_list().and_then(|()| self.read_ok())
     }
@@ -924,10 +759,9 @@ impl MpdClient for Client<'_> {
             .filter(|path| path.starts_with("rspc://"))
             .map(|_| std::time::Duration::from_secs(20));
         self.with_read_timeout(timeout, |client| {
-            Ok(client
+            client
                 .send_lsinfo(path)
-                .and_then(|()| client.read_opt_response())?
-                .unwrap_or_default())
+                .and_then(|()| client.read_response())
         })
     }
 
@@ -941,29 +775,16 @@ impl MpdClient for Client<'_> {
                 "rspc_artist_albums {} {offset}",
                 artist.quote_and_escape()
             ))?;
-            let values: MpdList = client.read_response()?;
-            let value = values
-                .0
-                .first()
-                .ok_or_else(|| MpdError::Parse("missing artist album page".into()))?;
-            serde_json::from_str(value).map_err(|error| MpdError::Parse(error.to_string()))
+            read_json(client)
         })
     }
 
-    fn list_files(&mut self, path: Option<&str>) -> MpdResult<ListFiles> {
-        Ok(self
-            .send_list_files(path)
-            .and_then(|()| self.read_opt_response())?
-            .unwrap_or_default())
-    }
-
     fn read_picture(&mut self, path: &str) -> MpdResult<Option<Vec<u8>>> {
-        self.send_read_picture(path)
-            .and_then(|cmd| self.read_bin(&cmd))
+        self.read_bin(&format!("readpicture {}", path.quote_and_escape()))
     }
 
     fn albumart(&mut self, path: &str) -> MpdResult<Option<Vec<u8>>> {
-        self.send_albumart(path).and_then(|cmd| self.read_bin(&cmd))
+        self.read_bin(&format!("albumart {}", path.quote_and_escape()))
     }
 
     // Stored playlists
@@ -986,28 +807,8 @@ impl MpdClient for Client<'_> {
             .and_then(|()| self.read_response())
     }
 
-    fn load_playlist(&mut self, name: &str, position: Option<QueuePosition>) -> MpdResult<()> {
-        self.send_load_playlist(name, position)
-            .and_then(|()| self.read_ok())
-    }
-
     fn rename_playlist(&mut self, name: &str, new_name: &str) -> MpdResult<()> {
         self.send_rename_playlist(name, new_name)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn delete_playlist(&mut self, name: &str) -> MpdResult<()> {
-        self.send_delete_playlist(name)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn clear_playlist(&mut self, name: &str) -> MpdResult<()> {
-        self.send_delete_playlist(name)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn delete_from_playlist(&mut self, name: &str, range: &SingleOrRange) -> MpdResult<()> {
-        self.send_delete_from_playlist(name, range)
             .and_then(|()| self.read_ok())
     }
 
@@ -1021,68 +822,46 @@ impl MpdClient for Client<'_> {
             .and_then(|()| self.read_ok())
     }
 
-    fn add_to_playlist(
-        &mut self,
-        playlist_name: &str,
-        uri: &str,
-        target_position: Option<usize>,
-    ) -> MpdResult<()> {
-        self.send_add_to_playlist(playlist_name, uri, target_position)
-            .and_then(|()| self.read_ok())
-    }
-
     fn save_queue_as_playlist(&mut self, name: &str, mode: Option<SaveMode>) -> MpdResult<()> {
         self.send_save_queue_as_playlist(name, mode)
             .and_then(|()| self.read_ok())
     }
 
     fn find_album_art(&mut self, path: &str, order: AlbumArtOrder) -> MpdResult<Option<Vec<u8>>> {
-        // path is already escaped in albumart() and read_picture()
-        let first_result = match order {
-            AlbumArtOrder::FileFirst | AlbumArtOrder::FileOnly => self.albumart(path),
-            AlbumArtOrder::EmbeddedFirst | AlbumArtOrder::EmbeddedOnly => self.read_picture(path),
+        let embedded: &[bool] = match order {
+            AlbumArtOrder::EmbeddedFirst => &[true, false],
+            AlbumArtOrder::FileFirst => &[false, true],
+            AlbumArtOrder::EmbeddedOnly => &[true],
+            AlbumArtOrder::FileOnly => &[false],
         };
-        match first_result {
-            Ok(Some(v)) => Ok(Some(v)),
-            Ok(None)
-            | Err(MpdError::Mpd(MpdFailureResponse {
-                code: ErrorCode::NoExist,
-                ..
-            })) => {
-                let second_result = match order {
-                    AlbumArtOrder::FileFirst => self.read_picture(path),
-                    AlbumArtOrder::EmbeddedFirst => self.albumart(path),
-                    AlbumArtOrder::EmbeddedOnly | AlbumArtOrder::FileOnly => {
-                        log::debug!(
-                            "No album art found and no secondary method configured, falling back to placeholder image"
-                        );
-                        Ok(None)
-                    }
-                };
-                match second_result {
-                    Ok(Some(p)) => Ok(Some(p)),
-                    Ok(None) => {
-                        log::debug!("No album art found, falling back to placeholder image");
-                        Ok(None)
-                    }
-                    Err(MpdError::Mpd(MpdFailureResponse {
-                        code: ErrorCode::NoExist,
-                        ..
-                    })) => {
-                        log::debug!("No album art found, falling back to placeholder image");
-                        Ok(None)
-                    }
-                    Err(e) => {
-                        status_error!(error:? = e; "Failed to read picture. {}", e.to_status());
-                        Ok(None)
-                    }
+        // The daemon answers after 12 seconds at the latest, if only with an error.
+        let timeout = self
+            .supported_commands
+            .contains("rspc_identity")
+            .then_some(std::time::Duration::from_secs(20));
+        for &embedded in embedded {
+            let result = self.with_read_timeout(timeout, |client| {
+                if embedded {
+                    client.read_picture(path)
+                } else {
+                    client.albumart(path)
+                }
+            });
+            match result {
+                Ok(Some(art)) => return Ok(Some(art)),
+                Ok(None) => {}
+                Err(MpdError::Mpd(error)) if error.is_no_exist() => {}
+                // The late image would be read as the answer to the next
+                // command. The caller has to reconnect.
+                Err(error @ MpdError::TimedOut(_)) => return Err(error),
+                Err(error) => {
+                    status_error!(error:?; "Failed to read picture. {}", error.to_status());
+                    return Ok(None);
                 }
             }
-            Err(e) => {
-                status_error!(error:? = e; "Failed to read picture. {}", e.to_status());
-                Ok(None)
-            }
         }
+        log::debug!("No album art found, falling back to placeholder image");
+        Ok(None)
     }
 
     // Outputs
@@ -1104,24 +883,23 @@ impl MpdClient for Client<'_> {
 
     // Decoders
     fn decoders(&mut self) -> MpdResult<Decoders> {
-        self.send_decoders().and_then(|()| self.read_response())
+        let mut decoders: Decoders = self.send_decoders().and_then(|()| self.read_response())?;
+        for decoder in &mut decoders.0 {
+            decoder.suffixes.sort();
+            decoder.mime_types.sort();
+        }
+        Ok(decoders)
     }
 
     // Stickers
     fn sticker(&mut self, uri: &str, key: &str) -> MpdResult<Option<Sticker>> {
-        let result: MpdResult<Sticker> = self
+        match self
             .send_sticker(uri, key)
-            .and_then(|()| self.read_response());
-
-        if let Err(MpdError::Mpd(MpdFailureResponse {
-            code: ErrorCode::NoExist,
-            ..
-        })) = result
+            .and_then(|()| self.read_response())
         {
-            return Ok(None);
+            Err(MpdError::Mpd(error)) if error.is_no_exist() => Ok(None),
+            result => result.map(Some),
         }
-
-        result.map(Some)
     }
 
     fn set_sticker(&mut self, uri: &str, key: &str, value: &str) -> MpdResult<()> {
@@ -1142,49 +920,6 @@ impl MpdClient for Client<'_> {
     fn list_stickers(&mut self, uri: &str) -> MpdResult<Stickers> {
         self.send_list_stickers(uri)
             .and_then(|()| self.read_response())
-    }
-
-    /// Resulting `Vec` is of the same length as input `uri`s.
-    /// Default value (empty `HashMap`) is supplied if sticker
-    /// for a specific URI cannot be found or an error is encountered
-    fn list_stickers_multiple(&mut self, uris: &[&str]) -> MpdResult<Vec<Stickers>> {
-        let mut result = Vec::with_capacity(uris.len());
-        let mut list_ended_with_err = false;
-        let mut i = 0;
-
-        while i < uris.len() {
-            self.send_start_cmd_list_ok()?;
-
-            for uri in &uris[i..] {
-                self.send_list_stickers(uri)?;
-            }
-            self.send_execute_cmd_list()?;
-
-            for uri in &uris[i..] {
-                let res: MpdResult<Stickers> = self.read_response();
-                i += 1;
-                match res {
-                    Ok(v) => {
-                        list_ended_with_err = false;
-                        result.push(v);
-                    }
-                    Err(error) => {
-                        log::warn!(error:?, uri; "Tried to find stickers but unexpected error occurred");
-                        result.push(Stickers::default());
-                        list_ended_with_err = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // In case the last sticker was fetched successfully we have to read an
-        // OK as an ack for the whole command list
-        if !list_ended_with_err {
-            self.read_ok()?;
-        }
-
-        Ok(result)
     }
 
     fn find_stickers(
@@ -1223,32 +958,6 @@ impl MpdClient for Client<'_> {
 
     fn send_message(&mut self, channel: &str, content: &str) -> MpdResult<()> {
         self.send_send_message(channel, content)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn string_normalization_enable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()> {
-        self.send_string_normalization_enable(features)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn string_normalization_disable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()> {
-        self.send_string_normalization_disable(features)
-            .and_then(|()| self.read_ok())
-    }
-
-    fn string_normalization_all(&mut self) -> MpdResult<()> {
-        self.send_string_normalization_all()
-            .and_then(|()| self.read_ok())
-    }
-
-    fn string_normalization_clear(&mut self) -> MpdResult<()> {
-        self.send_string_normalization_clear()
             .and_then(|()| self.read_ok())
     }
 }
@@ -1318,10 +1027,6 @@ impl<T: SocketClient> MpdCommand for T {
         } else {
             self.execute("getvol")
         }
-    }
-
-    fn send_set_volume(&mut self, volume: Volume) -> MpdResult<()> {
-        self.execute(&format!("setvol {}", volume.value()))
     }
 
     fn send_volume(&mut self, change: ValueChange) -> MpdResult<()> {
@@ -1437,10 +1142,6 @@ impl<T: SocketClient> MpdCommand for T {
         self.execute(&format!("swap {song1} {song2}"))
     }
 
-    fn send_swap_id(&mut self, id1: u32, id2: u32) -> MpdResult<()> {
-        self.execute(&format!("swapid {id1} {id2}"))
-    }
-
     fn send_delete_id(&mut self, id: u32) -> MpdResult<()> {
         self.execute(&format!("deleteid {id}"))
     }
@@ -1485,19 +1186,6 @@ impl<T: SocketClient> MpdCommand for T {
         ))
     }
 
-    fn send_search_add(
-        &mut self,
-        filter: &[Filter<'_>],
-        position: Option<QueuePosition>,
-    ) -> MpdResult<()> {
-        let query = filter.to_query_str();
-        let query = query.as_str();
-        let position_arg: String =
-            position.map_or(String::new(), |v| format!(" position {}", v.as_mpd_str()));
-        log::debug!(query; "Searching for songs and adding them");
-        self.execute(&format!("searchadd \"({query})\"{position_arg}"))
-    }
-
     fn send_list_tag(&mut self, tag: Tag, filter: Option<&[Filter<'_>]>) -> MpdResult<()> {
         if let Some(filter) = filter {
             self.execute(&format!(
@@ -1532,26 +1220,6 @@ impl<T: SocketClient> MpdCommand for T {
         } else {
             self.execute("lsinfo")
         }
-    }
-
-    fn send_list_files(&mut self, path: Option<&str>) -> MpdResult<()> {
-        if let Some(path) = path {
-            self.execute(&format!("listfiles {}", path.quote_and_escape()))
-        } else {
-            self.execute("listfiles")
-        }
-    }
-
-    fn send_read_picture(&mut self, path: &str) -> MpdResult<String> {
-        let cmd = format!("readpicture {} 0", path.quote_and_escape());
-        self.execute(&cmd)?;
-        Ok(cmd)
-    }
-
-    fn send_albumart(&mut self, path: &str) -> MpdResult<String> {
-        let cmd = format!("albumart {} 0", path.quote_and_escape());
-        self.execute(&cmd)?;
-        Ok(cmd)
     }
 
     fn send_list_playlists(&mut self) -> MpdResult<()> {
@@ -1633,24 +1301,12 @@ impl<T: SocketClient> MpdCommand for T {
         ))
     }
 
-    fn send_add_to_playlist(
-        &mut self,
-        playlist_name: &str,
-        uri: &str,
-        target_position: Option<usize>,
-    ) -> MpdResult<()> {
-        match target_position {
-            Some(target_position) => self.execute(&format!(
-                "playlistadd {} {} {target_position}",
-                playlist_name.quote_and_escape(),
-                uri.quote_and_escape()
-            )),
-            None => self.execute(&format!(
-                "playlistadd {} {}",
-                playlist_name.quote_and_escape(),
-                uri.quote_and_escape()
-            )),
-        }
+    fn send_add_to_playlist(&mut self, playlist_name: &str, uri: &str) -> MpdResult<()> {
+        self.execute(&format!(
+            "playlistadd {} {}",
+            playlist_name.quote_and_escape(),
+            uri.quote_and_escape()
+        ))
     }
 
     fn send_save_queue_as_playlist(&mut self, name: &str, mode: Option<SaveMode>) -> MpdResult<()> {
@@ -1772,42 +1428,6 @@ impl<T: SocketClient> MpdCommand for T {
             content.quote_and_escape(),
         ))
     }
-
-    fn send_string_normalization_enable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()> {
-        debug_assert_ne!(features.len(), 0);
-
-        let mut buf = String::from("stringnormalization enable");
-        for feature in features {
-            buf.push(' ');
-            buf.push_str(feature.as_ref());
-        }
-        self.execute(&buf)
-    }
-
-    fn send_string_normalization_disable(
-        &mut self,
-        features: &[StringNormalizationFeature],
-    ) -> MpdResult<()> {
-        debug_assert_ne!(features.len(), 0);
-
-        let mut buf = String::from("stringnormalization disable");
-        for feature in features {
-            buf.push(' ');
-            buf.push_str(feature.as_ref());
-        }
-        self.execute(&buf)
-    }
-
-    fn send_string_normalization_all(&mut self) -> MpdResult<()> {
-        self.execute("stringnormalization all")
-    }
-
-    fn send_string_normalization_clear(&mut self) -> MpdResult<()> {
-        self.execute("stringnormalization clear")
-    }
 }
 
 /// Sticker operators for filtering stickers in `find_stickers`
@@ -1839,12 +1459,6 @@ impl StickerFilter {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy, strum::Display, strum::AsRefStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum StringNormalizationFeature {
-    StripDiacritics,
-}
-
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct SingleOrRange {
     pub start: usize,
@@ -1863,7 +1477,6 @@ impl From<Range<usize>> for SingleOrRange {
     }
 }
 
-#[allow(dead_code)]
 impl SingleOrRange {
     pub fn single(idx: usize) -> Self {
         Self {
@@ -1890,13 +1503,10 @@ impl SingleOrRange {
 
 #[derive(Debug, PartialEq, Eq, Clone, Display)]
 #[strum(serialize_all = "lowercase")]
-#[allow(unused)]
 pub enum Tag {
-    Any,
     Artist,
     AlbumArtist,
     Album,
-    Title,
     File,
     Genre,
     Custom(String),
@@ -1905,11 +1515,9 @@ pub enum Tag {
 impl Tag {
     fn as_str(&self) -> &str {
         match self {
-            Tag::Any => "Any",
             Tag::Artist => "Artist",
             Tag::AlbumArtist => "AlbumArtist",
             Tag::Album => "Album",
-            Tag::Title => "Title",
             Tag::File => "File",
             Tag::Genre => "Genre",
             Tag::Custom(v) => v,
@@ -1918,7 +1526,6 @@ impl Tag {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum FilterKind {
     Exact,
     NotExact,
@@ -1943,7 +1550,6 @@ impl From<String> for Tag {
     }
 }
 
-#[allow(dead_code)]
 impl<'value> Filter<'value> {
     pub fn new<T: Into<Tag>, V: Into<Cow<'value, str>>>(tag: T, value: V) -> Self {
         Self {
@@ -1953,8 +1559,7 @@ impl<'value> Filter<'value> {
         }
     }
 
-    /// The `tag` and `value` parameters are ignored when the kind is set to
-    /// `Custom`.
+    /// `tag` and `value` are ignored for [`FilterKind::CustomQuery`].
     pub fn new_with_kind<T: Into<Tag>, V: Into<Cow<'value, str>>>(
         tag: T,
         value: V,
@@ -1967,8 +1572,7 @@ impl<'value> Filter<'value> {
         }
     }
 
-    /// The `tag` and `value` parameters are ignored when the kind is set to
-    /// `Custom`.
+    /// `tag` and `value` are ignored for [`FilterKind::CustomQuery`].
     pub fn with_type(mut self, t: FilterKind) -> Self {
         self.kind = t;
         self
@@ -2002,7 +1606,9 @@ impl<'value> Filter<'value> {
             FilterKind::NotRegex => {
                 format!("{} !~ '{}'", self.tag.as_str(), self.value.escape_filter())
             }
-            FilterKind::CustomQuery(query) => query.escape_filter(),
+            // The user has quoted the values. Only the enclosing argument
+            // remains to be escaped.
+            FilterKind::CustomQuery(query) => query.replace('\\', r"\\").replace('"', "\\\""),
         }
     }
 }
@@ -2038,41 +1644,28 @@ impl StrExt for &str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::StrExt;
-
-    #[test]
-    fn strext_test() {
-        let input = String::from("test\\test\",h,");
-
-        let result = input.quote_and_escape();
-
-        assert_eq!(result, "\"test\\\\test\\\",h,\"");
-    }
-}
-
 trait FilterExt {
     fn to_query_str(&self) -> String;
 }
 impl FilterExt for &[Filter<'_>] {
     fn to_query_str(&self) -> String {
         self.iter()
-            .enumerate()
-            .fold(String::new(), |mut acc, (idx, filter)| {
-                if idx > 0 {
-                    let _ = write!(acc, " AND ({})", filter.to_query_str());
-                } else {
-                    let _ = write!(acc, "({})", filter.to_query_str());
-                }
-                acc
-            })
+            .map(|filter| format!("({})", filter.to_query_str()))
+            .join(" AND ")
     }
 }
 
 #[cfg(test)]
 mod strext_tests {
     use crate::mpd::mpd_client::StrExt;
+
+    #[test]
+    fn quotes_and_escapes_arguments() {
+        assert_eq!(
+            "test\\test\",h,".quote_and_escape(),
+            "\"test\\\\test\\\",h,\""
+        );
+    }
 
     #[test]
     fn escapes_correctly() {
@@ -2092,7 +1685,6 @@ mod filter_tests {
     #[test_case(Tag::Artist, "Artist")]
     #[test_case(Tag::Album, "Album")]
     #[test_case(Tag::AlbumArtist, "AlbumArtist")]
-    #[test_case(Tag::Title, "Title")]
     #[test_case(Tag::File, "File")]
     #[test_case(Tag::Genre, "Genre")]
     #[test_case(Tag::Custom("customtag".to_string()), "customtag")]
@@ -2150,6 +1742,23 @@ mod filter_tests {
             input.to_query_str(),
             r"(Album =~ 'the greatest.*\\\\s+[A-Za-z]+$')"
         );
+    }
+
+    #[test]
+    fn custom_queries_keep_both_kinds_of_quotes() {
+        for (query, sent) in [
+            ("Artist == 'mrs singer'", "(Artist == 'mrs singer')"),
+            (r#"Artist == "mrs singer""#, r#"(Artist == \"mrs singer\")"#),
+            (
+                r"Title =~ '\d+' AND (Album == 'it\'s')",
+                r"(Title =~ '\\d+' AND (Album == 'it\\'s'))",
+            ),
+        ] {
+            let input: &[Filter<'_>] =
+                &[Filter::new(String::new(), "")
+                    .with_type(FilterKind::CustomQuery(query.to_owned()))];
+            assert_eq!(input.to_query_str(), sent);
+        }
     }
 
     #[test]

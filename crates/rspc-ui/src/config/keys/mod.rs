@@ -4,10 +4,7 @@ use std::{borrow::Cow, collections::HashMap};
 pub use actions::LogsActions;
 #[cfg(debug_assertions)]
 use actions::LogsActionsFile;
-pub use actions::{
-    AlbumsActions, ArtistsActions, CommonAction, DirectoriesActions, GlobalAction, GxActions,
-    QueueActions, SearchActions,
-};
+pub use actions::{CommonAction, GlobalAction, GxActions, QueueActions};
 use actions::{CommonActionFile, GlobalActionFile, QueueActionsFile};
 pub use key::Key;
 use serde::{Deserialize, Serialize};
@@ -24,17 +21,13 @@ pub mod key;
 pub struct KeyConfig {
     pub global: HashMap<KeySequence, GlobalAction>,
     pub navigation: HashMap<KeySequence, CommonAction>,
-    pub albums: HashMap<KeySequence, AlbumsActions>,
-    pub artists: HashMap<KeySequence, ArtistsActions>,
-    pub directories: HashMap<KeySequence, DirectoriesActions>,
-    pub search: HashMap<KeySequence, SearchActions>,
     #[cfg(debug_assertions)]
     pub logs: HashMap<KeySequence, LogsActions>,
     pub queue: HashMap<KeySequence, QueueActions>,
     pub gx: HashMap<KeySequence, GxActions>,
 }
 
-// It is important here that the deserialization does not put in filled key maps
+// Missing sections must stay empty here: the defaults are merged in by `KeyConfig::try_from`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KeyConfigFile {
     #[serde(default)]
@@ -54,7 +47,6 @@ pub struct KeyConfigFile {
 
 impl Default for KeyConfigFile {
     #[rustfmt::skip]
-    #[allow(unused_imports)]
     fn default() -> Self {
         use GlobalActionFile as G;
         use CommonActionFile as C;
@@ -199,91 +191,58 @@ impl TryFrom<KeyConfigFile> for KeyConfig {
     type Error = anyhow::Error;
 
     fn try_from(value: KeyConfigFile) -> Result<Self, Self::Error> {
+        let global = convert(value.global, |action| Ok(action.into()))?;
+        let navigation = convert(value.navigation, CommonAction::try_from)?;
+        let queue = convert(value.queue, QueueActions::try_from)?;
+        #[cfg(debug_assertions)]
+        let logs = convert(value.logs, |action| Ok(action.into()))?;
+
         if value.clear {
-            Ok(KeyConfig {
-                global: value
-                    .global
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into()))
-                    .collect(),
-                navigation: value
-                    .navigation
-                    .into_iter()
-                    .map(|(k, v)| -> anyhow::Result<_> { Ok((k, v.try_into()?)) })
-                    .collect::<anyhow::Result<_>>()?,
-                albums: HashMap::new(),
-                artists: HashMap::new(),
-                directories: HashMap::new(),
-                search: HashMap::new(),
+            return Ok(KeyConfig {
+                global,
+                navigation,
                 #[cfg(debug_assertions)]
-                logs: value.logs.into_iter().map(|(k, v)| (k, v.into())).collect(),
-                queue: value
-                    .queue
-                    .into_iter()
-                    .map(|(k, v)| -> anyhow::Result<_> { Ok((k, v.try_into()?)) })
-                    .collect::<anyhow::Result<_>>()?,
+                logs,
+                queue,
                 gx: value.gx,
-            })
-        } else {
-            let global: HashMap<KeySequence, GlobalAction> = value
-                .global
-                .into_iter()
-                .map(|(k, v)| (k, v.into()))
-                .collect();
-            let navigation: HashMap<KeySequence, CommonAction> = value
-                .navigation
-                .into_iter()
-                .map(|(k, v)| -> anyhow::Result<_> { Ok((k, v.try_into()?)) })
-                .collect::<anyhow::Result<_>>()?;
-            let queue: HashMap<KeySequence, QueueActions> = value
-                .queue
-                .into_iter()
-                .map(|(k, v)| -> anyhow::Result<_> { Ok((k, v.try_into()?)) })
-                .collect::<anyhow::Result<_>>()?;
-            #[cfg(debug_assertions)]
-            let logs: HashMap<KeySequence, LogsActions> =
-                value.logs.into_iter().map(|(k, v)| (k, v.into())).collect();
-
-            let mut result = KeyConfig::default();
-
-            let all_key_overrides = global
-                .keys()
-                .chain(navigation.keys())
-                .chain(queue.keys())
-                .chain(value.gx.keys());
-            #[cfg(debug_assertions)]
-            let all_key_overrides = all_key_overrides.chain(logs.keys());
-            for key in all_key_overrides {
-                result.global.remove(key);
-                result.navigation.remove(key);
-                result.queue.remove(key);
-                result.gx.remove(key);
-                #[cfg(debug_assertions)]
-                result.logs.remove(key);
-            }
-
-            for (k, v) in global {
-                result.global.insert(k, v);
-            }
-
-            for (k, v) in navigation {
-                result.navigation.insert(k, v);
-            }
-
-            for (k, v) in queue {
-                result.queue.insert(k, v);
-            }
-
-            result.gx.extend(value.gx);
-
-            #[cfg(debug_assertions)]
-            for (k, v) in logs {
-                result.logs.insert(k, v);
-            }
-
-            Ok(result)
+            });
         }
+
+        // A configured key replaces the default binding in every section.
+        let mut result = KeyConfig::default();
+        let overrides = global
+            .keys()
+            .chain(navigation.keys())
+            .chain(queue.keys())
+            .chain(value.gx.keys());
+        #[cfg(debug_assertions)]
+        let overrides = overrides.chain(logs.keys());
+        for key in overrides {
+            result.global.remove(key);
+            result.navigation.remove(key);
+            result.queue.remove(key);
+            result.gx.remove(key);
+            #[cfg(debug_assertions)]
+            result.logs.remove(key);
+        }
+
+        result.global.extend(global);
+        result.navigation.extend(navigation);
+        result.queue.extend(queue);
+        result.gx.extend(value.gx);
+        #[cfg(debug_assertions)]
+        result.logs.extend(logs);
+        Ok(result)
     }
+}
+
+fn convert<A, B>(
+    keys: HashMap<KeySequence, A>,
+    action: impl Fn(A) -> anyhow::Result<B>,
+) -> anyhow::Result<HashMap<KeySequence, B>> {
+    keys.into_iter()
+        .map(|(key, value)| Ok((key, action(value)?)))
+        .collect()
 }
 
 pub trait ToDescription {
@@ -330,10 +289,6 @@ mod tests {
             logs: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), LogsActions::Clear)]),
             queue: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL, }.into(), QueueActions::Play),
                                   (Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::SHIFT, }.into(), QueueActions::JumpToCurrent)]),
-            albums: HashMap::from([]),
-            artists: HashMap::from([]),
-            directories: HashMap::from([]),
-            search: HashMap::from([]),
             gx: HashMap::from([(Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::NONE }.into(), GxActions::NextView)]),
             navigation: HashMap::from([(Key { key: KeyCode::Char('a'), modifiers: KeyModifiers::CONTROL }.into(), CommonAction::Up),
                                        (Key { key: KeyCode::Char('b'), modifiers: KeyModifiers::SHIFT }.into(), CommonAction::Up)]),

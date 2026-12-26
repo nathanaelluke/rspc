@@ -14,7 +14,7 @@ impl Catalog {
         self.drop_expired_artist_views().await;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let _ = tokio::task::spawn_blocking(|| {
-            // Has no preconditions and only releases unused pages.
+            // SAFETY: malloc_trim is thread-safe and takes only a padding size.
             unsafe { libc::malloc_trim(0) }
         })
         .await;
@@ -73,7 +73,7 @@ fn trim_pages(root: &Path, now: SystemTime, max_bytes: u64) -> Result<()> {
         let age = age(&metadata, now);
         // A crash can leave the temporary half of an atomic write.
         let abandoned = name.starts_with(".rspc-") && name.ends_with(".tmp") && age > DAY;
-        let page = name.ends_with(".json") && name != "catalog-versions.json";
+        let page = name.ends_with(".json") && name != VERSIONS;
         if abandoned || page && age > MAX_AGE {
             std::fs::remove_file(path)?;
         } else if page {

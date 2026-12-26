@@ -1,6 +1,6 @@
 //! Parser for the tag predicates emitted by the library browsers and search pane.
 use crate::model::TrackInfo;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 #[derive(Debug, Clone)]
 pub struct Predicate {
     pub tag: String,
@@ -30,17 +30,17 @@ pub fn parse_pairs(args: &[String], search: bool) -> Result<Vec<Predicate>> {
 pub fn parse(input: &str) -> Result<Vec<Predicate>> {
     let mut c = input.chars().peekable();
     let mut result = Vec::new();
-    while let Some(ch) = c.peek().copied() {
-        if ch.is_whitespace() || ch == '(' || ch == ')' {
-            c.next();
-            continue;
+    loop {
+        while c
+            .next_if(|c| c.is_whitespace() || matches!(c, '(' | ')'))
+            .is_some()
+        {}
+        if c.peek().is_none() {
+            return Ok(result);
         }
         let mut tag = String::new();
-        while c
-            .peek()
-            .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-        {
-            tag.push(c.next().unwrap());
+        while let Some(ch) = c.next_if(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) {
+            tag.push(ch);
         }
         ensure!(!tag.is_empty(), "invalid filter token");
         if tag == "AND" {
@@ -50,22 +50,13 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
             tag != "OR" && tag != "NOT",
             "OR/NOT query groups are not supported by the Spotify adapter"
         );
-        while c.peek().is_some_and(|c| c.is_whitespace()) {
-            c.next();
-        }
+        while c.next_if(|c| c.is_whitespace()).is_some() {}
         let mut op = String::new();
-        while c
-            .peek()
-            .is_some_and(|c| !c.is_whitespace() && *c != '\'' && *c != '"')
-        {
-            op.push(c.next().unwrap());
+        while let Some(ch) = c.next_if(|c| !c.is_whitespace() && !matches!(c, '\'' | '"')) {
+            op.push(ch);
         }
-        while c.peek().is_some_and(|c| c.is_whitespace()) {
-            c.next();
-        }
-        let quote = c
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing filter value"))?;
+        while c.next_if(|c| c.is_whitespace()).is_some() {}
+        let quote = c.next().context("missing filter value")?;
         ensure!(
             quote == '\'' || quote == '"',
             "filter values must be quoted"
@@ -74,10 +65,7 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
         let mut closed = false;
         while let Some(ch) = c.next() {
             if ch == '\\' {
-                value.push(
-                    c.next()
-                        .ok_or_else(|| anyhow::anyhow!("truncated escape"))?,
-                );
+                value.push(c.next().context("truncated escape")?);
             } else if ch == quote {
                 closed = true;
                 break;
@@ -107,7 +95,6 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
             regex,
         });
     }
-    Ok(result)
 }
 fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) -> Result<()> {
     match tag {

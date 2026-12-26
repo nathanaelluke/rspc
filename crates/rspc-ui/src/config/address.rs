@@ -35,105 +35,53 @@ impl Default for MpdAddress {
 }
 
 impl MpdAddress {
+    /// The address comes from the command line, the environment or the config,
+    /// in this order. A password belongs to the address it was given with, but
+    /// one from the command line overrides that of any address.
     pub fn resolve(
         addr_from_cli: Option<String>,
         pw_from_cli: Option<String>,
         addr_from_config: String,
         pw_from_config: Option<String>,
     ) -> (MpdAddress, Option<MpdPassword>) {
-        let (cli_addr, cli_pw) = Self::resolve_cli(addr_from_cli, pw_from_cli);
-        let (cfg_addr, cfg_pw) = Self::resolve_config(addr_from_config, pw_from_config);
-        let env = Self::resolve_env();
-
-        if let Some(cli_addr) = cli_addr {
-            return (cli_addr, cli_pw);
-        }
-
-        if let Some(env) = env {
-            return env;
-        }
-
-        (cfg_addr, cfg_pw)
-    }
-
-    fn resolve_config(addr: String, pw: Option<String>) -> (MpdAddress, Option<MpdPassword>) {
-        let expanded = tilde_expand(&addr);
-        let addr = if expanded.starts_with('/') {
-            MpdAddress::SocketPath(expanded.into_owned())
-        } else if let Some(path) = expanded.strip_prefix('@') {
-            MpdAddress::AbstractSocket(path.to_owned())
+        let (addr, pw) = if let Some(addr) = addr_from_cli {
+            (Self::parse(addr), None)
+        } else if let Some(from_env) = Self::resolve_env() {
+            from_env
         } else {
-            MpdAddress::IpAndPort(addr)
+            (Self::parse(addr_from_config), pw_from_config)
         };
 
-        let pw: Option<MpdPassword> = pw.map(|pw| pw.into());
-
-        (addr, pw)
+        (addr, pw_from_cli.or(pw).map(MpdPassword))
     }
 
-    fn resolve_cli(
-        addr_from_cli: Option<String>,
-        pw_from_cli: Option<String>,
-    ) -> (Option<MpdAddress>, Option<MpdPassword>) {
-        let addr = addr_from_cli.map(|addr| {
-            let expanded = tilde_expand(&addr);
-            if expanded.starts_with('/') {
-                MpdAddress::SocketPath(expanded.into_owned())
-            } else if let Some(path) = expanded.strip_prefix('@') {
-                MpdAddress::AbstractSocket(path.to_owned())
-            } else {
-                MpdAddress::IpAndPort(addr)
-            }
-        });
-        let pw: Option<MpdPassword> = pw_from_cli.map(|pw| pw.into());
-
-        (addr, pw)
+    fn parse(addr: String) -> Self {
+        Self::parse_socket(&addr).unwrap_or(MpdAddress::IpAndPort(addr))
     }
 
-    fn resolve_env() -> Option<(MpdAddress, Option<MpdPassword>)> {
-        let mpd_host = ENV.var_os("MPD_HOST");
-        let mpd_host = mpd_host.as_ref().and_then(|v| v.to_str());
-        let mpd_port = ENV.var_os("MPD_PORT");
-        let mpd_port = mpd_port.as_ref().and_then(|v| v.to_str());
-
-        let host = mpd_host?;
-        if !host.starts_with('@')
-            && let Some((password, host)) = host.split_once('@')
-        {
-            let expanded = tilde_expand(host);
-            if expanded.starts_with('/') {
-                Some((
-                    MpdAddress::SocketPath(expanded.into_owned()),
-                    Some(password.to_string().into()),
-                ))
-            } else if let Some(path) = expanded.strip_prefix('@') {
-                Some((
-                    MpdAddress::AbstractSocket(path.to_owned()),
-                    Some(password.to_string().into()),
-                ))
-            } else if let Some(port) = mpd_port {
-                Some((
-                    MpdAddress::IpAndPort(format!("{host}:{port}")),
-                    Some(password.to_string().into()),
-                ))
-            } else {
-                Some((
-                    MpdAddress::IpAndPort(format!("{host}:6600")),
-                    Some(password.to_string().into()),
-                ))
-            }
-        } else {
-            let expanded = tilde_expand(host);
-            if expanded.starts_with('/') {
-                Some((MpdAddress::SocketPath(expanded.into_owned()), None))
-            } else if let Some(path) = expanded.strip_prefix('@') {
-                Some((MpdAddress::AbstractSocket(path.to_owned()), None))
-            } else if let Some(port) = mpd_port {
-                Some((MpdAddress::IpAndPort(format!("{host}:{port}")), None))
-            } else {
-                Some((MpdAddress::IpAndPort(format!("{host}:6600")), None))
-            }
+    fn parse_socket(addr: &str) -> Option<Self> {
+        let expanded = tilde_expand(addr);
+        if expanded.starts_with('/') {
+            return Some(MpdAddress::SocketPath(expanded.into_owned()));
         }
+        expanded
+            .strip_prefix('@')
+            .map(|name| MpdAddress::AbstractSocket(name.to_owned()))
+    }
+
+    fn resolve_env() -> Option<(MpdAddress, Option<String>)> {
+        let host = ENV.var("MPD_HOST").ok()?;
+        let (password, host) = match host.split_once('@') {
+            Some((password, host)) if !password.is_empty() => (Some(password.to_owned()), host),
+            _ => (None, host.as_str()),
+        };
+
+        let addr = Self::parse_socket(host).unwrap_or_else(|| {
+            let port = ENV.var("MPD_PORT").unwrap_or_else(|_| "6600".to_owned());
+            MpdAddress::IpAndPort(format!("{host}:{port}"))
+        });
+
+        Some((addr, password))
     }
 }
 
@@ -141,13 +89,9 @@ impl MpdAddress {
 #[rustfmt::skip]
 #[allow(clippy::unwrap_used, clippy::too_many_arguments, clippy::needless_pass_by_value)]
 mod tests {
-    use std::sync::{LazyLock, Mutex};
-
     use test_case::test_case;
     use crate::shared::env::ENV;
     use super::{MpdAddress, MpdPassword};
-
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     //               CLI Arg              Cli Pass           Config addr     Config pw            MPD_HOST          MPD_PORT                    Expected                          Description
     #[test_case(Some("127.0.0.1:6600"),           None, "127.0.0.1:7600", None,              Some("192.168.0.1"), Some("6601"), MpdAddress::IpAndPort("127.0.0.1:6600".to_string()),                       None ; "prefer CLI over all")]
@@ -172,6 +116,9 @@ mod tests {
     #[test_case(                  None,           None, "@mpd",           Some("secret"),                   None,         None, MpdAddress::AbstractSocket("mpd".to_string()),            Some("secret".into()) ; "abstract socket path from config with password")]
     #[test_case(                  None,           None, "127.0.0.1:7600", None,              Some("secret@@mpd"),         None, MpdAddress::AbstractSocket("mpd".to_string()),            Some("secret".into()) ; "abstract socket path from ENV with password")]
     #[test_case(                  None,           None, "127.0.0.1:7600", Some("secret"),                   None,         None, MpdAddress::IpAndPort("127.0.0.1:7600".to_string()),      Some("secret".into()) ; "ip and port from config with password")]
+    #[test_case(                  None, Some("secret"), "127.0.0.1:7600", None,                             None,         None, MpdAddress::IpAndPort("127.0.0.1:7600".to_string()),      Some("secret".into()) ; "CLI password with address from config")]
+    #[test_case(                  None, Some("secret"), "127.0.0.1:7600", None,        Some("other@192.168.0.1"),         None, MpdAddress::IpAndPort("192.168.0.1:6600".to_string()),    Some("secret".into()) ; "CLI password overrides the one from ENV")]
+    #[test_case(Some("127.0.0.1:6600"),           None, "127.0.0.1:7600", Some("secret"),                   None,         None, MpdAddress::IpAndPort("127.0.0.1:6600".to_string()),                       None ; "config password is not sent to the address from CLI")]
     fn resolves(
         cli_addr: Option<&str>,
         cli_pw: Option<&str>,
@@ -182,15 +129,12 @@ mod tests {
         expected_addr: MpdAddress,
         expected_pw: Option<MpdPassword>
     ) {
-        let _guard = TEST_LOCK.lock().unwrap();
-
-        ENV.clear();
-        ENV.set("HOME".to_string(), "/home/u123".to_string());
+        ENV.set("HOME", "/home/u123");
         if let Some(host) = host {
-            ENV.set("MPD_HOST".to_string(), host.to_string());
+            ENV.set("MPD_HOST", host);
         }
         if let Some(port) = port {
-            ENV.set("MPD_PORT".to_string(), port.to_string());
+            ENV.set("MPD_PORT", port);
         }
 
         let result = MpdAddress::resolve(cli_addr.map(|v| v.to_string()), cli_pw.map(|v| v.to_string()), config_addr.to_string(), config_pw.map(|v| v.to_string()));

@@ -10,28 +10,27 @@ use ratatui::{
 use super::Section;
 use crate::{
     ctx::Ctx,
-    shared::ext::rect::RectExt as _,
     ui::widgets::button::{Button, ButtonGroup, ButtonGroupState},
 };
 
 #[derive(derive_more::Debug, Default)]
 pub struct MultiActionSection<'a> {
-    pub items: Vec<MultiActionItem<'a>>,
-    pub area: Rect,
-    pub selected_idx: Option<usize>,
-    pub current_item_style: Style,
+    items: Vec<MultiActionItem<'a>>,
+    area: Rect,
+    selected_idx: Option<usize>,
+    current_item_style: Style,
     #[debug(skip)]
-    pub actions: Vec<(
+    actions: Vec<(
         &'a str,
         Option<Box<dyn FnOnce(&Ctx, String) + Send + Sync + 'static>>,
     )>,
 }
 
 #[derive(derive_more::Debug)]
-pub struct MultiActionItem<'a> {
-    pub label: String,
-    pub buttons: ButtonGroup<'a>,
-    pub buttons_state: ButtonGroupState,
+struct MultiActionItem<'a> {
+    label: String,
+    buttons: ButtonGroup<'a>,
+    buttons_state: ButtonGroupState,
 }
 
 impl<'a> MultiActionSection<'a> {
@@ -65,11 +64,9 @@ impl<'a> MultiActionSection<'a> {
 
     pub fn build(&mut self) {
         for item in &mut self.items {
-            let mut buttons = std::mem::take(&mut item.buttons);
-            for action in &mut self.actions {
-                buttons = buttons.add_button(Button::default().label(action.0));
+            for (label, _) in &self.actions {
+                item.buttons.add_button(Button::default().label(label));
             }
-            item.buttons = buttons;
         }
     }
 }
@@ -95,20 +92,16 @@ impl Section for MultiActionSection<'_> {
         self.selected_idx.is_some()
     }
 
-    fn right(&mut self) -> bool {
+    fn right(&mut self) {
         if let Some(idx) = self.selected_idx {
             self.items[idx].buttons_state.next();
         }
-
-        true
     }
 
-    fn left(&mut self) -> bool {
+    fn left(&mut self) {
         if let Some(idx) = self.selected_idx {
             self.items[idx].buttons_state.prev();
         }
-
-        true
     }
 
     fn selected(&self) -> Option<usize> {
@@ -125,14 +118,14 @@ impl Section for MultiActionSection<'_> {
 
     fn confirm(&mut self, ctx: &Ctx) -> Result<bool> {
         if let Some(selected_idx) = self.selected_idx {
-            let label = std::mem::take(&mut self.items[selected_idx].label);
-            let selected_button = self.items[selected_idx].buttons_state.selected;
-            if let Some(cb) = self.actions[selected_button].1.take() {
-                (cb)(ctx, label);
+            let item = &self.items[selected_idx];
+            if let Some(cb) = self.actions[item.buttons_state.selected].1.take() {
+                (cb)(ctx, item.label.clone());
+                return Ok(true);
             }
         }
 
-        Ok(true)
+        Ok(false)
     }
 
     fn len(&self) -> usize {
@@ -146,10 +139,10 @@ impl Section for MultiActionSection<'_> {
     fn render(&mut self, area: Rect, buf: &mut Buffer, filter: Option<&str>, ctx: &Ctx) {
         self.area = area;
 
-        for (idx, item) in self.items.iter_mut().enumerate() {
+        for ((idx, item), row) in self.items.iter_mut().enumerate().zip(area.rows()) {
             let mut text = Text::raw(&item.label);
 
-            if self.selected_idx.is_some_and(|i| i == idx) {
+            if self.selected_idx == Some(idx) {
                 text = text.style(self.current_item_style);
             } else if let Some(f) = filter
                 && item.label.to_lowercase().contains(f)
@@ -157,16 +150,14 @@ impl Section for MultiActionSection<'_> {
                 text = text.style(ctx.config.theme.highlighted_item_style);
             }
 
-            let mut item_area = area.shrink_from_top(idx as u16);
-            item_area.height = 1;
             let [label_area, buttons_area] =
                 Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                     .spacing(1)
-                    .areas(item_area);
+                    .areas(row);
 
             text.render(label_area, buf);
 
-            if self.selected_idx.is_some_and(|i| i == idx) {
+            if self.selected_idx == Some(idx) {
                 item.buttons.set_active_style(self.current_item_style);
             } else {
                 item.buttons.set_active_style(Style::default());
@@ -182,19 +173,12 @@ impl Section for MultiActionSection<'_> {
             return;
         }
 
-        let items_len = self.items.len();
-        for item in &mut self.items {
-            let idx = position.y.saturating_sub(self.area.y) as usize;
-            if idx < items_len {
-                self.selected_idx = Some(idx);
-            } else {
-                self.selected_idx = None;
-            }
-
-            let res = item.buttons.get_button_idx_at(position);
-            if let Some(idx) = res {
-                item.buttons_state.select(idx);
-            }
+        let idx = usize::from(position.y - self.area.y);
+        self.selected_idx = Some(idx).filter(|idx| *idx < self.items.len());
+        if let Some(item) = self.items.get_mut(idx)
+            && let Some(button) = item.buttons.get_button_idx_at(position)
+        {
+            item.buttons_state.select(button);
         }
     }
 

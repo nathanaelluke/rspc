@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use enum_map::EnumMap;
 use itertools::Itertools;
 use ratatui::{Frame, prelude::Rect, widgets::ListState};
@@ -37,6 +37,7 @@ pub struct DirectoriesPane {
 
 const INIT: &str = "init";
 const FETCH_DATA: &str = "fetch_data";
+const LIKED_SONGS: &str = "Liked Songs";
 
 impl DirectoriesPane {
     pub fn new(ctx: &Ctx) -> Self {
@@ -52,15 +53,15 @@ impl DirectoriesPane {
 
     pub fn liked_songs(ctx: &Ctx) -> Self {
         Self {
-            root: Some("Liked Songs"),
+            root: Some(LIKED_SONGS),
             target: PaneType::LikedSongs,
             ..Self::new(ctx)
         }
     }
 
     fn is_liked_songs(&self) -> bool {
-        self.root == Some("Liked Songs")
-            || self.rspc && matches!(self.stack.path().as_slice(), [root] if root == "Liked Songs")
+        self.root == Some(LIKED_SONGS)
+            || self.rspc && matches!(self.stack.path().as_slice(), [root] if root == LIKED_SONGS)
     }
 
     fn request_library(&self, ctx: &Ctx) {
@@ -68,7 +69,7 @@ impl DirectoriesPane {
         let playlist_display_mode = ctx.config.show_playlists_in_browser;
         let path =
             (self.root.is_none() && self.is_liked_songs()).then(|| self.stack.path().clone());
-        let root = self.root.or(path.as_ref().map(|_| "Liked Songs"));
+        let root = self.root.or(path.as_ref().map(|_| LIKED_SONGS));
         ctx.query()
             .id(if path.is_some() { FETCH_DATA } else { INIT })
             .replace_id(INIT)
@@ -169,12 +170,13 @@ impl Pane for DirectoriesPane {
         ctx: &Ctx,
     ) -> Result<()> {
         match (id, data) {
-            (FETCH_DATA, MpdQueryResult::DirOrSong { data, path }) => {
-                let Some(path) = path else {
-                    log::error!(path:?, current_path:? = self.stack().path(); "Cannot insert data because path is not provided");
-                    return Ok(());
-                };
-
+            (
+                FETCH_DATA,
+                MpdQueryResult::DirOrSong {
+                    data,
+                    path: Some(path),
+                },
+            ) => {
                 self.stack_mut().insert(path, data);
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
@@ -199,7 +201,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
         match self.stack.path().as_slice() {
             [root, playlist] if root == "Playlists" => Some(format!("playlist:{playlist}")),
             [root, album] if root == "Albums" => Some(format!("album:{album}")),
-            [root] if root == "Liked Songs" => Some("library:liked".into()),
+            [root] if root == LIKED_SONGS => Some("library:liked".into()),
             _ => None,
         }
     }
@@ -208,7 +210,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
         match self.stack.path().as_slice() {
             [root] if root == "Playlists" => Some(format!("playlist:{}", selected.as_path())),
             [root] if root == "Albums" => Some(format!("album:{}", selected.as_path())),
-            [] if selected.as_path() == "Liked Songs" => Some("library:liked".into()),
+            [] if selected.as_path() == LIKED_SONGS => Some("library:liked".into()),
             _ => None,
         }
     }
@@ -281,11 +283,11 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                     FilterKind::StartsWith,
                 )])?,
                 DirOrSong::Dir {
-                    name,
+                    full_path,
                     playlist: true,
                     ..
-                } => client.list_playlist_info(&name, None)?,
-                DirOrSong::Song(song) => vec![song.clone()],
+                } => client.list_playlist_info(&full_path, None)?,
+                DirOrSong::Song(song) => vec![song],
             })
         }
     }
@@ -319,23 +321,15 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                                 .map(DirOrSong::Song)
                                 .collect()
                         } else {
-                            match client.lsinfo(Some(&request_path)) {
-                                Ok(val) => val,
-                                Err(err) => {
-                                    log::error!(error:? = err; "Failed to get lsinfo for dir");
-                                    return Ok(MpdQueryResult::DirOrSong {
-                                        data: Vec::new(),
-                                        path: None,
-                                    });
-                                }
-                            }
-                            .0
-                            .into_iter()
-                            .filter_map(|v| v.into_dir_or_song(playlist_display_mode))
-                            .sorted_by(|a, b| {
-                                a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
-                            })
-                            .collect()
+                            client
+                                .lsinfo(Some(&request_path))
+                                .context("Cannot list the directory")?
+                                .into_iter()
+                                .filter_map(|v| v.into_dir_or_song(playlist_display_mode))
+                                .sorted_by(|a, b| {
+                                    a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
+                                })
+                                .collect()
                         };
 
                         Ok(MpdQueryResult::DirOrSong {
@@ -382,28 +376,17 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
             })
             .collect_vec();
 
-        let hovered_idx = if dir_or_playlist_found {
-            None
-        } else {
-            // We are not adding any playlists or directories so autoplay on hovered item
-            // can work
-            if let Some(curr) = self.stack().current().selected() {
-                items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, item)| {
-                        if let Enqueue::File { path } = item {
-                            Some((idx, path))
-                        } else {
-                            None
-                        }
-                    })
-                    .find(|(_, path)| path == &&curr.dir_name_or_file())
-                    .map(|(idx, _)| idx)
-            } else {
-                None
-            }
-        };
+        // Playlists and directories become many songs, so a position in this list
+        // would not be that of the hovered song.
+        let hovered = self
+            .stack
+            .current()
+            .selected()
+            .filter(|_| !dir_or_playlist_found)
+            .map(DirStackItem::as_path);
+        let hovered_idx = items.iter().position(
+            |item| matches!(item, Enqueue::File { path } if hovered == Some(path.as_str())),
+        );
 
         (items, hovered_idx)
     }
@@ -428,5 +411,59 @@ mod rspc_tests {
             DirectoriesPane::new(&ctx).request_path(opaque, display),
             opaque
         );
+    }
+
+    /// Answers one request with this text and returns the request.
+    fn answer(
+        reply: &'static str,
+        request: impl FnOnce(&mut Client<'_>) -> Result<Vec<Song>>,
+    ) -> (String, Vec<Song>) {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+            time::Duration,
+        };
+
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("mpd");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client");
+            stream.write_all(b"OK MPD 0.24.0\n").expect("greeting");
+            let mut lines = BufReader::new(stream.try_clone().expect("stream")).lines();
+            loop {
+                let line = lines.next().expect("request").expect("line");
+                if line.starts_with("listplaylistinfo") {
+                    stream.write_all(reply.as_bytes()).expect("reply");
+                    return line;
+                }
+                stream.write_all(b"OK\n").expect("reply");
+            }
+        });
+        let mut client = Client::init(
+            crate::config::address::MpdAddress::SocketPath(path.display().to_string()),
+            None,
+            "",
+            None,
+            false,
+            (Duration::from_secs(5), Duration::from_secs(5)),
+        )
+        .expect("connect");
+        let songs = request(&mut client).expect("songs");
+        (server.join().expect("server"), songs)
+    }
+
+    #[rstest]
+    fn songs_of_a_playlist_file_in_a_folder_are_listed_by_its_path(ctx: Ctx) {
+        let playlist = DirOrSong::Dir {
+            name: "mix.m3u".into(),
+            full_path: "folder/mix.m3u".into(),
+            last_modified: chrono::Utc::now(),
+            playlist: true,
+        };
+        let songs = DirectoriesPane::new(&ctx).list_songs_in_item(playlist);
+        let (request, songs) = answer("file: song.flac\nOK\n", songs);
+        assert!(request.contains("folder/mix.m3u"), "{request}");
+        assert_eq!(songs[0].file, "song.flac");
     }
 }

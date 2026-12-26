@@ -27,22 +27,12 @@ impl<S: State> StringCompareBuilder<S> {
 }
 
 fn strip_the(input: &str) -> &str {
-    if input.len() < 4 {
-        return input;
-    }
-
-    let Some(s) = input.get(..4) else {
-        return input;
-    };
-
-    if s == "THE " || s == "the " || s == "The " {
-        return &input[4..];
-    }
-
-    return input;
+    ["the ", "The ", "THE "]
+        .into_iter()
+        .find_map(|the| input.strip_prefix(the))
+        .unwrap_or(input)
 }
 
-#[allow(unused)]
 impl StringCompare {
     pub fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
         let a = if self.ignore_leading_the_in_a {
@@ -60,25 +50,6 @@ impl StringCompare {
             UniCase::new(a).cmp(&UniCase::new(b))
         } else {
             a.cmp(b)
-        }
-    }
-
-    pub fn eq(&self, a: &str, b: &str) -> bool {
-        let a = if self.ignore_leading_the_in_a {
-            strip_the(a)
-        } else {
-            a
-        };
-        let b = if self.ignore_leading_the_in_b {
-            strip_the(b)
-        } else {
-            b
-        };
-
-        if self.fold_case {
-            UniCase::new(a) == UniCase::new(b)
-        } else {
-            a == b
         }
     }
 }
@@ -168,6 +139,6 @@ mod test {
             .fold_case(true)
             .build();
 
-        assert_eq!(cmp.eq(a, b), expected);
+        assert_eq!(cmp.compare(a, b).is_eq(), expected);
     }
 }

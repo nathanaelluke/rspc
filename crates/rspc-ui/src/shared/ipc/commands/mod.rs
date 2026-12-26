@@ -1,92 +1,172 @@
-use std::{path::PathBuf, time::Duration};
-
-use anyhow::{Context, Result};
-use index_lrc::IndexLrcCommand;
-use keybind::KeybindCommand;
-use query_tab::QueryCommand;
-use set::SetIpcCommand;
-use status_message::StatusMessageCommand;
-use switch_tab::SwitchTabCommand;
-use tmux::TmuxHookCommand;
-
-use super::SocketCommand;
-use crate::{
-    config::cli::{RemoteCmd, SetCommand},
-    shared::config_read::read_config_file,
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
-pub(super) mod index_lrc;
-pub mod keybind;
-pub(super) mod query_tab;
-pub(super) mod set;
-pub(super) mod status_message;
-pub mod switch_tab;
-pub(super) mod tmux;
+use anyhow::{Context, Result};
+use crossbeam::channel::Sender;
+use crossterm::event::KeyEvent;
+use serde::{Deserialize, Serialize};
 
-impl TryFrom<&RemoteCmd> for SocketCommand {
+use super::ipc_stream::IpcStream;
+use crate::{
+    AppEvent, WorkRequest,
+    config::{
+        ConfigFile,
+        cli::{self, RemoteCmd, RemoteCommandQuery, SetCommand},
+        keys::key::KeySequence,
+        theme::{UiConfig, UiConfigFile},
+    },
+    shared::{
+        config_read::{read_config_file, read_theme_file},
+        events::Level,
+    },
+};
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum SocketCommand {
+    IndexLrc {
+        path: PathBuf,
+    },
+    StatusMessage {
+        message: String,
+        level: Level,
+        timeout: Duration,
+    },
+    TmuxHook {
+        hook: String,
+    },
+    Set(SetIpcCommand),
+    Keybind {
+        key: String,
+    },
+    SwitchTab {
+        tab: String,
+    },
+    Query {
+        targets: Vec<RemoteCommandQuery>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum SetIpcCommand {
+    Config(Box<ConfigFile>),
+    Theme(Box<UiConfigFile>),
+}
+
+impl TryFrom<RemoteCmd> for SocketCommand {
     type Error = anyhow::Error;
 
-    fn try_from(value: &RemoteCmd) -> Result<Self> {
-        log::debug!(value:?; "Got remote command");
-
-        match value {
-            RemoteCmd::IndexLrc { path } => Ok(SocketCommand::IndexLrc(IndexLrcCommand {
-                path: path.clone(),
-            })),
+    fn try_from(command: RemoteCmd) -> Result<Self> {
+        Ok(match command {
+            RemoteCmd::IndexLrc { path } => Self::IndexLrc { path },
             RemoteCmd::Status {
                 message,
                 level,
                 timeout,
-            } => Ok(SocketCommand::StatusMessage(StatusMessageCommand {
+            } => Self::StatusMessage {
                 level: match level {
-                    crate::config::cli::Level::Info => crate::shared::events::Level::Info,
-                    crate::config::cli::Level::Error => crate::shared::events::Level::Error,
-                    crate::config::cli::Level::Warn => crate::shared::events::Level::Warn,
+                    cli::Level::Info => Level::Info,
+                    cli::Level::Error => Level::Error,
+                    cli::Level::Warn => Level::Warn,
                 },
-                message: message.clone(),
-                timeout: Duration::from_millis(*timeout),
-            })),
-            RemoteCmd::Tmux { hook } => Ok(SocketCommand::TmuxHook(TmuxHookCommand {
-                hook: hook.clone(),
-            })),
-            RemoteCmd::Set {
-                command: SetCommand::Config { path },
-            } if path == "-" => Ok(SocketCommand::Set(Box::new(SetIpcCommand::Config(
-                ron::de::from_reader(std::io::stdin())?,
-            )))),
+                message,
+                timeout: Duration::from_millis(timeout),
+            },
+            RemoteCmd::Tmux { hook } => Self::TmuxHook { hook },
             RemoteCmd::Set {
                 command: SetCommand::Config { path },
             } => {
-                let file = read_config_file(&PathBuf::from(&path))
-                    .with_context(|| format!("Failed to open config file {path}"))?;
-                Ok(SocketCommand::Set(Box::new(SetIpcCommand::Config(file))))
+                let config = if path == "-" {
+                    ron::de::from_reader(std::io::stdin())?
+                } else {
+                    read_config_file(Path::new(&path))
+                        .with_context(|| format!("Failed to read config file {path}"))?
+                };
+                Self::Set(SetIpcCommand::Config(Box::new(config)))
             }
             RemoteCmd::Set {
                 command: SetCommand::Theme { path },
-            } if path == "-" => Ok(SocketCommand::Set(Box::new(SetIpcCommand::Theme(
-                ron::de::from_reader(std::io::stdin())?,
-            )))),
-            RemoteCmd::Set {
-                command: SetCommand::Theme { path },
             } => {
-                let pathbuf = PathBuf::from(&path);
-                let file = std::fs::File::open(&pathbuf)
-                    .with_context(|| format!("Failed to open theme file {path}"))?;
-                let read = std::io::BufReader::new(file);
+                let theme = if path == "-" {
+                    ron::de::from_reader(std::io::stdin())?
+                } else {
+                    read_theme_file(Path::new(&path))
+                        .with_context(|| format!("Failed to read theme file {path}"))?
+                };
+                Self::Set(SetIpcCommand::Theme(Box::new(theme)))
+            }
+            RemoteCmd::Keybind { key } => Self::Keybind { key },
+            RemoteCmd::SwitchTab { tab } => Self::SwitchTab { tab },
+            RemoteCmd::Query { targets } => Self::Query { targets },
+        })
+    }
+}
 
-                Ok(SocketCommand::Set(Box::new(SetIpcCommand::Theme(
-                    ron::de::from_reader(read)?,
-                ))))
+impl SocketCommand {
+    pub(crate) fn execute(
+        self,
+        event_tx: &Sender<AppEvent>,
+        work_tx: &Sender<WorkRequest>,
+        stream: IpcStream,
+    ) -> Result<()> {
+        let result = match self {
+            Self::Query { targets } => {
+                // Only the event loop has the current tab. It sends the response.
+                event_tx.send(AppEvent::IpcQuery { stream, targets })?;
+                return Ok(());
             }
-            RemoteCmd::Keybind { key } => {
-                Ok(SocketCommand::Keybind(KeybindCommand { key: key.clone() }))
-            }
-            RemoteCmd::SwitchTab { tab } => Ok(SocketCommand::SwitchTab(SwitchTabCommand {
-                tab: tab.clone(),
-            })),
-            RemoteCmd::Query { targets } => Ok(SocketCommand::Query(QueryCommand {
-                targets: targets.clone(),
-            })),
+            Self::IndexLrc { path } => work_tx
+                .send(WorkRequest::IndexSingleLrc { path })
+                .map_err(Into::into),
+            Self::StatusMessage {
+                message,
+                level,
+                timeout,
+            } => event_tx
+                .send(AppEvent::Status(message, level, timeout))
+                .map_err(Into::into),
+            Self::TmuxHook { hook } => event_tx
+                .send(AppEvent::TmuxHook { hook })
+                .map_err(Into::into),
+            Self::SwitchTab { tab } => event_tx
+                .send(AppEvent::RemoteSwitchTab { tab_name: tab })
+                .map_err(Into::into),
+            Self::Set(command) => command
+                .into_event()
+                .and_then(|event| Ok(event_tx.send(event)?)),
+            Self::Keybind { key } => key
+                .parse::<KeySequence>()
+                .with_context(|| format!("Failed to parse key '{key}'"))
+                .and_then(|keys| {
+                    for key in keys {
+                        event_tx.send(AppEvent::UserKeyInput(KeyEvent::new(
+                            key.key,
+                            key.modifiers,
+                        )))?;
+                    }
+                    Ok(())
+                }),
+        };
+        if let Err(err) = &result {
+            stream.error(&format!("{err:#}"))?;
+        } else {
+            stream.success()?;
         }
+        result
+    }
+}
+
+impl SetIpcCommand {
+    fn into_event(self) -> Result<AppEvent> {
+        Ok(match self {
+            Self::Config(config) => AppEvent::ConfigChanged {
+                config: Box::new(config.into_config(UiConfig::default(), None, None, true)?),
+                keep_old_theme: true,
+            },
+            Self::Theme(theme) => AppEvent::ThemeChanged {
+                theme: Box::new((*theme).try_into()?),
+            },
+        })
     }
 }

@@ -1,5 +1,22 @@
 use super::*;
 
+#[tokio::test]
+async fn response_limit_covers_unterminated_lines_and_binary_data() {
+    for data in [b"an unterminated line".as_slice(), b"binary: 3\nabc\n"] {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(data).await.unwrap();
+        drop(peer);
+        let mut wire = Wire::new(Box::new(client));
+        let error = wire.read_response(13).await.unwrap_err();
+        assert_eq!(error.to_string(), "MPD response is too large");
+    }
+
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"binary: 3\nabc\nOK\n").await.unwrap();
+    let mut wire = Wire::new(Box::new(client));
+    assert_eq!(wire.read_response(14).await.unwrap(), b"binary: 3\nabc\n");
+}
+
 fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Player {
     let (client, server) = UnixStream::pair().unwrap();
     drop(server);
@@ -23,6 +40,12 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
         done: watch::channel(false).0,
         lease_path,
     }
+}
+
+/// A player that has lost its connection and finds no MPD to connect to.
+pub(in crate::daemon) fn unreachable_player(directory: &Path) -> Arc<Player> {
+    let lease = directory.join("lease.json");
+    Arc::new(expired_player(Settings::discover(), lease, false))
 }
 
 fn scripted_peer(
@@ -195,6 +218,72 @@ async fn library_reads_reconnect_but_uncertain_writes_are_never_replayed() {
         .await
         .unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_library_request_keeps_the_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = directory.path().join("mpd.sock");
+    let listener = tokio::net::UnixListener::bind(&address).unwrap();
+    let library = Library::with_settings(Settings {
+        address: address.to_string_lossy().into_owned(),
+        password: None,
+    });
+    // The peer accepts only one connection.
+    let server = scripted_peer(
+        listener,
+        vec![
+            (
+                "albumart \"plain.flac\" 0",
+                "ACK [50@0] {albumart} No file exists\n",
+            ),
+            ("status", "volume: 40\nOK\n"),
+        ],
+    );
+    let artwork = library.artwork("albumart", "plain.flac", 0, DEFAULT_BINARY_LIMIT);
+    assert!(artwork.await.unwrap_err().is::<CommandFailure>());
+    assert!(library.wire.lock().await.is_some());
+    assert_eq!(library.volume().await, Some(40));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_library_change_is_announced_after_the_old_listing_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = directory.path().join("mpd.sock");
+    let listener = tokio::net::UnixListener::bind(&address).unwrap();
+    let library = Arc::new(Library::with_settings(Settings {
+        address: address.to_string_lossy().into_owned(),
+        password: None,
+    }));
+    *library.cached.lock().await = Some((Instant::now(), Arc::default()));
+    let server = scripted_peer(
+        listener,
+        vec![(
+            "idle database stored_playlist update",
+            "changed: database\nOK\n",
+        )],
+    );
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    library.watch(tx);
+    let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(update.event, AudioEvent::LibraryChanged));
+    assert!(library.cached.lock().await.is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::with_settings(Settings::discover());
+    let path = directory.path().join("one\nTitle: two.flac");
+    std::fs::write(&path, b"").unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let error = library.resolve(url.as_str()).await.unwrap_err();
+    assert_eq!(error.to_string(), "invalid MPD argument");
 }
 
 #[tokio::test]
@@ -691,7 +780,7 @@ async fn check_load_volume(
     let (done, _) = watch::channel(false);
     let directory = tempfile::tempdir().unwrap();
     let player = Player {
-        settings: Settings::default(),
+        settings: Settings::discover(),
         state: Mutex::new(PlayerState {
             wire: Wire::new(Box::new(client)),
             lease: Some(Lease {
@@ -853,7 +942,7 @@ fn connected_player(
             server.flush().await.unwrap();
         }
     });
-    let mut player = expired_player(Settings::default(), lease_path, true);
+    let mut player = expired_player(Settings::discover(), lease_path, true);
     player.state.get_mut().wire = Wire::new(Box::new(client));
     (player, task)
 }

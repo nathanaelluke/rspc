@@ -114,15 +114,6 @@ impl State {
             }
             return out;
         }
-        if kind == "error" {
-            out.push(AudioEvent::Error(
-                v["message"]
-                    .as_str()
-                    .unwrap_or("Soloist command failed")
-                    .into(),
-            ));
-            return out;
-        }
         if kind == "volume_changed" {
             out.extend(self.volume_event(v));
             return out;
@@ -337,7 +328,6 @@ fn track_from_entity(entity: &Value) -> Option<TrackInfo> {
         .collect();
     Some(TrackInfo {
         uri: Some(uri.into()),
-        genres: Vec::new(),
         id: uri.strip_prefix("spotify:track:").map(str::to_owned),
         name: d["identity"]["name"].as_str().unwrap_or(uri).into(),
         artists: artist_refs.iter().map(|a| a.name.clone()).collect(),
@@ -371,16 +361,14 @@ fn track_from_entity(entity: &Value) -> Option<TrackInfo> {
             })
             .and_then(|cover| cover["url"].as_str())
             .map(str::to_owned),
-        is_playable: true,
-        is_local: false,
-        track_number: 0,
-        disc_number: 0,
         explicit: d["playback"]["content_ratings"]
             .as_array()
             .is_some_and(|ratings| ratings.iter().any(|r| r == "explicit")),
-        release_date: None,
-        added_at: None,
+        ..TrackInfo::default()
     })
+}
+fn frame(value: &Value) -> Message {
+    Message::Text(value.to_string().into())
 }
 struct Request {
     value: Value,
@@ -502,19 +490,29 @@ async fn store_key(executable: &Path, data: &Path, key: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn key_file() -> PathBuf {
+fn key_file() -> PathBuf {
     crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/soloist-api-key")
 }
 pub(crate) fn api_key() -> Result<String> {
-    let key = std::env::var("RSPC_SOLOIST_API_KEY")
-        .ok()
-        .or_else(|| std::fs::read_to_string(key_file()).ok())
-        .context("Soloist API key missing; run rspc login to add it")?;
+    let key = match std::env::var("RSPC_SOLOIST_API_KEY") {
+        Ok(key) => key,
+        Err(_) => read_key(&key_file())?,
+    };
     ensure!(
         !key.trim().is_empty(),
         "Soloist API key is empty; run rspc login to add it"
     );
     Ok(key.trim().into())
+}
+fn read_key(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Soloist API key missing; run rspc login to add it")
+        }
+        key => {
+            key.with_context(|| format!("Cannot read the Soloist API key in {}", path.display()))
+        }
+    }
 }
 /// Reject text that cannot be a key. Spotify checks the key itself at login.
 pub(crate) fn check_api_key(key: &str) -> Result<()> {
@@ -582,11 +580,12 @@ impl Soloist {
             );
         }
         use std::os::unix::fs::OpenOptionsExt;
+        let log_path = crate::paths::state().join("soloist.log");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(crate::paths::state().join("soloist.log"))?;
+            .open(&log_path)?;
         let mut command = Command::new(executable);
         command.args(["-n", "rspc"]);
         if !private_key {
@@ -612,7 +611,8 @@ impl Soloist {
         let (endpoint, socket) = loop {
             if let Some(status) = child.try_wait()? {
                 bail!(
-                    "Soloist exited with {status}; check ~/.local/state/rspc/soloist.log (exit 10 means update required)"
+                    "Soloist exited with {status}; check {} (exit 10 means update required)",
+                    log_path.display()
                 );
             }
             let owner = tokio::fs::read_to_string(data.join("soloist.pid"))
@@ -715,8 +715,7 @@ impl Soloist {
                         let _ = request.done.send(Err(anyhow::anyhow!("Soloist command expired before dispatch")));
                         continue;
                     }
-                    let message = Message::Text(request.value.to_string().into());
-                    match tokio::time::timeout_at(request.deadline.into(), socket.send(message)).await {
+                    match tokio::time::timeout_at(request.deadline.into(), socket.send(frame(&request.value))).await {
                         Ok(Ok(())) => {
                             pending.push_back(request);
                             None
@@ -817,11 +816,7 @@ impl Soloist {
     }
 
     async fn request_state(socket: &mut Socket) -> Result<()> {
-        let message = Message::Text(
-            json!({"type":"command", "command":"get_state"})
-                .to_string()
-                .into(),
-        );
+        let message = frame(&json!({"type":"command", "command":"get_state"}));
         tokio::time::timeout(COMMAND_TIMEOUT, socket.send(message)).await??;
         Ok(())
     }
@@ -846,7 +841,7 @@ impl Soloist {
         if let Some(mut child) = child
             && let Some(pid) = child.id()
         {
-            // This PID comes from our owned child handle.
+            // SAFETY: The child has not been waited for, so its PID is still its own.
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
@@ -910,11 +905,10 @@ impl Soloist {
         .context("Soloist did not acknowledge command")?
     }
     pub async fn load(&self, uri: &str, volume: Option<u8>) -> Result<()> {
-        let (request, duration) = {
+        let (request, duration, active) = {
             let state = self.state.lock().unwrap();
-            (state.request, state.duration)
+            (state.request, state.duration, state.active)
         };
-        let active = self.state.lock().unwrap().active;
         if !active {
             self.send("activate", json!({})).await?;
         }
@@ -984,23 +978,22 @@ impl Soloist {
         result
     }
     pub async fn stop(&self) {
-        {
+        let active = {
             let mut state = self.state.lock().unwrap();
             state.ended = true;
             state.awaiting_play = false;
-        }
-        let active = {
-            let state = self.state.lock().unwrap();
             state.logged_in && state.active
         };
-        if active {
-            let _ = self.pause().await;
+        if active && let Err(error) = self.pause().await {
+            log::warn!("stopping Soloist: {error:#}");
         }
     }
     pub async fn suspend(&self) -> Result<()> {
         {
             let mut state = self.state.lock().unwrap();
             state.ended = true;
+            // A play request that was given up would hide the pause below.
+            state.awaiting_play = false;
             if !state.logged_in
                 || !state.active
                 || matches!(state.status.as_str(), "paused" | "idle")

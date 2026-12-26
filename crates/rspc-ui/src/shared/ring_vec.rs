@@ -14,12 +14,6 @@ impl<const LEN: usize, T> Default for RingVec<LEN, T> {
 }
 
 impl<const LEN: usize, T> RingVec<LEN, T> {
-    pub fn new(input: impl Into<VecDeque<T>>) -> Self {
-        Self {
-            inner: input.into(),
-        }
-    }
-
     pub fn push(&mut self, item: T) {
         self.inner.push_back(item);
         if self.inner.len() > LEN {
@@ -27,10 +21,12 @@ impl<const LEN: usize, T> RingVec<LEN, T> {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.inner.iter()
     }
 
+    #[cfg(debug_assertions)]
     pub fn clear(&mut self) {
         self.inner.clear();
     }
@@ -40,51 +36,18 @@ impl<const LEN: usize, T> RingVec<LEN, T> {
     }
 }
 
-impl<const LEN: usize, T> IntoIterator for RingVec<LEN, T> {
-    type IntoIter = std::collections::vec_deque::IntoIter<T>;
-    type Item = T;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.inner.into_iter()
-    }
-}
-
-impl<const LEN: usize, T> From<Vec<T>> for RingVec<LEN, T> {
-    fn from(vec: Vec<T>) -> Self {
-        Self {
-            inner: VecDeque::from(vec),
-        }
-    }
-}
-
-impl<const LEN: usize, T> From<RingVec<LEN, T>> for Vec<T> {
-    fn from(buffer: RingVec<LEN, T>) -> Self {
-        buffer.inner.into()
-    }
-}
-
-impl<const LEN: usize, T> From<VecDeque<T>> for RingVec<LEN, T> {
-    fn from(vec: VecDeque<T>) -> Self {
-        Self { inner: vec }
-    }
-}
-
-impl<const LEN: usize, T> From<RingVec<LEN, T>> for VecDeque<T> {
-    fn from(buffer: RingVec<LEN, T>) -> Self {
-        buffer.inner
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::RingVec;
 
     #[test]
-    fn removes_last_element_when_full() {
-        let mut input = RingVec::<3, usize>::from(vec![1, 2, 3]);
+    fn drops_the_oldest_item_when_full() {
+        let mut ring = RingVec::<3, usize>::default();
 
-        input.push(4);
+        for item in 1..=4 {
+            ring.push(item);
+        }
 
-        assert_eq!(Vec::<_>::from(input), vec![2, 3, 4]);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), [2, 3, 4]);
     }
 }

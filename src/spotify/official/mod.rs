@@ -13,7 +13,10 @@ mod shelf;
 #[cfg(test)]
 mod tests;
 
-use super::request::failure;
+use super::{
+    client::{MAX_RESPONSE_BYTES, read_body, retry_after},
+    request::failure,
+};
 use account::Account;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Method, StatusCode};
@@ -21,11 +24,12 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
+const BASE: &str = "https://api.spotify.com/v1";
 /// Longer waits are reported instead, so that nothing hangs.
 const PATIENCE: Duration = Duration::from_secs(5);
 const ATTEMPTS: usize = 3;
@@ -36,7 +40,7 @@ pub struct Api {
     token_url: String,
     /// The approval, readable only by the user.
     file: PathBuf,
-    account: Mutex<Account>,
+    account: Arc<Mutex<Account>>,
     /// Kinds of requests that Spotify refuses for now, and until when.
     pauses: Mutex<HashMap<String, Pause>>,
     shelves: reads::Shelves,
@@ -74,14 +78,7 @@ fn file() -> PathBuf {
 
 fn shared() -> &'static Api {
     static API: OnceLock<Api> = OnceLock::new();
-    API.get_or_init(|| {
-        Api::new(
-            super::http().clone(),
-            "https://api.spotify.com/v1",
-            account::TOKEN_URL,
-            file(),
-        )
-    })
+    API.get_or_init(|| Api::new(super::http().clone(), BASE, account::TOKEN_URL, file()))
 }
 
 /// The official API, unless it is not set up, its approval has ended or it
@@ -176,13 +173,10 @@ impl Api {
             let wait = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
-                .map(Duration::from_secs);
-            let bytes = response
-                .bytes()
+                .and_then(|value| retry_after(value.to_str().ok()?.trim()));
+            let bytes = read_body(response, MAX_RESPONSE_BYTES)
                 .await
-                .map_err(reqwest::Error::without_url)
-                .context("Spotify's answer was cut off")?;
+                .context("Spotify's answer could not be read")?;
             if status.is_success() {
                 if bytes.iter().all(u8::is_ascii_whitespace) {
                     return Ok(Value::Null);
@@ -215,7 +209,10 @@ impl Api {
                     let message = pause.message();
                     // A quota covers some kinds of requests, a rate all of them.
                     let kind = if quota { kind } else { String::new() };
-                    self.pauses.lock().await.insert(kind, pause);
+                    let mut pauses = self.pauses.lock().await;
+                    if pauses.get(&kind).is_none_or(|old| old.until < pause.until) {
+                        pauses.insert(kind, pause);
+                    }
                     return Err(failure(status, message));
                 }
                 _ if status.is_server_error() && method == Method::GET && attempt < ATTEMPTS => {

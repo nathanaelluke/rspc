@@ -7,9 +7,12 @@ use ratatui::{prelude::Rect, widgets::ListState};
 
 use crate::{
     MpdQueryResult,
-    config::keys::{
-        CommonAction, GlobalAction,
-        actions::{AddKind, AutoplayKind, DeleteKind, Position, RateKind, SaveKind},
+    config::{
+        keys::{
+            CommonAction, GlobalAction,
+            actions::{AddKind, AutoplayKind, DeleteKind, Position, RateKind, SaveKind},
+        },
+        sort_mode::{SongSort, SongSortKey},
     },
     ctx::{Ctx, LIKE_STICKER, RATING_STICKER},
     mpd::{client::Client, commands::Song, mpd_client::MpdClient},
@@ -21,7 +24,7 @@ use crate::{
         mpd_query::EXTERNAL_COMMAND,
     },
     ui::{
-        dirstack::{DirStack, DirStackItem, WalkDirStackItem},
+        dirstack::{DirStack, DirStackItem},
         input::InputResultEvent,
         modals::{
             confirm_modal::{Action, ConfirmModal},
@@ -45,7 +48,6 @@ pub enum MoveDirection {
     Down,
 }
 
-#[allow(unused)]
 pub(in crate::ui) trait BrowserPane<T>: Pane
 where
     T: DirStackItem + std::fmt::Debug + Clone + Send + Sync + 'static,
@@ -74,16 +76,12 @@ where
         }
     }
 
-    fn change_sort(
-        &mut self,
-        by: Option<crate::config::sort_mode::SongSortKey>,
-        ctx: &Ctx,
-    ) -> Result<()> {
+    fn change_sort(&mut self, by: Option<SongSortKey>, ctx: &Ctx) -> Result<()> {
         let Some(context) = self.sort_context() else {
             status_warn!("Open a playlist or album to sort its songs");
             return Ok(());
         };
-        if by == Some(crate::config::sort_mode::SongSortKey::Recent)
+        if by == Some(SongSortKey::Recent)
             && self.stack().current().loaded
             && !self.stack().current().items.is_empty()
             && self
@@ -103,7 +101,7 @@ where
                 sort.reverse = !sort.reverse;
                 sort
             },
-            crate::config::sort_mode::SongSort::new,
+            SongSort::new,
         );
         sorts.set(&context, sort)?;
         drop(sorts);
@@ -118,13 +116,8 @@ where
     }
     fn browser_areas(&self) -> EnumMap<BrowserArea, Rect>;
     fn scrollbar_area(&self) -> Option<Rect> {
-        let areas = self.browser_areas();
-        let scrollbar = areas[BrowserArea::Scrollbar];
-        if scrollbar.width > 0 {
-            Some(scrollbar)
-        } else {
-            None
-        }
+        let scrollbar = self.browser_areas()[BrowserArea::Scrollbar];
+        (scrollbar.width > 0).then_some(scrollbar)
     }
     fn open(&mut self, autoplay: bool, ctx: &Ctx) -> Result<()> {
         let Some(selected) = self.stack().current().selected() else {
@@ -203,25 +196,23 @@ where
         &self,
         items: impl Iterator<Item = &'a T>,
     ) -> (Vec<Enqueue>, Option<usize>) {
-        let path = self.stack().path();
         let hovered = self.stack().current().selected();
-        let (items, idx) = items
-            .flat_map(|item| item.walk(self.stack(), path.clone()))
+        let mut hovered_idx = None;
+        let items = items
+            .flat_map(|item| self.stack().walk(item))
             .enumerate()
-            .fold((Vec::new(), None), |mut acc, (idx, item)| {
-                let filename = item.as_path().to_owned();
-                if let Some(hovered) = hovered
-                    && hovered.is_file()
-                    && hovered.as_path() == filename
-                {
-                    acc.1 = Some(idx);
+            .map(|(idx, item)| {
+                // The same song can be listed more than once.
+                if hovered.is_some_and(|hovered| std::ptr::eq(hovered, item)) {
+                    hovered_idx = Some(idx);
                 }
-                acc.0.push(Enqueue::File { path: filename });
+                Enqueue::File {
+                    path: item.as_path().to_owned(),
+                }
+            })
+            .collect();
 
-                acc
-            });
-
-        (items, idx)
+        (items, hovered_idx)
     }
     fn info_target(&self, _item: &T) -> Option<(&'static str, String)> {
         None
@@ -287,23 +278,22 @@ where
         }
     }
 
-    fn delete<'a>(&self, item: impl Iterator<Item = (usize, &'a T)>) -> Vec<MpdDelete> {
+    fn delete<'a>(&self, _items: impl Iterator<Item = (usize, &'a T)>) -> Vec<MpdDelete> {
         Vec::new()
     }
 
-    fn can_rename(&self, item: &T) -> bool {
+    fn can_rename(&self, _item: &T) -> bool {
         false
     }
-    fn rename(item: &T, ctx: &Ctx) -> Result<()> {
+    fn rename(_item: &T, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
-    fn move_selected(&mut self, direction: MoveDirection, ctx: &Ctx) -> Result<()> {
+    fn move_selected(&mut self, _direction: MoveDirection, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
     fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
         let song_format = ctx.config.theme.browser_song_format.0.as_slice();
-        let config = &ctx.config;
         match kind {
             InputResultEvent::Push => {
                 self.stack_mut()
@@ -312,20 +302,19 @@ where
                 self.stack_mut()
                     .current_mut()
                     .recalculate_matched_items(song_format, ctx);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
             }
             InputResultEvent::Pop => {
                 self.stack_mut()
                     .current_mut()
                     .recalculate_matched_items(song_format, ctx);
             }
-            InputResultEvent::Confirm => {}
-            InputResultEvent::NoChange => {}
+            InputResultEvent::Confirm | InputResultEvent::NoChange => {}
             InputResultEvent::Cancel => {
                 self.stack_mut().current_mut().set_filter_active(false);
                 ctx.input
                     .clear_buffer(self.stack().current().filter_buffer_id);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
             }
         }
         ctx.render()?;
@@ -337,38 +326,15 @@ where
             return Ok(());
         };
 
-        let config = &ctx.config;
         match &action {
-            GlobalAction::ExternalCommand { command, .. }
-                if !self.stack().current().marked().is_empty() =>
-            {
-                let marked_items: Vec<_> = self
-                    .stack()
-                    .current()
-                    .marked_items()
-                    .map(|item| self.list_songs_in_item(item.clone()))
-                    .collect();
+            GlobalAction::ExternalCommand { command, .. } if self.items(false).next().is_some() => {
+                let songs = self.list_songs_in_items(false);
                 let command = std::sync::Arc::clone(command);
                 ctx.query().id(EXTERNAL_COMMAND).query(move |client| {
-                    let songs: Vec<_> = marked_items
-                        .into_iter()
-                        .map(|item| (item)(client))
-                        .flatten_ok()
-                        .try_collect()?;
-                    Ok(MpdQueryResult::ExternalCommand(command, songs))
+                    Ok(MpdQueryResult::ExternalCommand(command, songs(client)?))
                 });
             }
-            GlobalAction::ExternalCommand { command, .. } => {
-                if let Some(selected) = self.stack().current().selected() {
-                    let selected = selected.clone();
-                    let songs = self.list_songs_in_item(selected);
-                    let command = std::sync::Arc::clone(command);
-                    ctx.query().id(EXTERNAL_COMMAND).query(move |client| {
-                        let songs = (songs)(client)?;
-                        Ok(MpdQueryResult::ExternalCommand(command, songs))
-                    });
-                }
-            }
+            GlobalAction::ExternalCommand { .. } => {}
             _ => {
                 event.abandon();
             }
@@ -380,7 +346,6 @@ where
     /// checks if a mouse click is on the scrollbar area and also handles
     /// scrollbar interactions
     fn handle_scrollbar_interaction(&mut self, event: MouseEvent, ctx: &Ctx) -> Result<bool> {
-        let areas = self.browser_areas();
         let Some(scrollbar_area) = self.scrollbar_area() else {
             return Ok(false);
         };
@@ -393,16 +358,12 @@ where
         }
 
         if let Some(perc) = calculate_scrollbar_position(event, scrollbar_area) {
-            let current = self
-                .stack_mut()
-                .current_mut()
-                .selected_with_idx()
-                .map(|(i, _)| i);
+            let selected = self.stack().current().state.get_selected();
             self.stack_mut()
                 .current_mut()
                 .scroll_to(perc, ctx.config.scrolloff);
-            if current != self.stack().current().selected_with_idx().map(|(i, _)| i) {
-                self.fetch_data_internal(ctx);
+            if selected != self.stack().current().state.get_selected() {
+                self.fetch_data_internal(ctx)?;
             }
             ctx.render()?;
             return Ok(true);
@@ -433,20 +394,21 @@ where
                         prev_stack.select_idx(idx_to_select, ctx.config.scrolloff);
                     }
                     self.stack_mut().leave();
-                    self.fetch_data_internal(ctx);
+                    self.fetch_data_internal(ctx)?;
                 }
             }
             MouseEventKind::DoubleClick if current_area.contains(position) => {
                 let clicked_row: usize = event.y.saturating_sub(current_area.y).into();
 
-                if let Some(idx_to_select) = self
+                if self
                     .stack()
                     .current()
                     .state
                     .get_at_rendered_row(clicked_row)
+                    .is_some()
                 {
                     self.open(false, ctx)?;
-                    self.fetch_data_internal(ctx);
+                    self.fetch_data_internal(ctx)?;
                 }
             }
             MouseEventKind::MiddleClick if current_area.contains(position) => {
@@ -471,7 +433,7 @@ where
                         }
                     }
 
-                    self.fetch_data_internal(ctx);
+                    self.fetch_data_internal(ctx)?;
                 }
             }
             MouseEventKind::LeftClick if current_area.contains(position) => {
@@ -486,7 +448,7 @@ where
                     self.stack_mut()
                         .current_mut()
                         .select_idx(idx_to_select, ctx.config.scrolloff);
-                    self.fetch_data_internal(ctx);
+                    self.fetch_data_internal(ctx)?;
                 }
             }
             MouseEventKind::LeftClick | MouseEventKind::DoubleClick
@@ -496,53 +458,56 @@ where
                 // Offset does not need to be accounted for since it is always
                 // scrolled all the way to the top when going
                 // deeper
-                let idx_to_select = self.stack().next_dir_items().and_then(|preview| {
-                    if clicked_row < preview.len() {
-                        Some(clicked_row)
-                    } else {
-                        None
-                    }
-                });
+                let idx_to_select = self
+                    .stack()
+                    .next_dir_items()
+                    .filter(|preview| clicked_row < preview.len())
+                    .map_or(0, |_| clicked_row);
+                let previews_dir = self
+                    .stack()
+                    .current()
+                    .selected()
+                    .is_some_and(|item| !item.is_file());
 
                 self.open(false, ctx)?;
-                self.stack_mut()
-                    .current_mut()
-                    .select_idx(idx_to_select.unwrap_or_default(), 0);
+                if previews_dir {
+                    self.stack_mut().current_mut().select_idx(idx_to_select, 0);
+                }
 
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
             }
             MouseEventKind::ScrollUp if current_area.contains(position) => {
                 self.stack_mut()
                     .current_mut()
                     .scroll_up(ctx.config.scroll_amount, ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             MouseEventKind::ScrollDown if current_area.contains(position) => {
                 self.stack_mut()
                     .current_mut()
                     .scroll_down(ctx.config.scroll_amount, ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             MouseEventKind::RightClick => {
                 let clicked_row: usize = event.y.saturating_sub(current_area.y).into();
 
-                if let Some(idx_to_select) = self
-                    .stack()
-                    .current()
-                    .state
-                    .get_at_rendered_row(clicked_row)
+                if current_area.contains(position)
+                    && let Some(idx_to_select) = self
+                        .stack()
+                        .current()
+                        .state
+                        .get_at_rendered_row(clicked_row)
                 {
                     self.stack_mut()
                         .current_mut()
                         .select_idx(idx_to_select, ctx.config.scrolloff);
-                    self.fetch_data_internal(ctx);
+                    self.fetch_data_internal(ctx)?;
                 }
 
                 self.open_context_menu(ctx)?;
             }
-            MouseEventKind::Drag { .. } => {}
             _ => {}
         }
 
@@ -573,14 +538,14 @@ where
                 self.stack_mut()
                     .current_mut()
                     .prev(config.scrolloff, config.wrap_navigation);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::Down => {
                 self.stack_mut()
                     .current_mut()
                     .next(config.scrolloff, config.wrap_navigation);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::MoveUp => {
@@ -588,61 +553,61 @@ where
                     .current_mut()
                     .state
                     .finish_range_selection();
-                self.move_selected(MoveDirection::Up, ctx);
+                self.move_selected(MoveDirection::Up, ctx)?;
             }
             CommonAction::MoveDown => {
                 self.stack_mut()
                     .current_mut()
                     .state
                     .finish_range_selection();
-                self.move_selected(MoveDirection::Down, ctx);
+                self.move_selected(MoveDirection::Down, ctx)?;
             }
             CommonAction::DownHalf => {
                 self.stack_mut()
                     .current_mut()
                     .next_half_viewport(ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::UpHalf => {
                 self.stack_mut()
                     .current_mut()
                     .prev_half_viewport(ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::PageUp => {
                 self.stack_mut()
                     .current_mut()
                     .prev_viewport(ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::PageDown => {
                 self.stack_mut()
                     .current_mut()
                     .next_viewport(ctx.config.scrolloff);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::Bottom => {
                 self.stack_mut().current_mut().last();
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::Top => {
                 self.stack_mut().current_mut().first();
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::Right => {
                 self.open(false, ctx)?;
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::Left => {
                 self.stack_mut().leave();
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::EnterSearch => {
@@ -657,14 +622,14 @@ where
                 self.stack_mut()
                     .current_mut()
                     .jump_next_matching(ctx.config.theme.browser_song_format.0.as_slice(), ctx);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::PreviousResult => {
                 self.stack_mut()
                     .current_mut()
                     .jump_previous_matching(ctx.config.theme.browser_song_format.0.as_slice(), ctx);
-                self.fetch_data_internal(ctx);
+                self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             CommonAction::InvertSelection => {
@@ -696,7 +661,7 @@ where
                         ConfirmModal::builder()
                             .ctx(ctx)
                             .message(vec![
-                                format!("Are you sure you want to delete {} items?", len),
+                                format!("Are you sure you want to delete {len} items?"),
                                 "This action cannot be undone.".into()
                             ])
                             .action(Action::Single {
@@ -705,9 +670,9 @@ where
                                 on_confirm: Box::new(move |ctx| {
                                     ctx.command(move |client| {
                                         client.delete_multiple(items)?;
+                                        status_info!("Deleted {len} items");
                                         Ok(())
                                     });
-                                    status_info!("Deleted {} items", len);
                                     Ok(())
                                 }),
                             })
@@ -719,11 +684,9 @@ where
             }
             CommonAction::Rename => {
                 if let Some(item) = self.stack().current().selected() {
-                    Self::rename(item, ctx);
+                    Self::rename(item, ctx)?;
                 }
             }
-            CommonAction::FocusInput => {}
-            CommonAction::Close => {}
             CommonAction::Confirm if self.stack().current().marked().is_empty() => {
                 self.open(true, ctx)?;
                 self.fetch_data_internal(ctx)?;
@@ -751,17 +714,18 @@ where
                     self.show_info(item, ctx)?;
                 }
             }
-            CommonAction::Confirm => {}
-            CommonAction::PaneDown => {}
-            CommonAction::PaneUp => {}
-            CommonAction::PaneRight => {}
-            CommonAction::PaneLeft => {}
+            CommonAction::Confirm
+            | CommonAction::FocusInput
+            | CommonAction::Close
+            | CommonAction::PaneDown
+            | CommonAction::PaneUp
+            | CommonAction::PaneRight
+            | CommonAction::PaneLeft => {}
             CommonAction::AddOptions {
                 kind: AddKind::Action(options),
             } => {
                 let (enqueue, hovered_idx) = self.enqueue_items(options.all);
                 if !enqueue.is_empty() {
-                    let queue_len = ctx.queue.len();
                     let current_song_idx = ctx.find_current_song_in_queue().map(|(i, _)| i);
 
                     Client::resolve_and_enqueue(
@@ -796,11 +760,7 @@ where
                 min_rating: _,
                 max_rating: _,
             } => {
-                let items = self.enqueue(self.items(false).map(|(_, i)| i)).0;
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(RATING_STICKER, value.to_string(), items)?;
-                    Ok(())
-                });
+                self.set_sticker(RATING_STICKER, value.to_string(), ctx);
             }
             CommonAction::Rate {
                 kind:
@@ -813,7 +773,7 @@ where
                 min_rating,
                 max_rating,
             } => {
-                let items = self.enqueue(self.items(false).map(|(_, i)| i)).0;
+                let (items, _) = self.enqueue_items(false);
                 modal!(
                     ctx,
                     create_rating_modal(
@@ -831,41 +791,18 @@ where
                 kind: RateKind::Like(),
                 current: false,
                 ..
-            } => {
-                let items = self.enqueue(self.items(false).map(|(_, i)| i)).0;
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "2".to_string(), items)?;
-                    Ok(())
-                });
-            }
+            } => self.set_sticker(LIKE_STICKER, "2".to_owned(), ctx),
             CommonAction::Rate {
                 kind: RateKind::Neutral(),
                 current: false,
                 ..
-            } => {
-                let items = self.enqueue(self.items(false).map(|(_, i)| i)).0;
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "1".to_string(), items)?;
-                    Ok(())
-                });
-            }
+            } => self.set_sticker(LIKE_STICKER, "1".to_owned(), ctx),
             CommonAction::Rate {
                 kind: RateKind::Dislike(),
                 current: false,
                 ..
-            } => {
-                let items = self.enqueue(self.items(false).map(|(_, i)| i)).0;
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "0".to_string(), items)?;
-                    Ok(())
-                });
-            }
-            CommonAction::Rate {
-                kind: _,
-                current: true,
-                min_rating: _,
-                max_rating: _,
-            } => {
+            } => self.set_sticker(LIKE_STICKER, "0".to_owned(), ctx),
+            CommonAction::Rate { current: true, .. } => {
                 event.abandon();
             }
             CommonAction::Save {
@@ -876,10 +813,7 @@ where
                         duplicates_strategy,
                     },
             } => {
-                let list_songs = self.list_songs_in_items(all);
-                let all_songs: Vec<_> = ctx.query_sync(move |client| {
-                    Ok(list_songs(client)?.into_iter().map(|s| s.file).collect())
-                })?;
+                let all_songs = self.song_paths(all, ctx)?;
 
                 if all_songs.is_empty() {
                     status_warn!("No songs selected to save");
@@ -895,10 +829,7 @@ where
                         duplicates_strategy,
                     },
             } => {
-                let list_songs = self.list_songs_in_items(all);
-                let song_paths: Vec<_> = ctx.query_sync(move |client| {
-                    Ok(list_songs(client)?.into_iter().map(|s| s.file).collect())
-                })?;
+                let song_paths = self.song_paths(all, ctx)?;
 
                 if song_paths.is_empty() {
                     status_warn!("No songs selected to save");
@@ -907,7 +838,7 @@ where
 
                 let modal = create_save_modal(
                     song_paths,
-                    self.initial_playlist_name(all),
+                    self.initial_playlist_name(all).as_deref(),
                     duplicates_strategy,
                     ctx,
                 )?;
@@ -921,10 +852,7 @@ where
                         confirmation,
                     },
             } => {
-                let list_songs = self.list_songs_in_items(all);
-                let song_paths: HashSet<_> = ctx.query_sync(move |client| {
-                    Ok(list_songs(client)?.into_iter().map(|s| s.file).collect())
-                })?;
+                let song_paths: HashSet<_> = self.song_paths(all, ctx)?.into_iter().collect();
 
                 if song_paths.is_empty() {
                     status_warn!("No songs selected to delete");
@@ -936,10 +864,7 @@ where
             CommonAction::DeleteFromPlaylist {
                 kind: DeleteKind::Modal { all, confirmation },
             } => {
-                let list_songs = self.list_songs_in_items(all);
-                let song_paths: HashSet<_> = ctx.query_sync(move |client| {
-                    Ok(list_songs(client)?.into_iter().map(|s| s.file).collect())
-                })?;
+                let song_paths: HashSet<_> = self.song_paths(all, ctx)?.into_iter().collect();
 
                 if song_paths.is_empty() {
                     status_warn!("No songs selected to delete");
@@ -954,22 +879,32 @@ where
         Ok(())
     }
 
+    fn set_sticker(&self, sticker: &'static str, value: String, ctx: &Ctx) {
+        let (items, _) = self.enqueue_items(false);
+        ctx.command(move |client| Ok(client.set_sticker_multiple(sticker, value, items)?));
+    }
+
+    fn song_paths(&self, all: bool, ctx: &Ctx) -> Result<Vec<String>> {
+        let list_songs = self.list_songs_in_items(all);
+        ctx.query_sync(move |client| {
+            Ok(list_songs(client)?
+                .into_iter()
+                .map(|song| song.file)
+                .collect())
+        })
+    }
+
     fn items<'a>(&'a self, all: bool) -> Box<dyn Iterator<Item = (usize, &'a T)> + 'a> {
+        let dir = self.stack().current();
         if all {
-            Box::new(self.stack().current().items.iter().enumerate())
-        } else if self.stack().current().marked().is_empty() {
-            if let Some((idx, item)) = self.stack().current().selected_with_idx() {
-                Box::new(std::iter::once((idx, item)))
-            } else {
-                Box::new(std::iter::empty::<(usize, &T)>())
-            }
+            Box::new(dir.items.iter().enumerate())
+        } else if dir.marked().is_empty() {
+            Box::new(dir.selected_with_idx().into_iter())
         } else {
             Box::new(
-                self.stack()
-                    .current()
-                    .marked()
+                dir.marked()
                     .iter()
-                    .map(|idx| (*idx, &self.stack().current().items[*idx])),
+                    .filter_map(|&idx| Some((idx, dir.items.get(idx)?))),
             )
         }
     }
@@ -1053,27 +988,10 @@ where
 
                 Some(section)
             })
-            .list_section(ctx, |mut section| {
-                let current_item = self.stack().current().selected().cloned();
-                if let Some(item) = current_item {
-                    let is_renameable = self
-                        .stack()
-                        .current()
-                        .selected()
-                        .is_some_and(|item| self.can_rename(item));
-                    if is_renameable {
-                        section.add_item("Rename", move |ctx| {
-                            Self::rename(&item, ctx)?;
-                            Ok(())
-                        });
-                    }
-                }
-
-                if section.items.is_empty() {
-                    None
-                } else {
-                    Some(section)
-                }
+            .list_section(ctx, |section| {
+                let item = self.stack().current().selected()?.clone();
+                self.can_rename(&item)
+                    .then(|| section.item("Rename", move |ctx| Self::rename(&item, ctx)))
             })
             .list_section(ctx, move |mut section| {
                 let context = context?;
@@ -1092,145 +1010,10 @@ where
                 });
                 Some(section)
             })
-            .list_section(ctx, |section| {
-                let section = section.item("Cancel", |_ctx| Ok(()));
-                Some(section)
-            })
+            .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
             .build();
 
         modal!(ctx, modal);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod scrollbar_tests {
-    use ratatui::layout::Rect;
-
-    use crate::shared::mouse_event::{MouseEvent, MouseEventKind, calculate_scrollbar_position};
-
-    #[test]
-    fn test_calculate_scrollbar_index_with_new_function() {
-        let scrollbar_area = Rect::new(29, 1, 1, 8);
-
-        // Click at the top of the scrollbar (should go to first item)
-        let event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 1,
-        };
-        assert_eq!(
-            calculate_scrollbar_position(event, scrollbar_area),
-            Some(0.0)
-        );
-
-        // Click at the bottom of the scrollbar (should go to last item)
-        let event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 8,
-        };
-        assert_eq!(
-            calculate_scrollbar_position(event, scrollbar_area),
-            Some(1.0)
-        );
-
-        // Click in the middle
-        let event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 4,
-        };
-        assert_eq!(
-            calculate_scrollbar_position(event, scrollbar_area),
-            Some(3.0 / 7.0)
-        );
-    }
-
-    #[test]
-    fn test_mouse_event_in_scrollbar_area() {
-        let scrollbar_area = Rect::new(29, 1, 1, 8);
-
-        let inside_event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 3,
-        };
-        assert!(scrollbar_area.contains(inside_event.into()));
-
-        let outside_event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 28,
-            y: 3,
-        };
-        assert!(!scrollbar_area.contains(outside_event.into()));
-    }
-
-    #[test]
-    fn test_scrollbar_drag_events() {
-        let scrollbar_area = Rect::new(29, 1, 1, 8);
-        let drag_start = ratatui::layout::Position { x: 29, y: 1 };
-        let drag_event = MouseEvent {
-            kind: MouseEventKind::Drag {
-                drag_start_position: drag_start,
-            },
-            x: 29,
-            y: 5,
-        };
-        assert!(scrollbar_area.contains(drag_event.into()));
-        assert!(matches!(drag_event.kind, MouseEventKind::Drag { .. }));
-    }
-
-    #[test]
-    fn test_scrollbar_bottom_click_exact() {
-        let scrollbar_area = Rect::new(29, 1, 1, 10);
-
-        // Click at the bottom of the scrollbar
-        let event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 10,
-        };
-        assert_eq!(
-            calculate_scrollbar_position(event, scrollbar_area),
-            Some(1.0)
-        );
-
-        // Click beyond the bottom of the scrollbar
-        let event = MouseEvent {
-            kind: MouseEventKind::LeftClick,
-            x: 29,
-            y: 15,
-        };
-        assert_eq!(calculate_scrollbar_position(event, scrollbar_area), None);
-    }
-
-    #[test]
-    fn test_scrollbar_position_ratio_calculation() {
-        let scrollbar_area = Rect::new(29, 1, 1, 10);
-
-        let test_cases: Vec<(_, f64)> = vec![
-            (1, 0.0),       // Top
-            (3, 2.0 / 9.0), // ~20% position
-            (5, 4.0 / 9.0), // ~40% position
-            (6, 5.0 / 9.0), // ~50% position
-            (8, 7.0 / 9.0), // ~70% position
-            (10, 1.0),      // Bottom
-        ];
-
-        for (click_y, expected_target) in test_cases {
-            let event = MouseEvent {
-                kind: MouseEventKind::LeftClick,
-                x: 29,
-                y: click_y,
-            };
-            let result = calculate_scrollbar_position(event, scrollbar_area);
-            assert!(result.is_some());
-            assert!(
-                (result.expect("scrollbar calculation should return a value") - expected_target)
-                    .abs()
-                    < 0.0001
-            );
-        }
     }
 }

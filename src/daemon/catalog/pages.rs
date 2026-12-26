@@ -34,6 +34,14 @@ impl Cached {
     pub(super) fn same_value(&self, other: &Self) -> bool {
         self.value.get() == other.value.get()
     }
+    /// The same answer, but old enough to be requested again.
+    fn expired(&self) -> Self {
+        Self {
+            fetched: 0,
+            value: self.value.clone(),
+            used: self.used.load(Ordering::Relaxed).into(),
+        }
+    }
     fn size(&self) -> usize {
         self.value.get().len()
     }
@@ -54,6 +62,11 @@ impl Pages {
     }
 
     pub(super) fn insert(&mut self, key: String, entry: Arc<Cached>) {
+        if entry.size() > MAX_BYTES {
+            self.remove(&key);
+            self.batches.retain(|batch| *batch != key);
+            return;
+        }
         self.clock += 1;
         entry.used.store(self.clock, Ordering::Relaxed);
         let known = self.remove(&key);
@@ -106,6 +119,16 @@ impl Pages {
         self.entries.retain(|key, _| !key.starts_with(&prefix));
         self.batches.retain(|key| !key.starts_with(&prefix));
         self.bytes = self.entries.values().map(|entry| entry.size()).sum();
+    }
+
+    /// Request every page of a path again, but show the old one until then.
+    pub(super) fn expire(&mut self, path: &str) {
+        let prefix = format!("{path}|");
+        for (key, entry) in &mut self.entries {
+            if key.starts_with(&prefix) {
+                *entry = Arc::new(entry.expired());
+            }
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -168,6 +191,25 @@ mod tests {
         assert!(pages.entries.len() >= 16);
         assert!(pages.get("99").is_some());
         assert!(pages.get("0").is_none());
+    }
+
+    #[test]
+    fn an_oversized_replacement_only_evicts_the_old_value() {
+        let mut pages = Pages::default();
+        pages.insert("tracks|0".into(), page(json!("old")));
+        pages.insert("tracks|1".into(), page(json!("other")));
+        let value = RawValue::from_string(format!("\"{}\"", "x".repeat(MAX_BYTES))).unwrap();
+        pages.insert(
+            "tracks|0".into(),
+            Arc::new(Cached {
+                value,
+                fetched: now(),
+                used: Default::default(),
+            }),
+        );
+        assert!(pages.get("tracks|0").is_none());
+        assert!(pages.get("tracks|1").is_some());
+        assert_consistent(&pages);
     }
 
     #[test]

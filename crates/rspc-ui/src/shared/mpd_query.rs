@@ -1,7 +1,6 @@
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use bon::Builder;
 use crossbeam::channel::Sender;
 use ratatui::{style::Style, widgets::ListItem};
 
@@ -23,7 +22,7 @@ pub const GLOBAL_VOLUME_UPDATE: &str = "global_volume_update";
 pub const GLOBAL_QUEUE_UPDATE: &str = "global_queue_update";
 pub const GLOBAL_STICKERS_UPDATE: &str = "global_stickers_update";
 
-#[derive(derive_more::Debug, Builder)]
+#[derive(derive_more::Debug)]
 pub(crate) struct MpdQuery {
     pub id: &'static str,
     pub replace_id: Option<&'static str>,
@@ -32,7 +31,7 @@ pub(crate) struct MpdQuery {
     pub callback: Box<dyn FnOnce(&mut Client<'_>) -> Result<MpdQueryResult> + Send>,
 }
 
-#[derive(derive_more::Debug, Builder)]
+#[derive(derive_more::Debug)]
 pub(crate) struct MpdQuerySync {
     #[debug(skip)]
     pub callback: Box<dyn FnOnce(&mut Client<'_>) -> Result<MpdQueryResult> + Send>,
@@ -46,17 +45,12 @@ pub struct MpdCommand {
 }
 
 impl MpdQuery {
-    pub(crate) fn should_be_skipped(&self, other: &Self) -> bool {
-        let Some(self_replace_id) = self.replace_id else {
-            return false;
-        };
-        let Some(other_replace_id) = other.replace_id else {
-            return false;
-        };
-
-        return self.id == other.id
-            && self_replace_id == other_replace_id
-            && self.target == other.target;
+    /// Whether the newer query asks for the same data.
+    pub(crate) fn should_be_skipped(&self, newer: &Self) -> bool {
+        self.replace_id.is_some()
+            && self.replace_id == newer.replace_id
+            && self.id == newer.id
+            && self.target == newer.target
     }
 }
 
@@ -82,7 +76,7 @@ impl PreviewGroup {
 }
 
 #[derive(Debug)]
-#[allow(unused, clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MpdQueryResult {
     SelectionInfo {
         modal: crate::shared::id::Id,
@@ -97,10 +91,6 @@ pub(crate) enum MpdQueryResult {
         offset: usize,
         page: crate::mpd::commands::artist_albums::ArtistAlbumPage,
     },
-    LsInfo {
-        data: Vec<String>,
-        path: Option<Path>,
-    },
     DirOrSong {
         data: Vec<DirOrSong>,
         path: Option<Path>,
@@ -108,14 +98,6 @@ pub(crate) enum MpdQueryResult {
     SearchResult {
         request_id: crate::shared::id::Id,
         data: Vec<Song>,
-    },
-    AddToPlaylist {
-        playlists: Vec<String>,
-        song_file: String,
-    },
-    AddToPlaylistMultiple {
-        playlists: Vec<String>,
-        song_files: Vec<String>,
     },
     AlbumArt {
         song: String,

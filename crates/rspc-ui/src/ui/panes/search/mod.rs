@@ -4,13 +4,13 @@ use anyhow::Result;
 use enum_map::EnumMap;
 use itertools::Itertools;
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Margin, Rect},
     style::Stylize,
     text::Span,
     widgets::{Block, Borders, List, ListItem, ListState, Padding},
 };
 
-use super::Pane;
+use super::{Pane, add_to_chosen_playlist, create_playlist_from};
 use crate::{
     MpdQueryResult,
     config::{
@@ -25,7 +25,7 @@ use crate::{
     mpd::{
         client::Client,
         commands::Song,
-        mpd_client::{Filter, FilterKind, MpdClient, MpdCommand},
+        mpd_client::{Filter, FilterKind, MpdClient, MpdCommand, StickerFilter},
         proto_client::ProtoClient,
         version::Version,
     },
@@ -41,14 +41,12 @@ use crate::{
         input::{BufferId, InputResultEvent},
         modals::{
             info_list_modal::InfoListModal,
-            input_modal::InputModal,
             menu::{
                 add_saved_library_actions, add_song_collection_actions,
                 add_to_playlist_or_show_modal, create_add_modal, create_delete_modal,
                 create_rating_modal, create_save_modal, delete_from_playlist_or_show_confirmation,
                 modal::MenuModal, update_selected_liked_songs,
             },
-            select_modal::SelectModal,
         },
         panes::search::inputs::{ActionResult, InputGroups, InputType, TextboxInput},
         widgets::browser::BrowserArea,
@@ -68,12 +66,38 @@ pub struct SearchPane {
 
 const SEARCH: &str = "search";
 
+/// The songs that fit every sticker filter, or None if there is no filter.
+fn files_with_stickers(
+    client: &mut Client<'_>,
+    filters: [(&str, Option<StickerFilter>); 2],
+) -> Result<Option<HashSet<String>>> {
+    let mut wanted: Option<HashSet<String>> = None;
+    for (sticker, filter) in filters {
+        if filter.is_none() {
+            continue;
+        }
+        // An empty URI finds all songs with the sticker.
+        let files: HashSet<String> = client
+            .find_stickers("", sticker, filter)?
+            .into_iter()
+            .map(|found| found.file)
+            .collect();
+        match &mut wanted {
+            Some(wanted) => wanted.retain(|file| files.contains(file)),
+            None => wanted = Some(files),
+        }
+    }
+    Ok(wanted)
+}
+
 impl SearchPane {
     pub fn owns_input_buffer(&self, id: BufferId) -> bool {
         self.songs_dir.filter_buffer_id == id
-            || self.inputs.inputs.iter().any(|input| {
-                matches!(input, InputType::Textbox(input) | InputType::Numberbox(input) if input.buffer_id == id)
-            })
+            || self
+                .inputs
+                .inputs
+                .iter()
+                .any(|input| matches!(input, InputType::Textbox(input) if input.buffer_id == id))
     }
 
     pub fn new(ctx: &Ctx) -> Self {
@@ -120,50 +144,74 @@ impl SearchPane {
         }
     }
 
-    fn items<'a>(&'a self, all: bool) -> Box<dyn Iterator<Item = (usize, &'a Song)> + 'a> {
-        if all {
-            Box::new(self.songs_dir.items.iter().enumerate())
-        } else if !self.songs_dir.marked().is_empty() {
-            Box::new(
-                self.songs_dir
-                    .marked()
-                    .iter()
-                    .map(|idx| (*idx, &self.songs_dir.items[*idx])),
-            )
-        } else if let Some(item) = self.songs_dir.selected_with_idx() {
-            Box::new(std::iter::once(item))
-        } else {
-            Box::new(std::iter::empty())
+    fn items(&self, all: bool) -> impl Iterator<Item = (usize, &Song)> {
+        super::song_items(&self.songs_dir, all)
+    }
+
+    fn files<C: FromIterator<String>>(&self, all: bool) -> C {
+        self.items(all).map(|(_, song)| song.file.clone()).collect()
+    }
+
+    /// Adds the marked or selected songs to the end of the queue.
+    fn add_to_queue(&self, ctx: &Ctx) {
+        let (_, items) = self.enqueue(false);
+        if !items.is_empty() {
+            ctx.command(move |client| {
+                client.enqueue_multiple(items, None, None, false)?;
+                Ok(())
+            });
+        }
+    }
+
+    /// The result at this position, if the results have the focus.
+    fn result_at(&self, event: MouseEvent) -> Option<usize> {
+        let area = self.column_areas[BrowserArea::Current];
+        if !matches!(self.phase, Phase::BrowseResults) || !area.contains(event.into()) {
+            return None;
+        }
+        self.songs_dir
+            .state
+            .get_at_rendered_row((event.y - area.y).into())
+    }
+
+    fn activate_input(&mut self, ctx: &Ctx) {
+        if matches!(
+            self.inputs.focused(),
+            InputType::Spinner(_) | InputType::Button(_)
+        ) {
+            self.pending_search = None;
+        }
+        match self.inputs.activate_focused(ctx) {
+            ActionResult::Search => self.search(ctx),
+            ActionResult::Reset => self.songs_dir = Dir::default(),
+            ActionResult::None => {}
+        }
+    }
+
+    /// End typing because the user went somewhere else.
+    fn leave_input(&mut self, ctx: &Ctx) {
+        if ctx.input.is_insert_mode() {
+            ctx.input.normal_mode();
+            self.maybe_search_on_change(ctx);
         }
     }
 
     fn enqueue(&self, all: bool) -> (Option<usize>, Vec<Enqueue>) {
+        let selected = self.songs_dir.state.get_selected();
+        let mut hovered = None;
         let items = self
             .items(all)
-            .map(|(_, item)| Enqueue::File {
-                path: item.file.clone(),
+            .enumerate()
+            .map(|(position, (index, song))| {
+                if selected == Some(index) {
+                    hovered = Some(position);
+                }
+                Enqueue::File {
+                    path: song.file.clone(),
+                }
             })
-            .collect_vec();
-
-        let hovered = self.songs_dir.selected().map(|s| s.file.as_str());
-        let hovered_idx = if let Some(hovered) = hovered {
-            items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| {
-                    if let Enqueue::File { path } = item {
-                        Some((idx, path))
-                    } else {
-                        None
-                    }
-                })
-                .find(|(_, path)| path == &hovered)
-                .map(|(idx, _)| idx)
-        } else {
-            None
-        };
-
-        (hovered_idx, items)
+            .collect();
+        (hovered, items)
     }
 
     fn render_song_column(
@@ -186,7 +234,7 @@ impl SearchPane {
         let inner_block = block.inner(area);
 
         self.column_areas[BrowserArea::Current] = inner_block;
-        self.column_areas[BrowserArea::Scrollbar] = if matches!(self.phase, Phase::BrowseResults) {
+        self.column_areas[BrowserArea::Scrollbar] = if config.theme.scrollbar.is_some() {
             area
         } else {
             Rect::default()
@@ -245,124 +293,55 @@ impl SearchPane {
                 .collect_vec()
         };
 
-        let stickers_supported = ctx.stickers_supported.into();
+        let Ok(rating_filter) = self.inputs.rating_filter(ctx) else {
+            status_error!(
+                "Rating must be a valid integer {:?}",
+                self.inputs.rating_value(ctx)
+            );
+            return;
+        };
+        let stickers = if ctx.stickers_supported.into() {
+            [
+                (RATING_STICKER, rating_filter),
+                (LIKE_STICKER, self.inputs.liked_filter()),
+            ]
+        } else {
+            [(RATING_STICKER, None), (LIKE_STICKER, None)]
+        };
+        if filter.is_empty() && stickers.iter().all(|(_, filter)| filter.is_none()) {
+            self.songs_dir = Dir::default();
+            return;
+        }
+
         let fold_case = self.inputs.fold_case();
         let strip_diacritics = self.inputs.strip_diacritics();
-        let liked_filter = self.inputs.liked_filter();
-
-        let rating_filter = if self.inputs.is_rating_filter_active() {
-            let Ok(rating_filter) = self.inputs.rating_filter(ctx) else {
-                status_error!(
-                    "Rating must be a valid integer {:?}",
-                    self.inputs.rating_value(ctx)
-                );
-                return;
-            };
-            rating_filter
-        } else {
-            None
-        };
-
-        if filter.is_empty()
-            && stickers_supported
-            && (rating_filter.is_some() || liked_filter.is_some())
-        {
-            self.pending_search = Some(request_id);
-            // Filters are empty, but rating filters are set - show all songs with the
-            // wanted rating
-            ctx.query()
-                .id(SEARCH)
-                .replace_id(SEARCH)
-                .target(PaneType::Search)
-                .query(move |client| {
-                    // empty URI returns all songs with the sticker
-                    let uris = match (rating_filter, liked_filter) {
-                        (Some(rf), Some(lf)) => {
-                            let mut ratings: HashSet<_> = client
-                                .find_stickers("", RATING_STICKER, Some(rf))?
-                                .0
-                                .into_iter()
-                                .map(|s| s.file)
-                                .collect();
-                            let liked: HashSet<_> = client
-                                .find_stickers("", LIKE_STICKER, Some(lf))?
-                                .0
-                                .into_iter()
-                                .map(|s| s.file)
-                                .collect();
-
-                            // Do an intersection of both sets
-                            ratings.retain(|uri| liked.contains(uri));
-
-                            ratings
-                        }
-                        (Some(rf), None) => client
-                            .find_stickers("", RATING_STICKER, Some(rf))?
-                            .0
-                            .into_iter()
-                            .map(|s| s.file)
-                            .collect(),
-                        (None, Some(lf)) => client
-                            .find_stickers("", LIKE_STICKER, Some(lf))?
-                            .0
-                            .into_iter()
-                            .map(|s| s.file)
-                            .collect(),
-                        (None, None) => HashSet::new(),
-                    };
-
+        self.pending_search = Some(request_id);
+        ctx.query()
+            .id(SEARCH)
+            .replace_id(SEARCH)
+            .target(PaneType::Search)
+            .query(move |client| {
+                let wanted = files_with_stickers(client, stickers)?;
+                let data = if filter.is_empty() {
                     client.send_start_cmd_list()?;
-                    for uri in uris {
+                    for uri in wanted.unwrap_or_default() {
                         client.send_lsinfo(Some(&uri))?;
                     }
                     client.send_execute_cmd_list()?;
-                    let data: Vec<Song> = client.read_response()?;
-
-                    Ok(MpdQueryResult::SearchResult { request_id, data })
-                });
-        } else if filter.is_empty() {
-            // Filters are empty, stickers are either not supported or not set - clear
-            // current results
-            let _ = std::mem::take(&mut self.songs_dir);
-        } else {
-            // Search normally
-            self.pending_search = Some(request_id);
-            ctx.query()
-                .id(SEARCH)
-                .replace_id(SEARCH)
-                .target(PaneType::Search)
-                .query(move |client| {
-                    let data = if fold_case {
+                    client.read_response()?
+                } else {
+                    let mut songs = if fold_case {
                         client.search(&filter, strip_diacritics)
                     } else {
                         client.find(&filter)
                     }?;
-
-                    let data = if stickers_supported && rating_filter.is_some() {
-                        // empty URI returns all songs with the sticker
-                        let ratings = client.find_stickers("", RATING_STICKER, rating_filter)?;
-                        let ratings: HashSet<_> = ratings.into_iter().map(|r| r.file).collect();
-                        data.into_iter()
-                            .filter(|song| ratings.contains(&song.file))
-                            .collect()
-                    } else {
-                        data
-                    };
-
-                    let data = if stickers_supported && liked_filter.is_some() {
-                        // empty URI returns all songs with the sticker
-                        let liked = client.find_stickers("", LIKE_STICKER, liked_filter)?;
-                        let liked: HashSet<_> = liked.into_iter().map(|r| r.file).collect();
-                        data.into_iter()
-                            .filter(|song| liked.contains(&song.file))
-                            .collect()
-                    } else {
-                        data
-                    };
-
-                    Ok(MpdQueryResult::SearchResult { request_id, data })
-                });
-        }
+                    if let Some(wanted) = wanted {
+                        songs.retain(|song| wanted.contains(&song.file));
+                    }
+                    songs
+                };
+                Ok(MpdQueryResult::SearchResult { request_id, data })
+            });
     }
 
     fn handle_search_phase_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
@@ -379,10 +358,7 @@ impl SearchPane {
                 CommonAction::AddToLikedSongs { current: true } => event.abandon(),
                 action @ (CommonAction::AddToLikedSongs { current: false }
                 | CommonAction::ToggleLikedSongs) => {
-                    let paths = self
-                        .items(false)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let paths = self.files(false);
                     update_selected_liked_songs(
                         ctx,
                         move |_| Ok(paths),
@@ -442,22 +418,7 @@ impl SearchPane {
                 CommonAction::Rename => {}
                 CommonAction::Close => {}
                 CommonAction::Confirm => {
-                    if matches!(
-                        self.inputs.focused(),
-                        InputType::Spinner(_) | InputType::Button(_)
-                    ) {
-                        self.pending_search = None;
-                    }
-                    match self.inputs.activate_focused(ctx) {
-                        ActionResult::Search => {
-                            self.search(ctx);
-                        }
-                        ActionResult::Reset => {
-                            self.inputs.reset_focused(ctx);
-                            self.songs_dir = Dir::default();
-                        }
-                        ActionResult::None => {}
-                    }
+                    self.activate_input(ctx);
                     ctx.render()?;
                 }
                 CommonAction::FocusInput => {
@@ -519,10 +480,7 @@ impl SearchPane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<String> = self
-                        .items(true)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let song_paths: Vec<String> = self.files(true);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -537,10 +495,7 @@ impl SearchPane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<String> = self
-                        .items(true)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let song_paths: Vec<String> = self.files(true);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -558,10 +513,7 @@ impl SearchPane {
                             confirmation,
                         },
                 } => {
-                    let song_paths: HashSet<String> = self
-                        .items(true)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let song_paths: HashSet<String> = self.files(true);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -581,10 +533,7 @@ impl SearchPane {
                             confirmation,
                         },
                 } => {
-                    let song_paths: HashSet<_> = self
-                        .items(true)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let song_paths: HashSet<_> = self.files(true);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -601,9 +550,6 @@ impl SearchPane {
     }
 
     fn handle_result_phase_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
-        let Phase::BrowseResults = &mut self.phase else {
-            return Ok(());
-        };
         if let Some(action) = event.claim_global() {
             match action {
                 GlobalAction::ExternalCommand { command, .. }
@@ -625,10 +571,7 @@ impl SearchPane {
                 CommonAction::AddToLikedSongs { current: true } => event.abandon(),
                 action @ (CommonAction::AddToLikedSongs { current: false }
                 | CommonAction::ToggleLikedSongs) => {
-                    let paths = self
-                        .items(false)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let paths = self.files(false);
                     update_selected_liked_songs(
                         ctx,
                         move |_| Ok(paths),
@@ -673,12 +616,10 @@ impl SearchPane {
                     ctx.render()?;
                 }
                 CommonAction::Right => {
-                    let items = self.songs_dir.selected().map_or_else(Vec::new, |item| {
-                        vec![Enqueue::File {
-                            path: item.file.clone(),
-                        }]
-                    });
-                    if !items.is_empty() {
+                    if let Some(song) = self.songs_dir.selected() {
+                        let items = vec![Enqueue::File {
+                            path: song.file.clone(),
+                        }];
                         ctx.command(move |client| {
                             client.enqueue_multiple(items, None, None, false)?;
                             Ok(())
@@ -886,8 +827,7 @@ impl SearchPane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: Vec<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -902,8 +842,7 @@ impl SearchPane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<_> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: Vec<_> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -920,8 +859,7 @@ impl SearchPane {
                             confirmation,
                         },
                 } => {
-                    let song_paths: HashSet<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: HashSet<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -937,8 +875,7 @@ impl SearchPane {
                 CommonAction::DeleteFromPlaylist {
                     kind: DeleteKind::Modal { all, confirmation },
                 } => {
-                    let song_paths: HashSet<_> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: HashSet<_> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -956,111 +893,45 @@ impl SearchPane {
     fn open_result_phase_context_menu(&self, ctx: &Ctx) {
         let modal = MenuModal::new(ctx)
             .list_section(ctx, move |mut section| {
-                if !self.songs_dir.items.is_empty() {
-                    let (_, enqueue) = self.enqueue(true);
-                    if !enqueue.is_empty() {
-                        let enqueue_clone = enqueue.clone();
-                        section.add_item("Add all to queue", move |ctx| {
-                            ctx.command(move |client| {
-                                client.enqueue_multiple(enqueue_clone, None, None, false)?;
-                                Ok(())
-                            });
+                let (_, enqueue) = self.enqueue(true);
+                if !enqueue.is_empty() {
+                    let enqueue_clone = enqueue.clone();
+                    section.add_item("Add all to queue", move |ctx| {
+                        ctx.command(move |client| {
+                            client.enqueue_multiple(enqueue_clone, None, None, false)?;
                             Ok(())
                         });
-                        section.add_item("Replace queue with all", move |ctx| {
-                            ctx.command(move |client| {
-                                client.enqueue_multiple(enqueue, None, None, true)?;
-                                Ok(())
-                            });
+                        Ok(())
+                    });
+                    section.add_item("Replace queue with all", move |ctx| {
+                        ctx.command(move |client| {
+                            client.enqueue_multiple(enqueue, None, None, true)?;
                             Ok(())
                         });
+                        Ok(())
+                    });
 
-                        let song_files = self
-                            .items(true)
-                            .map(|(_, item)| item.file.clone())
-                            .collect();
-                        section.add_item("Create playlist from all", move |ctx| {
-                            modal!(
-                                ctx,
-                                InputModal::new(ctx)
-                                    .title("Create new playlist")
-                                    .confirm_label("Save")
-                                    .input_label("Playlist name:")
-                                    .on_confirm(move |ctx, value| {
-                                        let value = value.to_owned();
-                                        ctx.command(move |client| {
-                                            client.create_playlist(&value, song_files)?;
-                                            Ok(())
-                                        });
-                                        Ok(())
-                                    })
-                            );
-                            Ok(())
-                        });
+                    let song_files = self.files(true);
+                    section.add_item("Create playlist from all", move |ctx| {
+                        create_playlist_from(song_files, ctx);
+                        Ok(())
+                    });
 
-                        let song_files = self
-                            .items(true)
-                            .map(|(_, item)| item.file.clone())
-                            .collect();
-                        section.add_item("Add all to playlist", move |ctx| {
-                            let playlists = ctx.query_sync(move |client| {
-                                Ok(client
-                                    .list_playlists()?
-                                    .into_iter()
-                                    .map(|p| p.name)
-                                    .collect_vec())
-                            })?;
-                            modal!(
-                                ctx,
-                                SelectModal::builder()
-                                    .ctx(ctx)
-                                    .options(playlists)
-                                    .confirm_label("Add")
-                                    .title("Select a playlist")
-                                    .on_confirm(move |ctx, selected, _idx| {
-                                        ctx.command(move |client| {
-                                            client
-                                                .add_to_playlist_multiple(&selected, song_files)?;
-                                            Ok(())
-                                        });
-                                        Ok(())
-                                    })
-                                    .build()
-                            );
-                            Ok(())
-                        });
-                    }
+                    let song_files = self.files(true);
+                    section.add_item("Add all to playlist", move |ctx| {
+                        add_to_chosen_playlist(song_files, ctx)
+                    });
                 }
                 Some(section)
             })
             .list_section(ctx, |mut section| {
-                let song_files = self
-                    .items(false)
-                    .map(|(_, item)| item.file.clone())
-                    .collect();
+                let song_files = self.files(false);
                 section.add_item("Create playlist", move |ctx| {
-                    modal!(
-                        ctx,
-                        InputModal::new(ctx)
-                            .title("Create new playlist")
-                            .confirm_label("Save")
-                            .input_label("Playlist name:")
-                            .on_confirm(move |ctx, value| {
-                                let value = value.to_owned();
-                                ctx.command(move |client| {
-                                    client.create_playlist(&value, song_files)?;
-                                    Ok(())
-                                });
-                                Ok(())
-                            })
-                    );
+                    create_playlist_from(song_files, ctx);
                     Ok(())
                 });
 
-                let song_files = self
-                    .items(false)
-                    .map(|(_, item)| item.file.clone())
-                    .collect();
+                let song_files = self.files(false);
                 add_song_collection_actions(&mut section, ctx, move |_: &mut Client<'_>| {
                     Ok(song_files)
                 });
@@ -1077,25 +948,14 @@ impl SearchPane {
         modal!(ctx, modal);
     }
 
-    fn scrollbar_area(&self) -> Option<Rect> {
-        let area = self.column_areas[BrowserArea::Scrollbar];
-        if area.width > 0 { Some(area) } else { None }
-    }
-
     fn handle_scrollbar_interaction(&mut self, event: MouseEvent, ctx: &Ctx) -> Result<bool> {
-        if !matches!(self.phase, Phase::BrowseResults) {
-            return Ok(false);
-        }
-        let Some(_) = ctx.config.theme.scrollbar else {
-            return Ok(false);
-        };
-        let Some(scrollbar_area) = self.scrollbar_area() else {
-            return Ok(false);
-        };
-        if !matches!(
-            event.kind,
-            MouseEventKind::LeftClick | MouseEventKind::Drag { .. }
-        ) {
+        let scrollbar_area = self.column_areas[BrowserArea::Scrollbar];
+        if !matches!(self.phase, Phase::BrowseResults)
+            || !matches!(
+                event.kind,
+                MouseEventKind::LeftClick | MouseEventKind::Drag { .. }
+            )
+        {
             return Ok(false);
         }
 
@@ -1117,51 +977,23 @@ impl Pane for SearchPane {
         ctx: &Ctx,
     ) -> anyhow::Result<()> {
         let widths = &ctx.config.theme.column_widths;
-        let [previous_area, current_area_init, preview_area] = *Layout::horizontal([
+        let [previous_area, current_area, preview_area] = Layout::horizontal([
             Constraint::Percentage(widths[0]),
             Constraint::Percentage(widths[1]),
             Constraint::Percentage(widths[2]),
         ])
-        .split(area) else {
-            return Ok(());
-        };
+        .areas(area);
 
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::RIGHT)
-                .border_style(ctx.config.theme.borders_style),
-            previous_area,
-        );
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::RIGHT)
-                .border_style(ctx.config.theme.borders_style),
-            current_area_init,
-        );
-        let previous_area = Rect {
-            x: previous_area.x,
-            y: previous_area.y,
-            width: previous_area.width.saturating_sub(1),
-            height: previous_area.height,
-        }
-        .inner(ratatui::layout::Margin {
-            horizontal: 1,
-            vertical: 0,
-        });
-        let current_area = Rect {
-            x: current_area_init.x,
-            y: current_area_init.y,
-            width: current_area_init.width.saturating_sub(1),
-            height: current_area_init.height,
-        }
-        .inner(ratatui::layout::Margin {
-            horizontal: 1,
-            vertical: 0,
-        });
-        let preview_area = preview_area.inner(ratatui::layout::Margin {
-            horizontal: 1,
-            vertical: 0,
-        });
+        let border = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(ctx.config.theme.borders_style);
+        let margin = Margin::new(1, 0);
+        let previous_inner = border.inner(previous_area).inner(margin);
+        let current_inner = border.inner(current_area).inner(margin);
+        frame.render_widget(&border, previous_area);
+        frame.render_widget(&border, current_area);
+        let (previous_area, current_area) = (previous_inner, current_inner);
+        let preview_area = preview_area.inner(margin);
 
         match self.phase {
             Phase::Search => {
@@ -1171,7 +1003,7 @@ impl Pane for SearchPane {
                 // Render only the part of the preview that is actually supposed to be shown
                 let offset = self.songs_dir.state.offset();
                 let items = self.songs_dir.to_list_items_range(
-                    offset..offset + previous_area.height as usize,
+                    offset..offset + preview_area.height as usize,
                     ctx.config.theme.browser_song_format.0.as_slice(),
                     ctx,
                 );
@@ -1192,7 +1024,7 @@ impl Pane for SearchPane {
                         if let Some(name) = group.name {
                             result.push(ListItem::new(name).yellow().bold());
                         }
-                        result.extend(group.items.clone());
+                        result.extend(group.items);
                         result.push(ListItem::new(Span::raw("")));
                     }
                     let preview = List::new(result).style(ctx.config.as_text_style());
@@ -1224,6 +1056,8 @@ impl Pane for SearchPane {
                 self.songs_dir = Dir::default();
             }
             UiEvent::ConfigChanged => {
+                self.inputs.destroy_buffers(ctx);
+                ctx.input.destroy_buffer(self.songs_dir.filter_buffer_id);
                 *self = Self::new(ctx);
             }
             _ => {}
@@ -1291,110 +1125,51 @@ impl Pane for SearchPane {
                             ctx.render()?;
                         }
                     }
-                    Phase::BrowseResults => {
-                        let (_, items) = self.enqueue(false);
-                        if !items.is_empty() {
-                            ctx.command(move |client| {
-                                client.enqueue_multiple(items, None, None, false)?;
-                                Ok(())
-                            });
-                        }
-                    }
+                    Phase::BrowseResults => self.add_to_queue(ctx),
                 }
             }
-            MouseEventKind::LeftClick
-                if self.column_areas[BrowserArea::Current].contains(event.into()) =>
-            {
-                match self.phase {
-                    Phase::Search => {
-                        if ctx.input.is_insert_mode() {
-                            self.phase = Phase::Search;
-                            ctx.input.normal_mode();
-                            self.maybe_search_on_change(ctx);
-                        }
-
-                        self.inputs.focus_input_at(event.into());
-                        ctx.render()?;
-                    }
-                    Phase::BrowseResults => {
-                        let clicked_row = event
-                            .y
-                            .saturating_sub(self.column_areas[BrowserArea::Current].y)
-                            .into();
-
-                        if let Some(idx) = self.songs_dir.state.get_at_rendered_row(clicked_row) {
-                            self.songs_dir.select_idx(idx, ctx.config.scrolloff);
-
-                            ctx.render()?;
-                        }
-                    }
+            MouseEventKind::LeftClick => {
+                if let Some(idx) = self.result_at(event) {
+                    self.songs_dir.select_idx(idx, ctx.config.scrolloff);
+                    ctx.render()?;
+                } else if matches!(self.phase, Phase::Search)
+                    && self.column_areas[BrowserArea::Current].contains(event.into())
+                {
+                    self.leave_input(ctx);
+                    self.inputs.focus_input_at(event.into());
+                    ctx.render()?;
                 }
             }
             MouseEventKind::DoubleClick => match self.phase {
                 Phase::Search => {
-                    if self.column_areas[BrowserArea::Current].contains(event.into()) {
-                        if matches!(
-                            self.inputs.focused(),
-                            InputType::Spinner(_) | InputType::Button(_)
-                        ) {
-                            self.pending_search = None;
-                        }
-                        match self.inputs.activate_focused(ctx) {
-                            ActionResult::Search => {
-                                self.search(ctx);
-                            }
-                            ActionResult::Reset => {
-                                self.inputs.reset_focused(ctx);
-                                self.songs_dir = Dir::default();
-                            }
-                            ActionResult::None => {}
-                        }
+                    if self.inputs.focus_input_at(event.into()) {
+                        self.activate_input(ctx);
+                        ctx.render()?;
                     }
-                    ctx.render()?;
                 }
                 Phase::BrowseResults => {
-                    let (_, items) = self.enqueue(false);
-                    if !items.is_empty() {
-                        ctx.command(move |client| {
-                            client.enqueue_multiple(items, None, None, false)?;
-                            Ok(())
-                        });
+                    if self.result_at(event).is_some()
+                        || self.column_areas[BrowserArea::Preview].contains(event.into())
+                    {
+                        self.add_to_queue(ctx);
                     }
                 }
             },
-            MouseEventKind::MiddleClick
-                if self.column_areas[BrowserArea::Current].contains(event.into()) =>
-            {
-                match self.phase {
-                    Phase::Search => {}
-                    Phase::BrowseResults => {
-                        let clicked_row = event
-                            .y
-                            .saturating_sub(self.column_areas[BrowserArea::Current].y)
-                            .into();
-                        if let Some(idx) = self.songs_dir.state.get_at_rendered_row(clicked_row) {
-                            self.songs_dir.select_idx(idx, ctx.config.scrolloff);
-                            self.songs_dir.select_idx(idx, ctx.config.scrolloff);
-                            if let Some(item) = self.songs_dir.selected() {
-                                let item = item.file.clone();
-                                ctx.command(move |client| {
-                                    client.add(&item, None)?;
-                                    status_info!("Added '{item}' to queue");
-                                    Ok(())
-                                });
-                            }
-                            ctx.render()?;
-                        }
-                    }
+            MouseEventKind::MiddleClick => {
+                if let Some(idx) = self.result_at(event) {
+                    self.songs_dir.select_idx(idx, ctx.config.scrolloff);
+                    let item = self.songs_dir.items[idx].file.clone();
+                    ctx.command(move |client| {
+                        client.add(&item, None)?;
+                        status_info!("Added '{item}' to queue");
+                        Ok(())
+                    });
+                    ctx.render()?;
                 }
             }
             MouseEventKind::ScrollDown => match self.phase {
                 Phase::Search => {
-                    if ctx.input.is_insert_mode() {
-                        ctx.input.normal_mode();
-                        self.phase = Phase::Search;
-                        self.maybe_search_on_change(ctx);
-                    }
+                    self.leave_input(ctx);
                     self.inputs.next_non_wrapping();
                     ctx.render()?;
                 }
@@ -1406,11 +1181,7 @@ impl Pane for SearchPane {
             },
             MouseEventKind::ScrollUp => match self.phase {
                 Phase::Search => {
-                    if ctx.input.is_insert_mode() {
-                        ctx.input.normal_mode();
-                        self.phase = Phase::Search;
-                        self.maybe_search_on_change(ctx);
-                    }
+                    self.leave_input(ctx);
                     self.inputs.prev_non_wrapping();
                     ctx.render()?;
                 }
@@ -1422,11 +1193,7 @@ impl Pane for SearchPane {
             },
             MouseEventKind::RightClick => match self.phase {
                 Phase::BrowseResults if !ctx.input.is_active(self.songs_dir.filter_buffer_id) => {
-                    let clicked_row = event
-                        .y
-                        .saturating_sub(self.column_areas[BrowserArea::Current].y)
-                        .into();
-                    if let Some(idx) = self.songs_dir.state.get_at_rendered_row(clicked_row) {
+                    if let Some(idx) = self.result_at(event) {
                         self.songs_dir.select_idx(idx, ctx.config.scrolloff);
                         ctx.render()?;
                     }
@@ -1434,11 +1201,8 @@ impl Pane for SearchPane {
                 }
                 _ => {}
             },
-            MouseEventKind::Drag { .. } => {
-                // drag events are handled by scrollbar interaction, no
-                // additional action needed
-            }
-            _ => {}
+            // The scrollbar handles this.
+            MouseEventKind::Drag { .. } => {}
         }
 
         Ok(())
@@ -1450,13 +1214,10 @@ impl Pane for SearchPane {
                 InputResultEvent::Push | InputResultEvent::Pop => {
                     self.pending_search = None;
                 }
-                InputResultEvent::Confirm => {
+                InputResultEvent::Confirm | InputResultEvent::Cancel => {
                     self.maybe_search_on_change(ctx);
                 }
                 InputResultEvent::NoChange => {}
-                InputResultEvent::Cancel => {
-                    self.maybe_search_on_change(ctx);
-                }
             },
             Phase::BrowseResults => {
                 let song_format = ctx.config.theme.browser_song_format.0.as_slice();
@@ -1468,8 +1229,7 @@ impl Pane for SearchPane {
                     InputResultEvent::Pop => {
                         self.songs_dir.recalculate_matched_items(song_format, ctx);
                     }
-                    InputResultEvent::Confirm => {}
-                    InputResultEvent::NoChange => {}
+                    InputResultEvent::Confirm | InputResultEvent::NoChange => {}
                     InputResultEvent::Cancel => {
                         self.songs_dir.set_filter_active(false);
                         ctx.input.clear_buffer(self.songs_dir.filter_buffer_id);
@@ -1482,7 +1242,7 @@ impl Pane for SearchPane {
     }
 
     fn handle_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
-        match &mut self.phase {
+        match self.phase {
             Phase::Search => {
                 self.handle_search_phase_action(event, ctx)?;
             }
@@ -1505,11 +1265,24 @@ mod tests {
     use super::*;
     use crate::{
         AppEvent,
-        tests::fixtures::{app_event_channel, ctx},
+        shared::events::ClientRequest,
+        tests::fixtures::{app_event_channel, client_request_channel, ctx},
     };
     use crossbeam::channel::{Receiver, Sender};
     use rstest::rstest;
     use std::sync::Arc;
+
+    #[rstest]
+    fn enqueue_uses_the_selected_occurrence_in_the_marked_subset(ctx: Ctx) {
+        let mut pane = SearchPane::new(&ctx);
+        pane.songs_dir = Dir::new(vec![Song::default(); 4]);
+        pane.songs_dir.marked_mut().extend([1, 3]);
+        pane.songs_dir.select_idx(3, 0);
+        assert_eq!(pane.enqueue(true).0, Some(3));
+        assert_eq!(pane.enqueue(false).0, Some(1));
+        pane.songs_dir.select_idx(2, 0);
+        assert_eq!(pane.enqueue(false).0, None);
+    }
 
     #[rstest]
     fn stale_result_after_clearing_search(mut ctx: Ctx) {
@@ -1706,36 +1479,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_search_pane_scrollbar_calculation() {
-        let scrollbar_height: u16 = 10;
-        let total_items: usize = 50;
+    fn double_click(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            x,
+            y,
+            kind: MouseEventKind::DoubleClick,
+        }
+    }
 
-        let clicked_y = scrollbar_height.saturating_sub(1);
-        let target_idx = if clicked_y >= scrollbar_height.saturating_sub(1) {
-            total_items.saturating_sub(1)
-        } else {
-            let position_ratio =
-                f64::from(clicked_y) / f64::from(scrollbar_height.saturating_sub(1));
-            ((position_ratio * (total_items.saturating_sub(1)) as f64) as usize)
-                .min(total_items.saturating_sub(1))
-        };
+    fn draw(pane: &mut SearchPane, ctx: &Ctx) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).expect("terminal");
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), ctx).expect("render"))
+            .expect("draw");
+    }
 
-        assert_eq!(target_idx, total_items - 1);
+    #[rstest]
+    fn double_click_adds_only_what_was_clicked(
+        mut ctx: Ctx,
+        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+    ) {
+        ctx.client_request_sender = client_request_channel.0.clone();
+        let mut pane = SearchPane::new(&ctx);
+        pane.songs_dir = Dir::new(vec![Song::default(); 2]);
+        pane.phase = Phase::BrowseResults;
+        draw(&mut pane, &ctx);
+        let results = pane.column_areas[BrowserArea::Current];
+        let form = pane.column_areas[BrowserArea::Previous];
+        for (x, y, added) in [
+            (results.x, results.y + 1, 1),
+            (results.x, results.y + 2, 0),
+            (form.x, form.y, 0),
+        ] {
+            pane.handle_mouse_event(double_click(x, y), &ctx)
+                .expect("double click");
+            assert_eq!(client_request_channel.1.try_iter().count(), added);
+        }
+    }
 
-        let clicked_y = 0;
-        let position_ratio = f64::from(clicked_y) / f64::from(scrollbar_height.saturating_sub(1));
-        let target_idx = ((position_ratio * (total_items.saturating_sub(1)) as f64) as usize)
-            .min(total_items.saturating_sub(1));
-
-        assert_eq!(target_idx, 0);
-
-        let clicked_y = 5;
-        let position_ratio = f64::from(clicked_y) / f64::from(scrollbar_height.saturating_sub(1));
-        let target_idx = ((position_ratio * (total_items.saturating_sub(1)) as f64) as usize)
-            .min(total_items.saturating_sub(1));
-
-        // should be roughly in the middle (around 25-27)
-        assert!((20..=30).contains(&target_idx));
+    #[rstest]
+    fn double_click_below_the_form_activates_nothing(ctx: Ctx) {
+        let mut pane = SearchPane::new(&ctx);
+        draw(&mut pane, &ctx);
+        let form = pane.column_areas[BrowserArea::Current];
+        pane.handle_mouse_event(double_click(form.x, form.bottom() - 1), &ctx)
+            .expect("double click");
+        assert!(!ctx.input.is_insert_mode());
+        pane.handle_mouse_event(double_click(form.x, form.y), &ctx)
+            .expect("double click");
+        assert!(ctx.input.is_insert_mode());
+        // The box that was typed in is gone after this.
+        pane.on_event(&mut UiEvent::ConfigChanged, true, &ctx)
+            .expect("new config");
+        assert!(!ctx.input.is_insert_mode());
     }
 }

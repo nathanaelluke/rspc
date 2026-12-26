@@ -6,7 +6,7 @@ use super::{
     history::folded,
     now,
     picker::{self, Ask, Batch, Pick},
-    read_json, regions,
+    regions::{self, View},
     wishes::{self, Wishes},
 };
 use crate::{
@@ -23,11 +23,10 @@ use std::collections::{HashMap, HashSet};
 
 /// Played songs of an endless queue that stay visible.
 const KEEP_PLAYED: usize = 50;
-const MAX_FAILURES: u32 = 3;
-/// How often to search for the songs that are still missing.
+pub(super) const MAX_FAILURES: u32 = 3;
+/// Maximum search retries per order.
 const ROUNDS: u32 = 5;
-/// An endless queue has at least this many songs ahead, unless it adds fewer at
-/// once.
+/// Target number of upcoming songs in endless mode.
 const AHEAD: usize = 5;
 const NOTHING_FITS: &str = "No songs fit everything you typed. Try to loosen a box.";
 const NO_ANSWER: &str = "Spotify did not answer. Please try again in a moment.";
@@ -38,8 +37,7 @@ struct Upcoming {
 }
 
 impl Engine {
-    /// Add this many songs, or as many as the box says. They play at once if
-    /// nothing else does.
+    /// Queue a batch using the current filters. Start playback if stopped.
     pub async fn gx_add(&self, count: Option<usize>) -> Result<()> {
         let most = wishes::MAX_SONGS;
         ensure!(
@@ -76,10 +74,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Play any song from the region with this name in one of the views, or from
-    /// anywhere without a name. Of the boxes, only the one for songs heard before
-    /// counts. It takes the place of the current song in the queue.
+    /// Replace the current song with a random pick from the selected region.
+    /// Only the heard filter applies. An empty region includes the whole map.
     pub async fn gx_play(&self, view: &str, region: &str) -> Result<()> {
+        let view = (View::ALL.into_iter())
+            .find(|other| other.name() == view)
+            .with_context(|| format!("unknown GX view: {view}"))?;
         let (galaxy, heard) = {
             let state = self.gx.state();
             let heard = super::Gx::wishes(&state.saved.inputs).heard;
@@ -91,7 +91,6 @@ impl Engine {
             .await
             .entry
             .and_then(|entry| entry.track.uri);
-        ensure!(regions::VIEWS.contains(&view), "unknown GX view: {view}");
         let (names, of) = busy(|| regions::divide(&galaxy, view));
         let wanted = names.iter().position(|other| other.name == region);
         let (star, _) = (galaxy.stars.iter().zip(of))
@@ -155,7 +154,6 @@ impl Engine {
         result
     }
 
-    /// Whether to add songs whenever the queue is about to end.
     pub async fn gx_endless(&self, on: bool) {
         let over = {
             let player = self.player.lock().await;
@@ -177,7 +175,10 @@ impl Engine {
             state.problem = None;
         }
         self.gx.save();
-        self.gx_wanted();
+        if on {
+            // From now on, the map is checked regularly.
+            self.gx.prepare.notify_one();
+        }
         self.gx_changed();
         self.gx.feed.notify_one();
     }
@@ -204,9 +205,13 @@ impl Engine {
     pub(in crate::daemon) fn gx_dry(&self, dry: bool) {
         let mut state = self.gx.state();
         state.dry = dry && state.saved.endless;
+        if !dry {
+            // A song that failed before must not interrupt what comes instead.
+            state.failed = None;
+            state.interrupted = None;
+        }
     }
 
-    /// The next batch, with everything needed to play.
     fn gx_choose(&self, galaxy: &Galaxy, ask: &Ask) -> Option<Upcoming> {
         // Nothing else changes the memory, and the player needs the rest.
         let (history, mut memory) = {
@@ -331,9 +336,8 @@ impl Engine {
         }
     }
 
-    /// The next songs to add, how many of them now, and how often the queue was
-    /// cleared before. While others are on their way, every map gives a few of
-    /// the best that it has.
+    /// Take the oldest order, its current batch limit and the queue clear count.
+    /// While a search is active, use each map at most once per order.
     fn gx_order(&self, galaxy: &Galaxy) -> Option<(Order, usize, u64)> {
         let (count, asked, hurry) = {
             let state = self.gx.state();
@@ -357,7 +361,6 @@ impl Engine {
         Some((order, most, state.cleared))
     }
 
-    /// Whether an endless queue has all it needs to choose well.
     fn gx_may_go_on(&self, galaxy: &Galaxy) -> bool {
         let wishes = {
             let state = self.gx.state();
@@ -371,7 +374,6 @@ impl Engine {
         self.gx.choice(galaxy, &wishes, AHEAD) == AHEAD
     }
 
-    /// Add the songs that were asked for, all similar and each only once.
     async fn gx_fill(
         &self,
         galaxy: &Galaxy,
@@ -479,7 +481,6 @@ impl Engine {
         ids
     }
 
-    /// Look for more songs before the last ones are used up.
     fn gx_restock(&self, galaxy: &Galaxy, wishes: &Wishes) {
         if self.gx.fresh(galaxy, wishes) < super::THIN {
             self.gx.prepare.notify_one();
@@ -519,8 +520,7 @@ impl Engine {
         Ok(ids)
     }
 
-    /// Keep an endless queue in order: songs the user added go first, songs the
-    /// user removed are forgotten, and old ones make room.
+    /// Prioritize manual additions and prune old picks.
     async fn gx_tidy(&self, replan: bool) -> bool {
         let mut player = self.player.lock().await;
         let queue = &mut player.queue;
@@ -552,7 +552,7 @@ impl Engine {
         after != before
     }
 
-    /// Go past songs that cannot be played, but not on and on.
+    /// Skip failed tracks up to the consecutive failure limit.
     async fn gx_recover(&self) -> Result<()> {
         let _control = self.control.lock().await;
         let (failed, resume) = {
@@ -593,7 +593,6 @@ impl Engine {
         }
     }
 
-    /// The player died while it played this song.
     pub(in crate::daemon) fn gx_interrupted(&self, id: u32, position_ms: u64) {
         let mut state = self.gx.state();
         if state.has_planned(id) {
@@ -601,7 +600,6 @@ impl Engine {
         }
     }
 
-    /// The player gave up on the current song.
     pub(in crate::daemon) fn gx_failed(&self, id: Option<u32>) {
         let mut state = self.gx.state();
         if let Some(id) = id
@@ -614,36 +612,55 @@ impl Engine {
     }
 
     /// The first beta set the queue aside while GX played. Bring it back.
-    pub(super) async fn gx_reunite(&self) {
-        #[derive(Default, Deserialize)]
-        #[serde(default)]
+    pub(in crate::daemon) async fn gx_reunite(&self) {
+        #[derive(Deserialize)]
         struct Aside {
             entries: Vec<Entry>,
             current: Option<u32>,
+            #[serde(default)]
             repeat: bool,
+            #[serde(default)]
             random: bool,
+            #[serde(default)]
             single: u8,
+            #[serde(default)]
             consume: bool,
+            #[serde(default)]
             consume_oneshot: bool,
         }
         let Some(path) = self.gx.files.as_ref().map(|files| files.queue.clone()) else {
             return;
         };
-        if !path.exists() {
-            return;
-        }
-        let _control = self.control.lock().await;
-        let mut aside: Aside = read_json(&path);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                log::warn!("reading {}: {error}", path.display());
+                return;
+            }
+        };
+        let mut aside = match serde_json::from_slice::<Aside>(&bytes) {
+            Ok(aside) => aside,
+            Err(error) => {
+                log::warn!("invalid queue in {}: {error}", path.display());
+                return;
+            }
+        };
         {
-            let mut player = self.player.lock().await;
-            let p = &mut *player;
-            let live: HashSet<u32> = p.queue.entries.iter().map(|entry| entry.id).collect();
-            aside.entries.retain(|entry| !live.contains(&entry.id));
+            let mut p = self.player.lock().await;
+            let mut live: HashSet<u32> = p.queue.entries.iter().map(|entry| entry.id).collect();
+            aside.entries.retain(|entry| live.insert(entry.id));
+            if let Some(&highest) = live.iter().max() {
+                p.queue.next_id = p.queue.next_id.max(highest);
+            }
             p.queue.entries.splice(0..0, aside.entries);
-            p.queue.current = p.queue.current.or(aside.current);
+            p.queue.current = p
+                .queue
+                .current
+                .or_else(|| aside.current.filter(|id| live.contains(id)));
             p.repeat = aside.repeat;
             p.random = aside.random;
-            p.single = aside.single;
+            p.single = aside.single.min(2);
             p.queue.consume = aside.consume;
             p.queue.consume_oneshot = aside.consume_oneshot;
             p.queue.changed();
@@ -653,7 +670,9 @@ impl Engine {
         // The copy may go only once the queue itself is safe.
         match self.flush().await {
             Ok(()) => {
-                let _ = std::fs::remove_file(&path);
+                if let Err(error) = tokio::fs::remove_file(&path).await {
+                    log::warn!("removing {}: {error}", path.display());
+                }
             }
             Err(error) => log::warn!("saving the queue: {error:#}"),
         }

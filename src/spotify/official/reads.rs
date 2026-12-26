@@ -122,7 +122,10 @@ impl Api {
                 let page = if section.is_empty() {
                     answer
                 } else {
-                    answer[section].take()
+                    answer
+                        .get_mut(section)
+                        .context("Spotify's answer is missing the requested section")?
+                        .take()
                 };
                 page["items"]
                     .is_array()
@@ -134,7 +137,7 @@ impl Api {
         let total = count(&first);
         let mut items = take_items(&mut first);
         let end = window.offset.saturating_add(window.limit).min(total);
-        let rest: Vec<_> = stream::iter((window.offset + step..end).step_by(step))
+        let rest: Vec<_> = stream::iter((window.offset.saturating_add(step)..end).step_by(step))
             .map(|offset| part(offset, step.min(end - offset)))
             .buffered(2)
             .try_collect()
@@ -162,7 +165,9 @@ impl Api {
                     offset: 0,
                     limit: LIBRARY,
                 };
-                let (items, total) = self.window(path, &[], "", LIBRARY, top).await?;
+                let (mut items, total) = self.window(path, &[], "", LIBRARY, top).await?;
+                ensure!(total <= 100_000, "Library exceeds pagination limit");
+                items.resize(LIBRARY.min(total), Value::Null);
                 let keys: Vec<_> = items.iter().map(|item| collection.identify(item)).collect();
                 let new = shelf.update(&keys, total);
                 let rows = self.rows(collection, &items[new]).await;
@@ -180,16 +185,22 @@ impl Api {
                 offset: missing.start,
                 limit: missing.len(),
             };
-            let (items, _) = self.window(path, &[], "", LIBRARY, part).await?;
-            let more = self.rows(collection, &items).await?;
-            rows.extend(more.iter().cloned());
-            let mut shelf = self.shelf(collection).lock().await;
-            if shelf.epoch == epoch {
-                shelf.fill(missing.start, more);
-                rows.extend(shelf.known(missing.end..asked.end).cloned());
-            } else if missing.end < asked.end.min(total) {
+            let (mut items, current_total) = self.window(path, &[], "", LIBRARY, part).await?;
+            if current_total != total {
+                self.shelf(collection).lock().await.recheck();
                 bail!("The library changed while loading; try again");
             }
+            // Spotify may leave out items that it still counts. An empty row in
+            // their place keeps the next page from repeating a song.
+            items.resize(missing.len(), Value::Null);
+            let more = self.rows(collection, &items).await?;
+            let mut shelf = self.shelf(collection).lock().await;
+            ensure!(
+                shelf.epoch == epoch,
+                "The library changed while loading; try again"
+            );
+            shelf.fill(missing.start, more);
+            rows.extend(shelf.known(missing.start..asked.end).cloned());
         }
         let rows = rows.iter().filter_map(Row::value).collect();
         Ok(page(rows, window, total))
@@ -223,6 +234,7 @@ impl Api {
         let tracks = &source["tracks"];
         let first = tracks["items"].as_array().map_or(&[][..], Vec::as_slice);
         let total = count(tracks);
+        ensure!(total <= 100_000, "Album exceeds pagination limit");
         let mut rest = Vec::new();
         if first.len() < total {
             let id = checked(source["id"].as_str().unwrap_or_default())?;

@@ -1,93 +1,47 @@
-use crate::ui::dirstack::{Dir, DirStack, DirStackItem, Path, ScrollingState};
+use crate::ui::dirstack::{DirStack, DirStackItem, Path, ScrollingState};
 
+/// Iterator over the files at and below an item of a [`DirStack`].
 pub struct Walk<'a, T, S>
 where
     T: std::fmt::Debug + DirStackItem + Clone + Send,
     S: ScrollingState + std::fmt::Debug + Default,
 {
     stack: &'a DirStack<T, S>,
-    dir: Option<&'a Dir<T, S>>,
-    item: Option<&'a T>,
-    walker: Option<Box<Walk<'a, T, S>>>,
-    path: Path,
-    idx: usize,
+    file: Option<&'a T>,
+    /// The directories being listed, from the outermost to the innermost.
+    dirs: Vec<(Path, std::slice::Iter<'a, T>)>,
 }
 
-pub trait WalkDirStackItem<'a, T, S>
-where
-    T: std::fmt::Debug + DirStackItem + Clone + Send,
-    S: ScrollingState + std::fmt::Debug + Default,
-{
-    fn walk(&'a self, stack: &'a DirStack<T, S>, path: Path) -> Walk<'a, T, S>;
-}
-
-impl<'a, T, S> WalkDirStackItem<'a, T, S> for Dir<T, S>
-where
-    T: std::fmt::Debug + DirStackItem + Clone + Send,
-    S: ScrollingState + std::fmt::Debug + Default,
-{
-    fn walk(&'a self, stack: &'a DirStack<T, S>, path: Path) -> Walk<'a, T, S> {
-        let dir = stack.get(&path);
-        Walk {
-            stack,
-            dir,
-            item: None,
-            walker: None,
-            path,
-            idx: 0,
-        }
-    }
-}
-
-impl<'a, T, S> WalkDirStackItem<'a, T, S> for T
-where
-    T: std::fmt::Debug + DirStackItem + Clone + Send,
-    S: ScrollingState + std::fmt::Debug + Default,
-{
-    fn walk(&'a self, stack: &'a DirStack<T, S>, path: Path) -> Walk<'a, T, S> {
-        if self.is_file() {
-            Walk {
-                stack,
-                dir: None,
-                item: Some(self),
-                walker: None,
-                path,
-                idx: 0,
-            }
-        } else {
-            let path = path.join(self.as_path());
-            let dir = stack.get(&path);
-            Walk {
-                stack,
-                dir,
-                item: None,
-                walker: None,
-                path,
-                idx: 0,
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
 impl<T, S> DirStack<T, S>
 where
     T: std::fmt::Debug + DirStackItem + Clone + Send,
     S: ScrollingState + std::fmt::Debug + Default,
 {
-    pub fn walk_current(&self) -> Walk<'_, T, S> {
-        self.current().walk(self, self.path().clone())
-    }
-
-    pub fn walk_dir(&self, path: Path) -> Walk<'_, T, S> {
-        let dir = self.get(&path);
-        Walk {
+    /// Lists the files at and below `item`, which has to be in the current
+    /// directory. Directories that are not loaded yet are left out.
+    pub fn walk<'a>(&'a self, item: &'a T) -> Walk<'a, T, S> {
+        let mut walk = Walk {
             stack: self,
-            dir,
-            item: None,
-            walker: None,
-            path,
-            idx: 0,
+            file: None,
+            dirs: Vec::new(),
+        };
+        if item.is_file() {
+            walk.file = Some(item);
+        } else {
+            walk.enter(self.path().join(item.as_path()));
+        }
+        walk
+    }
+}
+
+impl<T, S> Walk<'_, T, S>
+where
+    T: std::fmt::Debug + DirStackItem + Clone + Send,
+    S: ScrollingState + std::fmt::Debug + Default,
+{
+    fn enter(&mut self, path: Path) {
+        if let Some(dir) = self.stack.get(&path) {
+            self.dirs.push((path, dir.items.iter()));
         }
     }
 }
@@ -100,33 +54,22 @@ where
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.item.take() {
-            return Some(item);
+        if let Some(file) = self.file.take() {
+            return Some(file);
         }
-
-        if let Some(walker) = &mut self.walker {
-            if let Some(item) = walker.next() {
-                return Some(item);
+        loop {
+            let (path, items) = self.dirs.last_mut()?;
+            match items.next() {
+                Some(item) if item.is_file() => return Some(item),
+                Some(item) => {
+                    let subdir = path.join(item.as_path());
+                    self.enter(subdir);
+                }
+                None => {
+                    self.dirs.pop();
+                }
             }
-
-            self.walker = None;
         }
-
-        let dir = self.dir?;
-
-        if let Some(item) = dir.items.get(self.idx) {
-            self.idx += 1;
-            if item.is_file() {
-                return Some(item);
-            }
-
-            let subpath = self.path.join(item.as_path());
-            let subdir = self.stack.get(&subpath);
-            self.walker = subdir.map(|subdir| Box::new(subdir.walk(self.stack, subpath)));
-            return self.next();
-        }
-
-        return None;
     }
 }
 
@@ -139,7 +82,7 @@ mod test {
         mpd::commands::Song,
         ui::{
             dir_or_song::DirOrSong,
-            dirstack::{DirStack, DirStackItem, ListState, WalkDirStackItem},
+            dirstack::{DirStack, DirStackItem, ListState},
         },
     };
 
@@ -148,6 +91,21 @@ mod test {
             file: name.to_owned(),
             ..Default::default()
         })
+    }
+
+    fn walk_all(stack: &DirStack<DirOrSong, ListState>) -> Vec<&DirOrSong> {
+        let items = &stack.current().items;
+        items.iter().flat_map(|item| stack.walk(item)).collect()
+    }
+
+    #[test]
+    fn many_dirs_without_songs_do_not_overflow_the_stack() {
+        let mut stack = DirStack::new(vec![DirOrSong::name_only("all".to_owned())]);
+        let mut items = vec![DirOrSong::name_only("empty".to_owned()); 100_000];
+        items.push(song("last"));
+        stack.insert(["all"].into(), items);
+
+        assert_eq!(walk_all(&stack), vec![&song("last")]);
     }
 
     #[test]
@@ -175,7 +133,7 @@ mod test {
         stack.insert(["dirC"].into(), vec![]);
         stack.insert(["dirD"].into(), vec![song("songD1")]);
 
-        let result = stack.walk_current().collect_vec();
+        let result = walk_all(&stack);
 
         assert_eq!(
             result,
@@ -206,9 +164,11 @@ mod test {
             song("song4"),
         ]);
 
-        let result = stack.walk_dir(["nonexistent"].into()).collect_vec();
+        let result = stack
+            .walk(&DirOrSong::name_only("nonexistent".to_owned()))
+            .count();
 
-        assert_eq!(result.len(), 0);
+        assert_eq!(result, 0);
     }
 
     #[test]
@@ -236,7 +196,7 @@ mod test {
         stack.insert(["dirC"].into(), vec![]);
         stack.insert(["dirD"].into(), vec![song("songD1")]);
 
-        let result = stack.walk_dir(["dirB"].into()).collect_vec();
+        let result = stack.walk(&stack.current().items[1]).collect_vec();
 
         assert_eq!(
             result,
@@ -256,7 +216,7 @@ mod test {
         stack.insert(["dirB"].into(), vec![]);
         stack.insert(["dirC"].into(), vec![]);
 
-        let result = stack.walk_current().collect_vec();
+        let result = walk_all(&stack);
 
         assert_eq!(result.len(), 0);
     }
@@ -274,12 +234,8 @@ mod test {
         stack.enter();
         stack.current_mut().select_idx(1, 0); //select songA2
 
-        let result = stack
-            .current()
-            .selected()
-            .unwrap()
-            .walk(&stack, stack.path().to_owned())
-            .collect_vec();
+        let selected = stack.current().selected().unwrap();
+        let result = stack.walk(selected).collect_vec();
 
         assert_eq!(result, vec![&song("songA2")]);
     }
@@ -297,12 +253,8 @@ mod test {
         stack.current_mut().select_idx(2, 0); // select dirB
         assert_eq!(stack.current().selected().unwrap().as_path(), "dirB");
 
-        let result = stack
-            .current()
-            .selected()
-            .unwrap()
-            .walk(&stack, stack.path().to_owned())
-            .collect_vec();
+        let selected = stack.current().selected().unwrap();
+        let result = stack.walk(selected).collect_vec();
 
         assert_eq!(result.len(), 0);
     }
@@ -331,7 +283,7 @@ mod test {
         assert_eq!(stack.current().selected().unwrap().as_path(), "dirA");
 
         let test = stack.current().selected().unwrap();
-        let result = test.walk(&stack, stack.path().to_owned()).collect_vec();
+        let result = stack.walk(test).collect_vec();
 
         assert_eq!(
             result,

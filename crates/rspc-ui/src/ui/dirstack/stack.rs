@@ -24,7 +24,6 @@ where
     }
 }
 
-#[allow(dead_code)]
 impl<T, S> DirStack<T, S>
 where
     T: std::fmt::Debug + DirStackItem + Clone + Send,
@@ -41,6 +40,7 @@ where
         result
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.dirs.len()
     }
@@ -53,6 +53,7 @@ where
         self.dirs.get_mut(path)
     }
 
+    #[cfg(test)]
     pub fn contained_paths(&self) -> impl Iterator<Item = &Path> {
         self.dirs.keys()
     }
@@ -67,24 +68,16 @@ where
 
     pub fn previous(&self) -> Option<&Dir<T, S>> {
         // If path is empty, meaning we are at root, there is no previous directory...
-        if self.path.is_empty() {
-            None
-        } else {
-            let mut path = self.path.clone();
-            path.pop();
-            self.dirs.get(&path)
-        }
+        let mut path = self.path.clone();
+        path.pop()?;
+        self.dirs.get(&path)
     }
 
     pub fn previous_mut(&mut self) -> Option<&mut Dir<T, S>> {
         // If path is empty, meaning we are at root, there is no previous directory...
-        if self.path.is_empty() {
-            None
-        } else {
-            let mut path = self.path.clone();
-            path.pop();
-            self.dirs.get_mut(&path)
-        }
+        let mut path = self.path.clone();
+        path.pop()?;
+        self.dirs.get_mut(&path)
     }
 
     pub fn next(&self) -> Option<&Dir<T, S>> {
@@ -106,11 +99,9 @@ where
             .map(|current| self.path.join(current))
     }
 
-    // Returns items of the directory that is pointed to by the currently selected
-    // item if any
+    /// Items of the directory that the currently selected item points to.
     pub fn next_dir_items(&self) -> Option<&Vec<T>> {
-        self.next_path()
-            .and_then(|path| self.dirs.get(&path).map(|d| &d.items))
+        self.next().map(|dir| &dir.items)
     }
 
     pub fn insert(&mut self, path: Path, items: Vec<T>) {
@@ -129,21 +120,14 @@ where
             self.path = next_path;
             // Ensure that the new path exists even if empty - it might get filled
             // asynchronously
-            if !self.dirs.contains_key(&self.path) {
-                self.dirs.insert(self.path.clone(), Dir::default());
-            }
+            self.dirs.entry(self.path.clone()).or_default();
         } else {
             log::error!(stack:? = self; "Cannot enter because next path is not available");
         }
     }
 
     pub fn leave(&mut self) -> bool {
-        if self.path.is_empty() {
-            false
-        } else {
-            self.path.pop();
-            true
-        }
+        self.path.pop().is_some()
     }
 }
 

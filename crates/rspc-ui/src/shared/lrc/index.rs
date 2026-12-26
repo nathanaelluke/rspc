@@ -6,14 +6,16 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use itertools::Itertools;
 use serde::Serialize;
 use unicase::UniCase;
 use walkdir::WalkDir;
 
 use crate::{
     mpd::commands::Song,
-    shared::{lrc::lyrics::LrcMetadata, macros::try_cont},
+    shared::{
+        lrc::{is_lrc_file, lyrics::LrcMetadata},
+        macros::try_cont,
+    },
 };
 
 /// Index of LRC files for fast song-to-lyrics matching.
@@ -32,7 +34,7 @@ impl LrcIndex {
     pub fn index(lyrics_dir: &Path) -> Self {
         let start = std::time::Instant::now();
         let dir = WalkDir::new(lyrics_dir);
-        log::info!(dir:?; "Starting lyrics index lyrics");
+        log::info!(dir:?; "Indexing lyrics");
 
         let mut index = BTreeMap::new();
         for child in dir {
@@ -42,23 +44,12 @@ impl LrcIndex {
             let metadata = try_cont!(Self::index_single(child), "Failed to parse as index entry");
 
             let Some(metadata) = metadata else {
-                log::trace!(child:?; "Entry did not have enough metadata to index, skipping");
                 continue;
             };
 
             log::trace!(child:?; "Successfully indexed lyrics file");
 
-            {
-                use std::collections::btree_map::Entry;
-                match index.entry(child.to_path_buf()) {
-                    Entry::Occupied(mut entry) => {
-                        entry.insert(metadata);
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(metadata);
-                    }
-                }
-            }
+            index.insert(child.to_path_buf(), metadata);
         }
 
         log::info!(found_count = index.len(), elapsed:? = start.elapsed(); "Indexed lrc files");
@@ -66,10 +57,7 @@ impl LrcIndex {
     }
 
     pub fn index_single(path: &Path) -> Result<Option<LrcMetadata>> {
-        if path
-            .extension()
-            .is_none_or(|ext| !ext.to_string_lossy().ends_with("lrc"))
-        {
+        if !is_lrc_file(path) {
             log::trace!(path:?; "skipping non lrc file");
             return Ok(None);
         }
@@ -77,125 +65,48 @@ impl LrcIndex {
 
         log::trace!(file:?, path:?; "Trying to index lyrics file");
 
-        LrcMetadata::read(BufReader::new(file)).context("Failed to read a lyrics file")
-    }
-
-    fn album_matches(metadata: &LrcMetadata, song_album: Option<&str>) -> bool {
-        match (&metadata.album, song_album) {
-            (Some(meta_album), Some(song_album)) => {
-                UniCase::new(meta_album) == UniCase::new(song_album)
-            }
-            _ => true,
-        }
-    }
-
-    fn album_matches_exactly(metadata: &LrcMetadata, song_album: Option<&str>) -> bool {
-        match (&metadata.album, song_album) {
-            (Some(meta_album), Some(song_album)) => {
-                UniCase::new(meta_album) == UniCase::new(song_album)
-            }
-            _ => false,
-        }
+        LrcMetadata::read(BufReader::new(file))
+            .context("Failed to read a lyrics file")
+            .map(Some)
     }
 
     pub(crate) fn find_entry(&self, song: &Song) -> Option<(&Path, &LrcMetadata)> {
-        // TODO xxx.last() is called here to not change existing behavior. Consider
-        // supporting all the tag entries
         let artist = song.metadata.get("artist").map(|v| v.last())?;
         let title = song.metadata.get("title").map(|v| v.last())?;
         let album = song.metadata.get("album").map(|v| v.last());
 
-        let mut results = self
-            .index
-            .iter()
-            .filter(|(_, metadata)| {
-                let artist_matches = metadata
-                    .artist
-                    .as_ref()
-                    .is_some_and(|a| UniCase::new(a) == UniCase::new(artist));
-                let title_matches = metadata
-                    .title
-                    .as_ref()
-                    .is_some_and(|t| UniCase::new(t) == UniCase::new(title));
-                artist_matches && title_matches && Self::album_matches(metadata, album)
-            })
-            .collect_vec();
-
-        match results[..] {
-            [] => {
-                log::trace!(artist, title, album; "No Lyrics found for song");
-                return None;
-            }
-            [result] => {
-                log::trace!(artist, title, album; "Found exactly one Lyrics entry for song");
-                let (path, metadata) = result;
-                return Some((path, metadata));
-            }
-            _ => (),
-        }
-
-        log::trace!(artist, title, album; "Found multiple Lyrics entries for song, getting closest match by length");
-        let Some(target_duration) = song.duration else {
-            // Song does not have a length information, not sure if this can ever happen,
-            // but better safe than sorry. Return the first result rather than nothing.
-            let (path, metadata) = results[0];
-            return Some((path, metadata));
-        };
-
-        // Prioritize matches with album
-        if results
-            .iter()
-            .any(|(_, metadata)| Self::album_matches_exactly(metadata, album))
-        {
-            results.retain(|(_, metadata)| Self::album_matches_exactly(metadata, album));
-        }
-
-        let (with_length, without_length): (Vec<_>, Vec<_>) =
-            results.into_iter().partition(|(_, e)| e.length.is_some());
-        let closest_length_candidate = with_length
+        self.index
             .iter()
             .filter(|(_, metadata)| {
                 metadata
-                    .length
-                    .is_some_and(|l| l.abs_diff(target_duration) < Duration::from_secs(5))
+                    .artist
+                    .as_ref()
+                    .is_some_and(|a| UniCase::new(a) == UniCase::new(artist))
+                    && metadata
+                        .title
+                        .as_ref()
+                        .is_some_and(|t| UniCase::new(t) == UniCase::new(title))
+                    && metadata
+                        .album
+                        .as_ref()
+                        .zip(album)
+                        .is_none_or(|(a, b)| UniCase::new(a) == UniCase::new(b))
             })
-            .min_by_key(|(_, e)| e.length);
-
-        if let Some(&(path, metadata)) = closest_length_candidate {
-            // Lrc matching by length was found
-            return Some((path, metadata));
-        }
-
-        if !without_length.is_empty() {
-            // Lrc matching by length was not found, but there are lrc without length
-            let (path, metadata) = without_length[0];
-            return Some((path, metadata));
-        }
-
-        // Lrc with matching length was not found and there are no lrc without
-        // length. Return the closest match by length.
-        with_length
-            .iter()
-            .sorted_by(|(_, a), (_, b)| {
-                a.length
-                    .unwrap_or_default()
-                    .abs_diff(target_duration)
-                    .cmp(&b.length.unwrap_or_default().abs_diff(target_duration))
+            .min_by_key(|(_, metadata)| {
+                // Prefer an explicit album match. An unknown length beats a difference of five seconds or more.
+                let missing_album = album.is_some() && metadata.album.is_none();
+                let distance = song
+                    .duration
+                    .zip(metadata.length)
+                    .map(|(a, b)| a.abs_diff(b));
+                let mismatch = distance.is_some_and(|delta| delta >= Duration::from_secs(5));
+                (missing_album, mismatch, distance.unwrap_or(Duration::MAX))
             })
-            .next()
-            .map(|&(p, e)| (p.as_path(), e))
+            .map(|(path, metadata)| (path.as_path(), metadata))
     }
 
     pub(crate) fn add(&mut self, path: PathBuf, metadata: LrcMetadata) {
-        use std::collections::btree_map::Entry;
-        match self.index.entry(path) {
-            Entry::Occupied(mut entry) => {
-                entry.insert(metadata);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(metadata);
-            }
-        }
+        self.index.insert(path, metadata);
     }
 }
 
@@ -441,6 +352,29 @@ mod tests {
     }
 
     #[test]
+    fn closest_duration_beats_the_shortest_track() {
+        let song = song()
+            .artist("artist")
+            .title("song")
+            .duration(Duration::from_secs(100))
+            .call();
+        let mut index = LrcIndex::default();
+        for length in [96, 101] {
+            let (path, metadata) = index_entry()
+                .path(&length.to_string())
+                .artist("artist")
+                .title("song")
+                .length(Duration::from_secs(length))
+                .call();
+            index.add(path, metadata);
+        }
+        assert_eq!(
+            index.find_entry(&song).unwrap().0,
+            std::path::Path::new("101")
+        );
+    }
+
+    #[test]
     fn length_is_considered_with_multiple_matches() {
         let song = song()
             .artist("123")
@@ -548,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn mutlitle_matches_prioritize_album_match() {
+    fn multiple_matches_prioritize_album_match() {
         let song = song()
             .artist("123")
             .album("456")

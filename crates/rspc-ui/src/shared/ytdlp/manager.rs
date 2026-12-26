@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, str::FromStr};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use crossbeam::channel::Sender;
 
 use crate::{
@@ -104,36 +104,32 @@ impl YtDlpManager {
         Ok(())
     }
 
+    /// Starts the first queued download, unless one is still running.
     pub fn download_next(&self) {
-        for (id, item) in self.queue.borrow_mut().iter_mut() {
-            match item.state {
-                // First queued item found, start downloading
-                DownloadState::Queued => {
-                    if let Err(err) = self.work_sender.send(WorkRequest::YtDlpDownload {
-                        id: *id,
-                        url: item.inner.clone(),
-                    }) {
-                        status_error!(err:?; "Failed to send download request");
-                        break;
-                    }
-
-                    status_info!("Downloading {} from {}", item.inner.id, item.inner.kind);
-                    item.state = DownloadState::Downloading;
-
-                    // Only ever download one at a time
-                    break;
-                }
-                // A different item is already downloading, do nothing
-                DownloadState::Downloading => {
-                    break;
-                }
-                // Noop, nothing to do with terminal states
-                DownloadState::Completed { .. } => {}
-                DownloadState::AlreadyDownloaded { .. } => {}
-                DownloadState::Failed { .. } => {}
-                DownloadState::Canceled => {}
-            }
+        let mut queue = self.queue.borrow_mut();
+        if queue
+            .values()
+            .any(|item| matches!(item.state, DownloadState::Downloading))
+        {
+            return;
         }
+        let Some((id, item)) = queue
+            .iter_mut()
+            .find(|(_, item)| matches!(item.state, DownloadState::Queued))
+        else {
+            return;
+        };
+
+        if let Err(err) = self.work_sender.send(WorkRequest::YtDlpDownload {
+            id: *id,
+            url: item.inner.clone(),
+        }) {
+            status_error!(err:?; "Failed to send download request");
+            return;
+        }
+
+        status_info!("Downloading {} from {}", item.inner.id, item.inner.kind);
+        item.state = DownloadState::Downloading;
     }
 
     pub fn redownload(&self, id: DownloadId) {
@@ -172,77 +168,62 @@ impl YtDlpManager {
         id: DownloadId,
         result: Result<YtDlpDownloadResult, YtDlpDownloadError>,
     ) -> Result<(PathBuf, Option<QueuePosition>)> {
-        if let Some(item) = self.queue.borrow_mut().get_mut(&id) {
-            match result {
-                Ok(result) => {
-                    if result.was_already_downloaded {
-                        item.state = DownloadState::AlreadyDownloaded {
-                            path: result.file_path.clone(),
-                        };
-                        status_info!(
-                            "File for {} was already downloaded, skipping download",
-                            item.inner.id
-                        );
-                    } else {
-                        item.state = DownloadState::Completed {
-                            logs: Self::join_stdout_stderr(
-                                &result.stdout,
-                                &result.stderr,
-                                result.exit_code,
-                            ),
-                            path: result.file_path.clone(),
-                        };
-                        status_info!("Downloaded {}", item.inner.id);
-                    }
-                    Ok((result.file_path, item.add_position))
-                }
-                Err(YtDlpDownloadError::YtDlpError {
-                    stdout,
-                    stderr,
-                    code,
-                }) => {
-                    item.state = DownloadState::Failed {
-                        logs: Self::join_stdout_stderr(&stdout, &stderr, code),
-                    };
-                    bail!("Download failed");
-                }
-                Err(YtDlpDownloadError::FileNotFound {
-                    stdout,
-                    stderr,
-                    code,
-                }) => {
-                    item.state = DownloadState::Failed {
-                        logs: Self::join_stdout_stderr(&stdout, &stderr, code),
-                    };
-                    bail!("Download failed because the downloaded file was not found");
-                }
-                Err(YtDlpDownloadError::IoError(err)) => {
-                    item.state = DownloadState::Failed {
-                        logs: vec![err.to_string()],
-                    };
-                    bail!("Download failed because of IO error");
-                }
-                Err(YtDlpDownloadError::InvalidConfig(err)) => {
-                    item.state = DownloadState::Failed {
-                        logs: vec![err.to_string()],
-                    };
-                    bail!(err);
-                }
+        let mut queue = self.queue.borrow_mut();
+        let item = queue.get_mut(&id).context("Download ID not found")?;
+
+        let (logs, message) = match result {
+            Ok(result) if result.was_already_downloaded => {
+                item.state = DownloadState::AlreadyDownloaded {
+                    path: result.file_path.clone(),
+                };
+                status_info!(
+                    "File for {} was already downloaded, skipping download",
+                    item.inner.id
+                );
+                return Ok((result.file_path, item.add_position));
             }
-        } else {
-            Err(anyhow::anyhow!("Download ID not found"))
-        }
+            Ok(result) => {
+                item.state = DownloadState::Completed {
+                    logs: Self::join_stdout_stderr(
+                        &result.stdout,
+                        &result.stderr,
+                        result.exit_code,
+                    ),
+                    path: result.file_path.clone(),
+                };
+                status_info!("Downloaded {}", item.inner.id);
+                return Ok((result.file_path, item.add_position));
+            }
+            Err(YtDlpDownloadError::YtDlpError {
+                stdout,
+                stderr,
+                code,
+            }) => (
+                Self::join_stdout_stderr(&stdout, &stderr, code),
+                "Download failed",
+            ),
+            Err(YtDlpDownloadError::FileNotFound {
+                stdout,
+                stderr,
+                code,
+            }) => (
+                Self::join_stdout_stderr(&stdout, &stderr, code),
+                "Download failed because the downloaded file was not found",
+            ),
+            Err(YtDlpDownloadError::IoError(err)) => {
+                (vec![err.to_string()], "Download failed because of IO error")
+            }
+            Err(YtDlpDownloadError::InvalidConfig(err)) => (vec![err.to_string()], err),
+        };
+        item.state = DownloadState::Failed { logs };
+        bail!(message)
     }
 
     fn join_stdout_stderr(stdout: &str, stderr: &str, exit_code: Option<i32>) -> Vec<String> {
-        let mut logs = Vec::new();
         if stdout.is_empty() && stderr.is_empty() {
-            logs.push("<no output>".to_string());
-            return logs;
+            return vec!["<no output>".to_string()];
         }
-        if !stdout.is_empty() {
-            logs.extend(stdout.lines().map(|line| line.to_string()));
-        }
+        let mut logs: Vec<_> = stdout.lines().map(|line| line.to_string()).collect();
 
         if !stderr.is_empty() {
             logs.push(String::from("\n")); // separate stdout and stderr
@@ -255,5 +236,41 @@ impl YtDlpManager {
         }
 
         logs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ytdlp::YtDlpHost;
+
+    #[test]
+    fn retrying_a_download_waits_for_the_running_one() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let manager = YtDlpManager::new(tx);
+        for id in ["first", "second"] {
+            manager.queue_download(
+                YtDlpItem {
+                    id: id.to_owned(),
+                    filename: id.to_owned(),
+                    kind: YtDlpHost::Youtube,
+                },
+                None,
+            );
+        }
+        let ids = manager.ids();
+        let failure = || Err(YtDlpDownloadError::InvalidConfig("test"));
+
+        manager.download_next();
+        assert!(manager.resolve_download(ids[0], failure()).is_err());
+        manager.download_next();
+        assert_eq!(rx.try_iter().count(), 2);
+
+        manager.redownload(ids[0]);
+        assert_eq!(rx.try_iter().count(), 0);
+
+        assert!(manager.resolve_download(ids[1], failure()).is_err());
+        manager.download_next();
+        assert_eq!(rx.try_iter().count(), 1);
     }
 }

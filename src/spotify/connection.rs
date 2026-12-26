@@ -65,8 +65,10 @@ impl Manager {
                 } else {
                     Unavailable::Offline
                 };
-                if reason == Unavailable::NotPremium {
-                    let _ = login::forget();
+                if reason == Unavailable::NotPremium
+                    && let Err(error) = login::forget()
+                {
+                    log::warn!("could not remove the Spotify login: {error}");
                 }
                 self.refusal = Some((reason, Instant::now()));
                 log::warn!("Spotify connection: {error:#}");
@@ -191,9 +193,7 @@ pub(crate) async fn catalog_for_pairing() -> Result<Session> {
     let credential = login::cache()?
         .credentials()
         .context("Run rspc login to authorize Spotify")?;
-    let client = state
-        .publish(open_catalog(credential).await.map(Some))
-        .map_err(anyhow::Error::from)?;
+    let client = state.publish(open_catalog(credential).await.map(Some))?;
     client
         .catalog_session()
         .context("Catalog connection is unavailable")
@@ -215,7 +215,7 @@ pub(crate) fn description() -> &'static str {
     }
 }
 pub(crate) async fn check_pairing() -> Result<()> {
-    let client = current().await.map_err(anyhow::Error::from)?;
+    let client = current().await?;
     let paired = super::auth::paired_username().await?;
     anyhow::ensure!(
         paired.as_deref() == Some(client.username().as_str()),

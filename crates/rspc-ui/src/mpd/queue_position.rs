@@ -1,5 +1,4 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub enum QueuePosition {
     /// relative to the currently playing song; e.g. +0 moves to right after the
     /// current song
@@ -19,30 +18,26 @@ impl QueuePosition {
             QueuePosition::Absolute(v) => format!("{v}"),
         }
     }
+
+    /// Whether songs added one by one at this position end up in reverse order.
+    #[must_use]
+    pub fn reverses_additions(self) -> bool {
+        matches!(self, Self::RelativeAdd(_) | Self::Absolute(_))
+    }
 }
 
 impl std::str::FromStr for QueuePosition {
     type Err = anyhow::Error;
 
     fn from_str(v: &str) -> anyhow::Result<Self> {
-        let f = v
-            .chars()
-            .nth(0)
-            .ok_or(anyhow::anyhow!("Invalid (empty) position string: '{v}'"))?;
-        Ok(match f {
-            '+' => QueuePosition::RelativeAdd(parse_subsequent(v)?),
-            '-' => QueuePosition::RelativeSub(parse_subsequent(v)?),
-            _ => Self::Absolute(v.parse()?),
+        Ok(if let Some(offset) = v.strip_prefix('+') {
+            Self::RelativeAdd(offset.parse()?)
+        } else if let Some(offset) = v.strip_prefix('-') {
+            Self::RelativeSub(offset.parse()?)
+        } else {
+            Self::Absolute(v.parse()?)
         })
     }
-}
-
-fn parse_subsequent(v: &str) -> anyhow::Result<usize> {
-    Ok(v.get(1..)
-        .ok_or(anyhow::anyhow!(
-            "Invalid position string: '{v}'. Please add a number."
-        ))?
-        .parse()?)
 }
 
 #[cfg(test)]

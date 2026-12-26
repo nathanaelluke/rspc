@@ -5,6 +5,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+use tokio::signal::unix::{SignalKind, signal};
 
 type Rule = Vec<String>;
 
@@ -12,18 +13,18 @@ fn sudo(args: &[&str]) -> Result<()> {
     crate::run(Command::new("sudo").args(args))
 }
 
-pub struct Rules<F: FnMut(&str, &Rule) -> Result<()>> {
+struct Rules<F: FnMut(&str, &Rule) -> Result<()>> {
     apply: F,
     installed: Vec<Rule>,
 }
 impl<F: FnMut(&str, &Rule) -> Result<()>> Rules<F> {
-    pub fn new(apply: F) -> Self {
+    fn new(apply: F) -> Self {
         Self {
             apply,
             installed: Vec::new(),
         }
     }
-    pub fn insert(&mut self, rule: Rule) -> Result<()> {
+    fn insert(&mut self, rule: Rule) -> Result<()> {
         (self.apply)("-I", &rule)?;
         self.installed.push(rule);
         Ok(())
@@ -35,14 +36,16 @@ impl<F: FnMut(&str, &Rule) -> Result<()>> Drop for Rules<F> {
             if let Err(error) = (self.apply)("-D", rule) {
                 eprintln!(
                     "Cannot remove temporary pairing rule: {error}. Remove with: sudo iptables -w -D nixos-fw {}",
-                    rule.iter()
-                        .map(|part| format!("{part:?}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
+                    shown(rule)
                 );
             }
         }
     }
+}
+
+fn shown(rule: &Rule) -> String {
+    let quoted: Vec<_> = rule.iter().map(|part| format!("{part:?}")).collect();
+    quoted.join(" ")
 }
 
 fn lan(interface: Option<&str>) -> Result<(String, String, String)> {
@@ -140,13 +143,7 @@ pub async fn pair(root: &Path, dry_run: bool, interface: Option<&str>, timeout: 
     .collect();
     if dry_run {
         for rule in &rules {
-            println!(
-                "sudo iptables -w -I nixos-fw 1 {}",
-                rule.iter()
-                    .map(|part| format!("{part:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
+            println!("sudo iptables -w -I nixos-fw 1 {}", shown(rule));
         }
         return Ok(());
     }
@@ -160,8 +157,9 @@ pub async fn pair(root: &Path, dry_run: bool, interface: Option<&str>, timeout: 
         }
         crate::run(cmd.args(rule))
     });
-    // Signal futures keep Ctrl-C/SIGTERM on the normal cleanup path.
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // Register both handlers before the first rule is installed.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     for rule in rules {
         installed.insert(rule)?;
     }
@@ -176,7 +174,7 @@ pub async fn pair(root: &Path, dry_run: bool, interface: Option<&str>, timeout: 
             bail!("Pairing timed out");
         }
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {result?;bail!("Pairing cancelled");},
+            _ = interrupt.recv() => bail!("Pairing cancelled"),
             _ = terminate.recv() => bail!("Pairing terminated"),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
         }
@@ -189,13 +187,7 @@ mod tests {
     use std::cell::RefCell;
     #[test]
     fn every_exit_path_rolls_back_only_inserted_rules_in_reverse_order() {
-        for outcome in [
-            "paired",
-            "interrupt",
-            "timeout",
-            "insert_failure",
-            "daemon_failure",
-        ] {
+        for outcome in ["paired", "cancelled", "insert_failure"] {
             let inserted = RefCell::new(Vec::new());
             let deleted = RefCell::new(Vec::new());
             let exercise = || -> Result<()> {

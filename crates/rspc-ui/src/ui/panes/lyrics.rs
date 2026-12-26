@@ -10,8 +10,7 @@ use super::Pane;
 use crate::{
     ctx::Ctx,
     shared::{
-        ext::duration::DurationExt, keys::ActionEvent, lrc::Lrc, macros::status_error,
-        mpd_query::run_status_update,
+        ext::duration::DurationExt, lrc::Lrc, macros::status_error, mpd_query::run_status_update,
     },
     ui::UiEvent,
 };
@@ -24,7 +23,7 @@ pub struct LyricsPane {
 }
 
 impl LyricsPane {
-    pub fn new(_ctx: &Ctx) -> Self {
+    pub fn new() -> Self {
         Self {
             current_lyrics: None,
             initialized: false,
@@ -33,12 +32,9 @@ impl LyricsPane {
     }
 
     fn update_lyrics(&mut self, ctx: &Ctx) -> Result<()> {
+        // Without this, a song whose lyrics cannot be read shows those of the last.
         self.current_lyrics = None;
-
-        let lrc = ctx.find_lrc()?;
-        let Some((_, lrc)) = lrc else { return Ok(()) };
-
-        self.current_lyrics = Some(lrc);
+        self.current_lyrics = ctx.find_lrc()?.map(|(_, lrc)| lrc);
         Ok(())
     }
 }
@@ -77,20 +73,20 @@ impl Pane for LyricsPane {
 
         let timestamp = ctx.config.theme.lyrics.timestamp;
 
-        let Some(current_line) = lrc.lines.get(current_line_idx) else {
+        if lrc.lines.is_empty() {
             return Ok(());
-        };
-        let formatted_line = if timestamp && !current_line.content.is_empty() {
-            &format!(
-                "[{}] {}",
-                current_line.time(offset).to_string(),
-                current_line.content
-            )
-        } else {
-            &current_line.content
+        }
+        let line_text = |index: usize| {
+            let line = &lrc.lines[index];
+            if timestamp && !line.content.is_empty() {
+                format!("[{}] {}", line.time(offset).to_string(), line.content)
+            } else {
+                line.content.clone()
+            }
         };
 
-        let wrapped_lines = textwrap::wrap(formatted_line, area.width as usize);
+        let current_text = line_text(current_line_idx);
+        let wrapped_lines = textwrap::wrap(&current_text, area.width as usize);
         let wrapped_lines_length = wrapped_lines.len();
 
         let active_lyric_start_row =
@@ -107,18 +103,10 @@ impl Pane for LyricsPane {
         }
 
         let mut before_lyrics_cursor = current_line_idx;
-        let mut before_area_cursor = active_lyric_start_row as usize;
+        let mut before_area_cursor = active_lyric_start_row;
         while before_lyrics_cursor > 0 && before_area_cursor > 0 {
             before_lyrics_cursor -= 1;
-            let Some(line) = lrc.lines.get(before_lyrics_cursor) else {
-                break;
-            };
-            let formatted_line = if timestamp && !line.content.is_empty() {
-                &format!("[{}] {}", line.time(offset).to_string(), line.content)
-            } else {
-                &line.content
-            };
-            for l in textwrap::wrap(formatted_line, area.width as usize)
+            for l in textwrap::wrap(&line_text(before_lyrics_cursor), area.width as usize)
                 .iter()
                 .rev()
             {
@@ -142,15 +130,7 @@ impl Pane for LyricsPane {
             && after_area_cursor < areas.len() - 1
         {
             after_lyrics_cursor += 1;
-            let Some(line) = lrc.lines.get(after_lyrics_cursor) else {
-                break;
-            };
-            let formatted_line = if timestamp && !line.content.is_empty() {
-                &format!("[{}] {}", line.time(offset).to_string(), line.content)
-            } else {
-                &line.content
-            };
-            for l in textwrap::wrap(formatted_line, area.width as usize) {
+            for l in textwrap::wrap(&line_text(after_lyrics_cursor), area.width as usize) {
                 let Some(area) = areas.get(after_area_cursor + 1) else {
                     break;
                 };
@@ -197,10 +177,6 @@ impl Pane for LyricsPane {
             }
             _ => {}
         }
-        Ok(())
-    }
-
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
         Ok(())
     }
 }

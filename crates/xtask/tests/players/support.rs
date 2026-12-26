@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -570,7 +569,8 @@ impl Harness {
                 .envs(&self.env)
                 .stdout(Stdio::from(log.try_clone()?))
                 .stderr(Stdio::from(log))
-                .spawn()?,
+                .spawn()
+                .context("MPD executable is required for mixed-source tests")?,
         ));
         wait(|| Ok(self.path("mpd.sock").exists() && self.mpd("ping", "default").is_ok()))
     }
@@ -608,19 +608,7 @@ impl Harness {
             quote(h.path("mpd.sock").to_str().unwrap())
         );
         fs::write(h.path("mpd.conf"), config)?;
-        let log = fs::File::create(h.path("mpd.log"))?;
-        h.mpd = Some(Process(
-            Command::new("mpd")
-                .args(["--no-daemon", "--stdout"])
-                .arg(h.path("mpd.conf"))
-                .env_clear()
-                .envs(&h.env)
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .context("MPD executable is required for mixed-source tests")?,
-        ));
-        wait(|| Ok(h.path("mpd.sock").exists()))?;
+        h.restart_mpd()?;
         h.mpd("update", "default")?;
         wait(|| Ok(h.mpd("stats", "default")?.contains("songs: 3")))?;
         h.mpd("addid \"sentinel.wav\"", "default")?;

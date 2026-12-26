@@ -16,13 +16,12 @@ use crate::{
         theme::properties::{Property, PropertyKind},
     },
     ctx::Ctx,
-    shared::keys::ActionEvent,
     ui::widgets::scrolling_line::ScrollingLine,
 };
 
 #[derive(Debug)]
 pub struct PropertyPane<'content> {
-    content: &'content Vec<Property<PropertyKind>>,
+    content: &'content [Property<PropertyKind>],
     align: Alignment,
     scroll_speed: u64,
     wrap: bool,
@@ -31,7 +30,7 @@ pub struct PropertyPane<'content> {
 
 impl<'content> PropertyPane<'content> {
     pub fn new(
-        content: &'content Vec<Property<PropertyKind>>,
+        content: &'content [Property<PropertyKind>],
         align: Alignment,
         scroll_speed: u64,
         wrap: bool,
@@ -98,10 +97,6 @@ impl Pane for PropertyPane<'_> {
             .build();
         frame.render_widget(scrolling_line, area);
 
-        Ok(())
-    }
-
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
         Ok(())
     }
 }

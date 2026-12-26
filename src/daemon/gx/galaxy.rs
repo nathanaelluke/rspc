@@ -333,11 +333,7 @@ impl Galaxy {
                 .uri
                 .as_ref()
                 .is_some_and(|uri| store.banned.contains(uri))
-                || track
-                    .artist_refs
-                    .iter()
-                    .filter_map(|artist| artist.id.as_ref())
-                    .any(|id| store.banned.contains(&format!("spotify:artist:{id}")))
+                || artist_uris(track).any(|uri| store.banned.contains(&uri))
         };
         let met: HashSet<String> = (heard.values())
             .flat_map(|(track, _)| &track.artists)

@@ -126,6 +126,9 @@ impl Spot {
     /// On the way here from the dark around the galaxy, with this part of the
     /// way left. It winds in, like dust that falls together.
     pub fn coming(self, left: f64) -> Self {
+        if left == 0.0 {
+            return self;
+        }
         let (sin, cos) = (left * (2.6 - self.far())).sin_cos();
         let (x, y) = self.at;
         let size = 1.0 + left * 1.5;

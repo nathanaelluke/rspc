@@ -33,7 +33,7 @@ struct Key {
     offset: usize,
     limit: usize,
 }
-type Response = Arc<Mutex<Option<(Instant, Value)>>>;
+type Response = Arc<Mutex<Option<(Instant, Arc<Value>)>>>;
 #[derive(Default)]
 pub struct SearchCache {
     entries: Mutex<HashMap<Key, Response>>,
@@ -54,7 +54,7 @@ fn normalized(input: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-async fn response(client: &Client, key: &Key) -> anyhow::Result<Value> {
+async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
     let gate = {
         let mut entries = client.search.entries.lock().await;
         if entries.len() >= 64 {
@@ -67,13 +67,23 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Value> {
         .as_ref()
         .filter(|(at, _)| at.elapsed() < Duration::from_secs(15))
     {
-        return Ok(answer.clone());
+        return Ok(Arc::clone(answer));
     }
-    let variables = json!({"searchTerm":key.term,"offset":key.offset,"limit":key.limit,"numberOfTopResults":5,"includeAudiobooks":false,"includeArtistHasConcertsField":false,"includePreReleases":false,"includeLocalConcertsField":false,"includeAuthors":false});
+    let variables = json!({
+        "searchTerm": key.term,
+        "offset": key.offset,
+        "limit": key.limit,
+        "numberOfTopResults": 5,
+        "includeAudiobooks": false,
+        "includeArtistHasConcertsField": false,
+        "includePreReleases": false,
+        "includeLocalConcertsField": false,
+        "includeAuthors": false,
+    });
     let first = client.search.hash.load(Ordering::Relaxed);
     for step in 0..HASHES.len() {
         let index = (first + step) % HASHES.len();
-        let answer = match client
+        let mut answer = match client
             .search_query("searchDesktop", HASHES[index], variables.clone())
             .await
         {
@@ -81,10 +91,14 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Value> {
             Err(error) if error.kind == ErrorKind::FailedPrecondition => continue,
             Err(error) => return Err(request::upstream(error)),
         };
-        if let Some(result) = answer.pointer("/data/searchV2").filter(|v| v.is_object()) {
+        if let Some(result) = answer
+            .pointer_mut("/data/searchV2")
+            .filter(|v| v.is_object())
+        {
             client.search.hash.store(index, Ordering::Relaxed);
-            *cached = Some((Instant::now(), result.clone()));
-            return Ok(result.clone());
+            let result = Arc::new(result.take());
+            *cached = Some((Instant::now(), Arc::clone(&result)));
+            return Ok(result);
         }
         let retired = answer["errors"].as_array().is_some_and(|errors| {
             errors.iter().any(|error| {

@@ -8,12 +8,13 @@ use crate::{
     MpdQueryResult,
     config::artists::{AlbumDisplayMode, AlbumSortMode},
     ctx::Ctx,
-    mpd::mpd_client::MpdClient,
+    mpd::{client::Client, commands::Song, mpd_client::MpdClient},
     ui::{
         dir_or_song::DirOrSong,
         dirstack::{DirStackItem, Path},
     },
 };
+use anyhow::Result;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
@@ -22,11 +23,30 @@ use std::{
 #[derive(Debug, Default)]
 pub(super) struct ArtistPages {
     albums: Vec<ArtistAlbum>,
-    offsets: HashSet<usize>,
+    /// Where the next page starts, if there is one.
     next: Option<usize>,
 }
 
+pub(super) fn list_sources(client: &mut Client<'_>, sources: Vec<String>) -> Result<Vec<Song>> {
+    let mut songs = Vec::new();
+    for source in sources {
+        let entries = client.lsinfo(Some(&source))?.0;
+        songs.extend(entries.into_iter().filter_map(|entry| match entry {
+            LsInfoEntry::File(song) => Some(song),
+            _ => None,
+        }));
+    }
+    Ok(songs)
+}
+
 impl TagBrowserPane {
+    /// Where the page to ask for starts. None if all pages are here.
+    fn next_offset(&self, artist: &str) -> Option<usize> {
+        self.artist_pages
+            .get(artist)
+            .map_or(Some(0), |pages| pages.next)
+    }
+
     pub(super) fn visible_artist(&self) -> Option<&str> {
         self.stack
             .path()
@@ -37,12 +57,8 @@ impl TagBrowserPane {
     }
 
     pub(super) fn fetch_artist_page(&self, artist: &str, ctx: &Ctx) {
-        let offset = match self.artist_pages.get(artist) {
-            Some(pages) => match pages.next {
-                Some(offset) => offset,
-                None => return,
-            },
-            None => 0,
+        let Some(offset) = self.next_offset(artist) else {
+            return;
         };
         let artist = artist.to_owned();
         ctx.query()
@@ -66,10 +82,11 @@ impl TagBrowserPane {
         page: ArtistAlbumPage,
         ctx: &Ctx,
     ) {
-        let pages = self.artist_pages.entry(artist.clone()).or_default();
-        if !pages.offsets.insert(offset) {
+        // A repeated page, or one asked for before the pages were forgotten.
+        if self.next_offset(&artist) != Some(offset) {
             return;
         }
+        let pages = self.artist_pages.entry(artist.clone()).or_default();
         pages.next = page.next.filter(|next| *next > offset);
         let mut uris: HashSet<_> = pages.albums.iter().map(|album| album.uri.clone()).collect();
         pages.albums.extend(
@@ -176,17 +193,8 @@ impl TagBrowserPane {
                     .replace_id(FETCH_ALBUM)
                     .target(self.target_pane.clone())
                     .query(move |client| {
-                        let mut data = Vec::new();
-                        for source in sources {
-                            data.extend(client.lsinfo(Some(&source))?.0.into_iter().filter_map(
-                                |item| match item {
-                                    LsInfoEntry::File(song) => Some(song),
-                                    _ => None,
-                                },
-                            ));
-                        }
                         Ok(MpdQueryResult::SongsList {
-                            data,
+                            data: list_sources(client, sources)?,
                             path: Some(path),
                         })
                     });
@@ -200,7 +208,10 @@ impl TagBrowserPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::browser::BrowserPane;
+    use crate::ui::{
+        browser::BrowserPane,
+        panes::{Pane, tag_browser::INIT},
+    };
     use crate::{config::tabs::PaneType, mpd::mpd_client::Tag, ui::dirstack::DirStack};
     use crate::{shared::mpd_client_ext::Enqueue, tests::fixtures::ctx};
     use itertools::Itertools;
@@ -297,6 +308,39 @@ mod tests {
         // Replayed responses do not duplicate releases.
         pane.process_artist_page("Composer".into(), 0, ArtistAlbumPage::default(), &ctx);
         assert_eq!(pane.album_sources[&path].len(), 2);
+    }
+
+    fn page(uri: &str, next: Option<usize>) -> ArtistAlbumPage {
+        ArtistAlbumPage {
+            albums: vec![album(uri, uri, "2000")],
+            next,
+        }
+    }
+
+    #[rstest]
+    fn pages_from_before_a_reload_do_not_hide_the_first_page(mut ctx: Ctx) {
+        ctx.supported_commands.insert("rspc_artist_albums".into());
+        let mut pane = TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, &ctx);
+        let load = |pane: &mut TagBrowserPane| {
+            let root = MpdQueryResult::DirOrSong {
+                data: vec![DirOrSong::name_only("Composer".into())],
+                path: None,
+            };
+            pane.on_query_finished(INIT, root, true, &ctx)
+                .expect("load root");
+        };
+        load(&mut pane);
+        // The first page arrives while the root is loaded again.
+        pane.process_artist_page("Composer".into(), 0, page("old", None), &ctx);
+        load(&mut pane);
+        assert_eq!(pane.next_offset("Composer"), Some(0));
+        // A later page of the old listing arrives after it.
+        pane.process_artist_page("Composer".into(), 100, page("late", None), &ctx);
+        assert_eq!(pane.next_offset("Composer"), Some(0));
+        pane.process_artist_page("Composer".into(), 0, page("new", Some(100)), &ctx);
+        let albums = pane.stack.get(&"Composer".into()).expect("albums");
+        assert_eq!(albums.items.len(), 1);
+        assert_eq!(albums.items[0].as_path(), "(2000) new");
     }
 
     #[rstest]

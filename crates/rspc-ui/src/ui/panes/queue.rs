@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use enum_map::{Enum, EnumMap, enum_map};
+use enum_map::{Enum, EnumMap};
 use itertools::Itertools;
 use ratatui::{
     Frame,
@@ -9,13 +9,12 @@ use ratatui::{
     prelude::{Constraint, Layout, Rect},
     style::Style,
     text::Line,
-    widgets::{Block, Row, TableState},
+    widgets::{Row, TableState},
 };
 use unicode_width::UnicodeWidthStr;
 
 use super::Pane;
 use crate::{
-    MpdQueryResult,
     config::{
         keys::{
             CommonAction, GlobalAction, QueueActions,
@@ -50,9 +49,8 @@ use crate::{
                 create_rating_modal, create_save_modal, delete_from_playlist_or_show_confirmation,
                 modal::MenuModal, update_selected_liked_songs,
             },
-            select_modal::SelectModal,
         },
-        panes::queue_header::QueueHeaderPane,
+        panes::{add_to_chosen_playlist, queue_header::QueueHeaderPane},
         widgets::virtualized_table::VirtualizedTable,
     },
 };
@@ -73,74 +71,44 @@ enum Areas {
     FilterArea,
 }
 
-const ADD_TO_PLAYLIST: &str = "add_to_playlist";
-const ADD_TO_PLAYLIST_MULTIPLE: &str = "add_to_playlist_multiple";
+pub(super) fn column_widths(ctx: &Ctx) -> Vec<Constraint> {
+    (ctx.config.theme.song_table_format.iter())
+        // This 0 is fine - song_table_format should never have the Ratio constraint
+        .map(|column| column.width.into_constraint(0))
+        .collect()
+}
+
+fn column_formats(ctx: &Ctx) -> Vec<Property<SongProperty>> {
+    (ctx.config.theme.song_table_format.iter())
+        .map(|column| column.prop.clone())
+        .collect()
+}
 
 impl QueuePane {
     pub fn new(ctx: &Ctx) -> Self {
-        let (column_widths, column_formats) = Self::init(ctx);
-
         Self {
             queue: Dir::new(ctx.queue.clone()),
-            column_widths,
-            column_formats,
-            areas: enum_map! {
-                _ => Rect::default(),
-            },
+            column_widths: column_widths(ctx),
+            column_formats: column_formats(ctx),
+            areas: EnumMap::default(),
             should_center_cursor_on_current: ctx.config.center_current_song_on_change,
         }
     }
 
-    pub fn init(ctx: &Ctx) -> (Vec<Constraint>, Vec<Property<SongProperty>>) {
-        (
-            ctx.config
-                .theme
-                .song_table_format
-                .iter()
-                // This 0 is fine - song_table_format should never have the Ratio constraint
-                .map(|v| v.width.into_constraint(0))
-                .collect_vec(),
-            ctx.config
-                .theme
-                .song_table_format
-                .iter()
-                .map(|v| v.prop.clone())
-                .collect_vec(),
-        )
-    }
-
-    fn enqueue_items(&self, all: bool) -> (Vec<Enqueue>, Option<usize>) {
-        let hovered = self.queue.selected().map(|s| s.file.as_str());
+    fn enqueue_items(&self, all: bool) -> Vec<Enqueue> {
         self.items(all)
-            .fold((Vec::new(), None), |mut acc, (idx, song)| {
-                let path = song.file.clone();
-                if hovered.as_ref().is_some_and(|hovered| hovered == &path) {
-                    acc.1 = Some(idx);
-                }
-
-                acc.0.push(Enqueue::File { path });
-
-                acc
+            .map(|(_, song)| Enqueue::File {
+                path: song.file.clone(),
             })
+            .collect()
     }
 
-    fn items<'a>(&'a self, all: bool) -> Box<dyn Iterator<Item = (usize, &'a Song)> + 'a> {
-        if all {
-            Box::new(self.queue.items.iter().enumerate())
-        } else if self.queue.marked().is_empty() {
-            if let Some((idx, item)) = self.queue.selected_with_idx() {
-                Box::new(std::iter::once((idx, item)))
-            } else {
-                Box::new(std::iter::empty::<(usize, &Song)>())
-            }
-        } else {
-            Box::new(
-                self.queue
-                    .marked()
-                    .iter()
-                    .filter_map(|&idx| self.queue.items.get(idx).map(|song| (idx, song))),
-            )
-        }
+    fn items(&self, all: bool) -> impl Iterator<Item = (usize, &Song)> {
+        super::song_items(&self.queue, all)
+    }
+
+    fn files<C: FromIterator<String>>(&self, all: bool) -> C {
+        self.items(all).map(|(_, song)| song.file.clone()).collect()
     }
 
     fn refresh_queue(&mut self, ctx: &Ctx) {
@@ -154,15 +122,12 @@ impl QueuePane {
             let selected_id = queue.selected().map(|song| song.id);
             let previous_index = queue.state.get_selected().unwrap_or_default();
             let marked_ids: HashSet<_> = queue.marked_items().map(|song| song.id).collect();
-            *queue.marked_mut() = if marked_ids.is_empty() {
-                std::collections::BTreeSet::new()
-            } else {
-                ctx.queue
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, song)| marked_ids.contains(&song.id).then_some(index))
-                    .collect()
-            };
+            *queue.marked_mut() = ctx
+                .queue
+                .iter()
+                .enumerate()
+                .filter_map(|(index, song)| marked_ids.contains(&song.id).then_some(index))
+                .collect();
             let selection = if ctx.queue.is_empty() {
                 None
             } else {
@@ -193,62 +158,23 @@ impl QueuePane {
                 });
                 section.add_item("Show info", move |ctx| {
                     if let Some(song) = selected_song {
-                        modal!(
-                            ctx,
-                            InfoListModal::builder()
-                                .items(&song)
-                                .title("Song info")
-                                .column_widths(&[30, 70])
-                                .build()
-                        );
+                        modal!(ctx, InfoListModal::for_song(&song));
                     }
                     Ok(())
                 });
                 Some(section)
             })
             .list_section(ctx, |mut section| {
-                let selected = self
-                    .items(false)
-                    .map(|(_, song)| song.file.clone())
-                    .collect::<Vec<_>>();
+                let selected = self.files(false);
                 add_song_collection_actions(&mut section, ctx, move |_: &mut Client<'_>| {
                     Ok(selected)
                 });
                 if let Some(song) = self.queue.selected() {
                     add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
                 }
-                let items = self
-                    .queue
-                    .items
-                    .iter()
-                    .map(|song| song.file.clone())
-                    .collect_vec();
+                let items = self.files(true);
                 section.add_item("Add queue to playlist", |ctx| {
-                    let playlists = ctx.query_sync(move |client| {
-                        Ok(client
-                            .list_playlists()?
-                            .into_iter()
-                            .map(|p| p.name)
-                            .collect_vec())
-                    })?;
-
-                    modal!(
-                        ctx,
-                        SelectModal::builder()
-                            .ctx(ctx)
-                            .options(playlists)
-                            .confirm_label("Add")
-                            .title("Select a playlist")
-                            .on_confirm(move |ctx, selected, _idx| {
-                                ctx.command(move |client| {
-                                    client.add_to_playlist_multiple(&selected, items)?;
-                                    Ok(())
-                                });
-                                Ok(())
-                            })
-                            .build()
-                    );
-                    Ok(())
+                    add_to_chosen_playlist(items, ctx)
                 });
                 section.add_item("Save queue as playlist", move |ctx| {
                     modal!(
@@ -306,19 +232,6 @@ impl Pane for QueuePane {
         let Ctx { config, .. } = ctx;
         self.calculate_areas(area, ctx)?;
 
-        let filter_text = self.queue.filter_text(self.areas[Areas::Table].width, ctx);
-
-        let table_block = {
-            let border_style = config.as_border_style();
-            let mut b = Block::default().border_style(border_style);
-            if self.areas[Areas::FilterArea].height == 0
-                && let Some(ref title) = filter_text
-            {
-                b = b.title(title.clone());
-            }
-            b
-        };
-
         self.queue.state.set_content_and_viewport_len(
             self.queue.len(),
             self.areas[Areas::Table].height as usize,
@@ -338,7 +251,7 @@ impl Pane for QueuePane {
         let filter = ctx.input.value(self.queue.filter_buffer_id);
 
         let table = VirtualizedTable::new(&self.queue.items)
-            .column_widths(self.column_widths.clone())
+            .column_widths(&self.column_widths)
             .column_spacing(config.theme.song_table_column_spacing)
             .row_highlight_style(config.theme.current_item_style)
             .map_fn(|idx, song| {
@@ -371,15 +284,10 @@ impl Pane for QueuePane {
                     line
                 });
 
-                let is_matching_search = is_current
-                    || if self.queue.filter_active {
-                        song.matches(self.column_formats.as_slice(), &filter, ctx)
-                    } else {
-                        Default::default()
-                    };
-
                 let mut row = QueueRow::default();
-                if is_matching_search {
+                if is_current
+                    || self.queue.filter_active && song.matches(&self.column_formats, &filter, ctx)
+                {
                     row.cell_style = Some(config.theme.highlighted_item_style);
                 }
 
@@ -397,7 +305,6 @@ impl Pane for QueuePane {
                 row.into_row(columns)
             });
 
-        frame.render_widget(table_block, self.areas[Areas::Table]);
         frame.render_stateful_widget(table, self.areas[Areas::Table], &mut self.queue.state);
 
         self.queue.state.marked = marked;
@@ -412,9 +319,8 @@ impl Pane for QueuePane {
             );
         }
 
-        if let Some(filter_text) = filter_text
-            && self.areas[Areas::FilterArea].height > 0
-        {
+        let filter_area = self.areas[Areas::FilterArea];
+        if let Some(filter_text) = self.queue.filter_text(filter_area.width, ctx) {
             frame.render_widget(
                 Line::from(filter_text).style(
                     config
@@ -423,7 +329,7 @@ impl Pane for QueuePane {
                         .map(|c| Style::default().fg(c))
                         .unwrap_or_default(),
                 ),
-                self.areas[Areas::FilterArea],
+                filter_area,
             );
         }
 
@@ -442,8 +348,10 @@ impl Pane for QueuePane {
         .areas(area);
 
         let mut table_area = if self.queue.filter_active {
-            self.areas[Areas::FilterArea] =
-                Rect::new(table_area.x, table_area.y, table_area.width, 1);
+            self.areas[Areas::FilterArea] = Rect {
+                height: table_area.height.min(1),
+                ..table_area
+            };
             table_area.shrink_from_top(1)
         } else {
             self.areas[Areas::FilterArea] = Rect::default();
@@ -468,23 +376,16 @@ impl Pane for QueuePane {
             self.areas[Areas::Table].height as usize,
         );
 
-        if self.should_center_cursor_on_current {
-            let to_select = ctx
-                .find_current_song_in_queue()
-                .or(self.queue.selected_with_idx())
-                .map(|(idx, _)| idx)
-                .or(Some(0));
-            self.queue.select_idx_opt(to_select, usize::MAX);
-            self.should_center_cursor_on_current = false;
+        let playing = ctx.find_current_song_in_queue();
+        let selected = self.queue.selected_with_idx();
+        let to_select = if self.should_center_cursor_on_current {
+            playing.or(selected)
         } else {
-            let to_select = self
-                .queue
-                .selected_with_idx()
-                .or(ctx.find_current_song_in_queue())
-                .map(|v| v.0)
-                .or(Some(0));
-            self.queue.select_idx_opt(to_select, usize::MAX);
-        }
+            selected.or(playing)
+        };
+        let to_select = to_select.map_or(0, |(idx, _)| idx);
+        self.queue.select_idx(to_select, usize::MAX);
+        self.should_center_cursor_on_current = false;
 
         Ok(())
     }
@@ -498,9 +399,8 @@ impl Pane for QueuePane {
             .queue
             .selected_with_idx()
             .or(ctx.find_current_song_in_queue())
-            .map(|v| v.0)
-            .or(Some(0));
-        self.queue.select_idx_opt(to_select, ctx.config.scrolloff);
+            .map_or(0, |(idx, _)| idx);
+        self.queue.select_idx(to_select, ctx.config.scrolloff);
         ctx.render()?;
         Ok(())
     }
@@ -519,17 +419,15 @@ impl Pane for QueuePane {
                 if let Some((idx, _)) = ctx.find_current_song_in_queue()
                     && ctx.config.select_current_song_on_change
                 {
-                    match (is_visible, ctx.config.center_current_song_on_change) {
-                        (true, true) => {
-                            self.queue.select_idx(idx, usize::MAX);
-                        }
-                        (false, true) => {
-                            self.queue.select_idx(idx, usize::MAX);
-                            self.should_center_cursor_on_current = true;
-                        }
-                        (true, false) | (false, false) => {
-                            self.queue.select_idx(idx, ctx.config.scrolloff);
-                        }
+                    let center = ctx.config.center_current_song_on_change;
+                    let scrolloff = if center {
+                        usize::MAX
+                    } else {
+                        ctx.config.scrolloff
+                    };
+                    self.queue.select_idx(idx, scrolloff);
+                    if center && !is_visible {
+                        self.should_center_cursor_on_current = true;
                     }
 
                     ctx.render()?;
@@ -539,9 +437,8 @@ impl Pane for QueuePane {
                 self.before_show(ctx)?;
             }
             UiEvent::ConfigChanged => {
-                let (column_widths, column_formats) = Self::init(ctx);
-                self.column_formats = column_formats;
-                self.column_widths = column_widths;
+                self.column_formats = column_formats(ctx);
+                self.column_widths = column_widths(ctx);
             }
             _ => {}
         }
@@ -569,158 +466,44 @@ impl Pane for QueuePane {
             return Ok(());
         }
 
+        let row = usize::from(event.y - self.areas[Areas::Table].y);
+        let index = self.queue.state.get_at_rendered_row(row);
         match event.kind {
-            MouseEventKind::LeftClick if self.areas[Areas::Table].contains(event.into()) => {
-                let clicked_row: usize = event.y.saturating_sub(self.areas[Areas::Table].y).into();
-                if let Some(idx) = self.queue.state.get_at_rendered_row(clicked_row) {
+            MouseEventKind::LeftClick | MouseEventKind::RightClick => {
+                if let Some(idx) = index {
                     self.queue.select_idx(idx, ctx.config.scrolloff);
-
                     ctx.render()?;
                 }
+                if matches!(event.kind, MouseEventKind::RightClick) {
+                    self.open_context_menu(ctx);
+                }
             }
-            MouseEventKind::LeftClick => {}
-            MouseEventKind::DoubleClick if self.areas[Areas::Table].contains(event.into()) => {
-                let clicked_row: usize = event.y.saturating_sub(self.areas[Areas::Table].y).into();
-
-                if let Some(song) = self
-                    .queue
-                    .state
-                    .get_at_rendered_row(clicked_row)
-                    .and_then(|idx| self.queue.items.get(idx))
-                {
+            MouseEventKind::DoubleClick | MouseEventKind::MiddleClick => {
+                if let Some(song) = index.and_then(|idx| self.queue.items.get(idx)) {
                     let id = song.id;
                     ctx.command(move |client| {
-                        client.play_id(id)?;
+                        if matches!(event.kind, MouseEventKind::DoubleClick) {
+                            client.play_id(id)?;
+                        } else {
+                            client.delete_id(id)?;
+                        }
                         Ok(())
                     });
                 }
             }
-            MouseEventKind::DoubleClick => {}
-            MouseEventKind::MiddleClick if self.areas[Areas::Table].contains(event.into()) => {
-                let clicked_row: usize = event.y.saturating_sub(self.areas[Areas::Table].y).into();
-
-                if let Some(selected_song) = self
-                    .queue
-                    .state
-                    .get_at_rendered_row(clicked_row)
-                    .and_then(|idx| self.queue.items.get(idx))
-                {
-                    let id = selected_song.id;
-                    ctx.command(move |client| {
-                        client.delete_id(id)?;
-                        Ok(())
-                    });
-                }
-            }
-            MouseEventKind::MiddleClick => {}
-            MouseEventKind::ScrollDown if self.areas[Areas::Table].contains(event.into()) => {
+            MouseEventKind::ScrollDown => {
                 self.queue
                     .scroll_down(ctx.config.scroll_amount, ctx.config.scrolloff);
                 ctx.render()?;
             }
-            MouseEventKind::ScrollDown => {}
-            MouseEventKind::ScrollUp if self.areas[Areas::Table].contains(event.into()) => {
+            MouseEventKind::ScrollUp => {
                 self.queue
                     .scroll_up(ctx.config.scroll_amount, ctx.config.scrolloff);
                 ctx.render()?;
             }
-            MouseEventKind::ScrollUp => {}
-            MouseEventKind::RightClick if self.areas[Areas::Table].contains(event.into()) => {
-                let clicked_row: usize = event.y.saturating_sub(self.areas[Areas::Table].y).into();
-                if let Some(idx) = self.queue.state.get_at_rendered_row(clicked_row) {
-                    self.queue.select_idx(idx, ctx.config.scrolloff);
-
-                    ctx.render()?;
-                }
-                self.open_context_menu(ctx);
-            }
-            MouseEventKind::RightClick => {}
             MouseEventKind::Drag { .. } => {}
         }
 
-        Ok(())
-    }
-
-    fn on_query_finished(
-        &mut self,
-        id: &'static str,
-        data: MpdQueryResult,
-        _is_visible: bool,
-        ctx: &Ctx,
-    ) -> Result<()> {
-        match (id, data) {
-            (
-                ADD_TO_PLAYLIST,
-                MpdQueryResult::AddToPlaylist {
-                    playlists,
-                    song_file,
-                },
-            ) => {
-                modal!(
-                    ctx,
-                    SelectModal::builder()
-                        .ctx(ctx)
-                        .options(playlists)
-                        .confirm_label("Add")
-                        .title("Select a playlist")
-                        .on_confirm(move |ctx, selected, _idx| {
-                            let song_file = song_file.clone();
-                            ctx.command(move |client| {
-                                if song_file.starts_with('/') {
-                                    client.add_to_playlist(
-                                        &selected,
-                                        &format!("file://{song_file}"),
-                                        None,
-                                    )?;
-                                } else {
-                                    client.add_to_playlist(&selected, &song_file, None)?;
-                                }
-                                status_info!("Song added to playlist {}", selected);
-                                Ok(())
-                            });
-                            Ok(())
-                        })
-                        .build()
-                );
-            }
-            (
-                ADD_TO_PLAYLIST_MULTIPLE,
-                MpdQueryResult::AddToPlaylistMultiple {
-                    playlists,
-                    song_files,
-                },
-            ) => {
-                modal!(
-                    ctx,
-                    SelectModal::builder()
-                        .ctx(ctx)
-                        .options(playlists)
-                        .confirm_label("Add")
-                        .title("Select a playlist")
-                        .on_confirm(move |ctx, selected, _idx| {
-                            ctx.command(move |client| {
-                                let songs_len = song_files.len();
-                                for song_file in song_files {
-                                    if song_file.starts_with('/') {
-                                        client.add_to_playlist(
-                                            &selected,
-                                            &format!("file://{song_file}"),
-                                            None,
-                                        )?;
-                                    } else {
-                                        client.add_to_playlist(&selected, &song_file, None)?;
-                                    }
-                                }
-                                status_info!("{} songs added to playlist {}", songs_len, selected);
-                                Ok(())
-                            });
-                            Ok(())
-                        })
-                        .build()
-                );
-            }
-            _ => {}
-        }
         Ok(())
     }
 
@@ -803,18 +586,12 @@ impl Pane for QueuePane {
                     }
                 }
                 QueueActions::JumpToCurrent => {
-                    if let Some((idx, _)) = ctx.status.songid.and_then(|id| {
-                        self.queue
-                            .items
-                            .iter()
-                            .enumerate()
-                            .find(|(_, song)| song.id == id)
-                    }) {
-                        let scrolloff = if self
-                            .queue
-                            .selected_with_idx()
-                            .is_some_and(|(i, _)| i == idx)
-                        {
+                    if let Some(idx) = ctx
+                        .status
+                        .songid
+                        .and_then(|id| self.queue.items.iter().position(|song| song.id == id))
+                    {
+                        let scrolloff = if self.queue.state.get_selected() == Some(idx) {
                             usize::MAX
                         } else {
                             ctx.config.scrolloff
@@ -842,7 +619,7 @@ impl Pane for QueuePane {
                     status_info!("Shuffled the queue");
                 }
                 QueueActions::SortByColumn(idx) => {
-                    QueueHeaderPane::sort_by_column(self.column_formats.as_slice(), *idx, ctx)?;
+                    QueueHeaderPane::sort_by_column(*idx, ctx)?;
                     ctx.render()?;
                 }
                 QueueActions::Unused => {}
@@ -850,28 +627,20 @@ impl Pane for QueuePane {
         } else if let Some(action) = event.claim_common().map(|v| v.to_owned()) {
             match action {
                 CommonAction::Up => {
-                    if !self.queue.is_empty() {
-                        self.queue
-                            .prev(ctx.config.scrolloff, ctx.config.wrap_navigation);
-                    }
+                    self.queue
+                        .prev(ctx.config.scrolloff, ctx.config.wrap_navigation);
 
                     ctx.render()?;
                 }
                 CommonAction::Down => {
-                    if !self.queue.is_empty() {
-                        self.queue
-                            .next(ctx.config.scrolloff, ctx.config.wrap_navigation);
-                    }
+                    self.queue
+                        .next(ctx.config.scrolloff, ctx.config.wrap_navigation);
 
                     ctx.render()?;
                 }
                 CommonAction::MoveUp if !self.queue.marked().is_empty() => {
                     self.queue.state.finish_range_selection();
-                    if self.queue.is_empty() {
-                        return Ok(());
-                    }
-
-                    if let Some(0) = self.queue.marked().first() {
+                    if self.queue.marked().first() == Some(&0) {
                         return Ok(());
                     }
 
@@ -897,25 +666,14 @@ impl Pane for QueuePane {
                         self.queue.select_idx(new_idx, ctx.config.scrolloff);
                     }
 
-                    let mut new_marked = self
-                        .queue
-                        .marked()
-                        .iter()
-                        .map(|i| i.saturating_sub(1))
-                        .collect();
-                    std::mem::swap(self.queue.marked_mut(), &mut new_marked);
+                    let marked = self.queue.marked_mut();
+                    *marked = marked.iter().map(|i| i.saturating_sub(1)).collect();
 
                     ctx.render()?;
-                    return Ok(());
                 }
                 CommonAction::MoveDown if !self.queue.marked().is_empty() => {
                     self.queue.state.finish_range_selection();
-                    if self.queue.is_empty() {
-                        return Ok(());
-                    }
-
-                    if let Some(last_idx) = self.queue.marked().last()
-                        && *last_idx == self.queue.len() - 1
+                    if (self.queue.marked().last()).is_some_and(|last| last + 1 >= self.queue.len())
                     {
                         return Ok(());
                     }
@@ -942,22 +700,12 @@ impl Pane for QueuePane {
                         self.queue.select_idx(new_idx, ctx.config.scrolloff);
                     }
 
-                    let mut new_marked = self
-                        .queue
-                        .marked()
-                        .iter()
-                        .map(|i| i.saturating_add(1))
-                        .collect();
-                    std::mem::swap(self.queue.marked_mut(), &mut new_marked);
+                    let marked = self.queue.marked_mut();
+                    *marked = marked.iter().map(|i| i.saturating_add(1)).collect();
 
                     ctx.render()?;
-                    return Ok(());
                 }
                 CommonAction::MoveUp => {
-                    if self.queue.is_empty() {
-                        return Ok(());
-                    }
-
                     let Some((idx, selected)) = self.queue.selected_with_idx() else {
                         return Ok(());
                     };
@@ -973,10 +721,6 @@ impl Pane for QueuePane {
                     ctx.render()?;
                 }
                 CommonAction::MoveDown => {
-                    if self.queue.is_empty() {
-                        return Ok(());
-                    }
-
                     let Some((idx, selected)) = self.queue.selected_with_idx() else {
                         return Ok(());
                     };
@@ -992,44 +736,32 @@ impl Pane for QueuePane {
                     ctx.render()?;
                 }
                 CommonAction::DownHalf => {
-                    if !self.queue.is_empty() {
-                        self.queue.next_half_viewport(ctx.config.scrolloff);
-                    }
+                    self.queue.next_half_viewport(ctx.config.scrolloff);
 
                     ctx.render()?;
                 }
                 CommonAction::UpHalf => {
-                    if !self.queue.is_empty() {
-                        self.queue.prev_half_viewport(ctx.config.scrolloff);
-                    }
+                    self.queue.prev_half_viewport(ctx.config.scrolloff);
 
                     ctx.render()?;
                 }
                 CommonAction::PageDown => {
-                    if !self.queue.is_empty() {
-                        self.queue.next_viewport(ctx.config.scrolloff);
-                    }
+                    self.queue.next_viewport(ctx.config.scrolloff);
 
                     ctx.render()?;
                 }
                 CommonAction::PageUp => {
-                    if !self.queue.is_empty() {
-                        self.queue.prev_viewport(ctx.config.scrolloff);
-                    }
+                    self.queue.prev_viewport(ctx.config.scrolloff);
 
                     ctx.render()?;
                 }
                 CommonAction::Bottom => {
-                    if !self.queue.is_empty() {
-                        self.queue.last();
-                    }
+                    self.queue.last();
 
                     ctx.render()?;
                 }
                 CommonAction::Top => {
-                    if !self.queue.is_empty() {
-                        self.queue.first();
-                    }
+                    self.queue.first();
 
                     ctx.render()?;
                 }
@@ -1076,7 +808,7 @@ impl Pane for QueuePane {
                 CommonAction::AddOptions {
                     kind: AddKind::Action(options),
                 } => {
-                    let (enqueue, _hovered_song_idx) = self.enqueue_items(options.all);
+                    let enqueue = self.enqueue_items(options.all);
 
                     if !enqueue.is_empty() {
                         Client::resolve_and_enqueue(
@@ -1097,8 +829,7 @@ impl Pane for QueuePane {
                         .into_iter()
                         .map(|(label, mut opts)| {
                             opts.autoplay = AutoplayKind::None;
-                            let (enqueue, hovered_song_idx) = self.enqueue_items(opts.all);
-                            (label, opts, (enqueue, hovered_song_idx))
+                            (label, opts, (self.enqueue_items(opts.all), None))
                         })
                         .collect_vec();
 
@@ -1126,8 +857,8 @@ impl Pane for QueuePane {
                 CommonAction::Rename => {}
                 CommonAction::Close => {}
                 CommonAction::FocusInput => {}
-                CommonAction::Confirm => {} // queue has its own binding for
-                // play
+                // The queue has its own binding to play a song.
+                CommonAction::Confirm => {}
                 CommonAction::PaneDown => {}
                 CommonAction::PaneUp => {}
                 CommonAction::PaneRight => {}
@@ -1138,10 +869,7 @@ impl Pane for QueuePane {
                 CommonAction::AddToLikedSongs { current: true } => event.abandon(),
                 action @ (CommonAction::AddToLikedSongs { current: false }
                 | CommonAction::ToggleLikedSongs) => {
-                    let paths = self
-                        .items(false)
-                        .map(|(_, song)| song.file.clone())
-                        .collect();
+                    let paths = self.files(false);
                     update_selected_liked_songs(
                         ctx,
                         move |_| Ok(paths),
@@ -1157,7 +885,7 @@ impl Pane for QueuePane {
                     min_rating: _,
                     max_rating: _,
                 } => {
-                    let items = self.enqueue_items(false).0;
+                    let items = self.enqueue_items(false);
                     ctx.command(move |client| {
                         client.set_sticker_multiple(RATING_STICKER, value.to_string(), items)?;
                         Ok(())
@@ -1174,7 +902,7 @@ impl Pane for QueuePane {
                     min_rating,
                     max_rating,
                 } => {
-                    let items = self.enqueue_items(false).0;
+                    let items = self.enqueue_items(false);
                     modal!(
                         ctx,
                         create_rating_modal(
@@ -1193,7 +921,7 @@ impl Pane for QueuePane {
                     current: false,
                     ..
                 } => {
-                    let items = self.enqueue_items(false).0;
+                    let items = self.enqueue_items(false);
                     ctx.command(move |client| {
                         client.set_sticker_multiple(LIKE_STICKER, "2".to_string(), items)?;
                         Ok(())
@@ -1204,7 +932,7 @@ impl Pane for QueuePane {
                     current: false,
                     ..
                 } => {
-                    let items = self.enqueue_items(false).0;
+                    let items = self.enqueue_items(false);
                     ctx.command(move |client| {
                         client.set_sticker_multiple(LIKE_STICKER, "1".to_string(), items)?;
                         Ok(())
@@ -1215,7 +943,7 @@ impl Pane for QueuePane {
                     current: false,
                     ..
                 } => {
-                    let items = self.enqueue_items(false).0;
+                    let items = self.enqueue_items(false);
                     ctx.command(move |client| {
                         client.set_sticker_multiple(LIKE_STICKER, "0".to_string(), items)?;
                         Ok(())
@@ -1237,8 +965,7 @@ impl Pane for QueuePane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: Vec<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -1253,8 +980,7 @@ impl Pane for QueuePane {
                             duplicates_strategy,
                         },
                 } => {
-                    let song_paths: Vec<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: Vec<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to save");
                         return Ok(());
@@ -1270,8 +996,7 @@ impl Pane for QueuePane {
                             confirmation,
                         },
                 } => {
-                    let song_paths: HashSet<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: HashSet<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -1287,8 +1012,7 @@ impl Pane for QueuePane {
                 CommonAction::DeleteFromPlaylist {
                     kind: DeleteKind::Modal { all, confirmation },
                 } => {
-                    let song_paths: HashSet<String> =
-                        self.items(all).map(|(_, song)| song.file.clone()).collect();
+                    let song_paths: HashSet<String> = self.files(all);
                     if song_paths.is_empty() {
                         status_warn!("No songs selected to delete");
                         return Ok(());
@@ -1381,6 +1105,19 @@ mod selection_info_tests {
             pane.items(false).map(|(_, song)| song.id).collect_vec(),
             [4, 2]
         );
+    }
+
+    #[rstest]
+    fn an_active_filter_stays_inside_a_pane_without_rows(ctx: Ctx) {
+        let mut pane = QueuePane::new(&ctx);
+        pane.queue.set_filter_active(true);
+        for height in 0..3 {
+            let area = Rect::new(2, 1, 20, height);
+            pane.calculate_areas(area, &ctx).expect("areas");
+            let (filter, table) = (pane.areas[Areas::FilterArea], pane.areas[Areas::Table]);
+            assert_eq!(filter.height + table.height, height);
+            assert!(filter.bottom() <= area.bottom());
+        }
     }
 
     #[rstest]

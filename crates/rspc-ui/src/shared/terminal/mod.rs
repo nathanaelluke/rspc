@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 use crossterm::{
+    cursor::Show,
     event::{
         DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -12,11 +13,7 @@ use crossterm::{
 
 use crate::{
     config::album_art::{ImageMethod, ImageMethodFile},
-    shared::{
-        env::ENV,
-        terminal::{crossterm_backend::CrosstermLockingBackend, tty::Tty},
-        tmux::IS_TMUX,
-    },
+    shared::{env::ENV, terminal::crossterm_backend::CrosstermLockingBackend, tmux::IS_TMUX},
 };
 
 mod crossterm_backend;
@@ -26,10 +23,25 @@ mod tty;
 
 pub use emulator::Emulator;
 pub use features::ImageBackend;
-pub use tty::{TtyReader, TtyWriter};
+pub use tty::TtyWriter;
+
+#[must_use]
+pub struct TerminalGuard {
+    mouse: bool,
+    keyboard: bool,
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return; // The panic hook already restored the terminal.
+        }
+        Terminal::restore(self.mouse, self.keyboard);
+    }
+}
 
 pub struct Terminal {
-    tty: Tty,
+    writer: TtyWriter,
     emulator: Emulator,
     kitty_keyboard_protocol: bool,
     kitty_graphics: LazyLock<bool>,
@@ -41,7 +53,6 @@ pub struct Terminal {
 
 pub static TERMINAL: LazyLock<Terminal> = LazyLock::new(Terminal::init);
 
-#[allow(dead_code)]
 impl Terminal {
     pub fn init() -> Self {
         let zellij = ENV.var("ZELLIJ").is_ok_and(|v| !v.is_empty());
@@ -68,7 +79,7 @@ impl Terminal {
         let ueberzug_wayland: LazyLock<bool> = LazyLock::new(features::detect_ueberzug_wayland);
 
         Terminal {
-            tty: Tty::new(),
+            writer: TtyWriter::new(),
             emulator,
             kitty_keyboard_protocol,
             kitty_graphics,
@@ -79,12 +90,8 @@ impl Terminal {
         }
     }
 
-    pub fn reader(&self) -> TtyReader {
-        self.tty.reader()
-    }
-
     pub fn writer(&self) -> TtyWriter {
-        self.tty.writer()
+        self.writer.clone()
     }
 
     pub fn emulator(&self) -> Emulator {
@@ -163,7 +170,7 @@ impl Terminal {
             _ => all_backends.retain(|b| !matches!(b, B::Iterm2)),
         }
 
-        // Ueberzugpp should be tested for for all terminals except Konsole(size and
+        // Ueberzugpp should be tested for all terminals except Konsole(size and
         // position issues) if no other backend was found before it.
         if !matches!(self.emulator, Emulator::Konsole) {
             all_backends.push(B::UeberzugWayland);
@@ -183,7 +190,7 @@ impl Terminal {
     fn is_backend_supported(&self, backend: ImageBackend) -> bool {
         match backend {
             ImageBackend::Kitty => *self.kitty_graphics,
-            // Iterm2 does not have feature deteciton, assume it is supported if it is asked for.
+            // Iterm2 does not have feature detection, assume it is supported if it is asked for.
             ImageBackend::Iterm2 => true,
             ImageBackend::Sixel => *self.sixel,
             ImageBackend::UeberzugWayland => *self.ueberzug_wayland,
@@ -193,40 +200,46 @@ impl Terminal {
         }
     }
 
-    pub fn try_restore(enable_mouse: bool) -> std::io::Result<()> {
-        let mut writer = TERMINAL.writer();
-        if enable_mouse {
-            execute!(writer, DisableMouseCapture)?;
+    fn restore(mouse: bool, keyboard: bool) {
+        // Restore input even when stdout is no longer writable.
+        if let Err(err) = disable_raw_mode() {
+            eprintln!("Failed to disable terminal raw mode: {err}");
         }
-        if TERMINAL.kitty_keyboard_protocol {
-            execute!(writer, PopKeyboardEnhancementFlags)?;
+        let mut writer = std::io::stdout();
+        if mouse {
+            let _ = execute!(writer, DisableMouseCapture);
         }
-        disable_raw_mode()?;
-        execute!(writer, LeaveAlternateScreen)?;
-        Ok(())
-    }
-
-    pub fn restore(enable_mouse: bool) {
-        if let Err(err) = Self::try_restore(enable_mouse) {
-            eprintln!("Failed to restore terminal state after panic: {err}");
+        if keyboard {
+            let _ = execute!(writer, PopKeyboardEnhancementFlags);
+        }
+        if let Err(err) = execute!(writer, LeaveAlternateScreen, Show) {
+            eprintln!("Failed to leave alternate screen: {err}");
         }
     }
 
-    pub fn setup(enable_mouse: bool) -> Result<ratatui::Terminal<CrosstermLockingBackend>> {
+    pub fn setup(
+        enable_mouse: bool,
+    ) -> Result<(TerminalGuard, ratatui::Terminal<CrosstermLockingBackend>)> {
+        let keyboard = TERMINAL.kitty_keyboard_protocol;
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            Self::restore(enable_mouse);
+            Self::restore(enable_mouse, keyboard);
             original_hook(info);
         }));
 
         enable_raw_mode()?;
+        let mut guard = TerminalGuard {
+            mouse: false,
+            keyboard: false,
+        };
         let mut writer = TERMINAL.writer();
         execute!(writer, EnterAlternateScreen)?;
         if enable_mouse {
             execute!(writer, EnableMouseCapture)?;
+            guard.mouse = true;
         }
 
-        if TERMINAL.kitty_keyboard_protocol {
+        if keyboard {
             execute!(
                 writer,
                 PushKeyboardEnhancementFlags(
@@ -234,9 +247,10 @@ impl Terminal {
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
                 )
             )?;
+            guard.keyboard = true;
         }
         let mut terminal = ratatui::Terminal::new(CrosstermLockingBackend::new(writer))?;
         terminal.clear()?;
-        Ok(terminal)
+        Ok((guard, terminal))
     }
 }

@@ -73,7 +73,7 @@ impl Form {
     pub fn new(ctx: &Ctx) -> Self {
         let field = |name, label, empty| {
             let buffer = BufferId::new();
-            ctx.input.create_buffer(buffer, None);
+            ctx.input.create_buffer(buffer, "");
             Row::Field(Field {
                 name,
                 label,

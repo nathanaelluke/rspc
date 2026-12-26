@@ -1,15 +1,16 @@
 use std::{
-    collections::HashSet,
-    path::PathBuf,
+    path::Path,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
+use anyhow::{Context, Result};
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use crossterm::{
     execute, queue,
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
+use notify_debouncer_full::{Debouncer, RecommendedCache, notify::RecommendedWatcher};
 use ratatui::{Terminal, layout::Rect, prelude::Backend};
 
 use super::command::{create_env, run_external};
@@ -17,6 +18,7 @@ use crate::{
     config::{Config, cli::RemoteCommandQuery},
     ctx::Ctx,
     mpd::{
+        QueuePosition,
         commands::{IdleEvent, State},
         mpd_client::{MpdClient, SaveMode},
     },
@@ -40,69 +42,55 @@ use crate::{
 
 static ON_RESIZE_SCHEDULE_ID: LazyLock<Id> = LazyLock::new(id::new);
 
-pub fn init<B: Backend + std::io::Write + Send + 'static>(
+pub fn init<B: Backend<Error = std::io::Error> + std::io::Write + Send + 'static>(
     ctx: Ctx,
     event_rx: Receiver<AppEvent>,
     terminal: Terminal<B>,
-) -> std::io::Result<std::thread::JoinHandle<Terminal<B>>> {
+) -> std::io::Result<std::thread::JoinHandle<Result<()>>> {
     std::thread::Builder::new()
         .name("main".to_owned())
-        .spawn(move || main_task(ctx, event_rx, terminal))
+        .spawn(move || main_task(ctx, &event_rx, terminal))
 }
 
-fn main_task<B: Backend + std::io::Write>(
+fn main_task<B: Backend<Error = std::io::Error> + std::io::Write>(
     mut ctx: Ctx,
-    event_rx: Receiver<AppEvent>,
+    event_receiver: &Receiver<AppEvent>,
     mut terminal: Terminal<B>,
-) -> Terminal<B> {
-    let size = terminal.size().expect("To be able to get terminal size");
+) -> Result<()> {
+    let size = terminal.size().context("Failed to read terminal size")?;
     let area = Rect::new(0, 0, size.width, size.height);
-    let mut ui = Ui::new(&ctx).expect("UI to be created correctly");
-    let event_receiver = event_rx;
+    let mut ui = Ui::new(&ctx).context("Failed to initialize UI")?;
     let mut render_wanted = false;
     let max_fps = f64::from(ctx.config.max_fps);
     let mut min_frame_duration = Duration::from_secs_f64(1f64 / max_fps);
     let now = Instant::now();
     let mut last_render = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
-    let mut additional_evs = HashSet::new();
+    let mut playing = PlayingSong::default();
+    playing.status_changed(&ctx);
     let mut connected = true;
     ui.before_show(area, &mut ctx)
-        .expect("Initial render init to succeed");
+        .context("Failed to prepare initial render")?;
     let mut _update_loop_guard = None;
     let mut _update_db_loop_guard = None;
 
     // Tmux hooks have to be initialized after ui, because ueberzugpp replaces all
     // hooks on its init instead of simply appending and might break rspc's hooks
-    let mut tmux = match crate::shared::tmux::TmuxHooks::new() {
-        Ok(Some(val)) => Some(val),
-        Ok(None) => None,
-        Err(err) => {
-            log::error!(error:? = err; "Failed to install tmux hooks");
-            None
-        }
-    };
+    let mut tmux = crate::shared::tmux::TmuxHooks::new().unwrap_or_else(|err| {
+        log::error!(error:? = err; "Failed to install tmux hooks");
+        None
+    });
 
     // Execute on_song_change at startup if
     // configured and current song is available.
     if ctx.config.exec_on_song_change_at_start
-        && let Some((_, _song)) = ctx.find_current_song_in_queue()
+        && ctx.find_current_song_in_queue().is_some()
         && let Some(command) = &ctx.config.on_song_change
     {
         let env = create_env(&ctx, std::iter::empty());
         run_external(command.clone(), env);
     }
 
-    // Listen to changes to lyrics when enabled
-    let mut lyrics_watcher = if ctx.config.enable_lyrics_hot_reload
-        && ctx.config.enable_lyrics_index
-        && let Some(lyrics_dir) = &ctx.config.lyrics_dir
-    {
-        let lyrics_dir = PathBuf::from(lyrics_dir);
-        let request_tx = ctx.work_sender.clone();
-        Some(crate::core::lyrics_watcher::init(&lyrics_dir, request_tx))
-    } else {
-        None
-    };
+    let mut _lyrics_watcher = watch_lyrics(&ctx);
 
     match ctx.status.state {
         State::Play => {
@@ -122,7 +110,7 @@ fn main_task<B: Backend + std::io::Write>(
     }
 
     loop {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
 
         let event = if render_wanted {
             match event_receiver.recv_timeout(
@@ -159,27 +147,17 @@ fn main_task<B: Backend + std::io::Write>(
 
                     new_config.active_panes =
                         Config::calc_active_panes(&new_config.tabs.tabs, &new_config.theme.layout);
-                    ctx.config = Arc::new(*new_config);
+                    let old_config = std::mem::replace(&mut ctx.config, Arc::new(*new_config));
                     let max_fps = f64::from(ctx.config.max_fps);
                     min_frame_duration = Duration::from_secs_f64(1f64 / max_fps);
 
-                    // Update lyrics watcher as needed
-                    if ctx.config.enable_lyrics_hot_reload != lyrics_watcher.is_some()
-                        && ctx.config.enable_lyrics_index
+                    if old_config.enable_lyrics_hot_reload != ctx.config.enable_lyrics_hot_reload
+                        || old_config.enable_lyrics_index != ctx.config.enable_lyrics_index
+                        || old_config.lyrics_dir != ctx.config.lyrics_dir
                     {
-                        // IIFE may be better expressed with try blocks when it becomes stable
-                        lyrics_watcher = (|| {
-                            if !ctx.config.enable_lyrics_hot_reload {
-                                return None;
-                            }
-
-                            let lyrics_dir = PathBuf::from(ctx.config.lyrics_dir.as_ref()?);
-                            let request_tx = ctx.work_sender.clone();
-                            Some(crate::core::lyrics_watcher::init(&lyrics_dir, request_tx))
-                        })();
+                        _lyrics_watcher = watch_lyrics(&ctx);
                     }
 
-                    // Update keybinds
                     ctx.key_resolver = KeyResolver::new(&ctx.config);
 
                     if let Err(err) = ui.on_event(UiEvent::ConfigChanged, &mut ctx) {
@@ -277,12 +255,12 @@ fn main_task<B: Backend + std::io::Write>(
                     }
                     continue;
                 }
-                AppEvent::Status(mut message, level, timeout) => {
+                AppEvent::Status(message, level, timeout) => {
                     ctx.messages.push(StatusMessage {
                         level,
                         timeout,
-                        message: std::mem::take(&mut message),
-                        created: std::time::Instant::now(),
+                        message,
+                        created: Instant::now(),
                     });
 
                     render_wanted = true;
@@ -312,20 +290,18 @@ fn main_task<B: Backend + std::io::Write>(
                         log::error!(error:? = err; "UI failed to handle modal event");
                     }
                 }
+                #[cfg(debug_assertions)]
                 AppEvent::Log(msg) => {
                     if let Err(err) = ui.on_event(UiEvent::LogAdded(msg), &mut ctx) {
                         log::error!(error:? = err; "UI failed to handle log event");
                     }
                 }
                 AppEvent::IdleEvent(event) => {
-                    handle_idle_event(event, &ctx, &mut additional_evs);
-                    for ev in additional_evs
-                        .drain()
-                        .filter_map(|ev| UiEvent::try_from(ev).ok())
+                    handle_idle_event(event, &ctx);
+                    if let Ok(ui_event) = UiEvent::try_from(event)
+                        && let Err(err) = ui.on_event(ui_event, &mut ctx)
                     {
-                        if let Err(err) = ui.on_event(ev, &mut ctx) {
-                            status_error!(error:? = err, event:?; "UI failed to handle idle event, event: '{:?}', error: '{}'", event, err.to_status());
-                        }
+                        status_error!(error:? = err, event:?; "UI failed to handle idle event, event: '{:?}', error: '{}'", event, err.to_status());
                     }
                     render_wanted = true;
                 }
@@ -367,17 +343,7 @@ fn main_task<B: Backend + std::io::Write>(
                         if items.is_empty() {
                             status_warn!("No results found");
                         } else if !interactive {
-                            let result = ctx.ytdlp_manager.download_url(&items[0].url, position);
-                            match result {
-                                Ok(()) => {
-                                    if ctx.config.auto_open_downloads {
-                                        modal!(ctx, DownloadsModal::new(&ctx));
-                                    }
-                                }
-                                Err(err) => {
-                                    status_error!("Failed to download first search result: {err}");
-                                }
-                            }
+                            download_search_result(&ctx, &items[0].url, position);
                         } else {
                             let labels: Vec<String> = items
                                 .iter()
@@ -390,20 +356,7 @@ fn main_task<B: Backend + std::io::Write>(
                                 .confirm_label("Select")
                                 .options(labels)
                                 .on_confirm(move |ctx, _label, idx| {
-                                    let result =
-                                        ctx.ytdlp_manager.download_url(&items[idx].url, position);
-                                    match result {
-                                        Ok(()) => {
-                                            if ctx.config.auto_open_downloads {
-                                                modal!(ctx, DownloadsModal::new(ctx));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            status_error!(
-                                                "Failed to download selected item: {err}"
-                                            );
-                                        }
-                                    }
+                                    download_search_result(ctx, &items[idx].url, position);
                                     Ok(())
                                 })
                                 .build();
@@ -436,14 +389,14 @@ fn main_task<B: Backend + std::io::Write>(
                     WorkDone::SingleLrcIndexed { path, metadata } => {
                         if let Some(metadata) = metadata {
                             ctx.lrc_index.add(path, metadata);
-                        }
-                        if let Err(err) = ui.on_event(UiEvent::LyricsIndexed, &mut ctx) {
-                            log::error!(error:? = err; "UI failed to handle single lyrics indexed event");
+                            if let Err(err) = ui.on_event(UiEvent::LyricsIndexed, &mut ctx) {
+                                log::error!(error:? = err; "UI failed to handle single lyrics indexed event");
+                            }
                         }
                     }
                     WorkDone::MpdCommandFinished { id, target, data } => match (id, target, data) {
                         (GLOBAL_STICKERS_UPDATE, None, MpdQueryResult::SongStickers(stickers)) => {
-                            ctx.set_stickers(stickers);
+                            ctx.stickers = stickers;
                             render_wanted = true;
                         }
                         (
@@ -460,6 +413,7 @@ fn main_task<B: Backend + std::io::Write>(
                             let current_updating_db = ctx.status.updating_db;
                             let current_playlist = ctx.status.lastloadedplaylist.take();
                             let previous_status = std::mem::replace(&mut ctx.status, status);
+                            let previous_song = playing.status_changed(&ctx);
                             let new_playlist = ctx.status.lastloadedplaylist.as_ref();
                             let mut song_changed = false;
                             // Failures after a command has succeeded, such as a
@@ -479,10 +433,9 @@ fn main_task<B: Backend + std::io::Write>(
                                     (current_playlist, new_playlist)
                                     && &current_playlist == new_playlist
                                 {
-                                    let playlist_name = current_playlist.clone();
                                     ctx.command(move |client| {
                                         client.save_queue_as_playlist(
-                                            &playlist_name,
+                                            &current_playlist,
                                             Some(SaveMode::Replace),
                                         )?;
                                         Ok(())
@@ -502,13 +455,13 @@ fn main_task<B: Backend + std::io::Write>(
                             match (current_updating_db, ctx.status.updating_db) {
                                 (None, Some(_)) => {
                                     // update of db started
-                                    ctx.db_update_start = Some(std::time::Instant::now());
+                                    ctx.db_update_start = Some(Instant::now());
                                     start_render_loop();
                                 }
                                 (Some(_), Some(_)) if ctx.db_update_start.is_none() => {
                                     // rspc is opened after db started updating
                                     // beforehand so we reassign
-                                    ctx.db_update_start = Some(std::time::Instant::now());
+                                    ctx.db_update_start = Some(Instant::now());
                                     start_render_loop();
                                 }
                                 (Some(_), None) => {
@@ -527,12 +480,12 @@ fn main_task<B: Backend + std::io::Write>(
                             }
 
                             match ctx.status.state {
-                                State::Play if previous_state == ctx.status.state => {
+                                State::Play if previous_state == State::Play => {
                                     if let Some(played) = &mut ctx.song_played {
                                         *played += ctx.last_status_update.elapsed();
                                     }
                                 }
-                                State::Play if previous_state != ctx.status.state => {
+                                State::Play => {
                                     _update_loop_guard = ctx
                                         .config
                                         .status_update_interval_ms
@@ -541,7 +494,6 @@ fn main_task<B: Backend + std::io::Write>(
                                             ctx.scheduler.repeated(interval, run_status_update)
                                         });
                                 }
-                                State::Play => {}
                                 State::Pause => {
                                     _update_loop_guard = None;
                                 }
@@ -558,14 +510,8 @@ fn main_task<B: Backend + std::io::Write>(
                                 if let Some(command) = &ctx.config.on_song_change {
                                     let mut env = create_env(&ctx, std::iter::empty());
 
-                                    let prev_song_file = (previous_status.state != State::Stop)
-                                        .then_some(previous_status.song.and_then(|idx| {
-                                            ctx.queue.get(idx).map(|song| song.file.clone())
-                                        }))
-                                        .flatten();
-
                                     if let (Some(prev_song), Some(played)) =
-                                        (prev_song_file, ctx.song_played)
+                                        (previous_song, ctx.song_played)
                                     {
                                         env.push(("PREV_SONG".to_owned(), prev_song));
                                         env.push((
@@ -594,6 +540,7 @@ fn main_task<B: Backend + std::io::Write>(
                         }
                         (GLOBAL_QUEUE_UPDATE, None, MpdQueryResult::Queue(queue)) => {
                             ctx.queue = queue.unwrap_or_default();
+                            playing.queue_changed(&ctx);
                             ctx.cached_queue_time_total =
                                 ctx.queue.iter().filter_map(|s| s.duration).sum();
                             render_wanted = true;
@@ -701,11 +648,14 @@ fn main_task<B: Backend + std::io::Write>(
                             }
                         }
                     }
+                    if let Err(err) = stream.success() {
+                        log::warn!(err:?; "Failed to send query response");
+                    }
                 }
                 AppEvent::Reconnected { version, commands } => {
                     ctx.update_server_capabilities(version, commands);
                     for ev in [IdleEvent::Player, IdleEvent::Playlist, IdleEvent::Options] {
-                        handle_idle_event(ev, &ctx, &mut additional_evs);
+                        handle_idle_event(ev, &ctx);
                     }
                     if let Err(err) = ui.on_event(UiEvent::Reconnected, &mut ctx) {
                         log::error!(error:? = err; "UI failed to handle reconnection");
@@ -717,6 +667,7 @@ fn main_task<B: Backend + std::io::Write>(
                     if ctx.status.state != State::Stop {
                         _update_loop_guard = None;
                         ctx.status.state = State::Stop;
+                        playing.status_changed(&ctx);
                     }
                     if connected {
                         status_error!("rspc lost connection to MPD and will try to reconnect");
@@ -749,7 +700,7 @@ fn main_task<B: Backend + std::io::Write>(
             }
         }
         if render_wanted {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             let till_next_frame =
                 min_frame_duration.saturating_sub(now.duration_since(last_render));
             if till_next_frame != Duration::ZERO {
@@ -757,7 +708,8 @@ fn main_task<B: Backend + std::io::Write>(
             }
             // Image removal, the page draw and image placement are one terminal
             // frame. Never present the cleared cover separately from its page.
-            queue!(terminal.backend_mut(), BeginSynchronizedUpdate).expect("begin frame");
+            queue!(terminal.backend_mut(), BeginSynchronizedUpdate)
+                .context("Failed to begin frame")?;
             if let Err(err) = ui.prepare_frame(&ctx) {
                 log::error!(error:? = err; "Failed to prepare image frame");
             }
@@ -769,12 +721,13 @@ fn main_task<B: Backend + std::io::Write>(
                 })
                 .map(|_| ());
             if rendered.is_ok()
-                && let Err(err) = ui.finish_frame(&ctx)
+                && let Err(err) = ui.finish_frame()
             {
                 log::error!(error:? = err; "Failed to finish image frame");
             }
-            execute!(terminal.backend_mut(), EndSynchronizedUpdate).expect("finish frame");
-            rendered.expect("Expected render to succeed");
+            execute!(terminal.backend_mut(), EndSynchronizedUpdate)
+                .context("Failed to finish frame")?;
+            rendered.context("Failed to render frame")?;
 
             ctx.finish_frame();
             last_render = now;
@@ -782,10 +735,61 @@ fn main_task<B: Backend + std::io::Write>(
         }
     }
 
-    terminal
+    Ok(())
 }
 
-fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<IdleEvent>) {
+/// The file of the playing song. It is still known when the song has left the
+/// queue, as every played song does in consume mode.
+#[derive(Default)]
+struct PlayingSong(Option<String>);
+
+impl PlayingSong {
+    fn queue_changed(&mut self, ctx: &Ctx) {
+        if let Some((_, song)) = ctx.find_current_song_in_queue() {
+            self.0 = Some(song.file.clone());
+        }
+    }
+
+    /// Returns the song that was playing until now.
+    fn status_changed(&mut self, ctx: &Ctx) -> Option<String> {
+        let current = ctx
+            .find_current_song_in_queue()
+            .map(|(_, song)| song.file.clone());
+        std::mem::replace(&mut self.0, current)
+    }
+}
+
+fn watch_lyrics(ctx: &Ctx) -> Option<Debouncer<RecommendedWatcher, RecommendedCache>> {
+    if !ctx.config.enable_lyrics_hot_reload || !ctx.config.enable_lyrics_index {
+        return None;
+    }
+    let lyrics_dir = Path::new(ctx.config.lyrics_dir.as_ref()?);
+    super::lyrics_watcher::init(lyrics_dir, ctx.work_sender.clone())
+        .inspect_err(|err| log::warn!(err:?; "Cannot watch the lyrics directory for changes"))
+        .ok()
+}
+
+fn download_search_result(ctx: &Ctx, url: &str, position: Option<QueuePosition>) {
+    if let Err(err) = ctx.ytdlp_manager.download_url(url, position) {
+        status_error!("Failed to download search result: {err}");
+    } else if ctx.config.auto_open_downloads {
+        modal!(ctx, DownloadsModal::new(ctx));
+    }
+}
+
+fn query_status(event: IdleEvent, replace_id: &'static str, ctx: &Ctx) {
+    ctx.query()
+        .id(GLOBAL_STATUS_UPDATE)
+        .replace_id(replace_id)
+        .query(move |client| {
+            Ok(MpdQueryResult::Status {
+                data: client.get_status()?,
+                source_event: Some(event),
+            })
+        });
+}
+
+fn handle_idle_event(event: IdleEvent, ctx: &Ctx) {
     match event {
         IdleEvent::Mixer if ctx.supported_commands.contains("getvol") => {
             ctx.query()
@@ -793,39 +797,11 @@ fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<Id
                 .replace_id("volume")
                 .query(move |client| Ok(MpdQueryResult::Volume(client.get_volume()?)));
         }
-        IdleEvent::Mixer => {
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Mixer),
-                    })
-                });
-        }
-        IdleEvent::Options => {
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Options),
-                    })
-                });
-        }
-        IdleEvent::Player => {
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Player),
-                    })
-                });
-        }
+        IdleEvent::Mixer
+        | IdleEvent::Options
+        | IdleEvent::Player
+        | IdleEvent::Database
+        | IdleEvent::Update => query_status(event, "status", ctx),
         IdleEvent::Playlist => {
             ctx.query()
                 .id(GLOBAL_QUEUE_UPDATE)
@@ -835,19 +811,11 @@ fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<Id
             // Do not replace because we want to update currently loaded playlist if any
             // Also have to query every time because the current song position may change
             // during queue update (shuffle, move, ...)
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status_from_playlist")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Playlist),
-                    })
-                });
+            query_status(event, "status_from_playlist", ctx);
         }
         IdleEvent::Sticker => {
             if ctx.stickers_supported.into() {
-                let songs: Vec<_> = ctx.stickers().keys().cloned().collect();
+                let songs: Vec<_> = ctx.stickers.keys().cloned().collect();
                 ctx.query()
                     .id(GLOBAL_STICKERS_UPDATE)
                     .replace_id("global_stickers_update")
@@ -858,30 +826,7 @@ fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<Id
                     });
             }
         }
-        IdleEvent::StoredPlaylist => {}
-        IdleEvent::Database => {
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Database),
-                    })
-                });
-        }
-        IdleEvent::Update => {
-            ctx.query()
-                .id(GLOBAL_STATUS_UPDATE)
-                .replace_id("status")
-                .query(move |client| {
-                    Ok(MpdQueryResult::Status {
-                        data: client.get_status()?,
-                        source_event: Some(IdleEvent::Update),
-                    })
-                });
-        }
-        IdleEvent::Output | IdleEvent::RspcGx => {}
+        IdleEvent::StoredPlaylist | IdleEvent::Output | IdleEvent::RspcGx => {}
         IdleEvent::Partition
         | IdleEvent::Subscription
         | IdleEvent::Message
@@ -890,6 +835,40 @@ fn handle_idle_event(event: IdleEvent, ctx: &Ctx, result_ui_evs: &mut HashSet<Id
             log::warn!(event:?; "Received unhandled event");
         }
     }
+}
 
-    result_ui_evs.insert(event);
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{mpd::commands::Song, tests::fixtures::ctx};
+
+    fn song(id: u32) -> Song {
+        Song {
+            id,
+            file: format!("{id}.flac"),
+            ..Song::default()
+        }
+    }
+
+    #[rstest]
+    fn a_consumed_song_is_still_the_previous_one(mut ctx: Ctx) {
+        ctx.queue = vec![song(1), song(2)];
+        ctx.status.state = State::Play;
+        ctx.status.song = Some(0);
+        ctx.status.songid = Some(1);
+        let mut playing = PlayingSong::default();
+        assert_eq!(playing.status_changed(&ctx), None);
+
+        // MPD reports the shorter queue first, then the next song.
+        ctx.queue.remove(0);
+        playing.queue_changed(&ctx);
+        ctx.status.songid = Some(2);
+        assert_eq!(playing.status_changed(&ctx).as_deref(), Some("1.flac"));
+
+        ctx.status.state = State::Stop;
+        assert_eq!(playing.status_changed(&ctx).as_deref(), Some("2.flac"));
+        assert_eq!(playing.status_changed(&ctx), None);
+    }
 }

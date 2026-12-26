@@ -149,18 +149,21 @@ impl Catalog {
                 .filter(|track| track.artists.iter().any(|artist| artist == name))
             {
                 let date = track.release_date.clone().unwrap_or_default();
+                let std::collections::btree_map::Entry::Vacant(album) =
+                    local_albums.entry((track.album.clone(), date.clone()))
+                else {
+                    continue;
+                };
                 let mut uri = url::Url::parse("rspc://artist-album/local")?;
                 uri.query_pairs_mut()
                     .append_pair("artist", name)
                     .append_pair("album", &track.album)
                     .append_pair("date", &date);
-                local_albums
-                    .entry((track.album.clone(), date.clone()))
-                    .or_insert(ArtistAlbum {
-                        uri: uri.into(),
-                        name: track.album.clone(),
-                        date,
-                    });
+                album.insert(ArtistAlbum {
+                    uri: uri.into(),
+                    name: track.album.clone(),
+                    date,
+                });
             }
         }
         let mut page = match spotify {
@@ -171,7 +174,9 @@ impl Catalog {
             }
             Err(error) => return Err(error),
         };
-        page.total = page.total.map(|total| total + local_albums.len());
+        page.total = page
+            .total
+            .map(|total| total.saturating_add(local_albums.len()));
         page.albums.extend(local_albums.into_values());
         Ok(page)
     }

@@ -1,10 +1,10 @@
 use anyhow::{Context, anyhow};
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 use serde::Serialize;
 
 use crate::mpd::{FromMpd, LineHandled, errors::MpdError};
 
-#[derive(Debug, Serialize, Default, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Serialize, Default, IntoIterator)]
 pub struct Mounts(pub Vec<Mount>);
 
 #[derive(Debug, Default, Serialize)]

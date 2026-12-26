@@ -5,14 +5,13 @@ use std::{
 };
 
 use anyhow::Context;
-use itertools::Itertools;
 
 use crate::{
     config::keys::actions::{AddOpts, AutoplayKind, Position},
     ctx::Ctx,
     mpd::{
         QueuePosition,
-        commands::{IdleEvent, State, Status, outputs::Outputs, stickers::Stickers},
+        commands::{IdleEvent, State, outputs::Outputs, stickers::Stickers},
         errors::{ErrorCode, MpdError, MpdFailureResponse},
         mpd_client::{Filter, FilterKind, MpdClient, MpdCommand, SingleOrRange, Tag},
         proto_client::ProtoClient,
@@ -85,9 +84,11 @@ pub trait MpdClientExt {
         items: Vec<Enqueue>,
     ) -> Result<(), MpdError>;
     fn delete_sticker_multiple(&mut self, key: &str, items: Vec<Enqueue>) -> Result<(), MpdError>;
+    /// Returns once the update with the given ID, or a later one, is over.
+    fn wait_for_update(&mut self, job_id: u32) -> Result<(), MpdError>;
     fn add_downloaded_file_to_queue(
         &mut self,
-        paths: PathBuf,
+        path: PathBuf,
         cache_dir: Option<&Path>,
         position: Option<QueuePosition>,
     ) -> Result<(), MpdError>;
@@ -104,7 +105,6 @@ pub enum MpdDelete {
     },
 }
 
-#[allow(dead_code, reason = "Search is currently unused")]
 #[derive(Debug, Clone)]
 pub enum Enqueue {
     File {
@@ -121,21 +121,19 @@ pub enum Enqueue {
 impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
     fn play_position_safe(&mut self, queue_len: usize) -> Result<(), MpdError> {
         match self.play_pos(queue_len) {
-            Ok(()) => {}
             Err(MpdError::Mpd(MpdFailureResponse {
                 code: ErrorCode::Argument,
                 ..
             })) => {
-                // This can happen when multiple clients modify the queue at
-                // the same time. But a more robust
-                // solution would require refetching the whole
-                // queue and searching for the added song. This should be
-                // good enough.
+                // This can happen when multiple clients modify the queue at the
+                // same time. But a more robust solution would require refetching
+                // the whole queue and searching for the added song. This should
+                // be good enough.
                 log::warn!("Failed to autoplay song");
+                Ok(())
             }
-            Err(err) => return Err(err),
+            result => result,
         }
-        Ok(())
     }
 
     fn enqueue_multiple(
@@ -149,14 +147,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
             if items.is_empty() {
                 return Ok(());
             }
-            let should_reverse = match position {
-                Some(QueuePosition::RelativeAdd(_)) => true,
-                Some(QueuePosition::RelativeSub(_)) => false,
-                Some(QueuePosition::Absolute(_)) => true,
-                None => false,
-            };
-
-            if should_reverse {
+            if position.is_some_and(QueuePosition::reverses_additions) {
                 items.reverse();
             }
 
@@ -170,13 +161,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
                 match item {
                     Enqueue::File { path } => client.send_add(&path, position),
                     Enqueue::Playlist { name } => client.send_load_playlist(&name, position),
-                    Enqueue::Find { filter } => client.send_find_add(
-                        &filter
-                            .into_iter()
-                            .map(|(tag, kind, value)| Filter::new_with_kind(tag, value, kind))
-                            .collect_vec(),
-                        position,
-                    ),
+                    Enqueue::Find { filter } => client.send_find_add(&to_filters(filter), position),
                 }?;
             }
             client.send_execute_cmd_list()?;
@@ -238,10 +223,8 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         for mut path in song_paths {
             if path.starts_with('/') {
                 path.insert_str(0, "file://");
-                self.add_to_playlist(playlist_name, &path, None)?;
-            } else {
-                self.send_add_to_playlist(playlist_name, &path, None)?;
             }
+            self.send_add_to_playlist(playlist_name, &path)?;
         }
         self.send_execute_cmd_list()?;
         self.read_ok()?;
@@ -266,11 +249,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
                 .map(|output| PartitionedOutput {
                     id: output.id,
                     name: output.name,
-                    enabled: if output.plugin == "dummy" {
-                        false
-                    } else {
-                        output.enabled
-                    },
+                    enabled: output.enabled && output.plugin != "dummy",
                     kind: if output.plugin == "dummy" {
                         PartitionedOutputKind::OtherPartition
                     } else {
@@ -331,10 +310,14 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
             for output in outputs.iter_mut().filter(|output| {
                 !output.enabled && output.kind == PartitionedOutputKind::CurrentPartition
             }) {
-                if let Err(MpdError::Mpd(error)) = self.disable_output(output.id)
-                    && error.is_no_exist()
-                {
-                    output.kind = PartitionedOutputKind::OtherPartition;
+                match self.disable_output(output.id) {
+                    Err(MpdError::Mpd(error)) if error.is_no_exist() => {
+                        output.kind = PartitionedOutputKind::OtherPartition;
+                    }
+                    Err(MpdError::Mpd(error)) => {
+                        log::warn!(error:?; "Cannot tell whether an output is on this partition");
+                    }
+                    result => result?,
                 }
             }
         }
@@ -352,7 +335,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         self.send_save_queue_as_playlist(name, None)?;
         self.send_clear_playlist(name)?;
         for item in &items {
-            self.send_add_to_playlist(name, item, None)?;
+            self.send_add_to_playlist(name, item)?;
         }
         self.send_execute_cmd_list()?;
         self.read_ok()?;
@@ -400,48 +383,34 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
 
     fn fetch_song_stickers(
         &mut self,
-        mut song_uris: Vec<String>,
+        song_uris: Vec<String>,
     ) -> Result<HashMap<String, HashMap<String, String>>, MpdError> {
-        if song_uris.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let mut list_ended_with_err = false;
-        let mut i = 0;
-        let mut result = HashMap::new();
-
-        while i < song_uris.len() {
+        let mut result = HashMap::with_capacity(song_uris.len());
+        let mut remaining = song_uris.into_iter();
+        // MPD stops the list at the first song that it does not know. The songs
+        // after it need a new one.
+        'lists: while !remaining.as_slice().is_empty() {
             self.send_start_cmd_list_ok()?;
-            for uri in &song_uris[i..] {
+            for uri in remaining.as_slice() {
                 self.send_list_stickers(uri)?;
             }
             self.send_execute_cmd_list()?;
 
-            for uri in &mut song_uris[i..] {
-                let res: Result<Stickers, _> = self.read_response();
-                match res {
+            for uri in remaining.by_ref() {
+                match self.read_response::<Stickers>() {
                     Ok(stickers) => {
-                        list_ended_with_err = false;
-                        result.insert(std::mem::take(uri), stickers.0);
-                        i += 1;
+                        result.insert(uri, stickers.0);
                     }
-                    Err(error) => {
-                        log::warn!(error:?, file = uri.as_str(); "Tried to find stickers but unexpected error occurred");
-                        result.insert(std::mem::take(uri), HashMap::new());
-                        list_ended_with_err = true;
-                        i += 1;
-                        break;
+                    Err(MpdError::Mpd(error)) => {
+                        log::warn!(error:?, file = uri.as_str(); "Cannot list the stickers of a song");
+                        result.insert(uri, HashMap::new());
+                        continue 'lists;
                     }
+                    Err(error) => return Err(error),
                 }
             }
+            self.read_ok()?; // OK for the whole command list
         }
-
-        // In case the last sticker was fetched successfully we have to read an
-        // OK as an ack for the whole command list
-        if !list_ended_with_err {
-            self.read_ok()?;
-        }
-
         log::debug!(count = result.len(); "Fetched stickers for songs");
         Ok(result)
     }
@@ -452,75 +421,39 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         value: String,
         items: Vec<Enqueue>,
     ) -> Result<(), MpdError> {
-        let mut uris = Vec::new();
-        for item in items {
-            match item {
-                Enqueue::File { path } if path.starts_with("rspc://artist-album/") => {
-                    uris.extend(self.lsinfo(Some(&path))?.into_files());
-                }
-                Enqueue::File { path } => uris.push(path),
-                Enqueue::Playlist { name } => {
-                    let playlist = self.list_playlist(&name)?.0;
-                    uris.extend(playlist);
-                }
-                Enqueue::Find { filter } => {
-                    let songs = self.find(
-                        &filter
-                            .into_iter()
-                            .map(|(tag, kind, value)| Filter::new_with_kind(tag, value, kind))
-                            .collect_vec(),
-                    )?;
-                    uris.extend(songs.into_iter().map(|song| song.file));
-                }
-            }
-        }
+        let uris = song_uris(self, items)?;
 
         self.send_start_cmd_list()?;
         for uri in uris {
-            self.send_set_sticker(&uri, key, &value.clone())?;
+            self.send_set_sticker(&uri, key, &value)?;
         }
         self.send_execute_cmd_list()?;
-        self.read_ok()?;
+        self.read_ok()
+    }
+
+    fn delete_sticker_multiple(&mut self, key: &str, items: Vec<Enqueue>) -> Result<(), MpdError> {
+        for uri in song_uris(self, items)? {
+            match self.delete_sticker(&uri, key) {
+                Err(MpdError::Mpd(error)) if error.is_no_exist() => {}
+                result => result?,
+            }
+        }
 
         Ok(())
     }
 
-    fn delete_sticker_multiple(&mut self, key: &str, items: Vec<Enqueue>) -> Result<(), MpdError> {
-        let mut uris = Vec::new();
-        for item in items {
-            match item {
-                Enqueue::File { path } if path.starts_with("rspc://artist-album/") => {
-                    uris.extend(self.lsinfo(Some(&path))?.into_files());
-                }
-                Enqueue::File { path } => uris.push(path),
-                Enqueue::Playlist { name } => {
-                    let playlist = self.list_playlist(&name)?.0;
-                    uris.extend(playlist);
-                }
-                Enqueue::Find { filter } => {
-                    let songs = self.find(
-                        &filter
-                            .into_iter()
-                            .map(|(tag, kind, value)| Filter::new_with_kind(tag, value, kind))
-                            .collect_vec(),
-                    )?;
-                    uris.extend(songs.into_iter().map(|song| song.file));
-                }
+    fn wait_for_update(&mut self, job_id: u32) -> Result<(), MpdError> {
+        loop {
+            log::trace!(job_id; "Waiting for an update event");
+            self.idle(Some(IdleEvent::Update))?;
+            if self
+                .get_status()?
+                .updating_db
+                .is_none_or(|current_id| current_id > job_id)
+            {
+                return Ok(());
             }
         }
-
-        for uri in uris {
-            match self.delete_sticker(&uri, key) {
-                Ok(()) => {}
-                Err(MpdError::Mpd(MpdFailureResponse {
-                    code: ErrorCode::NoExist,
-                    ..
-                })) => {}
-                err @ Err(_) => err?,
-            }
-        }
-
-        Ok(())
     }
 
     fn add_downloaded_file_to_queue(
@@ -529,76 +462,72 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         cache_dir: Option<&Path>,
         position: Option<QueuePosition>,
     ) -> Result<(), MpdError> {
-        let result = self.add(
-            path.as_os_str().to_str().ok_or_else(|| {
-                MpdError::Generic(format!("Path '{}' is not valid UTF-8", path.display()))
-            })?,
-            position,
-        );
-        match result {
-            Ok(()) => {}
-            Err(MpdError::Mpd(err)) if err.is_no_exist() => {
-                let Some(cache_dir) = cache_dir else {
-                    // This should not happen, the download should only happen when
-                    // cache_dir is defined in the first place.
-                    log::error!(err:?; "MPD reported error when adding files from yt-dlp cache dir, but cache_dir is not configured");
-                    return Err(MpdError::Mpd(err))?;
-                };
-                let Some(cfg) = &self.config() else {
-                    // This should not happen either, music_directory is required for
-                    // MPD to work and rspc needs socket connection to use yt-dpl so it
-                    // should always have permission to access the config.
-                    log::error!(err:?; "MPD reported error when adding files from yt-dlp cache dir, but cannot get music_directory from MPD");
-                    return Err(MpdError::Mpd(err))?;
-                };
-                let music_directory = &cfg.music_directory;
+        let uri = path
+            .to_str()
+            .with_context(|| format!("Path '{}' is not valid UTF-8", path.display()))?;
+        let err = match self.add(uri, position) {
+            Err(MpdError::Mpd(err)) if err.is_no_exist() => err,
+            result => return result,
+        };
 
-                log::warn!(cache_dir:?, music_directory:?; "MPD reported noexist error when adding files from yt-dlp cache dir. Will try again after issuing database update.");
+        let Some(cache_dir) = cache_dir else {
+            // This should not happen, the download should only happen when
+            // cache_dir is defined in the first place.
+            log::error!(err:?; "MPD reported error when adding files from yt-dlp cache dir, but cache_dir is not configured");
+            return Err(MpdError::Mpd(err));
+        };
+        let Some(cfg) = self.config() else {
+            // This should not happen either, music_directory is required for
+            // MPD to work and rspc needs socket connection to use yt-dlp so it
+            // should always have permission to access the config.
+            log::error!(err:?; "MPD reported error when adding files from yt-dlp cache dir, but cannot get music_directory from MPD");
+            return Err(MpdError::Mpd(err));
+        };
+        let music_directory = &cfg.music_directory;
 
-                let Ok(update_dir) = cache_dir.strip_prefix(music_directory) else {
-                    // Rethrow the original error. The cache_dir is not inside the
-                    // music_directory so there is no reason to try to issue update to
-                    // mpd.
-                    return Err(MpdError::Mpd(err))?;
-                };
+        log::warn!(cache_dir:?, music_directory:?; "MPD reported noexist error when adding files from yt-dlp cache dir. Will try again after issuing database update.");
 
-                log::trace!("Issuing database update");
-                let job_id = self
-                    .update(Some(
-                        update_dir
-                            .to_str() // MPD protocol is always utf-8, this should be safe
-                            .context("update dir is not valid utf-8")?,
-                    ))?
-                    .job_id;
+        let Ok(update_dir) = cache_dir.strip_prefix(music_directory) else {
+            // The cache_dir is not inside the music_directory so there is no
+            // reason to try to issue update to mpd.
+            return Err(MpdError::Mpd(err));
+        };
+        let update_dir = update_dir
+            .to_str() // MPD protocol is always utf-8, this should be safe
+            .context("update dir is not valid utf-8")?;
 
-                // Wait for update to finish
-                loop {
-                    log::trace!("Entering idle, waiting for update event");
-                    self.idle(Some(IdleEvent::Update))?;
-                    let Status { updating_db, .. } = self.get_status()?;
-                    log::trace!("Update event received");
-                    match updating_db {
-                        Some(current_id) if current_id > job_id => {
-                            break;
-                        }
-                        Some(_id) => {}
-                        None => break,
-                    }
-                }
+        log::trace!("Issuing database update");
+        let job_id = self.update(Some(update_dir))?.job_id;
+        self.wait_for_update(job_id)?;
 
-                log::debug!("Trying to add the downloaded files again");
-                self.add(
-                    path.as_os_str().to_str().ok_or_else(|| {
-                        MpdError::Generic(format!("Path '{}' is not valid UTF-8", path.display()))
-                    })?,
-                    position,
-                )?;
-            }
-            original @ Err(_) => original?,
-        }
-
-        Ok(())
+        log::debug!("Trying to add the downloaded files again");
+        self.add(uri, position)
     }
+}
+
+fn song_uris(client: &mut impl MpdClient, items: Vec<Enqueue>) -> Result<Vec<String>, MpdError> {
+    let mut uris = Vec::new();
+    for item in items {
+        match item {
+            Enqueue::File { path } if path.starts_with("rspc://artist-album/") => {
+                uris.extend(client.lsinfo(Some(&path))?.into_files());
+            }
+            Enqueue::File { path } => uris.push(path),
+            Enqueue::Playlist { name } => uris.extend(client.list_playlist(&name)?),
+            Enqueue::Find { filter } => {
+                let songs = client.find(&to_filters(filter))?;
+                uris.extend(songs.into_iter().map(|song| song.file));
+            }
+        }
+    }
+    Ok(uris)
+}
+
+fn to_filters(filter: Vec<(Tag, FilterKind, String)>) -> Vec<Filter<'static>> {
+    filter
+        .into_iter()
+        .map(|(tag, kind, value)| Filter::new_with_kind(tag, value, kind))
+        .collect()
 }
 
 /// Output where ID is only defined when the output is on the current

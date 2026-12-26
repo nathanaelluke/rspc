@@ -1,17 +1,9 @@
-use std::{
-    ffi::{OsStr, OsString},
-    sync::LazyLock,
-};
+use std::ffi::{OsStr, OsString};
 
-pub struct Env {
-    #[cfg(test)]
-    vars: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-}
+/// The process environment. Tests see their own, empty one instead.
+pub struct Env;
 
-pub static ENV: LazyLock<Env> = LazyLock::new(|| Env {
-    #[cfg(test)]
-    vars: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::default())),
-});
+pub static ENV: Env = Env;
 
 #[cfg(not(test))]
 impl Env {
@@ -24,38 +16,25 @@ impl Env {
     }
 }
 
-#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+thread_local! {
+    // Every test runs on its own thread, so tests cannot disturb each other
+    static VARS: std::cell::RefCell<std::collections::HashMap<OsString, String>> =
+        std::cell::RefCell::default();
+}
+
 #[cfg(test)]
 impl Env {
     pub fn var<K: AsRef<OsStr>>(&self, key: K) -> Result<String, std::env::VarError> {
-        let Some(key) = key.as_ref().to_str() else {
-            return Err(std::env::VarError::NotUnicode("".into()));
-        };
-
-        self.vars
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
+        VARS.with_borrow(|vars| vars.get(key.as_ref()).cloned())
             .ok_or(std::env::VarError::NotPresent)
     }
 
     pub fn var_os<K: AsRef<OsStr>>(&self, key: K) -> Option<OsString> {
-        key.as_ref()
-            .to_str()
-            .and_then(|v| self.vars.lock().unwrap().get(v).cloned())
-            .map(|v| v.into())
+        self.var(key).ok().map(OsString::from)
     }
 
-    pub fn set(&self, key: String, value: String) {
-        self.vars.lock().unwrap().insert(key, value);
-    }
-
-    pub fn clear(&self) {
-        self.vars.lock().unwrap().clear();
-    }
-
-    pub fn remove(&self, key: &str) {
-        self.vars.lock().unwrap().remove(key);
+    pub fn set(&self, key: &str, value: &str) {
+        VARS.with_borrow_mut(|vars| vars.insert(key.into(), value.to_owned()));
     }
 }

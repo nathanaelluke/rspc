@@ -149,76 +149,51 @@ impl TabScreen {
         };
         let focused_area = focused_pane_data.area;
 
-        match event.claim_common() {
-            Some(CommonAction::PaneUp) => {
-                let pane_to_focus = self
-                    .panes_directly_above(focused_area)
-                    .collect_vec()
-                    .or_else_if_empty(|| self.closest_panes_above(focused_area))
-                    .into_iter()
-                    .max_by_key(|(_, data)| data.active)
-                    .and_then(|(id, _)| self.panes.panes_iter().find(|pane| pane.id == *id));
+        let Some(
+            action @ (CommonAction::PaneUp
+            | CommonAction::PaneDown
+            | CommonAction::PaneRight
+            | CommonAction::PaneLeft),
+        ) = event.claim_common()
+        else {
+            event.abandon();
+            let Some(focused) = self.panes.panes_iter().find(|pane| pane.id == self.focused) else {
+                log::error!(
+                    "Unable to find focused pane, this should not happen. Please report this issue."
+                );
+                return Ok(());
+            };
+            let mut pane = panes.get_mut(&focused.pane, ctx)?;
+            return pane_call!(pane, handle_action(event, ctx));
+        };
 
-                if let Some(pane) = pane_to_focus {
-                    self.set_focused(pane.id);
-                }
-                ctx.render()?;
-            }
-            Some(CommonAction::PaneDown) => {
-                let pane_to_focus = self
-                    .panes_directly_below(focused_area)
-                    .collect_vec()
-                    .or_else_if_empty(|| self.closest_panes_below(focused_area))
-                    .into_iter()
-                    .max_by_key(|(_, data)| data.active)
-                    .and_then(|(id, _)| self.panes.panes_iter().find(|pane| pane.id == *id));
+        let candidates = match action {
+            CommonAction::PaneUp => self
+                .panes_directly_above(focused_area)
+                .collect_vec()
+                .or_else_if_empty(|| self.closest_panes_above(focused_area)),
+            CommonAction::PaneDown => self
+                .panes_directly_below(focused_area)
+                .collect_vec()
+                .or_else_if_empty(|| self.closest_panes_below(focused_area)),
+            CommonAction::PaneRight => self
+                .panes_directly_right(focused_area)
+                .collect_vec()
+                .or_else_if_empty(|| self.closest_panes_right(focused_area)),
+            _ => self
+                .panes_directly_left(focused_area)
+                .collect_vec()
+                .or_else_if_empty(|| self.closest_panes_left(focused_area)),
+        };
+        let most_recent = candidates
+            .into_iter()
+            .max_by_key(|(_, data)| data.active)
+            .map(|(id, _)| *id);
 
-                if let Some(pane) = pane_to_focus {
-                    self.set_focused(pane.id);
-                }
-                ctx.render()?;
-            }
-            Some(CommonAction::PaneRight) => {
-                let pane_to_focus = self
-                    .panes_directly_right(focused_area)
-                    .collect_vec()
-                    .or_else_if_empty(|| self.closest_panes_right(focused_area))
-                    .into_iter()
-                    .max_by_key(|(_, data)| data.active)
-                    .and_then(|(id, _)| self.panes.panes_iter().find(|pane| pane.id == *id));
-
-                if let Some(pane) = pane_to_focus {
-                    self.set_focused(pane.id);
-                }
-                ctx.render()?;
-            }
-            Some(CommonAction::PaneLeft) => {
-                let pane_to_focus = self
-                    .panes_directly_left(focused_area)
-                    .collect_vec()
-                    .or_else_if_empty(|| self.closest_panes_left(focused_area))
-                    .into_iter()
-                    .max_by_key(|(_, data)| data.active)
-                    .and_then(|(id, _)| self.panes.panes_iter().find(|pane| pane.id == *id));
-
-                if let Some(pane) = pane_to_focus {
-                    self.set_focused(pane.id);
-                }
-                ctx.render()?;
-            }
-            Some(_) | None => {
-                event.abandon();
-                let Some(focused) = self.panes.panes_iter().find(|pane| pane.id == self.focused)
-                else {
-                    log::error!(
-                        "Unable to find focused pane, this should not happen. Please report this issue."
-                    );
-                    return Ok(());
-                };
-                let mut pane = panes.get_mut(&focused.pane, ctx)?;
-                pane_call!(pane, handle_action(event, ctx))?;
-            }
+        if let Some(id) = most_recent {
+            self.set_focused(id);
         }
+        ctx.render()?;
 
         Ok(())
     }
@@ -322,7 +297,7 @@ impl TabScreen {
                     .pane_data
                     .entry(pane.id)
                     .or_insert_with(|| PaneData::new(pane.is_focusable()));
-                pane_data.area = area;
+                pane_data.area = pane_area;
                 pane_data.block_area = block_area;
                 let mut pane_instance = pane_container.get_mut(&pane.pane, ctx)?;
                 pane_call!(pane_instance, calculate_areas(pane_area, ctx))?;
@@ -387,7 +362,7 @@ impl TabScreen {
                     && focused_area.left() > data.1.block_area.right()
                     && data.1.block_area.overlaps_in_y(&focused_area)
             })
-            .max_set_by(|a, b| a.1.area.left().cmp(&b.1.area.left()))
+            .max_set_by(|a, b| a.1.area.right().cmp(&b.1.area.right()))
     }
 
     fn panes_directly_right(&self, focused_area: Rect) -> impl Iterator<Item = (&Id, &PaneData)> {
@@ -407,5 +382,79 @@ impl TabScreen {
                     && data.1.block_area.overlaps_in_y(&focused_area)
             })
             .min_set_by(|a, b| a.1.area.left().cmp(&b.1.area.left()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam::channel::{Receiver, Sender};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{
+        AppEvent,
+        shared::events::{ClientRequest, WorkRequest},
+        tests::fixtures::{app_event_channel, client_request_channel, ctx, work_request_channel},
+    };
+
+    #[rstest]
+    fn resizing_keeps_each_pane_its_own_area(
+        mut ctx: Ctx,
+        app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
+        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+        work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
+    ) {
+        ctx.work_sender = work_request_channel.0.clone();
+        ctx.app_event_sender = app_event_channel.0.clone();
+        ctx.client_request_sender = client_request_channel.0.clone();
+        let tab = ctx
+            .config
+            .tabs
+            .tabs
+            .values()
+            .find(|tab| tab.panes.panes_iter().count() > 1)
+            .expect("a default tab with several panes");
+        let mut screen = TabScreen::new(tab.panes.clone()).expect("tab screen");
+        let mut panes = PaneContainer::new(&ctx).expect("panes");
+        let area = Rect::new(0, 0, 100, 40);
+
+        screen
+            .before_show(&mut panes, area, &ctx)
+            .expect("show the tab");
+        let areas = |screen: &TabScreen| {
+            let mut areas = screen
+                .pane_data
+                .iter()
+                .map(|(id, data)| (*id, data.area))
+                .collect_vec();
+            areas.sort_by_key(|(_, area)| (area.x, area.y, area.width, area.height));
+            areas
+        };
+        let before = areas(&screen);
+        screen.resize(&mut panes, area, &ctx).expect("resize");
+
+        assert_eq!(areas(&screen), before);
+    }
+
+    #[rstest]
+    fn the_closest_pane_on_the_left_is_judged_by_its_near_edge(ctx: Ctx) {
+        let tab = ctx.config.tabs.tabs.values().next().expect("a default tab");
+        let mut screen = TabScreen::new(tab.panes.clone()).expect("tab screen");
+        let mut add = |area| {
+            let id = crate::shared::id::new();
+            let data = PaneData {
+                area,
+                block_area: area,
+                ..PaneData::new(true)
+            };
+            screen.pane_data.insert(id, data);
+            id
+        };
+        // The wide pane starts further left but ends nearer than the narrow one.
+        let wide = add(Rect::new(0, 0, 18, 10));
+        add(Rect::new(2, 0, 5, 10));
+
+        let closest = screen.closest_panes_left(Rect::new(20, 0, 5, 10));
+        assert_eq!(closest.iter().map(|(id, _)| **id).collect_vec(), [wide]);
     }
 }

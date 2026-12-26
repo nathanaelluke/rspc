@@ -1,21 +1,17 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use bon::vec;
 use ratatui::{
     Frame,
     layout::{Constraint, Margin, Rect},
     macros::{constraint, constraints},
     style::Style,
     symbols::border,
-    widgets::{Block, Borders, Cell, Clear, ListItem, Row, Table, TableState},
+    widgets::{Block, Borders, Cell, Clear, Row, Table, TableState},
 };
 
 use crate::{
-    config::{
-        keys::CommonAction,
-        theme::properties::{Property, SongProperty},
-    },
+    config::keys::CommonAction,
     ctx::Ctx,
     shared::{
         ext::rect::RectExt,
@@ -27,7 +23,7 @@ use crate::{
     },
     ui::{
         UiEvent,
-        dirstack::{Dir, DirStackItem},
+        dirstack::DirState,
         modal,
         modals::{Modal, info_modal::InfoModal, menu::modal::MenuModal},
     },
@@ -36,7 +32,8 @@ use crate::{
 #[derive(Debug)]
 pub struct DownloadsModal {
     id: Id,
-    queue: Dir<DownloadId, TableState>,
+    ids: Vec<DownloadId>,
+    state: DirState<TableState>,
     table_area: Rect,
 }
 
@@ -87,11 +84,11 @@ impl Modal for DownloadsModal {
             .row_highlight_style(ctx.config.theme.current_item_style)
             .header(Row::new(["", "Id", "Source", "State"]));
 
-        self.queue.state.set_content_and_viewport_len(
+        self.state.set_content_and_viewport_len(
             ctx.ytdlp_manager.len(),
             table_area.height.saturating_sub(1) as usize,
         );
-        frame.render_stateful_widget(table, table_area, self.queue.state.as_render_state_ref());
+        frame.render_stateful_widget(table, table_area, self.state.as_render_state_ref());
         frame.render_widget(block, popup_area);
         if let Some(scrollbar) = ctx.config.as_styled_scrollbar()
             && item_count > table_area.height.saturating_sub(1) as usize
@@ -102,7 +99,7 @@ impl Modal for DownloadsModal {
                     horizontal: 0,
                     vertical: 1,
                 }),
-                self.queue.state.as_scrollbar_state_ref(),
+                self.state.as_scrollbar_state_ref(),
             );
         }
 
@@ -115,12 +112,12 @@ impl Modal for DownloadsModal {
         if let Some(action) = key.claim_common() {
             match action {
                 CommonAction::Down => {
-                    self.queue
+                    self.state
                         .next(ctx.config.scrolloff, ctx.config.wrap_navigation);
                     ctx.render()?;
                 }
                 CommonAction::Up => {
-                    self.queue
+                    self.state
                         .prev(ctx.config.scrolloff, ctx.config.wrap_navigation);
                     ctx.render()?;
                 }
@@ -131,32 +128,29 @@ impl Modal for DownloadsModal {
                     self.create_menu(ctx);
                 }
                 CommonAction::DownHalf => {
-                    self.queue.next_half_viewport(ctx.config.scrolloff);
+                    self.state.next_half_viewport(ctx.config.scrolloff);
                     ctx.render()?;
                 }
                 CommonAction::UpHalf => {
-                    self.queue.prev_viewport(ctx.config.scrolloff);
+                    self.state.prev_half_viewport(ctx.config.scrolloff);
                     ctx.render()?;
                 }
                 CommonAction::PageUp => {
-                    self.queue.prev_viewport(ctx.config.scrolloff);
+                    self.state.prev_viewport(ctx.config.scrolloff);
                     ctx.render()?;
                 }
                 CommonAction::PageDown => {
-                    self.queue.next_viewport(ctx.config.scrolloff);
+                    self.state.next_viewport(ctx.config.scrolloff);
                     ctx.render()?;
                 }
                 CommonAction::Top => {
-                    self.queue.first();
+                    self.state.first();
                     ctx.render()?;
                 }
                 CommonAction::Bottom => {
-                    self.queue.last();
+                    self.state.last();
                     ctx.render()?;
                 }
-                CommonAction::Select => {}
-                CommonAction::ShowInfo => {}
-
                 _ => {}
             }
         }
@@ -169,37 +163,29 @@ impl Modal for DownloadsModal {
         }
 
         let clicked_row: usize = event.y.saturating_sub(self.table_area.y).into();
-        let Some(idx) = self.queue.state.get_at_rendered_row(clicked_row) else {
+        let Some(idx) = self.state.get_at_rendered_row(clicked_row) else {
             return Ok(());
         };
 
         match event.kind {
             MouseEventKind::LeftClick => {
-                self.queue.select_idx(idx, ctx.config.scrolloff);
+                self.state.select(Some(idx), ctx.config.scrolloff);
                 ctx.render()?;
             }
-            MouseEventKind::DoubleClick => {
-                self.queue.select_idx(idx, ctx.config.scrolloff);
-                self.create_menu(ctx);
-                ctx.render()?;
-            }
-            MouseEventKind::MiddleClick => {
-                self.queue.select_idx(idx, ctx.config.scrolloff);
-                self.create_menu(ctx);
-                ctx.render()?;
-            }
-            MouseEventKind::RightClick => {
-                self.queue.select_idx(idx, ctx.config.scrolloff);
+            MouseEventKind::DoubleClick
+            | MouseEventKind::MiddleClick
+            | MouseEventKind::RightClick => {
+                self.state.select(Some(idx), ctx.config.scrolloff);
                 self.create_menu(ctx);
                 ctx.render()?;
             }
             MouseEventKind::ScrollDown => {
-                self.queue
-                    .scroll_up(ctx.config.scroll_amount, ctx.config.scrolloff);
+                self.state
+                    .scroll_down(ctx.config.scroll_amount, ctx.config.scrolloff);
                 ctx.render()?;
             }
             MouseEventKind::ScrollUp => {
-                self.queue
+                self.state
                     .scroll_up(ctx.config.scroll_amount, ctx.config.scrolloff);
                 ctx.render()?;
             }
@@ -213,9 +199,10 @@ impl Modal for DownloadsModal {
     fn on_event(&mut self, event: &mut UiEvent, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::DownloadsUpdated => {
-                self.queue.items = ctx.ytdlp_manager.ids();
-                if !self.queue.items.is_empty() && self.queue.selected().is_none() {
-                    self.queue.state.select(Some(0), 0);
+                self.ids = ctx.ytdlp_manager.ids();
+                self.state.set_content_len(Some(self.ids.len()));
+                if self.state.get_selected().is_none() {
+                    self.state.first();
                 }
                 ctx.render()?;
             }
@@ -227,126 +214,103 @@ impl Modal for DownloadsModal {
 
 impl DownloadsModal {
     pub fn new(ctx: &Ctx) -> Self {
-        let mut queue = Dir::new(ctx.ytdlp_manager.ids());
-        if !queue.items.is_empty() {
-            queue.state.select(Some(0), 0);
-        }
+        let ids = ctx.ytdlp_manager.ids();
+        let mut state = DirState::default();
+        state.set_content_len(Some(ids.len()));
+        state.first();
 
         Self {
             id: id::new(),
-            queue,
+            ids,
+            state,
             table_area: Rect::default(),
         }
     }
 
-    pub fn create_menu(&self, ctx: &mut Ctx) {
-        if let Some((id, current)) = self
-            .queue
-            .selected()
-            .and_then(|id| ctx.ytdlp_manager.get(*id).map(|item| (id, item)))
-        {
-            let actions = match &current.state {
-                DownloadState::Queued => vec![ContextAction::Cancel(*id)],
-                DownloadState::Downloading => vec![],
-                DownloadState::Completed { logs, path } => {
-                    vec![
-                        ContextAction::Add(path.clone()),
-                        ContextAction::Logs(logs.clone()),
-                    ]
-                }
-                DownloadState::Failed { logs } => {
-                    vec![ContextAction::Retry(*id), ContextAction::Logs(logs.clone())]
-                }
-                DownloadState::Canceled => vec![ContextAction::Requeue(*id)],
-                DownloadState::AlreadyDownloaded { path } => {
-                    vec![ContextAction::Add(path.clone())]
-                }
-            };
+    fn create_menu(&self, ctx: &Ctx) {
+        let Some(id) = self
+            .state
+            .get_selected()
+            .and_then(|idx| self.ids.get(idx).copied())
+        else {
+            return;
+        };
+        let Some(download) = ctx.ytdlp_manager.get(id) else {
+            return;
+        };
 
-            if actions.is_empty() {
-                return;
+        let actions = match &download.state {
+            DownloadState::Queued => vec![ContextAction::Cancel],
+            DownloadState::Downloading => return,
+            DownloadState::Completed { logs, path } => vec![
+                ContextAction::Add(path.clone()),
+                ContextAction::Logs(logs.clone()),
+            ],
+            DownloadState::Failed { logs } => {
+                vec![ContextAction::Retry, ContextAction::Logs(logs.clone())]
             }
+            DownloadState::Canceled => vec![ContextAction::Requeue],
+            DownloadState::AlreadyDownloaded { path } => vec![ContextAction::Add(path.clone())],
+        };
 
-            let modal = MenuModal::new(ctx)
-                .list_section(ctx, |mut section| {
-                    for mut action in actions {
-                        match action {
-                            ContextAction::Cancel(id) => {
-                                section.add_item(action.to_string(), move |ctx| {
-                                    ctx.ytdlp_manager.cancel_download(id);
-                                    Ok(())
-                                });
-                            }
-                            ContextAction::Add(ref mut path) => {
-                                let path = std::mem::take(path);
-                                section.add_item(action.to_string(), move |ctx| {
-                                    let cache_dir = ctx.config.cache_dir.clone();
-                                    ctx.command(move |client| {
-                                        client.add_downloaded_file_to_queue(
-                                            path,
-                                            cache_dir.as_deref(),
-                                            None,
-                                        )?;
-                                        Ok(())
-                                    });
-                                    Ok(())
-                                });
-                            }
-                            ContextAction::Requeue(id) => {
-                                section.add_item(action.to_string(), move |ctx| {
-                                    ctx.ytdlp_manager.redownload(id);
-                                    Ok(())
-                                });
-                            }
-                            ContextAction::Logs(ref mut logs) => {
-                                let logs = std::mem::take(logs);
-                                section.add_item(action.to_string(), move |ctx| {
-                                    let modal = InfoModal::builder()
-                                        .ctx(ctx)
-                                        .title("Logs")
-                                        .percent_width(80.0_f32)
-                                        .message(logs)
-                                        .replacement_id("download_logs")
-                                        .build();
-                                    modal!(ctx, modal);
-                                    Ok(())
-                                });
-                            }
-                            ContextAction::Retry(id) => {
-                                section.add_item(action.to_string(), move |ctx| {
-                                    ctx.ytdlp_manager.redownload(id);
-                                    Ok(())
-                                });
-                            }
-                        }
-                    }
-
-                    Some(section)
-                })
-                .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
-                .build();
-
-            modal!(ctx, modal);
-        }
+        let modal = MenuModal::new(ctx)
+            .list_section(ctx, |mut section| {
+                for action in actions {
+                    section.add_item(action.to_string(), move |ctx| {
+                        action.run(id, ctx);
+                        Ok(())
+                    });
+                }
+                Some(section)
+            })
+            .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
+            .build();
+        modal!(ctx, modal);
     }
 }
 
 #[derive(strum::Display)]
 enum ContextAction {
     #[strum(to_string = "Cancel download")]
-    Cancel(DownloadId),
+    Cancel,
     #[strum(to_string = "Add to queue")]
     Add(PathBuf),
     #[strum(to_string = "Download")]
-    Requeue(DownloadId),
+    Requeue,
     #[strum(to_string = "Show logs")]
     Logs(Vec<String>),
     #[strum(to_string = "Retry")]
-    Retry(DownloadId),
+    Retry,
+}
+
+impl ContextAction {
+    fn run(self, id: DownloadId, ctx: &Ctx) {
+        match self {
+            Self::Cancel => ctx.ytdlp_manager.cancel_download(id),
+            Self::Requeue | Self::Retry => ctx.ytdlp_manager.redownload(id),
+            Self::Add(path) => {
+                let cache_dir = ctx.config.cache_dir.clone();
+                ctx.command(move |client| {
+                    client.add_downloaded_file_to_queue(path, cache_dir.as_deref(), None)?;
+                    Ok(())
+                });
+            }
+            Self::Logs(logs) => {
+                let modal = InfoModal::builder()
+                    .ctx(ctx)
+                    .title("Logs")
+                    .percent_width(80)
+                    .message(logs)
+                    .replacement_id("download_logs")
+                    .build();
+                modal!(ctx, modal);
+            }
+        }
+    }
 }
 
 impl DownloadState {
-    fn as_style(&self, ctx: &Ctx) -> ratatui::style::Style {
+    fn as_style(&self, ctx: &Ctx) -> Style {
         match self {
             DownloadState::Queued => ctx.config.theme.level_styles.info,
             DownloadState::Downloading => ctx.config.theme.level_styles.warn,
@@ -358,30 +322,36 @@ impl DownloadState {
     }
 }
 
-impl DirStackItem for DownloadId {
-    fn as_path(&self) -> &'static str {
-        ""
-    }
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
 
-    fn is_file(&self) -> bool {
-        true
-    }
+    use rstest::rstest;
 
-    fn to_file_preview(&self, _ctx: &Ctx) -> Vec<crate::shared::mpd_query::PreviewGroup> {
-        Vec::new()
-    }
+    use super::*;
+    use crate::tests::fixtures::ctx;
 
-    fn matches(&self, _song_format: &[Property<SongProperty>], _ctx: &Ctx, _filter: &str) -> bool {
-        true
-    }
+    #[rstest]
+    fn wheel_and_half_page_keys_move_the_right_way(mut ctx: Ctx) {
+        let mut modal = DownloadsModal::new(&ctx);
+        modal.table_area = Rect::new(0, 0, 10, 10);
+        modal.state.set_content_and_viewport_len(100, 10);
+        modal.state.select(Some(50), 0);
+        let offset = modal.state.offset();
 
-    fn to_list_item<'a>(
-        &self,
-        _ctx: &Ctx,
-        _is_marked: bool,
-        _matches_filter: bool,
-        _additional_content: Option<String>,
-    ) -> ListItem<'a> {
-        ListItem::new("")
+        let wheel = |kind| MouseEvent { x: 1, y: 1, kind };
+        modal
+            .handle_mouse_event(wheel(MouseEventKind::ScrollDown), &mut ctx)
+            .expect("scroll down");
+        assert!(modal.state.offset() > offset);
+        modal
+            .handle_mouse_event(wheel(MouseEventKind::ScrollUp), &mut ctx)
+            .expect("scroll up");
+        assert_eq!(modal.state.offset(), offset);
+
+        modal.state.select(Some(50), 0);
+        let mut key = ActionEvent::from(Arc::new(vec![CommonAction::UpHalf.into()]));
+        modal.handle_key(&mut key, &mut ctx).expect("half page up");
+        assert_eq!(modal.state.get_selected(), Some(45));
     }
 }

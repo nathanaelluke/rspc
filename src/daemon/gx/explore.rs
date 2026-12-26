@@ -39,15 +39,12 @@ const STRANGERS: usize = 400;
 const RELATED: [usize; 2] = [90, 70];
 /// Keeps the map readable and its file small.
 pub const MAX_FOUND: usize = 7000;
-pub const DAY: i64 = 24 * 60 * 60;
 
 /// Load what is not known yet about these songs and their artists.
-/// `progress` receives the number of finished and of all songs.
 pub async fn learn(
     catalog: &Catalog,
     store: &mut Store,
     uris: impl IntoIterator<Item = String>,
-    progress: impl Fn(usize, usize),
 ) -> Result<()> {
     let missing: Vec<String> = uris
         .into_iter()
@@ -55,20 +52,15 @@ pub async fn learn(
         .into_iter()
         .filter(|uri| uri.starts_with("spotify:track:") && !store.songs.contains_key(uri))
         .collect();
-    let total = missing.len();
     let chunks: Vec<Vec<String>> = missing
         .chunks(discover::BATCH)
         .map(<[String]>::to_vec)
         .collect();
     let mut replies = stream::iter(chunks)
-        .map(|chunk| async move {
-            let facts = catalog.discover(discover::facts(&chunk)).await;
-            (chunk.len(), facts)
-        })
+        .map(|chunk| async move { catalog.discover(discover::facts(&chunk)).await })
         .buffer_unordered(PARALLEL);
-    let (mut done, mut problem) = (0, None);
-    while let Some((count, facts)) = replies.next().await {
-        done += count;
+    let mut problem = None;
+    while let Some(facts) = replies.next().await {
         match facts {
             Ok(facts) => {
                 for (uri, facts) in facts {
@@ -84,7 +76,6 @@ pub async fn learn(
                     };
                     store.songs.insert(uri, known);
                 }
-                progress(done, total);
             }
             Err(error) => problem = Some(error),
         }
@@ -274,6 +265,11 @@ impl Finds {
             self.songs.entry(uri).or_insert_with(|| origin.clone());
         }
     }
+    fn merge(&mut self, songs: HashMap<String, Origin>) {
+        for (uri, origin) in songs {
+            self.songs.entry(uri).or_insert(origin);
+        }
+    }
     fn check(&mut self, result: Result<()>) {
         if let Err(error) = result {
             self.problem = Some(error);
@@ -329,13 +325,21 @@ async fn keep(catalog: &Catalog, store: &mut Store, finds: Finds) -> Result<()> 
     if let Some(error) = finds.problem {
         log::debug!("GX: some searches failed: {error:#}");
     }
-    learn(catalog, store, finds.songs.keys().cloned(), |_, _| ()).await?;
+    let learned = learn(catalog, store, finds.songs.keys().cloned()).await;
+    let mut kept = false;
     for (uri, origin) in finds.songs {
         if store.songs.contains_key(&uri) {
             store.found.entry(uri).or_insert(origin);
+            kept = true;
         }
     }
-    Ok(())
+    match learned {
+        Err(error) if kept => {
+            log::debug!("GX: some songs are missing details: {error:#}");
+            Ok(())
+        }
+        learned => learned,
+    }
 }
 
 /// Looks for new songs near those that fit the wishes, and near playlists. The
@@ -377,8 +381,8 @@ impl<'a> Search<'a> {
             &filter,
             LEADS.saturating_sub(questions.len()),
         ));
-        let onward_from = playlists.iter();
-        questions.extend(onward_from.filter_map(|answer| onward(answer, store, &filter)));
+        let next = |answer: &Answer| onward(answer, store, &filter);
+        questions.extend(playlists.iter().filter_map(next));
         Self {
             catalog,
             galaxy,
@@ -758,6 +762,28 @@ pub fn forget(store: &mut Store, collection: &Collection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::gx::galaxy::tests as fixtures;
+
+    #[tokio::test]
+    async fn finds_stay_when_only_some_details_could_be_loaded() {
+        // Without a connection, nothing new can be learned.
+        let catalog = Catalog::new(true);
+        let mut store = Store::default();
+        let known = fixtures::track("known", "Known", "One");
+        fixtures::remember(&mut store, known, "folk", None);
+        let finds = |songs: &[&str]| {
+            let mut finds = Finds::default();
+            let uris = songs.iter().map(|id| format!("spotify:track:{id}"));
+            finds.add(uris, &Origin::Artist);
+            finds
+        };
+        let some = finds(&["known", "unknown"]);
+        keep(&catalog, &mut store, some).await.unwrap();
+        let found: Vec<_> = store.found.keys().collect();
+        assert_eq!(found, ["spotify:track:known"]);
+        let none = finds(&["unknown"]);
+        assert!(keep(&catalog, &mut store, none).await.is_err());
+    }
 
     #[test]
     fn what_was_typed_lately_keeps_its_songs() {

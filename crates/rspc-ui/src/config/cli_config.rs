@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Config, ConfigFile, DEFAULT_MPD_READ_TIMEOUT_MS, DEFAULT_MPD_WRITE_TIMEOUT_MS, MpdAddress,
-    address::MpdPassword, utils::tilde_expand,
+    address::MpdPassword,
+    utils::{expand_dir, tilde_expand_path},
 };
-use crate::config::utils::tilde_expand_path;
 
 #[derive(derive_more::Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -62,19 +62,6 @@ impl From<ConfigFile> for CliConfigFile {
     }
 }
 
-impl From<Config> for CliConfig {
-    fn from(value: Config) -> Self {
-        Self {
-            address: value.address,
-            password: value.password,
-            cache_dir: value.cache_dir,
-            lyrics_dir: value.lyrics_dir,
-            mpd_read_timeout: value.mpd_read_timeout,
-            mpd_write_timeout: value.mpd_write_timeout,
-        }
-    }
-}
-
 impl From<&Config> for CliConfig {
     fn from(value: &Config) -> Self {
         Self {
@@ -99,14 +86,7 @@ impl CliConfigFile {
 
         CliConfig {
             cache_dir: self.cache_dir.map(|v| tilde_expand_path(&v)),
-            lyrics_dir: self.lyrics_dir.map(|v| {
-                let v = tilde_expand(&v);
-                if v.ends_with('/') {
-                    v.into_owned()
-                } else {
-                    format!("{v}/")
-                }
-            }),
+            lyrics_dir: self.lyrics_dir.map(|v| expand_dir(&v)),
             address,
             password,
             mpd_read_timeout: Duration::from_millis(self.mpd_read_timeout_ms),

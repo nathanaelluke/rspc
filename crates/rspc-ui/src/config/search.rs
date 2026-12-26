@@ -1,8 +1,6 @@
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
-use super::defaults;
-
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, Clone)]
 pub struct Search {
@@ -20,9 +18,9 @@ pub struct SearchFile {
     case_sensitive: bool,
     #[serde(default)]
     ignore_diacritics: bool,
-    #[serde(default = "defaults::bool::<false>")]
+    #[serde(default)]
     search_button: bool,
-    #[serde(default = "defaults::bool::<false>")]
+    #[serde(default)]
     custom_query: bool,
     mode: FilterKindFile,
     tags: Vec<SearchableTagFile>,

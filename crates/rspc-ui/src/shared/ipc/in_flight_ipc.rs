@@ -10,62 +10,51 @@ use crate::shared::string_util::StringExt;
 
 #[derive(Debug, Error)]
 pub(crate) enum IpcCommandError {
-    #[error("error: failed to serialize command, {0}")]
-    CommandSerialization(#[from] serde_json::Error),
-    #[error("error: failed to create command, {0}")]
-    CommandCreate(anyhow::Error),
     #[error("error: socket error, {0}")]
     SocketError(#[from] std::io::Error),
     #[error("error: command failed, {0}")]
     CommandFailure(String),
 }
 
-pub(crate) struct InFlightIpcCommand {
-    pub stream: UnixStream,
-}
+pub(super) fn read_response(stream: &UnixStream) -> Result<Option<String>, IpcCommandError> {
+    let mut read = BufReader::new(stream);
+    let mut buf = String::new();
 
-impl InFlightIpcCommand {
-    pub(crate) fn read_response(self) -> Result<Option<String>, IpcCommandError> {
-        let mut read = BufReader::new(&self.stream);
-        let mut buf = String::new();
-
-        read.read_line(&mut buf)?;
-        if buf.trim().starts_with(IPC_RESPONSE_ERROR) {
-            // trim "error: " from the start of the line end newline from the end
-            buf.drain(..IPC_RESPONSE_ERROR.len() + ": ".len());
-            buf.trim_end_in_place();
-            return Err(IpcCommandError::CommandFailure(buf));
-        }
-
-        if buf.trim() == IPC_RESPONSE_SUCCESS {
-            return Ok(None);
-        }
-
-        let mut line_buf = String::new();
-        loop {
-            line_buf.clear();
-            let bytes = read.read_line(&mut line_buf)?;
-
-            if bytes == 0 {
-                return Err(IpcCommandError::SocketError(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "Unexpected end of IPC response, got '{}' so far",
-                        buf.trim()
-                    ),
-                )));
-            }
-
-            if line_buf.trim() == IPC_RESPONSE_SUCCESS {
-                break;
-            }
-
-            buf.push_str(&line_buf);
-        }
-
-        buf.trim_end_in_place();
-        Ok(Some(buf))
+    read.read_line(&mut buf)?;
+    if let Some(message) = buf.trim_start().strip_prefix(IPC_RESPONSE_ERROR) {
+        return Err(IpcCommandError::CommandFailure(
+            message.trim_end().to_owned(),
+        ));
     }
+
+    if buf.trim() == IPC_RESPONSE_SUCCESS {
+        return Ok(None);
+    }
+
+    let mut line_buf = String::new();
+    loop {
+        line_buf.clear();
+        let bytes = read.read_line(&mut line_buf)?;
+
+        if bytes == 0 {
+            return Err(IpcCommandError::SocketError(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Unexpected end of IPC response, got '{}' so far",
+                    buf.trim()
+                ),
+            )));
+        }
+
+        if line_buf.trim() == IPC_RESPONSE_SUCCESS {
+            break;
+        }
+
+        buf.push_str(&line_buf);
+    }
+
+    buf.trim_end_in_place();
+    Ok(Some(buf))
 }
 
 #[cfg(test)]
@@ -73,56 +62,59 @@ impl InFlightIpcCommand {
 mod test {
     use std::{io::Write, os::unix::net::UnixStream};
 
-    use crate::shared::ipc::in_flight_ipc::InFlightIpcCommand;
+    use super::read_response;
 
     #[test]
     fn reads_ok() {
         let (stream, mut other) = UnixStream::pair().unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
         other.write_all(b"ok\n").unwrap();
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
         assert_eq!(response.unwrap(), None);
     }
 
     #[test]
-    fn reads_response() {
+    fn reads_an_error() {
         let (stream, mut other) = UnixStream::pair().unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
-        other.write_all(b"error: fluff you\n").unwrap();
+        other.write_all(b"error: invalid key\n").unwrap();
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
         assert_eq!(
             response.map_err(|err| err.to_string()),
-            Err("error: command failed, fluff you".to_string())
+            Err("error: command failed, invalid key".to_string())
         );
+    }
+
+    #[test]
+    fn error_like_data_is_not_a_failure_prefix() {
+        let (stream, mut other) = UnixStream::pair().unwrap();
+        other.write_all("erroré\nok\n".as_bytes()).unwrap();
+        assert_eq!(read_response(&stream).unwrap().as_deref(), Some("erroré"));
     }
 
     #[test]
     fn read_single_response() {
         let (stream, mut other) = UnixStream::pair().unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
         other.write_all(b"first line response\n").unwrap();
         other.write_all(b"ok\n").unwrap();
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
         assert_eq!(response.unwrap(), Some("first line response".to_string()));
     }
 
     #[test]
     fn read_multi_response() {
         let (stream, mut other) = UnixStream::pair().unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
         other.write_all(b"first line response\n").unwrap();
         other.write_all(b"second line response\n").unwrap();
         other.write_all(b"third line response\n").unwrap();
         other.write_all(b"ok\n").unwrap();
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
         assert_eq!(
             response.unwrap(),
             Some("first line response\nsecond line response\nthird line response".to_string())
@@ -132,14 +124,13 @@ mod test {
     #[test]
     fn read_multi_response_with_no_ok_ack() {
         let (stream, mut other) = UnixStream::pair().unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
         other.write_all(b"first line response\n").unwrap();
         other.write_all(b"second line response\n").unwrap();
         other.write_all(b"third line response\n").unwrap();
         other.shutdown(std::net::Shutdown::Both).unwrap();
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
 
         assert_eq!(
             response.map_err(|err| err.to_string()),
@@ -154,9 +145,8 @@ mod test {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(10)))
             .unwrap();
-        let ipc_command = InFlightIpcCommand { stream };
 
-        let response = ipc_command.read_response();
+        let response = read_response(&stream);
         assert!(response.map_err(|err| err.to_string()).is_err_and(|err| {
             err.starts_with("error: socket error, Resource temporarily unavailable")
         }));

@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, VecDeque},
-    time::Duration,
-};
+use std::{borrow::Cow, collections::HashMap, time::Duration};
 
 use album_art::AlbumArtPane;
 use albums::AlbumsPane;
@@ -54,15 +50,18 @@ use crate::{
     ctx::Ctx,
     mpd::{
         commands::{Song, State, status::OnOffOneshot, volume::Bound},
-        mpd_client::Tag,
+        mpd_client::{MpdClient, Tag},
     },
     shared::{
         ext::{duration::DurationExt, num::NumExt, span::SpanExt},
         keys::ActionEvent,
+        macros::modal,
         mouse_event::MouseEvent,
+        mpd_client_ext::MpdClientExt,
     },
     ui::{
         input::InputResultEvent,
+        modals::{input_modal::InputModal, select_modal::SelectModal},
         panes::{empty::EmptyPane, queue_header::QueueHeaderPane},
         widgets::header::PropertyTemplates,
     },
@@ -156,20 +155,20 @@ impl<'panes> PaneContainer<'panes> {
             #[cfg(debug_assertions)]
             logs: LogsPane::new(),
             directories: DirectoriesPane::new(ctx),
-            albums: AlbumsPane::new(ctx),
+            albums: AlbumsPane::new(),
             artists: TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, ctx),
             album_artists: TagBrowserPane::new(Tag::AlbumArtist, PaneType::AlbumArtists, None, ctx),
-            playlists: PlaylistsPane::new(ctx),
+            playlists: PlaylistsPane::new(),
             search: SearchPane::new(ctx),
             album_art: AlbumArtPane::new(ctx),
-            lyrics: LyricsPane::new(ctx),
+            lyrics: LyricsPane::new(),
             progress_bar: ProgressBarPane::new(),
             header: HeaderPane::new(),
             tabs: TabsPane::new(ctx)?,
-            cava: CavaPane::new(ctx),
+            cava: CavaPane::new(),
             gx: GxPane::new(ctx),
             #[cfg(debug_assertions)]
-            frame_count: FrameCountPane::new(),
+            frame_count: FrameCountPane,
             empty: EmptyPane,
             others: Self::init_other_panes(ctx).collect(),
         })
@@ -289,57 +288,123 @@ macro_rules! pane_call {
 }
 pub(crate) use pane_call;
 
-#[allow(unused_variables)]
 pub(crate) trait Pane {
     fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) -> Result<()>;
 
     /// Prepare data for a configured pane without making it visible.
-    fn prefetch(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
+    fn prefetch(&mut self, _area: Rect, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
     /// For any cleanup operations, ran when the screen hides
-    fn on_hide(&mut self, ctx: &Ctx) -> Result<()> {
+    fn on_hide(&mut self, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
     /// For work that needs to be done BEFORE the first render
-    fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
+    fn before_show(&mut self, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
     /// Used to keep the current state but refresh data
-    fn on_event(&mut self, event: &mut UiEvent, is_visible: bool, ctx: &Ctx) -> Result<()> {
+    fn on_event(&mut self, _event: &mut UiEvent, _is_visible: bool, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
-    fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
+    fn handle_insert_mode(&mut self, _kind: InputResultEvent, _ctx: &mut Ctx) -> Result<()> {
         Ok(())
     }
 
-    fn handle_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()>;
+    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
+        Ok(())
+    }
 
-    fn handle_mouse_event(&mut self, event: MouseEvent, ctx: &Ctx) -> Result<()> {
+    fn handle_mouse_event(&mut self, _event: MouseEvent, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
     fn on_query_finished(
         &mut self,
-        id: &'static str,
-        data: MpdQueryResult,
-        is_visible: bool,
-        ctx: &Ctx,
+        _id: &'static str,
+        _data: MpdQueryResult,
+        _is_visible: bool,
+        _ctx: &Ctx,
     ) -> Result<()> {
         Ok(())
     }
 
-    fn calculate_areas(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
+    fn calculate_areas(&mut self, _area: Rect, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
-    fn resize(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
+    fn resize(&mut self, _area: Rect, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
+}
+
+/// All songs, or the marked ones, or else the selected one.
+fn song_items<S>(
+    dir: &crate::ui::dirstack::Dir<Song, S>,
+    all: bool,
+) -> impl Iterator<Item = (usize, &Song)>
+where
+    S: crate::ui::dirstack::ScrollingState + std::fmt::Debug + Default,
+{
+    if all {
+        Either::Left(dir.items.iter().enumerate())
+    } else if dir.marked().is_empty() {
+        Either::Right(Either::Left(dir.selected_with_idx().into_iter()))
+    } else {
+        Either::Right(Either::Right(
+            dir.marked()
+                .iter()
+                .filter_map(|&idx| dir.items.get(idx).map(|song| (idx, song))),
+        ))
+    }
+}
+
+/// Asks for a name and saves these songs as a playlist.
+fn create_playlist_from(files: Vec<String>, ctx: &Ctx) {
+    modal!(
+        ctx,
+        InputModal::new(ctx)
+            .title("Create new playlist")
+            .confirm_label("Save")
+            .input_label("Playlist name:")
+            .on_confirm(move |ctx, value| {
+                let value = value.to_owned();
+                ctx.command(move |client| {
+                    client.create_playlist(&value, files)?;
+                    Ok(())
+                });
+                Ok(())
+            })
+    );
+}
+
+/// Lets the user pick the playlist that these songs are added to.
+fn add_to_chosen_playlist(files: Vec<String>, ctx: &Ctx) -> Result<()> {
+    let playlists = ctx.query_sync(|client| {
+        let playlists = client.list_playlists()?;
+        Ok(playlists.into_iter().map(|p| p.name).collect::<Vec<_>>())
+    })?;
+    modal!(
+        ctx,
+        SelectModal::builder()
+            .ctx(ctx)
+            .options(playlists)
+            .confirm_label("Add")
+            .title("Select a playlist")
+            .on_confirm(move |ctx, selected, _idx| {
+                ctx.command(move |client| {
+                    client.add_to_playlist_multiple(&selected, files)?;
+                    Ok(())
+                });
+                Ok(())
+            })
+            .build()
+    );
+    Ok(())
 }
 
 pub(crate) mod browser {
@@ -359,104 +424,33 @@ pub(crate) mod browser {
             group_style: Style,
             ctx: &Ctx,
         ) -> Vec<PreviewGroup> {
-            let separator = Span::from(": ");
-            let start_of_line_spacer = Span::from(" ");
-
-            let mut info_group = PreviewGroup::new(Some(" --- [Info]"), Some(group_style));
-
-            let file = Line::from(vec![
-                start_of_line_spacer.clone(),
-                Span::styled("File", key_style),
-                separator.clone(),
-                Span::from(self.file.clone()),
-            ]);
-            info_group.push(file.into());
-
-            if let Some(file_name) = self.file_name() {
-                info_group.push(
-                    Line::from(vec![
-                        start_of_line_spacer.clone(),
-                        Span::styled("Filename", key_style),
-                        separator.clone(),
-                        Span::from(file_name.into_owned()),
-                    ])
-                    .into(),
-                );
-            }
-
-            if let Some(title) = self.metadata.get("title") {
-                title.for_each(|item| {
-                    info_group.push(
-                        Line::from(vec![
-                            start_of_line_spacer.clone(),
-                            Span::styled("Title", key_style),
-                            separator.clone(),
-                            Span::from(item.to_owned()),
-                        ])
-                        .into(),
-                    );
-                });
-            }
-            if let Some(artist) = self.metadata.get("artist") {
-                artist.for_each(|item| {
-                    info_group.push(
-                        Line::from(vec![
-                            start_of_line_spacer.clone(),
-                            Span::styled("Artist", key_style),
-                            separator.clone(),
-                            Span::from(item.to_owned()),
-                        ])
-                        .into(),
-                    );
-                });
-            }
-
-            if let Some(album) = self.metadata.get("album") {
-                album.for_each(|item| {
-                    info_group.push(
-                        Line::from(vec![
-                            start_of_line_spacer.clone(),
-                            Span::styled("Album", key_style),
-                            separator.clone(),
-                            Span::from(item.to_owned()),
-                        ])
-                        .into(),
-                    );
-                });
-            }
-
-            if let Some(duration) = &self.duration {
-                info_group.push(
-                    Line::from(vec![
-                        start_of_line_spacer.clone(),
-                        Span::styled("Duration", key_style),
-                        separator.clone(),
-                        Span::from(ctx.config.duration_format.format(duration.as_secs())),
-                    ])
-                    .into(),
-                );
-            }
-
-            info_group.push(
+            let row = |key: std::borrow::Cow<'static, str>, value: String| {
                 Line::from(vec![
-                    start_of_line_spacer.clone(),
-                    Span::styled("Last Modified", key_style),
-                    separator.clone(),
-                    Span::from(self.last_modified.to_string()),
+                    Span::raw(" "),
+                    Span::styled(key, key_style),
+                    Span::raw(": "),
+                    Span::raw(value),
                 ])
-                .into(),
-            );
-
-            if let Some(added) = &self.added {
-                info_group.push(
-                    Line::from(vec![
-                        start_of_line_spacer.clone(),
-                        Span::styled("Added", key_style),
-                        separator.clone(),
-                        Span::from(added.to_string()),
-                    ])
-                    .into(),
-                );
+            };
+            let mut info_group = PreviewGroup::new(Some(" --- [Info]"), Some(group_style));
+            info_group.push(row("File".into(), self.file.clone()).into());
+            if let Some(file_name) = self.file_name() {
+                info_group.push(row("Filename".into(), file_name.into_owned()).into());
+            }
+            for (tag, label) in [("title", "Title"), ("artist", "Artist"), ("album", "Album")] {
+                if let Some(values) = self.metadata.get(tag) {
+                    values.for_each(|item| {
+                        info_group.push(row(label.into(), item.to_owned()).into());
+                    });
+                }
+            }
+            if let Some(duration) = self.duration {
+                let duration = ctx.config.duration_format.format(duration.as_secs());
+                info_group.push(row("Duration".into(), duration).into());
+            }
+            info_group.push(row("Last Modified".into(), self.last_modified.to_string()).into());
+            if let Some(added) = self.added {
+                info_group.push(row("Added".into(), added.to_string()).into());
             }
 
             let mut tags_group = PreviewGroup::new(Some(" --- [Tags]"), Some(group_style));
@@ -468,17 +462,7 @@ pub(crate) mod browser {
                 })
                 .sorted_by_key(|(key, _)| *key)
             {
-                v.for_each(|item| {
-                    tags_group.push(
-                        Line::from(vec![
-                            start_of_line_spacer.clone(),
-                            Span::styled(k.clone(), key_style),
-                            separator.clone(),
-                            Span::from(item.to_owned()),
-                        ])
-                        .into(),
-                    );
-                });
+                v.for_each(|item| tags_group.push(row(k.clone().into(), item.to_owned()).into()));
             }
 
             let mut result = vec![info_group, tags_group];
@@ -491,15 +475,7 @@ pub(crate) mod browser {
                     PreviewGroup::new(Some(" --- [Stickers]"), Some(group_style));
 
                 for (k, v) in stickers.iter().sorted_by_key(|(key, _)| *key) {
-                    stickers_group.push(
-                        Line::from(vec![
-                            start_of_line_spacer.clone(),
-                            Span::styled(k.clone(), key_style),
-                            separator.clone(),
-                            Span::from(v.to_owned()),
-                        ])
-                        .into(),
-                    );
+                    stickers_group.push(row(k.clone().into(), v.to_owned()).into());
                 }
 
                 result.push(stickers_group);
@@ -511,18 +487,6 @@ pub(crate) mod browser {
 }
 
 impl Song {
-    pub fn title_str(&self, separator: &str) -> Cow<'_, str> {
-        self.metadata
-            .get("title")
-            .map_or(Cow::Borrowed("Untitled"), |v| v.join(separator))
-    }
-
-    pub fn artist_str(&self, separator: &str) -> Cow<'_, str> {
-        self.metadata
-            .get("artist")
-            .map_or(Cow::Borrowed("Unknown"), |v| v.join(separator))
-    }
-
     pub fn file_name(&self) -> Option<Cow<'_, str>> {
         std::path::Path::new(&self.file)
             .file_stem()
@@ -563,11 +527,9 @@ impl Song {
                 .get(name)
                 .map(|v| strategy.resolve(v, tag_separator)),
             SongProperty::Disc => self.metadata.get("disc").map(|v| Cow::Borrowed(v.last())),
-            SongProperty::Position => self.metadata.get("pos").map(|v| {
-                v.last()
-                    .parse::<usize>()
-                    .map(|v| Cow::Owned((v + 1).to_string()))
-                    .unwrap_or_default()
+            SongProperty::Position => self.metadata.get("pos").and_then(|v| {
+                let position = v.last().parse::<usize>().ok()?.checked_add(1)?;
+                Some(Cow::Owned(position.to_string()))
             }),
             SongProperty::Track => self.metadata.get("track").map(|v| {
                 Cow::Owned(
@@ -590,47 +552,12 @@ impl Song {
         filter: &str,
         ctx: &Ctx,
     ) -> bool {
-        for format in formats {
-            let match_found = match &format.kind {
-                PropertyKindOrText::Text(value) => {
-                    Some(value.to_lowercase().contains(&filter.to_lowercase()))
-                }
-                PropertyKindOrText::Sticker(key) => ctx
-                    .song_stickers(&self.file)
-                    .and_then(|s| s.get(key))
-                    .map(|value| value.to_lowercase().contains(&filter.to_lowercase()))
-                    .or_else(|| {
-                        format
-                            .default
-                            .as_ref()
-                            .map(|f| self.matches(std::iter::once(f.as_ref()), filter, ctx))
-                    }),
-                PropertyKindOrText::Property(property) => self
-                    .format(property, "", TagResolutionStrategy::All)
-                    .map_or_else(
-                        || {
-                            format
-                                .default
-                                .as_ref()
-                                .map(|f| self.matches(std::iter::once(f.as_ref()), filter, ctx))
-                        },
-                        |p| Some(p.to_lowercase().contains(&filter.to_lowercase())),
-                    ),
-                PropertyKindOrText::Group(_) => format
-                    .as_string(Some(self), "", TagResolutionStrategy::All, ctx)
-                    .map(|v| v.to_lowercase().contains(&filter.to_lowercase())),
-                PropertyKindOrText::Transform(Transform::Truncate { .. }) => format
-                    .as_string(Some(self), "", TagResolutionStrategy::All, ctx)
-                    .map(|v| v.to_lowercase().contains(&filter.to_lowercase())),
-                PropertyKindOrText::Transform(Transform::Replace { .. }) => format
-                    .as_string(Some(self), "", TagResolutionStrategy::All, ctx)
-                    .map(|v| v.to_lowercase().contains(&filter.to_lowercase())),
-            };
-            if match_found.is_some_and(|v| v) {
-                return true;
-            }
-        }
-        return false;
+        let filter = filter.to_lowercase();
+        formats.into_iter().any(|format| {
+            format
+                .value(Some(self), "", TagResolutionStrategy::All, ctx)
+                .is_some_and(|value| value.to_lowercase().contains(&filter))
+        })
     }
 
     fn default_as_line<'song, 'stickers: 'song>(
@@ -659,18 +586,10 @@ impl Song {
             PropertyKindOrText::Sticker(key) => ctx
                 .song_stickers(&self.file)
                 .and_then(|s| s.get(key))
-                .map(|sticker| Line::styled(sticker, style))
-                .or_else(|| {
-                    format.default.as_ref().and_then(|format| {
-                        self.as_line(format.as_ref(), tag_separator, strategy, ctx)
-                    })
-                }),
-            PropertyKindOrText::Property(property) => {
-                self.format(property, tag_separator, strategy).map_or_else(
-                    || self.default_as_line(format, tag_separator, strategy, ctx),
-                    |v| Some(Line::styled(v, style)),
-                )
-            }
+                .map(|sticker| Line::styled(sticker, style)),
+            PropertyKindOrText::Property(property) => self
+                .format(property, tag_separator, strategy)
+                .map(|v| Line::styled(v, style)),
             PropertyKindOrText::Group(group) => {
                 let mut buf = Line::default().style(style);
                 for grformat in group {
@@ -680,13 +599,10 @@ impl Song {
                             buf.push_span(span.style(res.style).patch_style(span_style));
                         }
                     } else {
-                        return format
-                            .default
-                            .as_ref()
-                            .and_then(|format| self.as_line(format, tag_separator, strategy, ctx));
+                        return self.default_as_line(format, tag_separator, strategy, ctx);
                     }
                 }
-                return Some(buf);
+                Some(buf)
             }
             PropertyKindOrText::Transform(Transform::Replace {
                 content,
@@ -694,28 +610,16 @@ impl Song {
             }) => self
                 .as_line(content, tag_separator, strategy, ctx)
                 .and_then(|line| {
-                    let mut content = String::new();
-                    for span in &line.spans {
-                        content.push_str(span.content.as_ref());
-                    }
+                    let content: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
 
                     if let Some(replacement) = replacements.get(&content) {
-                        return self
-                            .as_line(replacement, tag_separator, strategy, ctx)
-                            .or_else(|| {
-                                replacement.default.as_ref().and_then(|format| {
-                                    self.as_line(format, tag_separator, strategy, ctx)
-                                })
-                            });
+                        return self.as_line(replacement, tag_separator, strategy, ctx);
                     }
-
                     Some(line)
-                })
-                .or_else(|| {
-                    format
-                        .default
-                        .as_ref()
-                        .and_then(|format| self.as_line(format, tag_separator, strategy, ctx))
                 }),
             PropertyKindOrText::Transform(Transform::Truncate {
                 content,
@@ -724,42 +628,11 @@ impl Song {
             }) => self
                 .as_line(content, tag_separator, strategy, ctx)
                 .map(|mut line| {
-                    let mut buf = VecDeque::new();
-                    let mut remaining_len = *length;
-                    let push_fn = if *from_start {
-                        VecDeque::push_front
-                    } else {
-                        VecDeque::push_back
-                    };
-                    let truncate_fn = if *from_start {
-                        Span::truncate_start
-                    } else {
-                        Span::truncate_end
-                    };
-                    let spans_len = line.spans.len();
-
-                    for i in 0..spans_len {
-                        if remaining_len == 0 {
-                            break;
-                        }
-                        let i = if *from_start { spans_len - 1 - i } else { i };
-                        let mut span = std::mem::take(&mut line.spans[i]);
-
-                        let remaining = truncate_fn(&mut span, remaining_len);
-                        push_fn(&mut buf, span);
-                        remaining_len = remaining_len.saturating_sub(remaining);
-                    }
-
-                    line.spans = Vec::from(buf);
+                    truncate_spans(&mut line.spans, *length, *from_start);
                     line
-                })
-                .or_else(|| {
-                    format
-                        .default
-                        .as_ref()
-                        .and_then(|format| self.as_line(format, tag_separator, strategy, ctx))
                 }),
         }
+        .or_else(|| self.default_as_line(format, tag_separator, strategy, ctx))
     }
 
     pub fn as_line_ellipsized<'song, 'stickers: 'song>(
@@ -772,6 +645,11 @@ impl Song {
         ctx: &'stickers Ctx,
     ) -> Option<Line<'song>> {
         let mut line = self.as_line(format, tag_separator, strategy, ctx)?;
+
+        if max_len == 0 {
+            line.spans.clear();
+            return Some(line);
+        }
 
         let mut remaining = max_len;
         let mut idx = 0;
@@ -830,19 +708,27 @@ impl Song {
     }
 }
 
-impl Property<SongProperty> {
-    fn default(
-        &self,
-        song: Option<&Song>,
-        tag_separator: &str,
-        strategy: TagResolutionStrategy,
-        ctx: &Ctx,
-    ) -> Option<String> {
-        self.default
-            .as_ref()
-            .and_then(|p| p.as_string(song, tag_separator, strategy, ctx))
+fn truncate_spans(spans: &mut Vec<Span<'_>>, mut remaining: usize, from_start: bool) {
+    if from_start {
+        spans.reverse();
     }
+    spans.retain_mut(|span| {
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= if from_start {
+            span.truncate_start(remaining)
+        } else {
+            span.truncate_end(remaining)
+        };
+        true
+    });
+    if from_start {
+        spans.reverse();
+    }
+}
 
+impl Property<SongProperty> {
     pub fn as_string(
         &self,
         song: Option<&Song>,
@@ -850,97 +736,57 @@ impl Property<SongProperty> {
         strategy: TagResolutionStrategy,
         ctx: &Ctx,
     ) -> Option<String> {
+        self.value(song, tag_separator, strategy, ctx)
+            .map(Cow::into_owned)
+    }
+
+    fn value<'a>(
+        &'a self,
+        song: Option<&'a Song>,
+        tag_separator: &str,
+        strategy: TagResolutionStrategy,
+        ctx: &'a Ctx,
+    ) -> Option<Cow<'a, str>> {
+        let resolve = |property: &'a Self| property.value(song, tag_separator, strategy, ctx);
         match &self.kind {
-            PropertyKindOrText::Text(value) => Some((*value).clone()),
+            PropertyKindOrText::Text(value) => Some(Cow::Borrowed(value.as_str())),
             PropertyKindOrText::Sticker(key) => song
                 .and_then(|s| ctx.song_stickers(&s.file))
                 .and_then(|s| s.get(key))
-                .cloned()
-                .or_else(|| self.default(song, tag_separator, strategy, ctx)),
+                .map(|value| Cow::Borrowed(value.as_str())),
             PropertyKindOrText::Property(property) => {
-                if let Some(song) = song {
-                    song.format(property, tag_separator, strategy).map_or_else(
-                        || self.default(Some(song), tag_separator, strategy, ctx),
-                        |v| Some(v.into_owned()),
-                    )
-                } else {
-                    self.default(song, tag_separator, strategy, ctx)
-                }
+                song.and_then(|song| song.format(property, tag_separator, strategy))
             }
-            PropertyKindOrText::Group(group) => {
-                let mut buf = String::new();
-                for format in group {
-                    if let Some(res) = format.as_string(song, tag_separator, strategy, ctx) {
-                        buf.push_str(&res);
-                    } else {
-                        return self
-                            .default
-                            .as_ref()
-                            .and_then(|d| d.as_string(song, tag_separator, strategy, ctx));
-                    }
-                }
-                return Some(buf);
-            }
+            PropertyKindOrText::Group(group) => group
+                .iter()
+                .map(resolve)
+                .collect::<Option<String>>()
+                .map(Cow::Owned),
             PropertyKindOrText::Transform(Transform::Replace {
                 content,
                 replacements,
-            }) => content
-                .as_string(song, tag_separator, strategy, ctx)
-                .and_then(|result| {
-                    if let Some(replacement) = replacements.get(&result) {
-                        return replacement
-                            .as_string(song, tag_separator, strategy, ctx)
-                            .or_else(|| {
-                                replacement
-                                    .default
-                                    .as_ref()
-                                    .and_then(|d| d.as_string(song, tag_separator, strategy, ctx))
-                            });
-                    }
-
-                    Some(result)
-                })
-                .or_else(|| {
-                    self.default
-                        .as_ref()
-                        .and_then(|d| d.as_string(song, tag_separator, strategy, ctx))
-                }),
+            }) => resolve(content).and_then(|result| match replacements.get(result.as_ref()) {
+                Some(replacement) => resolve(replacement),
+                None => Some(result),
+            }),
             PropertyKindOrText::Transform(Transform::Truncate {
                 content,
                 length,
                 from_start,
-            }) => content
-                .as_string(song, tag_separator, strategy, ctx)
-                .map(|mut result| {
-                    if *from_start {
-                        result.truncate_start(*length);
-                    } else {
-                        result.truncate_end(*length);
-                    }
-                    result
-                })
-                .or_else(|| {
-                    self.default
-                        .as_ref()
-                        .and_then(|d| d.as_string(song, tag_separator, strategy, ctx))
-                }),
+            }) => resolve(content).map(|mut result| {
+                if *from_start {
+                    result.to_mut().truncate_start(*length);
+                } else {
+                    result.to_mut().truncate_end(*length);
+                }
+                result
+            }),
         }
+        .or_else(|| self.default.as_deref().and_then(resolve))
     }
 }
 
 impl Property<PropertyKind> {
-    fn default_as_span<'song: 's, 's>(
-        &'s self,
-        song: Option<&'song Song>,
-        ctx: &'song Ctx,
-        tag_separator: &str,
-        strategy: TagResolutionStrategy,
-    ) -> Option<Either<Span<'s>, Vec<Span<'s>>>> {
-        self.default
-            .as_ref()
-            .and_then(|p| p.as_span(song, ctx, tag_separator, strategy))
-    }
-
     pub fn as_span<'song: 's, 's>(
         &'s self,
         song: Option<&'song Song>,
@@ -952,26 +798,13 @@ impl Property<PropertyKind> {
         let status = &ctx.status;
         match &self.kind {
             PropertyKindOrText::Text(value) => Some(Either::Left(Span::styled(value, style))),
-            PropertyKindOrText::Sticker(key) => {
-                if let Some(sticker) = song
-                    .and_then(|s| ctx.song_stickers(&s.file))
-                    .and_then(|s| s.get(key))
-                {
-                    Some(Either::Left(Span::styled(sticker, style)))
-                } else {
-                    self.default_as_span(song, ctx, tag_separator, strategy)
-                }
-            }
-            PropertyKindOrText::Property(PropertyKind::Song(property)) => {
-                if let Some(song) = song {
-                    song.format(property, tag_separator, strategy).map_or_else(
-                        || self.default_as_span(Some(song), ctx, tag_separator, strategy),
-                        |s| Some(Either::Left(Span::styled(s, style))),
-                    )
-                } else {
-                    self.default_as_span(song, ctx, tag_separator, strategy)
-                }
-            }
+            PropertyKindOrText::Sticker(key) => song
+                .and_then(|s| ctx.song_stickers(&s.file))
+                .and_then(|s| s.get(key))
+                .map(|sticker| Either::Left(Span::styled(sticker, style))),
+            PropertyKindOrText::Property(PropertyKind::Song(property)) => song
+                .and_then(|song| song.format(property, tag_separator, strategy))
+                .map(|value| Either::Left(Span::styled(value, style))),
             PropertyKindOrText::Property(PropertyKind::Status(s)) => match s {
                 StatusProperty::State {
                     playing_label,
@@ -1066,14 +899,12 @@ impl Property<PropertyKind> {
                     }
                     .unwrap_or(style),
                 ))),
-                StatusProperty::Bitrate => status.bitrate.as_ref().map_or_else(
-                    || self.default_as_span(song, ctx, tag_separator, strategy),
-                    |v| Some(Either::Left(Span::styled(v.to_string(), style))),
-                ),
-                StatusProperty::Crossfade => status.xfade.as_ref().map_or_else(
-                    || self.default_as_span(song, ctx, tag_separator, strategy),
-                    |v| Some(Either::Left(Span::styled(v.to_string(), style))),
-                ),
+                StatusProperty::Bitrate => status
+                    .bitrate
+                    .map(|v| Either::Left(Span::styled(v.to_string(), style))),
+                StatusProperty::Crossfade => status
+                    .xfade
+                    .map(|v| Either::Left(Span::styled(v.to_string(), style))),
                 StatusProperty::QueueLength {
                     thousands_separator,
                 } => Some(Either::Left(Span::styled(
@@ -1161,105 +992,72 @@ impl Property<PropertyKind> {
                         },
                     ]))
                 }
-                WidgetProperty::ScanStatus => ctx
-                    .db_update_start
-                    .map(|update_start| {
-                        Either::Left(Span::styled(
-                            ScanStatus::new(Some(update_start))
-                                .get_str()
-                                .unwrap_or_default()
-                                .to_string(),
-                            style,
-                        ))
-                    })
-                    .or_else(|| self.default_as_span(song, ctx, tag_separator, strategy)),
+                WidgetProperty::ScanStatus => ctx.db_update_start.map(|update_start| {
+                    Either::Left(Span::styled(
+                        ScanStatus::new(Some(update_start))
+                            .get_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        style,
+                    ))
+                }),
             },
-            PropertyKindOrText::Group(group) => {
-                let mut buf = Vec::new();
-                for format in group {
-                    match format.as_span(song, ctx, tag_separator, strategy) {
-                        Some(Either::Left(span)) => buf.push(span),
-                        Some(Either::Right(spans)) => buf.extend(spans),
-                        None => return self.default_as_span(song, ctx, tag_separator, strategy),
+            PropertyKindOrText::Group(group) => group
+                .iter()
+                .map(|format| format.as_span(song, ctx, tag_separator, strategy))
+                .try_fold(Vec::new(), |mut spans, part| {
+                    match part? {
+                        Either::Left(span) => spans.push(span),
+                        Either::Right(more) => spans.extend(more),
                     }
-                }
-                return Some(Either::Right(buf));
-            }
+                    Some(spans)
+                })
+                .map(Either::Right),
             PropertyKindOrText::Transform(Transform::Replace {
                 content,
                 replacements,
-            }) => match content.as_span(song, ctx, tag_separator, strategy) {
-                Some(Either::Left(span)) => {
-                    if let Some(replacement) = replacements.get(span.content.as_ref()) {
-                        return replacement
-                            .as_span(song, ctx, tag_separator, strategy)
-                            .or_else(|| {
-                                replacement.default_as_span(song, ctx, tag_separator, strategy)
-                            });
+            }) => content
+                .as_span(song, ctx, tag_separator, strategy)
+                .and_then(|spans| {
+                    let text = match &spans {
+                        Either::Left(span) => Cow::Borrowed(span.content.as_ref()),
+                        Either::Right(spans) => {
+                            spans.iter().map(|span| span.content.as_ref()).collect()
+                        }
+                    };
+                    match replacements.get(text.as_ref()) {
+                        Some(replacement) => {
+                            replacement.as_span(song, ctx, tag_separator, strategy)
+                        }
+                        None => Some(spans),
                     }
-
-                    Some(Either::Left(span))
-                }
-                Some(Either::Right(spans)) => {
-                    let mut content = String::new();
-                    for span in &spans {
-                        content.push_str(span.content.as_ref());
-                    }
-
-                    if let Some(replacement) = replacements.get(&content) {
-                        return replacement
-                            .as_span(song, ctx, tag_separator, strategy)
-                            .or_else(|| {
-                                replacement.default_as_span(song, ctx, tag_separator, strategy)
-                            });
-                    }
-
-                    Some(Either::Right(spans))
-                }
-                None => self.default_as_span(song, ctx, tag_separator, strategy),
-            },
+                }),
             PropertyKindOrText::Transform(Transform::Truncate {
                 content,
                 length,
                 from_start,
-            }) => {
-                let truncate_fn = if *from_start {
-                    Span::truncate_start
-                } else {
-                    Span::truncate_end
-                };
-                match content.as_span(song, ctx, tag_separator, strategy) {
-                    Some(Either::Left(mut span)) => {
-                        truncate_fn(&mut span, *length);
-                        Some(Either::Left(span))
-                    }
-                    Some(Either::Right(mut spans)) => {
-                        let mut buf = VecDeque::new();
-                        let mut remaining_len = *length;
-                        let push_fn = if *from_start {
-                            VecDeque::push_front
+            }) => content
+                .as_span(song, ctx, tag_separator, strategy)
+                .map(|spans| match spans {
+                    Either::Left(mut span) => {
+                        if *from_start {
+                            span.truncate_start(*length);
                         } else {
-                            VecDeque::push_back
-                        };
-                        let spans_len = spans.len();
-
-                        for i in 0..spans.len() {
-                            if remaining_len == 0 {
-                                break;
-                            }
-                            let i = if *from_start { spans_len - 1 - i } else { i };
-                            let mut span = std::mem::take(&mut spans[i]);
-
-                            let remaining = truncate_fn(&mut span, remaining_len);
-                            push_fn(&mut buf, span);
-                            remaining_len = remaining_len.saturating_sub(remaining);
+                            span.truncate_end(*length);
                         }
-                        Some(Either::Right(buf.into()))
+                        Either::Left(span)
                     }
-                    None => self.default_as_span(song, ctx, tag_separator, strategy),
-                }
-            }
+                    Either::Right(mut spans) => {
+                        truncate_spans(&mut spans, *length, *from_start);
+                        Either::Right(spans)
+                    }
+                }),
         }
+        .or_else(|| {
+            self.default
+                .as_ref()
+                .and_then(|p| p.as_span(song, ctx, tag_separator, strategy))
+        })
     }
 }
 
@@ -1307,21 +1105,17 @@ impl SizedPaneOrSplit {
                         .borders(pane.borders)
                         .border_set((&pane.border_symbols).into());
                     let bg_color = pane.background_color;
-                    if pane.border_title.is_empty() {
-                        let pane_area = block.inner(area);
-                        pane_callback(pane, pane_area, block, area, bg_color, &mut custom_data)?;
-                    } else {
-                        let templs = PropertyTemplates::new(&pane.border_title);
+                    let templs = PropertyTemplates::new(&pane.border_title);
+                    if !pane.border_title.is_empty() {
                         let title = templs.format(song, ctx, &ctx.config);
 
                         block = block
                             .title(title)
                             .title_position(pane.border_title_position)
                             .title_alignment(pane.border_title_alignment);
-
-                        let pane_area = block.inner(area);
-                        pane_callback(pane, pane_area, block, area, bg_color, &mut custom_data)?;
                     }
+                    let pane_area = block.inner(area);
+                    pane_callback(pane, pane_area, block, area, bg_color, &mut custom_data)?;
                 }
                 SizedPaneOrSplit::Split {
                     direction,
@@ -1347,34 +1141,22 @@ impl SizedPaneOrSplit {
                         .border_style(border_style)
                         .border_set(border_symbols.into());
 
-                    if border_title.is_empty() {
-                        let pane_areas = block.inner(area);
-                        let areas = Layout::new(*direction, constraints).split(pane_areas);
-                        split_callback(block, area, *background_color, &mut custom_data)?;
-                        stack.extend(
-                            areas
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, area)| (&panes[idx].pane, *area)),
-                        );
-                    } else {
-                        let templs = PropertyTemplates::new(border_title);
+                    let templs = PropertyTemplates::new(border_title);
+                    if !border_title.is_empty() {
                         let title = templs.format(song, ctx, &ctx.config);
                         block = block
                             .title(title)
                             .title_position(*border_title_position)
                             .title_alignment(*border_title_alignment);
-
-                        let pane_areas = block.inner(area);
-                        let areas = Layout::new(*direction, constraints).split(pane_areas);
-                        split_callback(block, area, *background_color, &mut custom_data)?;
-                        stack.extend(
-                            areas
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, area)| (&panes[idx].pane, *area)),
-                        );
                     }
+                    let areas = Layout::new(*direction, constraints).split(block.inner(area));
+                    split_callback(block, area, *background_color, &mut custom_data)?;
+                    stack.extend(
+                        panes
+                            .iter()
+                            .zip(areas.iter())
+                            .map(|(pane, area)| (&pane.pane, *area)),
+                    );
                 }
             }
         }
@@ -1481,7 +1263,16 @@ mod format_tests {
                     ),
                     vec!["default"],
                 ),
-                // Without a replacement, its own default comes first.
+                (
+                    replace(
+                        text("a"),
+                        "a",
+                        property(missing(), None),
+                        Some(text("default")),
+                    ),
+                    vec!["default"],
+                ),
+                // A replacement's own default comes first.
                 (
                     replace(
                         text("a"),
@@ -1557,6 +1348,22 @@ mod format_tests {
                 let result = format.as_string(None, "", TagResolutionStrategy::All, &ctx);
                 assert_eq!(result, Some(expected.concat()), "{format:?}");
             }
+        }
+
+        #[rstest]
+        fn zero_width_column_does_not_leak_text(ctx: Ctx) {
+            let song = Song::default();
+            let line = song
+                .as_line_ellipsized(
+                    &text("song"),
+                    0,
+                    &SymbolsConfig::default(),
+                    "",
+                    TagResolutionStrategy::All,
+                    &ctx,
+                )
+                .expect("column");
+            assert_eq!(line.width(), 0);
         }
 
         #[rstest]
@@ -1970,7 +1777,6 @@ mod format_tests {
 
             let result = format.as_span(Some(&song), &ctx, "", TagResolutionStrategy::All);
 
-            dbg!(&result);
             assert_eq!(
                 result,
                 Some(Either::Left(Span::styled(
@@ -1983,6 +1789,31 @@ mod format_tests {
 
     mod property {
         use super::*;
+
+        #[rstest]
+        #[case(StatusProperty::Bitrate)]
+        #[case(StatusProperty::Crossfade)]
+        #[case(StatusProperty::SampleRate())]
+        #[case(StatusProperty::Bits())]
+        #[case(StatusProperty::Channels())]
+        fn unknown_status_values_fall_back(ctx: Ctx, #[case] status: StatusProperty) {
+            let format = Property::<PropertyKind> {
+                kind: PropertyKindOrText::Property(PropertyKind::Status(status)),
+                style: None,
+                default: Some(
+                    Property {
+                        kind: PropertyKindOrText::Text("fallback".into()),
+                        style: None,
+                        default: None,
+                    }
+                    .into(),
+                ),
+            };
+
+            let result = format.as_span(None, &ctx, "", TagResolutionStrategy::All);
+
+            assert_eq!(result, Some(Either::Left(Span::raw("fallback"))));
+        }
 
         #[rstest]
         fn works(ctx: Ctx) {

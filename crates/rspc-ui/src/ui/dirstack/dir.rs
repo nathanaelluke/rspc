@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    ops::{Bound, RangeBounds},
+    ops::Range,
 };
 
 use log::error;
@@ -13,7 +13,7 @@ use crate::{
         theme::properties::{Property, SongProperty},
     },
     ctx::Ctx,
-    shared::macros::status_warn,
+    shared::{cmp::StringCompare, macros::status_warn},
     ui::{FILTER_PREFIX, dirstack::ScrollingState, input::BufferId},
 };
 
@@ -60,7 +60,6 @@ where
     }
 }
 
-#[allow(dead_code)]
 impl<T, S> Dir<T, S>
 where
     T: std::fmt::Debug + DirStackItem + Clone + Send,
@@ -81,21 +80,22 @@ where
         result
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn new_with_state(items: Vec<T>, state: DirState<S>) -> Self {
-        return Self {
+        Self {
             loaded: true,
             items,
             state,
             ..Self::default()
-        };
+        }
     }
 
     pub fn source_index(&self, index: usize) -> usize {
@@ -197,12 +197,17 @@ where
                     }
                 }
                 _ => {
+                    // Directories stay in front of the songs, which have no name
+                    // in common to compare them by.
                     let order = match (a.as_song(), b.as_song()) {
                         (Some(a), Some(b)) => a
                             .with_custom_sort(&options)
                             .cmp(&b.with_custom_sort(&options)),
-                        _ => crate::shared::cmp::StringCompare::from(&options)
-                            .compare(a.as_path(), b.as_path()),
+                        (Some(_), None) => return std::cmp::Ordering::Greater,
+                        (None, Some(_)) => return std::cmp::Ordering::Less,
+                        (None, None) => {
+                            StringCompare::from(&options).compare(a.as_path(), b.as_path())
+                        }
                     };
                     if sort.reverse { order.reverse() } else { order }
                 }
@@ -237,10 +242,6 @@ where
         self.filter_active = active;
     }
 
-    pub fn filter(&self, ctx: &Ctx) -> String {
-        ctx.input.value(self.filter_buffer_id)
-    }
-
     pub fn filter_text<'a>(&self, available_width: u16, ctx: &Ctx) -> Option<Vec<Span<'a>>> {
         self.filter_active.then(|| {
             ctx.input.as_spans_prefixed(
@@ -267,85 +268,45 @@ where
 
     pub fn to_list_items_range<'a>(
         &self,
-        range: impl RangeBounds<usize>,
+        range: Range<usize>,
         song_format: &[Property<SongProperty>],
         ctx: &Ctx,
     ) -> Vec<ListItem<'a>> {
-        let current_item_idx = self.selected_with_idx().map(|(idx, _)| idx);
-
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start,
-            Bound::Excluded(start) => start + 1,
-            Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            Bound::Included(end) => end + 1,
-            Bound::Excluded(&end) => end,
-            Bound::Unbounded => self.items.len(),
-        };
-
         let filter = ctx.input.value(self.filter_buffer_id);
         let mut already_matched = if self.filter_active {
             self.items
                 .iter()
-                .take(start)
+                .take(range.start)
                 .filter(|item| item.matches(song_format, ctx, &filter))
-                .count() as u32
+                .count()
         } else {
             0
         };
         self.items
             .iter()
             .enumerate()
-            .skip(start)
-            .take(end.saturating_sub(start))
+            .take(range.end)
+            .skip(range.start)
             .map(|(i, item)| {
                 let matches = self.filter_active && item.matches(song_format, ctx, &filter);
-                let is_current = current_item_idx.is_some_and(|idx| i == idx);
+                let is_current = self.state.get_selected() == Some(i);
                 if matches {
-                    already_matched = already_matched.saturating_add(1);
+                    already_matched += 1;
                 }
-                let content = if matches && is_current {
-                    Some(format!(" [{already_matched}/{}]", self.matched_item_count))
-                } else {
-                    None
-                };
+                let content = (matches && is_current)
+                    .then(|| format!(" [{already_matched}/{}]", self.matched_item_count));
                 item.to_list_item(ctx, self.marked().contains(&i), matches, content)
             })
             .collect()
     }
 
-    pub fn to_list_items<'a>(
-        &self,
-        song_format: &[Property<SongProperty>],
-        ctx: &Ctx,
-    ) -> Vec<ListItem<'a>> {
-        self.to_list_items_range(.., song_format, ctx)
-    }
-
     pub fn selected(&self) -> Option<&T> {
-        if let Some(sel) = self.state.get_selected() {
-            self.items.get(sel)
-        } else {
-            None
-        }
-    }
-
-    pub fn selected_mut(&mut self) -> Option<&mut T> {
-        if let Some(sel) = self.state.get_selected() {
-            self.items.get_mut(sel)
-        } else {
-            None
-        }
+        self.items.get(self.state.get_selected()?)
     }
 
     pub fn selected_with_idx(&self) -> Option<(usize, &T)> {
-        if let Some(sel) = self.state.get_selected() {
-            self.items.get(sel).map(|v| (sel, v))
-        } else {
-            None
-        }
+        let idx = self.state.get_selected()?;
+        Some((idx, self.items.get(idx)?))
     }
 
     pub fn marked_items(&self) -> impl Iterator<Item = &T> {
@@ -372,49 +333,9 @@ where
         self.state.invert_marked();
     }
 
-    pub fn toggle_mark_selected(&mut self) -> bool {
+    pub fn toggle_mark_selected(&mut self) {
         if let Some(sel) = self.state.get_selected() {
-            self.state.toggle_mark(sel)
-        } else {
-            false
-        }
-    }
-
-    pub fn mark_selected(&mut self) -> bool {
-        if let Some(sel) = self.state.get_selected() {
-            self.state.mark(sel)
-        } else {
-            false
-        }
-    }
-
-    pub fn unmark_selected(&mut self) -> bool {
-        if let Some(sel) = self.state.get_selected() {
-            self.state.unmark(sel)
-        } else {
-            false
-        }
-    }
-
-    pub fn remove(&mut self, idx: usize) {
-        if idx < self.items.len() {
-            self.items.remove(idx);
-            if !self.original_order.is_empty() {
-                let removed = self.original_order.remove(idx);
-                for original in &mut self.original_order {
-                    if *original > removed {
-                        *original -= 1;
-                    }
-                }
-            }
-        }
-        self.state.remove(idx);
-    }
-
-    pub fn remove_all_marked(&mut self) {
-        let marked = self.marked().iter().copied().rev().collect::<Vec<_>>();
-        for index in marked {
-            self.remove(index);
+            self.state.toggle_mark(sel);
         }
     }
 
@@ -520,11 +441,13 @@ where
         }
 
         let filter = ctx.input.value(self.filter_buffer_id);
-        self.items
+        let found = self
+            .items
             .iter()
-            .enumerate()
-            .find(|(_, item)| item.matches(song_format, ctx, &filter))
-            .inspect(|(idx, _)| self.state.select(Some(*idx), ctx.config.scrolloff));
+            .position(|item| item.matches(song_format, ctx, &filter));
+        if found.is_some() {
+            self.state.select(found, ctx.config.scrolloff);
+        }
     }
 }
 
@@ -640,19 +563,6 @@ mod tests {
         }
 
         #[test]
-        fn removing_sorted_marked_rows_keeps_the_remaining_backend_positions_valid() {
-            let mut dir = playlist();
-            dir.state.mark(0);
-            dir.state.mark(2);
-            dir.sort_songs(SongSort::new(SongSortKey::Recent), 0);
-            dir.remove_all_marked();
-            assert_eq!(ids(&dir), [1, 3]);
-            assert_eq!([dir.source_index(0), dir.source_index(1)], [0, 1]);
-            dir.sort_songs(SongSort::default(), 0);
-            assert_eq!(ids(&dir), [1, 3]);
-        }
-
-        #[test]
         fn refreshing_a_recently_sorted_playlist_keeps_marks_on_the_same_occurrences() {
             let mut previous = playlist();
             previous.select_idx(2, 0);
@@ -757,7 +667,6 @@ mod tests {
             let mut subject = create_subject();
             subject.state.mark(2);
             subject.state.mark(1);
-            subject.state.unmark(3);
 
             subject.state.select(Some(2), 0);
             subject.toggle_mark_selected();
@@ -765,88 +674,6 @@ mod tests {
             subject.toggle_mark_selected();
 
             assert_eq!(subject.marked(), &BTreeSet::from([1, 3]));
-        }
-    }
-
-    mod mark_selected {
-        use std::collections::BTreeSet;
-
-        use super::create_subject;
-
-        #[test]
-        fn does_nothing_when_none_selected() {
-            let mut subject = create_subject();
-
-            subject.mark_selected();
-
-            assert_eq!(subject.marked(), &BTreeSet::from([]));
-        }
-
-        #[test]
-        fn marks_selected() {
-            let mut subject = create_subject();
-            subject.state.mark(2);
-            subject.state.select(Some(3), 0);
-
-            subject.mark_selected();
-
-            assert_eq!(subject.marked(), &BTreeSet::from([2, 3]));
-        }
-    }
-
-    mod unmark_selected {
-        use std::collections::BTreeSet;
-
-        use super::create_subject;
-
-        #[test]
-        fn does_nothing_when_none_selected() {
-            let mut subject = create_subject();
-            subject.state.mark(3);
-
-            subject.unmark_selected();
-
-            assert_eq!(subject.marked(), &BTreeSet::from([3]));
-        }
-
-        #[test]
-        fn unmarks_selected() {
-            let mut subject = create_subject();
-            subject.state.mark(2);
-            subject.state.mark(3);
-            subject.state.select(Some(2), 0);
-
-            subject.unmark_selected();
-
-            assert_eq!(subject.marked(), &BTreeSet::from([3]));
-        }
-    }
-
-    mod remove {
-        use std::collections::BTreeSet;
-
-        use crate::ui::dirstack::dir::tests::create_subject;
-
-        #[test]
-        fn does_nothing_when_outside_range() {
-            let mut subject = create_subject();
-            subject.state.mark(2);
-            subject.state.mark(3);
-
-            subject.remove(5);
-
-            assert_eq!(subject.marked(), &BTreeSet::from([2, 3]));
-        }
-
-        #[test]
-        fn removes_item() {
-            let mut subject = create_subject();
-            subject.state.mark(2);
-            subject.state.mark(4);
-
-            subject.remove(2);
-
-            assert_eq!(subject.marked(), &BTreeSet::from([3]));
         }
     }
 

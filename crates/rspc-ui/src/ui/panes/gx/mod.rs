@@ -48,14 +48,17 @@ const FORM: u16 = 36;
 /// Too narrow for a map next to the form.
 const NARROW: u16 = 78;
 
+/// The daemon keeps this many characters of a box.
+const MAX_TEXT: usize = 200;
+
 #[derive(Debug)]
 pub struct GxPane {
     session: GxSession,
     map: Map,
     view: View,
     form: Form,
-    /// The box that was changed last; a problem with it is told once.
-    changed: Option<&'static str>,
+    /// The box that was changed last and its text; a problem with it is told once.
+    changed: Option<(&'static str, String)>,
     form_area: Rect,
     /// When the map moves on.
     next: Option<Instant>,
@@ -116,7 +119,7 @@ impl GxPane {
         let known = self.session.inputs.entry(name.to_owned()).or_default();
         if *known != value && Self::supported(ctx) {
             known.clone_from(&value);
-            self.changed = Some(name);
+            self.changed = Some((name, value.clone()));
             ctx.command(move |client| Ok(client.gx("set", &[name, &value])?));
         }
     }
@@ -171,10 +174,8 @@ impl GxPane {
             self.toggle_genre(&region.text, ctx);
             return;
         }
-        let mut names = self.form.fields().map(|field| field.name);
-        let name = names.find(|name| *name == region.input);
-        drop(names);
-        if let Some(name) = name {
+        let field = self.form.fields().find(|field| field.name == region.input);
+        if let Some(name) = field.map(|field| field.name) {
             let asked = map::asked(&self.session, region);
             self.set(name, if asked { "" } else { &region.text }, ctx);
             self.form.fill(ctx, &self.session);
@@ -332,13 +333,14 @@ impl Pane for GxPane {
                     return Ok(());
                 };
                 // An answer from before the change says nothing about it.
-                let arrived = self
-                    .changed
-                    .is_some_and(|name| session.inputs.get(name) == self.session.inputs.get(name));
+                let arrived = self.changed.as_ref().is_some_and(|(name, value)| {
+                    let received = session.inputs.get(*name).map_or("", String::as_str);
+                    value.chars().take(MAX_TEXT).eq(received.chars())
+                });
                 self.session = *session;
                 self.form.fill(ctx, &self.session);
                 if arrived
-                    && let Some(name) = self.changed.take()
+                    && let Some((name, _)) = self.changed.take()
                     && let Some(problem) = self.session.problems.get(name)
                 {
                     status_warn!("{problem}");

@@ -26,6 +26,7 @@ use crate::{
         browser::BrowserPane,
         dir_or_song::DirOrSong,
         dirstack::{DirStack, Path},
+        input::{BufferId, InputResultEvent},
         panes::Pane,
         widgets::browser::{Browser, BrowserArea},
     },
@@ -67,6 +68,11 @@ impl Modal for CatalogModal {
     fn id(&self) -> Id {
         self.id
     }
+
+    fn owns_input_buffer(&self, id: BufferId) -> bool {
+        self.stack.current().filter_buffer_id == id
+    }
+
     fn render(&mut self, frame: &mut Frame, ctx: &mut Ctx) -> Result<()> {
         if !self.initialized {
             self.fetch_data_internal(ctx)?;
@@ -103,15 +109,13 @@ impl Modal for CatalogModal {
         self.handle_common_action(key, ctx)?;
         self.handle_global_action(key, ctx)
     }
-    fn handle_insert_mode(
-        &mut self,
-        kind: crate::ui::input::InputResultEvent,
-        ctx: &mut Ctx,
-    ) -> Result<()> {
+    fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
         BrowserPane::handle_insert_mode(self, kind, ctx)
     }
     fn handle_mouse_event(&mut self, event: MouseEvent, ctx: &mut Ctx) -> Result<()> {
-        self.handle_mouse_action(event, ctx)
+        self.handle_mouse_action(event, ctx)?;
+        ctx.render()?;
+        Ok(())
     }
     fn on_query_finished(
         &mut self,

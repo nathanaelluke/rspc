@@ -32,6 +32,14 @@ pub fn upstream(error: Error) -> anyhow::Error {
     failure(status, error.to_string())
 }
 
+/// A name as one segment of a path. Form encoding writes a space as "+", which
+/// a path would take literally.
+pub fn segment(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
 pub fn parameter<'a>(query: &'a [(&str, String)], name: &str) -> Option<&'a str> {
     query
         .iter()
@@ -68,9 +76,10 @@ where
     let mut retries = 0;
     loop {
         let result = operation().await;
-        if !matches!(&result,Err(error) if error.kind == ErrorKind::Unavailable || error.kind == ErrorKind::Internal)
-            || retries == 2
-        {
+        let transient = result
+            .as_ref()
+            .is_err_and(|error| matches!(error.kind, ErrorKind::Unavailable | ErrorKind::Internal));
+        if !transient || retries == 2 {
             return result;
         }
         retries += 1;

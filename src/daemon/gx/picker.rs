@@ -1,5 +1,6 @@
 //! Chooses what plays next: a few similar songs, then a few from elsewhere.
 use super::{
+    DAY,
     galaxy::{Galaxy, Known, Origin, Star},
     history::History,
     links::Direction,
@@ -11,7 +12,6 @@ use rand::{Rng, RngExt, seq::IteratorRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-const DAY: i64 = 24 * 60 * 60;
 /// A known song rests this long after it was played.
 const REST_DAYS: i64 = 3;
 /// Offered songs are not offered again soon, even if they were not played.
@@ -41,6 +41,8 @@ const HIT: f32 = 1e8;
 const ROOM: f32 = 0.7;
 /// How much worse a song may fit for the sake of an artist of another size.
 const PRICE_OF_SIZE: f32 = 0.3;
+/// The same for the usual mix of old and new songs and artists.
+const PRICE_OF_SHARE: f32 = 0.25;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pick {
@@ -254,9 +256,6 @@ fn often_enough(wishes: &Wishes, plays: Option<u64>) -> bool {
 fn within(range: Option<(u64, u64)>, value: Option<u64>) -> bool {
     range.is_none_or(|(least, most)| value.is_some_and(|value| (least..=most).contains(&value)))
 }
-
-/// The same for the usual mix of old and new songs and artists.
-const PRICE_OF_SHARE: f32 = 0.25;
 
 struct Candidate<'a> {
     star: &'a Star,

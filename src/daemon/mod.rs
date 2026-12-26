@@ -138,11 +138,6 @@ impl Drop for Connected {
     }
 }
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
-    // Every thread would keep memory of its own that others cannot use.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-    }
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
     let lock = std::fs::OpenOptions::new()
@@ -170,14 +165,15 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         // exclusions load as soon as the file is fixed.
         log::warn!("playlist exclusions are off until the config is fixed: {error:#}");
     }
+    // Finish migration before clients or periodic saves can change the queue.
+    engine.gx_reunite().await;
     if !options.demo {
         engine.watch_local();
         let mixer = Arc::clone(&engine);
         tasks.spawn(async move {
             mixer.seed_volume().await;
         });
-    }
-    if !options.demo {
+
         let catalog = Arc::clone(&engine.catalog);
         let notify = Arc::clone(&engine);
         tasks.spawn(async move {
@@ -217,8 +213,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 }
             }
         });
-    }
-    if !options.demo {
+
         let catalog = Arc::clone(&engine.catalog);
         tasks.spawn(async move {
             let mut clock = tokio::time::interval(Duration::from_secs(5 * 60));
@@ -273,7 +268,9 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 _ = &mut persist_end => break,
                 _ = clock.tick() => {
                     if let Err(error) = persist.flush().await {
-                        log::error!("saving queue: {error}");
+                        log::error!("saving the session: {error:#}");
+                        // A full disk must not get a log line every 250 ms.
+                        clock.reset_after(Duration::from_secs(5));
                     }
                 }
             }
@@ -368,9 +365,11 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     while tasks.join_next().await.is_some() {}
     let _ = persist_stop.send(());
     let _ = persistence.await;
-    engine.stop().await;
+    // An interrupted task may not have announced its change. Save before the
+    // players stop, which can outlast the patience of whoever ends the daemon.
     engine.mark_dirty();
     let saved = engine.flush().await;
+    engine.stop().await;
     engine.shutdown_audio().await;
     drop(listener);
     drop(socket);

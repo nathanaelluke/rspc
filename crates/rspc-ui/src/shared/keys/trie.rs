@@ -21,32 +21,27 @@ fn is_insert_mode_action(action: &CommonAction) -> bool {
 impl KeyTreeNode {
     pub fn build_trie(cfg: &KeyConfig, mode: InputModeDiscriminants) -> Self {
         let mut root = KeyTreeNode::default();
+        let normal = matches!(mode, InputModeDiscriminants::Normal);
 
-        if matches!(mode, InputModeDiscriminants::Normal) {
-            for seq in &cfg.global {
-                root.insert(&seq.0.0, Actions::Global(seq.1.clone()));
+        for (keys, action) in &cfg.navigation {
+            if normal || is_insert_mode_action(action) {
+                root.insert(&keys.0, Actions::Common(action.clone()));
             }
         }
 
-        for seq in cfg.navigation.iter().filter(|(_, act)| {
-            matches!(mode, InputModeDiscriminants::Normal) || is_insert_mode_action(act)
-        }) {
-            root.insert(&seq.0.0, Actions::Common(seq.1.clone()));
-        }
-
-        if matches!(mode, InputModeDiscriminants::Normal) {
-            for seq in &cfg.queue {
-                root.insert(&seq.0.0, Actions::Queue(*seq.1));
+        if normal {
+            for (keys, action) in &cfg.global {
+                root.insert(&keys.0, Actions::Global(action.clone()));
             }
-            for seq in &cfg.gx {
-                root.insert(&seq.0.0, Actions::Gx(*seq.1));
+            for (keys, action) in &cfg.queue {
+                root.insert(&keys.0, Actions::Queue(*action));
             }
-        }
-
-        if matches!(mode, InputModeDiscriminants::Normal) {
+            for (keys, action) in &cfg.gx {
+                root.insert(&keys.0, Actions::Gx(*action));
+            }
             #[cfg(debug_assertions)]
-            for seq in &cfg.logs {
-                root.insert(&seq.0.0, Actions::Logs(*seq.1));
+            for (keys, action) in &cfg.logs {
+                root.insert(&keys.0, Actions::Logs(*action));
             }
         }
 
@@ -72,7 +67,8 @@ impl KeyTreeNode {
         }
 
         if !node.actions.is_empty() {
-            log::warn!(
+            // Expected, the default config binds some keys more than once
+            log::debug!(
                 actions:? = node.actions,
                 action:?,
                 seq = keys.iter().map(|k| k.to_string()).join("").as_str();

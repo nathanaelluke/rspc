@@ -1,5 +1,5 @@
 use std::{
-    io::{BufWriter, Read, Stdout, Write},
+    io::{BufWriter, Stdout, Write},
     sync::Arc,
 };
 
@@ -8,60 +8,16 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::shared::tmux::IS_TMUX;
 
-pub struct Tty {
-    reader: TtyReader,
-    writer: TtyWriter,
-}
-
-impl Tty {
-    pub fn new() -> Self {
-        Tty {
-            reader: TtyReader::new(),
-            writer: TtyWriter::new(),
-        }
-    }
-
-    pub fn reader(&self) -> TtyReader {
-        self.reader.get()
-    }
-
-    pub fn writer(&self) -> TtyWriter {
-        self.writer.get()
-    }
-}
-
+/// Buffered stdout, shared by all clones.
+#[derive(Clone)]
 pub struct TtyWriter {
-    stdout: Arc<Mutex<BufWriter<std::io::Stdout>>>,
-}
-
-pub struct TtyReader {
-    stdin: Arc<Mutex<std::io::Stdin>>,
-}
-
-impl TtyReader {
-    pub fn new() -> Self {
-        Self {
-            stdin: Arc::new(Mutex::new(std::io::stdin())),
-        }
-    }
-
-    pub(super) fn get(&self) -> Self {
-        Self {
-            stdin: Arc::clone(&self.stdin),
-        }
-    }
+    stdout: Arc<Mutex<BufWriter<Stdout>>>,
 }
 
 impl TtyWriter {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             stdout: Arc::new(Mutex::new(BufWriter::new(std::io::stdout()))),
-        }
-    }
-
-    pub(super) fn get(&self) -> Self {
-        Self {
-            stdout: Arc::clone(&self.stdout),
         }
     }
 
@@ -80,62 +36,45 @@ impl Write for TtyWriter {
     }
 }
 
-impl Read for TtyReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stdin.lock().read(buf)
-    }
+/// Sends a query and returns everything up to the device attributes (`ESC [?
+/// ... c`), or what has arrived once the terminal stays silent.
+pub(super) fn query_device_attrs(query: &str) -> Result<String> {
+    let query = if *IS_TMUX {
+        format!("\x1bPtmux;{}\x1b\\", query.replace('\x1b', "\x1b\x1b"))
+    } else {
+        query.to_string()
+    };
+
+    let stdin = rustix::stdio::stdin();
+    let termios_orig = rustix::termios::tcgetattr(stdin)?;
+    let mut termios = termios_orig.clone();
+
+    termios.local_modes &= !rustix::termios::LocalModes::ICANON;
+    termios.local_modes &= !rustix::termios::LocalModes::ECHO;
+    termios.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 1;
+    termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 0;
+
+    rustix::termios::tcsetattr(stdin, rustix::termios::OptionalActions::Drain, &termios)?;
+
+    let result = read_reply(&query);
+    rustix::termios::tcsetattr(stdin, rustix::termios::OptionalActions::Now, &termios_orig)?;
+    log::debug!(result:?; "devattr response");
+
+    result
 }
 
-impl Tty {
-    pub fn query_term(query: &str, read_until: impl Fn((u8, &str)) -> bool) -> Result<String> {
-        let query = if *IS_TMUX {
-            format!("\x1bPtmux;{}\x1b\\", query.replace('\x1b', "\x1b\x1b"))
-        } else {
-            query.to_string()
-        };
-
-        let stdin = rustix::stdio::stdin();
-        let termios_orig = rustix::termios::tcgetattr(stdin)?;
-        let mut termios = termios_orig.clone();
-
-        termios.local_modes &= !rustix::termios::LocalModes::ICANON;
-        termios.local_modes &= !rustix::termios::LocalModes::ECHO;
-        termios.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 1;
-        termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 0;
-
-        rustix::termios::tcsetattr(stdin, rustix::termios::OptionalActions::Drain, &termios)?;
-
-        rustix::io::write(rustix::stdio::stdout(), query.as_bytes())?;
-
-        let mut buf: String = String::new();
-        loop {
-            let mut charbuffer = [0; 1];
-            rustix::io::read(stdin, &mut charbuffer)?;
-
-            buf.push(charbuffer[0].into());
-
-            if !read_until((charbuffer[0], &buf)) {
-                break;
-            }
+fn read_reply(query: &str) -> Result<String> {
+    let mut output = std::io::stdout().lock();
+    output.write_all(query.as_bytes())?;
+    output.flush()?;
+    let mut buf = String::new();
+    let mut byte = [0];
+    while rustix::io::read(rustix::stdio::stdin(), &mut byte)? != 0 {
+        buf.push(byte[0].into());
+        let last_sequence = buf.rsplit_once('\x1b').map(|(_, sequence)| sequence);
+        if byte[0] == b'c' && last_sequence.is_some_and(|s| s.starts_with("[?")) {
+            break;
         }
-
-        rustix::termios::tcsetattr(stdin, rustix::termios::OptionalActions::Now, &termios_orig)?;
-
-        Ok(buf)
     }
-
-    pub fn query_device_attrs(query: &str) -> Result<String> {
-        let result = Self::query_term(query, |(char, buf)| {
-            !(char == b'c'
-                && buf.contains('\x1b')
-                && buf
-                    .rsplit('\x1b')
-                    .next()
-                    .is_some_and(|s| s.starts_with("[?"))
-                || char == b'\0')
-        });
-        log::debug!(result:?; "devattr response");
-
-        result
-    }
+    Ok(buf)
 }

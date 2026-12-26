@@ -240,19 +240,73 @@ pub enum PropertyKindOrText<T> {
     Transform(Transform<T>),
 }
 
-impl<T: Clone> PropertyKindOrText<T> {
-    pub fn contains_stickers(&self) -> bool {
-        match self {
-            PropertyKindOrText::Text(_) => false,
-            PropertyKindOrText::Transform(_) => false,
-            PropertyKindOrText::Sticker(_) => true,
-            PropertyKindOrText::Property(_) => false,
-            PropertyKindOrText::Group(group) => {
-                group.iter().any(|prop| prop.kind.contains_stickers())
-            }
+impl<T: Clone> PropertyFile<T> {
+    pub fn new(kind: PropertyKindFileOrText<T>) -> Self {
+        Self {
+            kind,
+            style: None,
+            default: None,
         }
     }
 
+    pub fn text(text: &str) -> Self {
+        Self::new(PropertyKindFileOrText::Text(text.to_owned()))
+    }
+
+    pub fn property(property: T) -> Self {
+        Self::new(PropertyKindFileOrText::Property(property))
+    }
+
+    fn convert_with<U>(self, convert: &impl Fn(T) -> Result<U>) -> Result<Property<U>> {
+        Ok(Property {
+            kind: match self.kind {
+                PropertyKindFileOrText::Text(value) => PropertyKindOrText::Text(value),
+                PropertyKindFileOrText::Sticker(value) => PropertyKindOrText::Sticker(value),
+                PropertyKindFileOrText::Property(prop) => {
+                    PropertyKindOrText::Property(convert(prop)?)
+                }
+                PropertyKindFileOrText::Group(group) => PropertyKindOrText::Group(
+                    group
+                        .into_iter()
+                        .map(|p| p.convert_with(convert))
+                        .try_collect()?,
+                ),
+                PropertyKindFileOrText::Transform(TransformFile::Truncate {
+                    content,
+                    length,
+                    from_start,
+                }) => PropertyKindOrText::Transform(Transform::Truncate {
+                    content: Box::new(content.convert_with(convert)?),
+                    length,
+                    from_start,
+                }),
+                PropertyKindFileOrText::Transform(TransformFile::Replace {
+                    content,
+                    replacements,
+                }) => PropertyKindOrText::Transform(Transform::Replace {
+                    content: Box::new(content.convert_with(convert)?),
+                    replacements: replacements
+                        .into_iter()
+                        .map(|r| -> Result<_> { Ok((r.r#match, r.replace.convert_with(convert)?)) })
+                        .try_collect()?,
+                }),
+            },
+            style: Some(self.style.to_config_or(None, None)?),
+            default: self
+                .default
+                .map(|v| v.convert_with(convert).map(Box::new))
+                .transpose()?,
+        })
+    }
+}
+
+impl PropertyFile<SongPropertyFile> {
+    pub fn convert(self) -> Result<Property<SongProperty>> {
+        self.convert_with(&|prop| Ok(prop.into()))
+    }
+}
+
+impl<T: Clone> PropertyKindOrText<T> {
     pub fn collect_properties(&self) -> Vec<T> {
         let mut buf = Vec::new();
         Self::collect_properties_inner(self, &mut buf);
@@ -285,7 +339,7 @@ pub enum TransformFile<T: Clone> {
     Truncate {
         content: Box<PropertyFile<T>>,
         length: usize,
-        #[serde(default = "defaults::bool::<false>")]
+        #[serde(default)]
         from_start: bool,
     },
     Replace {
@@ -382,6 +436,10 @@ impl From<Alignment> for ratatui::layout::Alignment {
     }
 }
 
+fn optional_style(style: Option<&StyleFile>) -> Result<Option<Style>> {
+    style.map(|s| s.to_config_or(None, None)).transpose()
+}
+
 impl TryFrom<StatusPropertyFile> for StatusProperty {
     type Error = anyhow::Error;
 
@@ -398,15 +456,9 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
                 playing_label,
                 paused_label,
                 stopped_label,
-                playing_style: playing_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                paused_style: paused_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                stopped_style: stopped_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
+                playing_style: optional_style(playing_style.as_ref())?,
+                paused_style: optional_style(paused_style.as_ref())?,
+                stopped_style: optional_style(stopped_style.as_ref())?,
             },
             StatusPropertyFile::State => StatusProperty::State {
                 playing_label: defaults::default_playing_label(),
@@ -458,12 +510,8 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
             } => StatusProperty::Repeat {
                 on_label,
                 off_label,
-                on_style: on_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                off_style: off_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
+                on_style: optional_style(on_style.as_ref())?,
+                off_style: optional_style(off_style.as_ref())?,
             },
             StatusPropertyFile::RandomV2 {
                 on_label,
@@ -473,12 +521,8 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
             } => StatusProperty::Random {
                 on_label,
                 off_label,
-                on_style: on_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                off_style: off_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
+                on_style: optional_style(on_style.as_ref())?,
+                off_style: optional_style(off_style.as_ref())?,
             },
             StatusPropertyFile::ConsumeV2 {
                 on_label,
@@ -491,15 +535,9 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
                 on_label,
                 off_label,
                 oneshot_label,
-                on_style: on_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                off_style: off_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                oneshot_style: oneshot_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
+                on_style: optional_style(on_style.as_ref())?,
+                off_style: optional_style(off_style.as_ref())?,
+                oneshot_style: optional_style(oneshot_style.as_ref())?,
             },
             StatusPropertyFile::SingleV2 {
                 on_label,
@@ -512,15 +550,9 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
                 on_label,
                 off_label,
                 oneshot_label,
-                on_style: on_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                off_style: off_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
-                oneshot_style: oneshot_style
-                    .map(|s| -> Result<_> { s.to_config_or(None, None) })
-                    .transpose()?,
+                on_style: optional_style(on_style.as_ref())?,
+                off_style: optional_style(off_style.as_ref())?,
+                oneshot_style: optional_style(oneshot_style.as_ref())?,
             },
             StatusPropertyFile::QueueLength {
                 thousands_separator,
@@ -543,71 +575,33 @@ impl TryFrom<StatusPropertyFile> for StatusProperty {
     }
 }
 
+impl TryFrom<PropertyKindFile> for PropertyKind {
+    type Error = anyhow::Error;
+
+    fn try_from(value: PropertyKindFile) -> Result<Self, Self::Error> {
+        Ok(match value {
+            PropertyKindFile::Song(s) => PropertyKind::Song(s.into()),
+            PropertyKindFile::Status(s) => PropertyKind::Status(s.try_into()?),
+            PropertyKindFile::Widget(widget) => PropertyKind::Widget(match widget {
+                WidgetPropertyFile::Volume => WidgetProperty::Volume,
+                WidgetPropertyFile::ScanStatus => WidgetProperty::ScanStatus,
+                WidgetPropertyFile::States {
+                    active_style,
+                    separator_style,
+                } => WidgetProperty::States {
+                    active_style: active_style.to_config_or(Some(Color::White), None)?,
+                    separator_style: separator_style.to_config_or(Some(Color::White), None)?,
+                },
+            }),
+        })
+    }
+}
+
 impl TryFrom<PropertyFile<PropertyKindFile>> for Property<PropertyKind> {
     type Error = anyhow::Error;
 
-    fn try_from(value: PropertyFile<PropertyKindFile>) -> std::result::Result<Self, Self::Error> {
-        Ok(Self {
-            kind: match value.kind {
-                PropertyKindFileOrText::Text(value) => PropertyKindOrText::Text(value),
-                PropertyKindFileOrText::Transform(TransformFile::Truncate {
-                    content,
-                    length,
-                    from_start,
-                }) => PropertyKindOrText::Transform(Transform::Truncate {
-                    content: Box::new((*content).try_into()?),
-                    length,
-                    from_start,
-                }),
-                PropertyKindFileOrText::Transform(TransformFile::Replace {
-                    content,
-                    replacements,
-                }) => PropertyKindOrText::Transform(Transform::Replace {
-                    content: Box::new((*content).try_into()?),
-                    replacements: replacements
-                        .into_iter()
-                        .map(|r| -> Result<_> { Ok((r.r#match, r.replace.try_into()?)) })
-                        .try_collect()?,
-                }),
-                PropertyKindFileOrText::Sticker(value) => PropertyKindOrText::Sticker(value),
-                PropertyKindFileOrText::Property(prop) => {
-                    PropertyKindOrText::Property(match prop {
-                        PropertyKindFile::Song(s) => PropertyKind::Song(s.into()),
-                        PropertyKindFile::Status(s) => PropertyKind::Status(s.try_into()?),
-                        PropertyKindFile::Widget(WidgetPropertyFile::Volume) => {
-                            PropertyKind::Widget(WidgetProperty::Volume)
-                        }
-                        PropertyKindFile::Widget(WidgetPropertyFile::States {
-                            active_style,
-                            separator_style,
-                        }) => PropertyKind::Widget(WidgetProperty::States {
-                            active_style: active_style.to_config_or(Some(Color::White), None)?,
-                            separator_style: separator_style
-                                .to_config_or(Some(Color::White), None)?,
-                        }),
-                        PropertyKindFile::Widget(WidgetPropertyFile::ScanStatus) => {
-                            PropertyKind::Widget(WidgetProperty::ScanStatus)
-                        }
-                    })
-                }
-                PropertyKindFileOrText::Group(group) => {
-                    let res: Vec<_> = group
-                        .into_iter()
-                        .map(|p| -> Result<Property<PropertyKind>> { p.try_into() })
-                        .try_collect()?;
-                    PropertyKindOrText::Group(res)
-                }
-            },
-            style: Some(value.style.to_config_or(None, None)?),
-            default: value
-                .default
-                .map(|v| -> Result<_> {
-                    Ok(Box::new(
-                        TryFrom::<PropertyFile<PropertyKindFile>>::try_from(*v)?,
-                    ))
-                })
-                .transpose()?,
-        })
+    fn try_from(value: PropertyFile<PropertyKindFile>) -> Result<Self, Self::Error> {
+        value.convert_with(&PropertyKind::try_from)
     }
 }
 
@@ -629,46 +623,17 @@ impl TryFrom<SongFormatFile> for SongFormat {
 impl Default for SongFormatFile {
     fn default() -> Self {
         Self(vec![
+            PropertyFile::new(PropertyKindFileOrText::Group(vec![
+                PropertyFile::property(SongPropertyFile::Track),
+                PropertyFile::text(" "),
+            ])),
             PropertyFile {
-                kind: PropertyKindFileOrText::Group(vec![
-                    PropertyFile {
-                        kind: PropertyKindFileOrText::Property(SongPropertyFile::Track),
-                        style: None,
-                        default: None,
-                    },
-                    PropertyFile {
-                        kind: PropertyKindFileOrText::Text(" ".to_string()),
-                        style: None,
-                        default: None,
-                    },
-                ]),
-                style: None,
-                default: None,
-            },
-            PropertyFile {
-                kind: PropertyKindFileOrText::Group(vec![
-                    PropertyFile {
-                        kind: PropertyKindFileOrText::Property(SongPropertyFile::Artist),
-                        style: None,
-                        default: None,
-                    },
-                    PropertyFile {
-                        kind: PropertyKindFileOrText::Text(" - ".to_string()),
-                        style: None,
-                        default: None,
-                    },
-                    PropertyFile {
-                        kind: PropertyKindFileOrText::Property(SongPropertyFile::Title),
-                        style: None,
-                        default: None,
-                    },
-                ]),
-                style: None,
-                default: Some(Box::new(PropertyFile {
-                    kind: PropertyKindFileOrText::Property(SongPropertyFile::Filename),
-                    style: None,
-                    default: None,
-                })),
+                default: Some(Box::new(PropertyFile::property(SongPropertyFile::Filename))),
+                ..PropertyFile::new(PropertyKindFileOrText::Group(vec![
+                    PropertyFile::property(SongPropertyFile::Artist),
+                    PropertyFile::text(" - "),
+                    PropertyFile::property(SongPropertyFile::Title),
+                ]))
             },
         ])
     }

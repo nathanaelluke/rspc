@@ -59,18 +59,15 @@ impl Default for VolumeSliderConfigFile {
             symbols: Symbols::default(),
             filled_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             thumb_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             track_style: Some(StyleFile {
                 fg: Some("dark_gray".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
         }
     }

@@ -39,9 +39,10 @@ pub(super) struct InputGroups {
     search_button: bool,
     initial_fold_case: bool,
     initial_strip_diacritics: bool,
+    initial_search_mode: SearchMode,
 
     focused_idx: usize,
-    pub area: Rect,
+    area: Rect,
 
     text_style: Style,
     separator_style: Style,
@@ -77,7 +78,7 @@ impl InputGroups {
             inputs.push(InputType::Textbox(TextboxInput {
                 key: "",
                 filter_key: Some(tag.value.clone()),
-                label: format!("{:<18}:", tag.label),
+                label: tag.label.clone(),
                 initial_value: None,
                 buffer_id: BufferId::new(),
             }));
@@ -86,11 +87,11 @@ impl InputGroups {
         if custom_query {
             inputs.push(InputType::Separator);
             let buffer_id = BufferId::new();
-            ctx.input.create_buffer(buffer_id, None);
+            ctx.input.create_buffer(buffer_id, "");
             inputs.push(InputType::Textbox(TextboxInput {
                 key: CUSTOM_QUERY_KEY,
                 filter_key: None,
-                label: format!("{:<18}:", "Query"),
+                label: "Query".to_owned(),
                 initial_value: None,
                 buffer_id,
             }));
@@ -100,15 +101,15 @@ impl InputGroups {
             inputs.push(InputType::Separator);
             inputs.push(InputType::Spinner(SpinnerInput {
                 key: RATING_MODE_KEY,
-                label: format!("{:<18}:", "Rating"),
+                label: "Rating".to_owned(),
             }));
 
             let buffer_id = BufferId::new();
-            ctx.input.create_buffer(buffer_id, Some("0"));
-            inputs.push(InputType::Numberbox(TextboxInput {
+            ctx.input.create_buffer(buffer_id, "0");
+            inputs.push(InputType::Textbox(TextboxInput {
                 key: RATING_VALUE_KEY,
                 filter_key: None,
-                label: format!("{:<18}:", "Value"),
+                label: "Value".to_owned(),
                 initial_value: Some("0".to_owned()),
                 buffer_id,
             }));
@@ -116,7 +117,7 @@ impl InputGroups {
             inputs.push(InputType::Separator);
             inputs.push(InputType::Spinner(SpinnerInput {
                 key: LIKE_KEY,
-                label: format!("{:<18}:", "Liked"),
+                label: "Liked".to_owned(),
             }));
         }
 
@@ -124,16 +125,16 @@ impl InputGroups {
 
         inputs.push(InputType::Spinner(SpinnerInput {
             key: SEARCH_MODE_KEY,
-            label: format!("{:<18}:", "Search mode"),
+            label: "Search mode".to_owned(),
         }));
         inputs.push(InputType::Spinner(SpinnerInput {
             key: FOLD_CASE_KEY,
-            label: format!("{:<18}:", "Case sensitive"),
+            label: "Case sensitive".to_owned(),
         }));
         if strip_diacritics_supported {
             inputs.push(InputType::Spinner(SpinnerInput {
                 key: STRIP_DIACRITICS_KEY,
-                label: format!("{:<18}:", "Ignore diacritics"),
+                label: "Ignore diacritics".to_owned(),
             }));
         }
 
@@ -160,6 +161,7 @@ impl InputGroups {
             search_button,
             initial_fold_case,
             initial_strip_diacritics,
+            initial_search_mode: search_config.mode.into(),
 
             text_style,
             separator_style,
@@ -187,26 +189,19 @@ impl InputGroups {
         self.textbox_value(CUSTOM_QUERY_KEY, ctx)
     }
 
-    pub fn is_rating_filter_active(&self) -> bool {
-        !matches!(self.rating_mode, RatingMode::Any)
-    }
-
     pub fn rating_filter(
         &self,
         ctx: &Ctx,
     ) -> Result<Option<StickerFilter>, std::num::ParseIntError> {
-        let value = self.rating_value(ctx);
-        let value = if value.is_empty() {
-            0
-        } else {
-            value.trim().parse()?
+        let filter = match self.rating_mode {
+            RatingMode::Any => return Ok(None),
+            RatingMode::Equals => StickerFilter::EqualsInt,
+            RatingMode::GreaterThan => StickerFilter::GreaterThanInt,
+            RatingMode::LessThan => StickerFilter::LessThanInt,
         };
-        Ok(match self.rating_mode {
-            RatingMode::Equals => Some(StickerFilter::EqualsInt(value)),
-            RatingMode::GreaterThan => Some(StickerFilter::GreaterThanInt(value)),
-            RatingMode::LessThan => Some(StickerFilter::LessThanInt(value)),
-            RatingMode::Any => None,
-        })
+        let value = self.rating_value(ctx);
+        let value = if value.is_empty() { 0 } else { value.parse()? };
+        Ok(Some(filter(value)))
     }
 
     pub fn liked_filter(&self) -> Option<StickerFilter> {
@@ -240,7 +235,7 @@ impl InputGroups {
 
     pub fn activate_focused(&mut self, ctx: &Ctx) -> ActionResult {
         match &mut self.inputs[self.focused_idx] {
-            InputType::Textbox(input) | InputType::Numberbox(input) => {
+            InputType::Textbox(input) => {
                 if ctx.input.is_active(input.buffer_id) {
                     ctx.input.normal_mode();
                 } else if ctx.input.is_normal_mode() {
@@ -305,7 +300,7 @@ impl InputGroups {
     fn reset_item(&mut self, idx: usize, ctx: &Ctx) {
         if let Some(input) = self.inputs.get_mut(idx) {
             match input {
-                InputType::Textbox(input) | InputType::Numberbox(input) => {
+                InputType::Textbox(input) => {
                     if let Some(init) = &input.initial_value {
                         ctx.input.set_buffer(init.clone(), input.buffer_id);
                     } else {
@@ -315,12 +310,18 @@ impl InputGroups {
                 InputType::Spinner(spinner) => match spinner.key {
                     FOLD_CASE_KEY => {
                         self.fold_case = self.initial_fold_case;
+                        if !self.fold_case {
+                            self.strip_diacritics = false;
+                        }
                     }
                     STRIP_DIACRITICS_KEY => {
                         self.strip_diacritics = self.initial_strip_diacritics;
+                        if self.strip_diacritics {
+                            self.fold_case = true;
+                        }
                     }
                     SEARCH_MODE_KEY => {
-                        self.search_mode = SearchMode::default();
+                        self.search_mode = self.initial_search_mode;
                     }
                     RATING_MODE_KEY => {
                         self.rating_mode = RatingMode::default();
@@ -331,6 +332,15 @@ impl InputGroups {
                     _ => {}
                 },
                 InputType::Button(_) | InputType::Separator => {}
+            }
+        }
+    }
+
+    /// Forget what was typed, because this form is about to be replaced.
+    pub fn destroy_buffers(&self, ctx: &Ctx) {
+        for input in &self.inputs {
+            if let InputType::Textbox(input) = input {
+                ctx.input.destroy_buffer(input.buffer_id);
             }
         }
     }
@@ -346,7 +356,7 @@ impl InputGroups {
     }
 
     pub fn enter_insert_mode(&mut self, ctx: &Ctx) {
-        if let InputType::Textbox(input) | InputType::Numberbox(input) = self.focused() {
+        if let InputType::Textbox(input) = self.focused() {
             ctx.input.insert_mode(input.buffer_id);
         }
     }
@@ -389,22 +399,26 @@ impl InputGroups {
         }
     }
 
-    pub fn focus_input_at(&mut self, position: Position) {
+    /// Whether there is an input at this position.
+    pub fn focus_input_at(&mut self, position: Position) -> bool {
         if !self.area.contains(position) {
-            return;
+            return false;
         }
         let y = (position.y - self.area.y) as usize;
 
-        if let Some(input) = self.inputs.get(y)
-            && !matches!(input, InputType::Separator)
-        {
+        let found = self
+            .inputs
+            .get(y)
+            .is_some_and(|input| !matches!(input, InputType::Separator));
+        if found {
             self.focused_idx = y;
         }
+        found
     }
 
     fn textbox_value(&self, key: &str, ctx: &Ctx) -> Option<String> {
         for input in &self.inputs {
-            if let InputType::Textbox(input) | InputType::Numberbox(input) = input
+            if let InputType::Textbox(input) = input
                 && input.key == key
             {
                 return Some(ctx.input.value(input.buffer_id).trim().to_owned());
@@ -417,7 +431,6 @@ impl InputGroups {
 #[derive(Debug)]
 pub(super) enum InputType {
     Textbox(TextboxInput),
-    Numberbox(TextboxInput),
     Spinner(SpinnerInput),
     Button(ButtonInput),
     Separator,
@@ -553,9 +566,7 @@ impl InputGroups {
             .inputs
             .iter()
             .filter_map(|input| match input {
-                InputType::Textbox(input) | InputType::Numberbox(input) => {
-                    Some(input.label.as_str())
-                }
+                InputType::Textbox(input) => Some(input.label.as_str()),
                 InputType::Spinner(input) => Some(input.label.as_str()),
                 _ => None,
             })
@@ -563,56 +574,24 @@ impl InputGroups {
             .max()
             .unwrap_or(0)
             .min(usize::from(area.width.saturating_sub(11)));
-        let mut remaining_height = area.height as usize;
+        let rows = usize::from(area.height);
         area.height = 1;
-        for (idx, input) in self.inputs.iter().enumerate() {
-            if remaining_height == 0 {
-                break;
-            }
-
+        for (idx, input) in self.inputs.iter().enumerate().take(rows) {
             let is_focused = idx == self.focused_idx;
 
             match input {
                 InputType::Textbox(input) => {
                     let label = aligned_label(&input.label, label_width);
+                    let active = is_focused && ctx.input.is_active(input.buffer_id);
                     let widget = Input::builder()
                         .ctx(ctx)
                         .buffer_id(input.buffer_id)
                         .borderless(true)
                         .label(&label)
                         .placeholder("<None>")
-                        .focused(is_focused && ctx.input.is_active(input.buffer_id));
+                        .focused(active);
 
-                    let widget = if ctx.input.is_active(input.buffer_id) && is_focused {
-                        widget
-                            .label_style(self.highlight_item_style)
-                            .input_style(self.text_style)
-                            .build()
-                    } else if is_focused {
-                        widget
-                            .label_style(self.current_item_style)
-                            .input_style(self.current_item_style)
-                            .build()
-                    } else {
-                        widget
-                            .label_style(self.text_style)
-                            .input_style(self.text_style)
-                            .build()
-                    };
-
-                    widget.render(area, buf);
-                }
-                InputType::Numberbox(input) => {
-                    let label = aligned_label(&input.label, label_width);
-                    let widget = Input::builder()
-                        .ctx(ctx)
-                        .buffer_id(input.buffer_id)
-                        .borderless(true)
-                        .label(&label)
-                        .placeholder("<None>")
-                        .focused(is_focused && ctx.input.is_active(input.buffer_id));
-
-                    let widget = if ctx.input.is_active(input.buffer_id) && is_focused {
+                    let widget = if active {
                         widget
                             .label_style(self.highlight_item_style)
                             .input_style(self.text_style)
@@ -690,7 +669,6 @@ impl InputGroups {
                 }
             }
             area.y += 1;
-            remaining_height = remaining_height.saturating_sub(1);
         }
     }
 }
@@ -700,6 +678,15 @@ mod tests {
     use super::*;
     use crate::tests::fixtures::ctx;
     use rstest::rstest;
+
+    #[rstest]
+    fn reset_restores_the_configured_search_mode(mut ctx: Ctx) {
+        std::sync::Arc::make_mut(&mut ctx.config).search.mode = FilterKindFile::Exact;
+        let mut pane = super::super::SearchPane::new(&ctx);
+        pane.inputs.search_mode = SearchMode::Regex;
+        pane.inputs.reset_all(&ctx);
+        assert_eq!(pane.inputs.search_mode, SearchMode::Exact);
+    }
 
     #[rstest]
     fn narrow_search_forms_keep_values_and_colons_visible(ctx: Ctx) {

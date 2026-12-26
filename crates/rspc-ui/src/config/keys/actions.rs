@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fmt::Write, ops::Range, sync::Arc};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use itertools::Itertools;
 use strum::{Display, EnumDiscriminants, VariantArray};
 
@@ -8,7 +8,7 @@ use super::ToDescription;
 use crate::{
     config::{tabs::TabName, utils::tilde_expand},
     mpd::{QueuePosition, commands::Song},
-    shared::{macros::status_warn, song_ext::SongsExt},
+    shared::song_ext::SongsExt,
 };
 
 // Global actions
@@ -237,66 +237,6 @@ impl ToDescription for GlobalAction {
     }
 }
 
-// Albums actions
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
-pub enum AlbumsActionsFile {}
-
-#[derive(Debug, Display, Clone, Copy, PartialEq)]
-pub enum AlbumsActions {}
-
-impl From<AlbumsActionsFile> for AlbumsActions {
-    fn from(_value: AlbumsActionsFile) -> Self {
-        unreachable!()
-    }
-}
-
-impl ToDescription for AlbumsActions {
-    fn to_description(&self) -> Cow<'static, str> {
-        "".into()
-    }
-}
-
-// Artists actions
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
-pub enum ArtistsActionsFile {}
-
-#[derive(Debug, Display, Clone, Copy, PartialEq)]
-pub enum ArtistsActions {}
-
-impl ToDescription for ArtistsActions {
-    fn to_description(&self) -> Cow<'static, str> {
-        "".into()
-    }
-}
-
-impl From<ArtistsActionsFile> for ArtistsActions {
-    fn from(_value: ArtistsActionsFile) -> Self {
-        unreachable!()
-    }
-}
-
-// Directories actions
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
-pub enum DirectoriesActionsFile {}
-
-#[derive(Debug, Display, Clone, Copy, PartialEq)]
-pub enum DirectoriesActions {}
-
-impl ToDescription for DirectoriesActions {
-    fn to_description(&self) -> Cow<'static, str> {
-        "".into()
-    }
-}
-
-impl From<DirectoriesActionsFile> for DirectoriesActions {
-    fn from(_value: DirectoriesActionsFile) -> Self {
-        unreachable!()
-    }
-}
-
 // Logs actions
 #[cfg(debug_assertions)]
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
@@ -306,7 +246,6 @@ pub enum LogsActionsFile {
 }
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq)]
 pub enum LogsActions {
     Clear,
@@ -401,7 +340,7 @@ impl ToDescription for QueueActions {
             }
             QueueActions::Shuffle => "Shuffles the current queue".into(),
             QueueActions::SortByColumn(idx) => {
-                format!("Sort the queue by the {idx}. column").into()
+                format!("Sort the queue by column {}", idx + 1).into()
             }
         }
     }
@@ -472,7 +411,7 @@ pub enum AddKind {
 impl std::fmt::Display for AddKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AddKind::Modal(modal) => write!(f, "Modal with options {:?} options", modal.len()),
+            AddKind::Modal(modal) => write!(f, "Modal with {} options", modal.len()),
             AddKind::Action(opts) => write!(
                 f,
                 "position: {}, autoplay: {}, all: {}",
@@ -484,46 +423,35 @@ impl std::fmt::Display for AddKind {
 
 impl Default for AddKind {
     fn default() -> Self {
+        let option = |label: &str, position, autoplay| {
+            let options = AddOpts {
+                autoplay,
+                position,
+                all: false,
+            };
+            (label.to_owned(), options)
+        };
         AddKind::Modal(vec![
-            (
-                "At the end of queue".into(),
-                AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::EndOfQueue,
-                    all: false,
-                },
+            option(
+                "At the end of queue",
+                Position::EndOfQueue,
+                AutoplayKind::None,
             ),
-            (
-                "At the start of queue".into(),
-                AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::StartOfQueue,
-                    all: false,
-                },
+            option(
+                "At the start of queue",
+                Position::StartOfQueue,
+                AutoplayKind::None,
             ),
-            (
-                "After the current song".into(),
-                AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::AfterCurrentSong,
-                    all: false,
-                },
+            option(
+                "After the current song",
+                Position::AfterCurrentSong,
+                AutoplayKind::None,
             ),
-            (
-                "Replace the queue".into(),
-                AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::Replace,
-                    all: false,
-                },
-            ),
-            (
-                "Replace the queue and play".into(),
-                AddOpts {
-                    autoplay: AutoplayKind::First,
-                    position: Position::Replace,
-                    all: false,
-                },
+            option("Replace the queue", Position::Replace, AutoplayKind::None),
+            option(
+                "Replace the queue and play",
+                Position::Replace,
+                AutoplayKind::First,
             ),
         ])
     }
@@ -565,50 +493,28 @@ impl AddOpts {
         current_song_idx: Option<usize>,
         hovered_song_idx: Option<usize>,
     ) -> anyhow::Result<(Option<usize>, Option<QueuePosition>)> {
-        let ranges = queue.to_album_ranges().collect_vec();
         Ok((
-            self.autoplay_idx(queue, current_song_idx, hovered_song_idx, &ranges)?,
-            self.queue_position(current_song_idx, &ranges)?,
+            self.autoplay_idx(queue, current_song_idx, hovered_song_idx)?,
+            self.queue_position(queue, current_song_idx)?,
         ))
     }
 
     fn queue_position(
         self,
+        queue: &[Song],
         current_song_idx: Option<usize>,
-        same_album_ranges: &[Range<usize>],
     ) -> anyhow::Result<Option<QueuePosition>> {
-        macro_rules! find_range_or_bail {
-            ($curr_idx:expr) => {
-                same_album_ranges
-                    .iter()
-                    .find(|range| range.contains(&$curr_idx))
-                    .ok_or_else(|| anyhow::anyhow!("Current song's album range not found"))?
-            };
-        }
         Ok(match self.position {
             Position::AfterCurrentSong => Some(QueuePosition::RelativeAdd(0)),
             Position::BeforeCurrentSong => Some(QueuePosition::RelativeSub(0)),
-            Position::AfterCurrentAlbum => {
-                let Some(current_song_idx) = current_song_idx else {
-                    bail!("No current song to queue after its album");
-                };
-
-                let range = find_range_or_bail!(current_song_idx);
-
-                Some(QueuePosition::Absolute(range.end))
-            }
-            Position::BeforeCurrentAlbum => {
-                let Some(current_song_idx) = current_song_idx else {
-                    bail!("No current song to queue before its album");
-                };
-
-                let range = find_range_or_bail!(current_song_idx);
-
-                Some(QueuePosition::Absolute(range.start))
-            }
+            Position::AfterCurrentAlbum => Some(QueuePosition::Absolute(
+                current_album(queue, current_song_idx)?.end,
+            )),
+            Position::BeforeCurrentAlbum => Some(QueuePosition::Absolute(
+                current_album(queue, current_song_idx)?.start,
+            )),
             Position::StartOfQueue => Some(QueuePosition::Absolute(0)),
-            Position::EndOfQueue => None,
-            Position::Replace => None,
+            Position::EndOfQueue | Position::Replace => None,
         })
     }
 
@@ -617,134 +523,36 @@ impl AddOpts {
         queue: &[Song],
         current_song_idx: Option<usize>,
         hovered_song_idx: Option<usize>,
-        same_album_ranges: &[Range<usize>],
     ) -> anyhow::Result<Option<usize>> {
-        let queue_len = queue.len();
-        macro_rules! find_range_or_bail {
-            ($curr_idx:expr) => {
-                same_album_ranges
-                    .iter()
-                    .find(|range| range.contains(&$curr_idx))
-                    .ok_or_else(|| anyhow::anyhow!("Current song's album range not found"))?
-            };
-        }
-        Ok(match (self.autoplay, current_song_idx, hovered_song_idx) {
-            (AutoplayKind::First, Some(curr), _) => match self.position {
-                Position::AfterCurrentSong => Some(curr + 1),
-                Position::BeforeCurrentSong => Some(curr),
-                Position::AfterCurrentAlbum => same_album_ranges
-                    .iter()
-                    .find(|range| range.contains(&curr))
-                    .map(|album_range| album_range.end)
-                    .or_else(|| {
-                        status_warn!("Current song's album range not found");
-                        None
-                    }),
-                Position::BeforeCurrentAlbum => same_album_ranges
-                    .iter()
-                    .find(|range| range.contains(&curr))
-                    .map(|album_range| album_range.start)
-                    .or_else(|| {
-                        status_warn!("Current song's album range not found");
-                        None
-                    }),
-                Position::StartOfQueue => Some(0),
-                Position::EndOfQueue => Some(queue_len),
-                Position::Replace => Some(0),
-            },
-            (AutoplayKind::First, None, _) => match self.position {
-                Position::AfterCurrentSong => {
-                    bail!("No current song to queue after");
-                }
-                Position::BeforeCurrentSong => {
-                    bail!("No current song to queue before");
-                }
-                Position::AfterCurrentAlbum => {
-                    bail!("No current song to queue after its album");
-                }
-                Position::BeforeCurrentAlbum => {
-                    bail!("No current song to queue before its album");
-                }
-                Position::StartOfQueue => Some(0),
-                Position::EndOfQueue => Some(queue_len),
-                Position::Replace => Some(0),
-            },
-            (AutoplayKind::Hovered, curr, hovered) => match self.position {
-                Position::AfterCurrentSong => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue after");
-                    };
-
-                    hovered.map(|i| i + 1 + current_song_idx)
-                }
-                Position::BeforeCurrentSong => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue before");
-                    };
-
-                    hovered.map(|i| i + current_song_idx)
-                }
-                Position::AfterCurrentAlbum => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue after its album");
-                    };
-
-                    let range = find_range_or_bail!(current_song_idx);
-                    hovered.map(|i| i + range.end)
-                }
-                Position::BeforeCurrentAlbum => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue before its album");
-                    };
-
-                    let range = find_range_or_bail!(current_song_idx);
-                    hovered.map(|i| i + range.start)
-                }
-                Position::StartOfQueue => hovered,
-                Position::EndOfQueue => hovered.map(|i| i + queue_len),
-                Position::Replace => hovered,
-            },
-            (AutoplayKind::HoveredOrFirst, curr, hovered) => match self.position {
-                Position::AfterCurrentSong => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue after");
-                    };
-
-                    hovered
-                        .map(|i| i + 1 + current_song_idx)
-                        .or(Some(current_song_idx + 1))
-                }
-                Position::BeforeCurrentSong => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue before");
-                    };
-                    hovered
-                        .map(|i| i + current_song_idx)
-                        .or(Some(current_song_idx))
-                }
-                Position::AfterCurrentAlbum => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue after its album");
-                    };
-
-                    let range = find_range_or_bail!(current_song_idx);
-                    hovered.map(|i| i + range.end).or(Some(range.end))
-                }
-                Position::BeforeCurrentAlbum => {
-                    let Some(current_song_idx) = curr else {
-                        bail!("No current song to queue before its album");
-                    };
-
-                    let range = find_range_or_bail!(current_song_idx);
-                    hovered.map(|i| i + range.start).or(Some(range.start))
-                }
-                Position::StartOfQueue => hovered.or(Some(0)),
-                Position::EndOfQueue => hovered.map(|i| i + queue_len).or(Some(queue_len)),
-                Position::Replace => hovered.or(Some(0)),
-            },
-            (AutoplayKind::None, _, _) => None,
-        })
+        let offset = match self.autoplay {
+            AutoplayKind::First => Some(0),
+            AutoplayKind::Hovered => hovered_song_idx,
+            AutoplayKind::HoveredOrFirst => Some(hovered_song_idx.unwrap_or(0)),
+            AutoplayKind::None => return Ok(None),
+        };
+        let first_added = match self.position {
+            Position::AfterCurrentSong => {
+                current_song_idx.context("No current song to queue after")? + 1
+            }
+            Position::BeforeCurrentSong => {
+                current_song_idx.context("No current song to queue before")?
+            }
+            Position::AfterCurrentAlbum => current_album(queue, current_song_idx)?.end,
+            Position::BeforeCurrentAlbum => current_album(queue, current_song_idx)?.start,
+            Position::StartOfQueue | Position::Replace => 0,
+            Position::EndOfQueue => queue.len(),
+        };
+        Ok(offset.map(|offset| first_added + offset))
     }
+}
+
+/// The queue positions of the album that the current song is part of.
+fn current_album(queue: &[Song], current_song_idx: Option<usize>) -> anyhow::Result<Range<usize>> {
+    let current = current_song_idx.context("No current song to queue around its album")?;
+    queue
+        .to_album_ranges()
+        .find(|range| range.contains(&current))
+        .context("Current song's album range not found")
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
@@ -766,7 +574,7 @@ pub enum RateKind {
 impl Default for RateKind {
     fn default() -> Self {
         RateKind::Modal {
-            values: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            values: crate::config::defaults::rating_options(),
             custom: true,
             like: true,
         }
@@ -782,17 +590,32 @@ pub enum DuplicateStrategy {
     Ask,
 }
 
+impl DuplicateStrategy {
+    fn description(self) -> &'static str {
+        match self {
+            Self::All => "All songs will be added if any already exist in the target playlist.",
+            Self::None => "No songs will be added if any already exist in the target playlist.",
+            Self::NonDuplicate => {
+                "Only non-duplicate songs will be added if any already exist in the target playlist."
+            }
+            Self::Ask => {
+                "A modal asking what to do will be shown if any songs already exist in the target playlist."
+            }
+        }
+    }
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub enum SaveKind {
     Modal {
-        #[serde(default = "crate::config::defaults::bool::<false>")]
+        #[serde(default)]
         all: bool,
         #[serde(default)]
         duplicates_strategy: DuplicateStrategy,
     },
     Playlist {
         name: String,
-        #[serde(default = "crate::config::defaults::bool::<false>")]
+        #[serde(default)]
         all: bool,
         #[serde(default)]
         duplicates_strategy: DuplicateStrategy,
@@ -802,14 +625,14 @@ pub enum SaveKind {
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub enum DeleteKind {
     Modal {
-        #[serde(default = "crate::config::defaults::bool::<false>")]
+        #[serde(default)]
         all: bool,
         #[serde(default = "crate::config::defaults::bool::<true>")]
         confirmation: bool,
     },
     Playlist {
         name: String,
-        #[serde(default = "crate::config::defaults::bool::<false>")]
+        #[serde(default)]
         all: bool,
         #[serde(default = "crate::config::defaults::bool::<true>")]
         confirmation: bool,
@@ -964,6 +787,15 @@ pub enum CommonAction {
     },
 }
 
+fn like_description(current: bool, state: &str) -> Cow<'static, str> {
+    let song = if current {
+        "the currently playing song"
+    } else {
+        "the song under the cursor"
+    };
+    format!("Set the like state of {song} to {state}").into()
+}
+
 impl ToDescription for CommonAction {
     fn to_description(&self) -> Cow<'static, str> {
         match self {
@@ -1052,23 +884,9 @@ impl ToDescription for CommonAction {
                     format!("Set song rating to {val}")
                 }.into()
             }
-            CommonAction::Rate { kind: k @ RateKind::Like() | k @ RateKind::Dislike() | k @ RateKind::Neutral(), current , .. } => {
-                let mut buf = String::from("Set the ");
-                if *current {
-                    buf.push_str("currently playing song's");
-                } else {
-                    buf.push_str("song's under the cursor");
-                }
-                buf.push_str(" like state to ");
-                match k {
-                    RateKind::Like() => buf.push_str("like"),
-                    RateKind::Dislike() => buf.push_str("dislike"),
-                    RateKind::Neutral() => buf.push_str("neutral"),
-                    _ => {}
-                }
-
-                buf.into()
-            },
+            CommonAction::Rate { kind: RateKind::Like(), current, .. } => like_description(*current, "like"),
+            CommonAction::Rate { kind: RateKind::Dislike(), current, .. } => like_description(*current, "dislike"),
+            CommonAction::Rate { kind: RateKind::Neutral(), current, .. } => like_description(*current, "neutral"),
             CommonAction::Save { kind: SaveKind::Modal { all, duplicates_strategy } } => {
                 let mut buf = String::from("Open a modal popup with options to save ");
                 if *all {
@@ -1078,13 +896,7 @@ impl ToDescription for CommonAction {
                 }
                 buf.push_str(" to either a new or existing playlist. ");
 
-                match duplicates_strategy {
-                    DuplicateStrategy::All => buf.push_str("All songs will all be added"),
-                    DuplicateStrategy::None => buf.push_str("No songs will be added"),
-                    DuplicateStrategy::NonDuplicate => buf.push_str("Only non-duplicate songs will be added"),
-                    DuplicateStrategy::Ask => buf.push_str("A modal asking what to do will be shown"),
-                }
-                buf.push_str(" if any songs already exist in the target playlist.");
+                buf.push_str(duplicates_strategy.description());
 
                 buf.into()
             },
@@ -1098,13 +910,7 @@ impl ToDescription for CommonAction {
 
                 write!(buf, " to playlist '{name}'. ").expect("Write to string buf should never fail.");
 
-                match duplicates_strategy {
-                    DuplicateStrategy::All => buf.push_str("All songs will all be added"),
-                    DuplicateStrategy::None => buf.push_str("No songs will be added"),
-                    DuplicateStrategy::NonDuplicate => buf.push_str("Only non-duplicate songs will be added"),
-                    DuplicateStrategy::Ask => buf.push_str("A modal asking what to do will be shown"),
-                }
-                buf.push_str(" if any songs already exist in the target playlist.");
+                buf.push_str(duplicates_strategy.description());
 
                 buf.into()
             }
@@ -1150,6 +956,13 @@ impl TryFrom<CommonActionFile> for CommonAction {
     type Error = anyhow::Error;
 
     fn try_from(value: CommonActionFile) -> Result<Self, Self::Error> {
+        let add = |position, all| CommonAction::AddOptions {
+            kind: AddKind::Action(AddOpts {
+                autoplay: AutoplayKind::None,
+                position,
+                all,
+            }),
+        };
         Ok(match value {
             CommonActionFile::ToggleLikedSongs => CommonAction::ToggleLikedSongs,
             CommonActionFile::AddToLikedSongs { current } => {
@@ -1175,48 +988,12 @@ impl TryFrom<CommonActionFile> for CommonAction {
             CommonActionFile::Select => CommonAction::Select,
             CommonActionFile::SelectRange => CommonAction::SelectRange,
             CommonActionFile::InvertSelection => CommonAction::InvertSelection,
-            CommonActionFile::Add => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::EndOfQueue,
-                    all: false,
-                }),
-            },
-            CommonActionFile::AddReplace => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::Replace,
-                    all: false,
-                }),
-            },
-            CommonActionFile::Insert => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::AfterCurrentSong,
-                    all: false,
-                }),
-            },
-            CommonActionFile::InsertAll => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::AfterCurrentSong,
-                    all: true,
-                }),
-            },
-            CommonActionFile::AddAll => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::EndOfQueue,
-                    all: true,
-                }),
-            },
-            CommonActionFile::AddAllReplace => CommonAction::AddOptions {
-                kind: AddKind::Action(AddOpts {
-                    autoplay: AutoplayKind::None,
-                    position: Position::Replace,
-                    all: true,
-                }),
-            },
+            CommonActionFile::Add => add(Position::EndOfQueue, false),
+            CommonActionFile::AddReplace => add(Position::Replace, false),
+            CommonActionFile::Insert => add(Position::AfterCurrentSong, false),
+            CommonActionFile::InsertAll => add(Position::AfterCurrentSong, true),
+            CommonActionFile::AddAll => add(Position::EndOfQueue, true),
+            CommonActionFile::AddAllReplace => add(Position::Replace, true),
             CommonActionFile::Delete => CommonAction::Delete,
             CommonActionFile::Rename => CommonAction::Rename,
             CommonActionFile::Close => CommonAction::Close,
@@ -1247,17 +1024,11 @@ impl TryFrom<CommonActionFile> for CommonAction {
                             );
                         }
 
-                        if !values.is_empty() {
-                            if let Some(min) = values.iter().min()
-                                && *min < min_rating
-                            {
-                                bail!("Rating must be at least {min_rating}");
-                            }
-                            if let Some(max) = values.iter().max()
-                                && *max > max_rating
-                            {
-                                bail!("Rating must be at most {max_rating}");
-                            }
+                        if values.iter().any(|value| *value < min_rating) {
+                            bail!("Rating must be at least {min_rating}");
+                        }
+                        if values.iter().any(|value| *value > max_rating) {
+                            bail!("Rating must be at most {max_rating}");
                         }
                     }
                     RateKind::Value(v) if *v < min_rating || *v > max_rating => {
@@ -1280,20 +1051,15 @@ impl TryFrom<CommonActionFile> for CommonAction {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
-pub enum SearchActionsFile {}
+#[cfg(test)]
+mod tests {
+    use super::{QueueActions, QueueActionsFile, ToDescription};
 
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq)]
-pub enum SearchActions {}
-
-impl ToDescription for SearchActions {
-    fn to_description(&self) -> Cow<'static, str> {
-        "".into()
-    }
-}
-
-impl From<SearchActionsFile> for SearchActions {
-    fn from(_value: SearchActionsFile) -> Self {
-        unreachable!()
+    #[test]
+    fn sort_by_column_is_described_with_the_configured_number() {
+        let action = QueueActions::try_from(QueueActionsFile::SortByColumn(1)).expect("column 1");
+        assert_eq!(action, QueueActions::SortByColumn(0));
+        assert_eq!(action.to_description(), "Sort the queue by column 1");
+        assert!(QueueActions::try_from(QueueActionsFile::SortByColumn(0)).is_err());
     }
 }

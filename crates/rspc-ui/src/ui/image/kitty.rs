@@ -10,13 +10,12 @@ use flate2::Compression;
 use itertools::Itertools;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 
-use super::{Backend, csi_move};
+use super::csi_move;
 use crate::{
     config::{
         Size,
         album_art::{HorizontalAlign, VerticalAlign},
     },
-    ctx::Ctx,
     shared::{
         image::{create_aligned_area, get_gif_frames, resize_image},
         terminal::{Emulator, TERMINAL},
@@ -75,12 +74,8 @@ impl Kitty {
             }
         }
     }
-}
 
-impl Backend for Kitty {
-    type EncodedData = Arc<Data>;
-
-    fn hide(
+    pub fn hide(
         &mut self,
         w: &mut impl Write,
         area: Rect,
@@ -95,7 +90,7 @@ impl Backend for Kitty {
         Ok(())
     }
 
-    fn display(&mut self, w: &mut impl Write, data: &Self::EncodedData, _ctx: &Ctx) -> Result<()> {
+    pub fn display(&mut self, w: &mut impl Write, data: &Arc<Data>) -> Result<()> {
         let cached = self
             .uploaded
             .as_ref()
@@ -103,14 +98,7 @@ impl Backend for Kitty {
         let area = match data.as_ref() {
             Data::ImageData(image) => {
                 if !cached {
-                    transfer_image_data(
-                        w,
-                        &image.content,
-                        image.img_width,
-                        image.img_height,
-                        image.aligned_area,
-                        self.unicode_placeholders,
-                    )?;
+                    transfer_image_data(w, image, self.unicode_placeholders)?;
                 }
                 image.aligned_area
             }
@@ -137,22 +125,22 @@ impl Backend for Kitty {
         Ok(())
     }
 
-    fn cleanup(self: Box<Self>, _area: Rect) -> Result<()> {
-        let writer = crate::shared::terminal::TERMINAL.writer();
-        let mut writer = writer.lock();
+    pub fn cleanup(writer: &mut impl Write) -> Result<()> {
         // Delete only our image, including the retained virtual placement.
         tmux_write!(writer, "\x1b_Ga=d,d=I,i=1,q=2\x1b\\")?;
         writer.flush()?;
         Ok(())
     }
+}
 
-    fn create_data(
+impl Data {
+    pub fn new(
         image_data: &[u8],
         area: Rect,
         max_size: Size,
         halign: HorizontalAlign,
         valign: VerticalAlign,
-    ) -> Result<Self::EncodedData> {
+    ) -> Result<Self> {
         let start_time = Instant::now();
         log::debug!(bytes = image_data.len(); "Compressing image data");
 
@@ -174,13 +162,12 @@ impl Backend for Kitty {
             let aligned_area =
                 create_aligned_area(area, (width, height), max_size, halign, valign).area;
 
-            Ok(Arc::new(Data::AnimationData(AnimationData {
+            Ok(Data::AnimationData(AnimationData {
                 frames,
-                is_compressed: false,
                 img_width: width,
                 img_height: height,
                 aligned_area,
-            })))
+            }))
         } else {
             let (image, aligned_area) = resize_image(image_data, area, max_size, halign, valign)?;
 
@@ -194,12 +181,12 @@ impl Backend for Kitty {
             );
 
             log::debug!(input_bytes = image_data.len(), compressed_bytes = content.len(), duration:? = start_time.elapsed(); "Image data compression finished");
-            Ok(Arc::new(Data::ImageData(ImageData {
+            Ok(Data::ImageData(ImageData {
                 content,
                 aligned_area: aligned_area.area,
                 img_width: image.width(),
                 img_height: image.height(),
-            })))
+            }))
         }
     }
 }
@@ -212,7 +199,6 @@ fn transfer_animation_data(
     let start_time = Instant::now();
     let AnimationData {
         frames,
-        is_compressed,
         img_width,
         img_height,
         aligned_area,
@@ -220,56 +206,30 @@ fn transfer_animation_data(
 
     log::debug!(frames = frames.len(), img_width, img_height, aligned_area:?; "Transferring animation data");
 
-    if frames.len() < 2 {
-        log::warn!("Less than two frames, invalid animation data");
+    let Some((first, rest)) = frames.split_first() else {
         return Ok(());
-    }
+    };
 
-    let mut first_frame_iter = frames[0].content.chars().peekable();
-    let chunk: String = first_frame_iter.by_ref().take(4096).collect();
-
-    let m = i32::from(first_frame_iter.peek().is_some());
-    let delay = frames[0].delay;
-
-    // Create image and transfer first frame
-    let action = if unicode_placeholders { "T" } else { "t" };
-    let placeholder = u8::from(unicode_placeholders);
-    tmux_write!(
+    let placement = placement(unicode_placeholders, *aligned_area);
+    send_chunks(
         w,
-        "\x1b_Gi=1,f=32,U={placeholder},a={action},t=d,m={m},z={delay},q=2,s={img_width},v={img_height},c={cols},r={rows}{compression};{chunk}\x1b\\",
-        compression = if *is_compressed { ",o=z" } else { "" },
-        cols = aligned_area.width,
-        rows = aligned_area.height
+        &format!("i=1,f=32,{placement},t=d,q=2,s={img_width},v={img_height}"),
+        "q=2",
+        &first.content,
     )?;
-
-    // Transfer the rest of the first frame if any
-    while first_frame_iter.peek().is_some() {
-        let chunk: String = first_frame_iter.by_ref().take(4096).collect();
-        let m = i32::from(first_frame_iter.peek().is_some());
-        tmux_write!(w, "\x1b_Gi=1,m={m};{chunk}\x1b\\")?;
-    }
-
-    // Transfer rest of the frames, skip first because it was already
-    // transferred
-    for AnimationFrame { delay, content, .. } in frames.iter().skip(1) {
-        let mut frame_iter = content.chars().peekable();
-        let chunk: String = frame_iter.by_ref().take(4096).collect();
-
-        tmux_write!(
+    for AnimationFrame { delay, content } in rest {
+        send_chunks(
             w,
-            "\x1b_Gi=1,a=f,t=d,m={m},z={delay},q=2,s={img_width},v={img_height}{compression};{chunk}\x1b\\",
-            compression = if *is_compressed { ",o=z" } else { "" }
+            &format!("i=1,a=f,t=d,z={delay},q=2,s={img_width},v={img_height}"),
+            "a=f,i=1,q=2",
+            content,
         )?;
-
-        while frame_iter.peek().is_some() {
-            let chunk: String = frame_iter.by_ref().take(4096).collect();
-            let m = i32::from(frame_iter.peek().is_some());
-            tmux_write!(w, "\x1b_Ga=f,i=1,m={m};{chunk}\x1b\\")?;
-        }
     }
 
-    // Run the animation
-    tmux_write!(w, "\x1b_Ga=a,i=1,s=3\x1b\\")?;
+    // The delay of the first frame can only be set once the image exists.
+    let delay = first.delay;
+    tmux_write!(w, "\x1b_Ga=a,i=1,r=1,z={delay},q=2\x1b\\")?;
+    tmux_write!(w, "\x1b_Ga=a,i=1,s=3,q=2\x1b\\")?;
     log::debug!(duration:? = start_time.elapsed(); "Transfer finished");
 
     Ok(())
@@ -277,34 +237,58 @@ fn transfer_animation_data(
 
 fn transfer_image_data(
     w: &mut impl Write,
-    content: &str,
-    img_width: u32,
-    img_height: u32,
-    area: Rect,
+    image: &ImageData,
     unicode_placeholders: bool,
 ) -> Result<()> {
     let start_time = Instant::now();
+    let ImageData {
+        content,
+        img_width,
+        img_height,
+        aligned_area,
+    } = image;
     log::debug!(bytes = content.len(), img_width, img_height; "Transferring compressed image data");
-    let (first, remaining) = content.split_at(content.len().min(4096));
-    let more = u8::from(!remaining.is_empty());
-    let action = if unicode_placeholders { "T" } else { "t" };
-    let placeholder = u8::from(unicode_placeholders);
-    tmux_write!(
+    let placement = placement(unicode_placeholders, *aligned_area);
+    send_chunks(
         w,
-        "\x1b_Gi=1,f=32,U={placeholder},t=d,a={action},m={more},q=2,o=z,s={img_width},v={img_height},c={cols},r={rows};{first}\x1b\\",
-        cols = area.width,
-        rows = area.height
+        &format!("i=1,f=32,{placement},t=d,q=2,o=z,s={img_width},v={img_height}"),
+        "q=2",
+        content,
     )?;
-
-    let mut chunks = remaining.as_bytes().chunks(4096).peekable();
-    while let Some(chunk) = chunks.next() {
-        let chunk = std::str::from_utf8(chunk)?;
-        let m = u8::from(chunks.peek().is_some());
-        tmux_write!(w, "\x1b_Gm={m};{chunk}\x1b\\")?;
-    }
     log::debug!(duration:? = start_time.elapsed(); "Transfer finished");
 
     Ok(())
+}
+
+/// Placeholders need a virtual placement together with the image. Otherwise the
+/// image is only stored and placed later.
+fn placement(unicode_placeholders: bool, area: Rect) -> String {
+    let (placeholder, action) = if unicode_placeholders {
+        (1, "T")
+    } else {
+        (0, "t")
+    };
+    format!(
+        "U={placeholder},a={action},c={},r={}",
+        area.width, area.height
+    )
+}
+
+/// Send base64 content in chunks of the size that the protocol allows. The
+/// first one carries all control data, the others only `continuation`.
+fn send_chunks(w: &mut impl Write, control: &str, continuation: &str, content: &str) -> Result<()> {
+    let mut control = control;
+    let mut content = content;
+    loop {
+        let (chunk, remaining) = content.split_at(content.len().min(4096));
+        let more = u8::from(!remaining.is_empty());
+        tmux_write!(w, "\x1b_G{control},m={more};{chunk}\x1b\\")?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        control = continuation;
+        content = remaining;
+    }
 }
 
 #[derive(Debug)]
@@ -339,7 +323,6 @@ pub struct AnimationFrame {
 pub struct AnimationData {
     #[debug(skip)]
     frames: Vec<AnimationFrame>,
-    is_compressed: bool,
     img_width: u32,
     img_height: u32,
     aligned_area: Rect,
@@ -650,7 +633,6 @@ const GRID: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fixtures::ctx;
     use rstest::rstest;
 
     fn image() -> Arc<Data> {
@@ -667,7 +649,6 @@ mod tests {
     #[case::multiplexer(true)]
     fn hidden_covers_reuse_terminal_pixels_instead_of_uploading_again(
         #[case] unicode_placeholders: bool,
-        ctx: Ctx,
     ) {
         let mut backend = Kitty {
             uploaded: None,
@@ -675,17 +656,13 @@ mod tests {
         };
         let image = image();
         let mut output = Vec::new();
-        backend
-            .display(&mut output, &image, &ctx)
-            .expect("initial image");
+        backend.display(&mut output, &image).expect("initial image");
         assert!(String::from_utf8_lossy(&output).contains("f=32"));
         output.clear();
         backend
             .hide(&mut output, Rect::new(1, 1, 2, 2), None)
             .expect("hide");
-        backend
-            .display(&mut output, &image, &ctx)
-            .expect("restore image");
+        backend.display(&mut output, &image).expect("restore image");
         let restored = String::from_utf8_lossy(&output);
         assert!(!restored.contains("f=32"));
         assert!(
@@ -701,19 +678,57 @@ mod tests {
 
         backend.invalidate();
         output.clear();
-        backend
-            .display(&mut output, &image, &ctx)
-            .expect("new terminal");
+        backend.display(&mut output, &image).expect("new terminal");
         assert!(String::from_utf8_lossy(&output).contains("f=32"));
+    }
+
+    fn commands(output: Vec<u8>) -> Vec<String> {
+        String::from_utf8(output)
+            .expect("ascii")
+            .split("\x1b\\")
+            .filter(|command| !command.is_empty())
+            .map(|command| {
+                let (_, command) = command.rsplit_once("\x1b_G").expect("graphics command");
+                command.to_owned()
+            })
+            .collect()
     }
 
     #[test]
     fn a_small_image_finishes_in_its_first_transfer_chunk() {
         let mut output = Vec::new();
-        transfer_image_data(&mut output, "small", 2, 2, Rect::new(0, 0, 2, 2), false)
-            .expect("small transfer");
-        assert!(String::from_utf8_lossy(&output).contains("m=0"));
-        assert!(!String::from_utf8_lossy(&output).contains("m=1"));
+        send_chunks(&mut output, "i=1", "q=2", "small").expect("small transfer");
+        assert_eq!(commands(output), ["i=1,m=0;small"]);
+    }
+
+    #[test]
+    fn animation_frames_announce_their_own_chunks_and_delays() {
+        let long = "A".repeat(4097);
+        let frame = |content: &str, delay| AnimationFrame {
+            content: content.to_owned(),
+            delay,
+        };
+        let animation = AnimationData {
+            frames: vec![frame("first", 70), frame(&long, 80), frame("last", 90)],
+            img_width: 2,
+            img_height: 2,
+            aligned_area: Rect::new(0, 0, 2, 2),
+        };
+        let mut output = Vec::new();
+        transfer_animation_data(&mut output, &animation, false).expect("transfer");
+
+        let chunk = &long[..4096];
+        assert_eq!(
+            commands(output),
+            [
+                "i=1,f=32,U=0,a=t,c=2,r=2,t=d,q=2,s=2,v=2,m=0;first".to_owned(),
+                format!("i=1,a=f,t=d,z=80,q=2,s=2,v=2,m=1;{chunk}"),
+                "a=f,i=1,q=2,m=0;A".to_owned(),
+                "i=1,a=f,t=d,z=90,q=2,s=2,v=2,m=0;last".to_owned(),
+                "a=a,i=1,r=1,z=70,q=2".to_owned(),
+                "a=a,i=1,s=3,q=2".to_owned(),
+            ]
+        );
     }
 
     #[test]

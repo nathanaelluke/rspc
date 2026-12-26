@@ -246,8 +246,7 @@ fn tidy(text: &str) -> String {
 
 fn share(text: &str) -> Option<f32> {
     let percent = match text {
-        "all" | "only" | "always" | "yes" => 100.0,
-        "everything" => 100.0,
+        "all" | "only" | "always" | "yes" | "everything" => 100.0,
         "most" | "mostly" | "many" | "lots" | "a lot" => 75.0,
         "half" | "a half" => 50.0,
         "third" | "a third" => 100.0 / 3.0,
@@ -282,7 +281,10 @@ fn share(text: &str) -> Option<f32> {
 /// Ranges had two boxes in 0.2.0-beta.2, which saved "a to" when the second one
 /// was empty, even for texts that say everything like "last 3 years".
 fn with_ends<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let whole = || text.strip_suffix(" to").or(text.strip_prefix("to "));
+    let whole = || {
+        text.strip_suffix(" to")
+            .or_else(|| text.strip_prefix("to "))
+    };
     read(text).or_else(|| read(whole()?.trim()))
 }
 /// Both sides of "a-b", "a to b" and similar.

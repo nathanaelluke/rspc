@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    ops::{Deref, DerefMut},
+};
 
 use anyhow::Result;
 use input_section::InputSection;
@@ -40,6 +44,7 @@ pub use library::{
 mod list_section;
 pub mod modal;
 mod multi_action_section;
+mod rows;
 mod select_section;
 
 pub fn song_sort_modal<'a>(context: String, ctx: &Ctx) -> MenuModal<'a> {
@@ -72,12 +77,8 @@ pub fn song_sort_modal<'a>(context: String, ctx: &Ctx) -> MenuModal<'a> {
 trait Section {
     fn down(&mut self) -> bool;
     fn up(&mut self) -> bool;
-    fn right(&mut self) -> bool {
-        true
-    }
-    fn left(&mut self) -> bool {
-        true
-    }
+    fn right(&mut self) {}
+    fn left(&mut self) {}
     fn selected(&self) -> Option<usize>;
     fn select(&mut self, idx: usize);
     fn unselect(&mut self, ctx: &Ctx);
@@ -85,16 +86,15 @@ trait Section {
 
     /// Returns true if the modal should be destroyed upon executing
     fn confirm(&mut self, ctx: &Ctx) -> Result<bool>;
-    fn on_close(&mut self, _ctx: &Ctx) -> Result<()> {
-        Ok(())
-    }
+    fn on_close(&mut self, _ctx: &Ctx) {}
 
     fn len(&self) -> usize;
     fn preferred_height(&self) -> u16;
+    /// `filter` has to be lowercase.
     fn render(&mut self, area: Rect, buf: &mut Buffer, filter: Option<&str>, ctx: &Ctx);
 
-    fn left_click(&mut self, pos: ratatui::layout::Position, ctx: &Ctx);
-    fn double_click(&mut self, pos: ratatui::layout::Position, ctx: &Ctx) -> Result<bool>;
+    fn left_click(&mut self, pos: Position, ctx: &Ctx);
+    fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool>;
 
     fn item_labels_iter(&self) -> Box<dyn Iterator<Item = &str> + '_>;
 }
@@ -107,148 +107,26 @@ enum SectionType<'a> {
     Input(InputSection<'a>),
 }
 
-impl Section for SectionType<'_> {
-    fn down(&mut self) -> bool {
+impl<'a> Deref for SectionType<'a> {
+    type Target = dyn Section + 'a;
+
+    fn deref(&self) -> &Self::Target {
         match self {
-            SectionType::Menu(s) => s.down(),
-            SectionType::Multi(s) => s.down(),
-            SectionType::Input(s) => s.down(),
-            SectionType::Select(s) => s.down(),
+            SectionType::Menu(s) => s,
+            SectionType::Select(s) => s,
+            SectionType::Multi(s) => s,
+            SectionType::Input(s) => s,
         }
     }
+}
 
-    fn up(&mut self) -> bool {
+impl DerefMut for SectionType<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            SectionType::Menu(s) => s.up(),
-            SectionType::Multi(s) => s.up(),
-            SectionType::Input(s) => s.up(),
-            SectionType::Select(s) => s.up(),
-        }
-    }
-
-    fn right(&mut self) -> bool {
-        match self {
-            SectionType::Menu(s) => s.right(),
-            SectionType::Multi(s) => s.right(),
-            SectionType::Input(s) => s.right(),
-            SectionType::Select(s) => s.right(),
-        }
-    }
-
-    fn left(&mut self) -> bool {
-        match self {
-            SectionType::Menu(s) => s.left(),
-            SectionType::Multi(s) => s.left(),
-            SectionType::Input(s) => s.left(),
-            SectionType::Select(s) => s.left(),
-        }
-    }
-
-    fn selected(&self) -> Option<usize> {
-        match self {
-            SectionType::Menu(s) => s.selected(),
-            SectionType::Multi(s) => s.selected(),
-            SectionType::Input(s) => s.selected(),
-            SectionType::Select(s) => s.selected(),
-        }
-    }
-
-    fn select(&mut self, idx: usize) {
-        match self {
-            SectionType::Menu(s) => s.select(idx),
-            SectionType::Multi(s) => s.select(idx),
-            SectionType::Input(s) => s.select(idx),
-            SectionType::Select(s) => s.select(idx),
-        }
-    }
-
-    fn unselect(&mut self, ctx: &Ctx) {
-        match self {
-            SectionType::Menu(s) => s.unselect(ctx),
-            SectionType::Multi(s) => s.unselect(ctx),
-            SectionType::Input(s) => s.unselect(ctx),
-            SectionType::Select(s) => s.unselect(ctx),
-        }
-    }
-
-    fn unfocus(&mut self, ctx: &Ctx) {
-        match self {
-            SectionType::Menu(s) => s.unfocus(ctx),
-            SectionType::Multi(s) => s.unfocus(ctx),
-            SectionType::Input(s) => s.unfocus(ctx),
-            SectionType::Select(s) => s.unfocus(ctx),
-        }
-    }
-
-    fn confirm(&mut self, ctx: &Ctx) -> Result<bool> {
-        match self {
-            SectionType::Menu(s) => s.confirm(ctx),
-            SectionType::Multi(s) => s.confirm(ctx),
-            SectionType::Input(s) => s.confirm(ctx),
-            SectionType::Select(s) => s.confirm(ctx),
-        }
-    }
-
-    fn on_close(&mut self, ctx: &Ctx) -> Result<()> {
-        match self {
-            SectionType::Menu(s) => s.on_close(ctx),
-            SectionType::Multi(s) => s.on_close(ctx),
-            SectionType::Input(s) => s.on_close(ctx),
-            SectionType::Select(s) => s.on_close(ctx),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            SectionType::Menu(s) => s.len(),
-            SectionType::Multi(s) => s.len(),
-            SectionType::Input(s) => s.len(),
-            SectionType::Select(s) => s.len(),
-        }
-    }
-
-    fn preferred_height(&self) -> u16 {
-        match self {
-            SectionType::Menu(s) => s.preferred_height(),
-            SectionType::Multi(s) => s.preferred_height(),
-            SectionType::Input(s) => s.preferred_height(),
-            SectionType::Select(s) => s.preferred_height(),
-        }
-    }
-
-    fn render(&mut self, area: Rect, buf: &mut Buffer, filter: Option<&str>, ctx: &Ctx) {
-        match self {
-            SectionType::Menu(s) => s.render(area, buf, filter, ctx),
-            SectionType::Multi(s) => s.render(area, buf, filter, ctx),
-            SectionType::Input(s) => s.render(area, buf, filter, ctx),
-            SectionType::Select(s) => s.render(area, buf, filter, ctx),
-        }
-    }
-
-    fn left_click(&mut self, pos: Position, ctx: &Ctx) {
-        match self {
-            SectionType::Menu(s) => s.left_click(pos, ctx),
-            SectionType::Multi(s) => s.left_click(pos, ctx),
-            SectionType::Input(s) => s.left_click(pos, ctx),
-            SectionType::Select(s) => s.left_click(pos, ctx),
-        }
-    }
-
-    fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool> {
-        match self {
-            SectionType::Menu(s) => s.double_click(pos, ctx),
-            SectionType::Multi(s) => s.double_click(pos, ctx),
-            SectionType::Input(s) => s.double_click(pos, ctx),
-            SectionType::Select(s) => s.double_click(pos, ctx),
-        }
-    }
-
-    fn item_labels_iter(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        match self {
-            SectionType::Menu(s) => s.item_labels_iter(),
-            SectionType::Multi(s) => s.item_labels_iter(),
-            SectionType::Input(s) => s.item_labels_iter(),
-            SectionType::Select(s) => s.item_labels_iter(),
+            SectionType::Menu(s) => s,
+            SectionType::Select(s) => s,
+            SectionType::Multi(s) => s,
+            SectionType::Input(s) => s,
         }
     }
 }
@@ -262,9 +140,9 @@ pub fn create_rating_modal<'a>(
     like: bool,
     ctx: &Ctx,
 ) -> MenuModal<'a> {
-    let clone = items.clone();
-    let clone2 = items.clone();
-    let clone3 = items.clone();
+    let custom_items = items.clone();
+    let select_items = items.clone();
+    let like_items = items.clone();
 
     MenuModal::new(ctx)
         .input_section(ctx, "Rating", move |section| {
@@ -273,27 +151,22 @@ pub fn create_rating_modal<'a>(
             }
 
             let section = section.action(move |ctx, value| {
-                let Ok(v) = value.trim().parse::<i32>() else {
+                let Ok(value) = value.trim().parse::<i32>() else {
                     status_error!("Rating must be a valid number");
                     return;
                 };
 
-                if v < min_rating {
+                if value < min_rating {
                     status_error!("Rating must be at least {min_rating}");
                     return;
                 }
 
-                if v > max_rating {
+                if value > max_rating {
                     status_error!("Rating must be at most {max_rating}");
                     return;
                 }
 
-                if !value.trim().is_empty() {
-                    ctx.command(move |client| {
-                        client.set_sticker_multiple(RATING_STICKER, value, clone2)?;
-                        Ok(())
-                    });
-                }
+                set_sticker(ctx, RATING_STICKER, value.to_string(), custom_items);
             });
 
             Some(section)
@@ -304,65 +177,39 @@ pub fn create_rating_modal<'a>(
             }
 
             for i in values {
-                section.add_item(i.to_string(), i.to_string());
+                section.add_item(i.to_string());
             }
 
             section.action(move |ctx, value| {
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(RATING_STICKER, value, clone)?;
-                    Ok(())
-                });
+                set_sticker(ctx, RATING_STICKER, value, select_items);
                 Ok(())
             });
 
             Some(section)
         })
-        .list_section(ctx, |section| {
+        .list_section(ctx, |mut section| {
             if !like {
                 return None;
             }
-            let clone = items.clone();
-            let section = section.item("Like", |ctx| {
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "2".to_string(), clone)?;
+            for (label, value) in [("Like", "2"), ("Neutral", "1"), ("Dislike", "0")] {
+                let items = like_items.clone();
+                section.add_item(label, move |ctx| {
+                    set_sticker(ctx, LIKE_STICKER, value.to_owned(), items);
                     Ok(())
                 });
-                Ok(())
-            });
-            let clone = items.clone();
-            let section = section.item("Neutral", |ctx| {
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "1".to_string(), clone)?;
-                    Ok(())
-                });
-                Ok(())
-            });
-            let clone = items.clone();
-            let section = section.item("Dislike", |ctx| {
-                ctx.command(move |client| {
-                    client.set_sticker_multiple(LIKE_STICKER, "0".to_string(), clone)?;
-                    Ok(())
-                });
-                Ok(())
-            });
+            }
             Some(section)
         })
         .list_section(ctx, |mut section| {
             if custom || !values.is_empty() {
                 section.add_item("Clear rating", |ctx| {
-                    ctx.command(move |client| {
-                        client.delete_sticker_multiple(RATING_STICKER, clone3)?;
-                        Ok(())
-                    });
+                    delete_sticker(ctx, RATING_STICKER, like_items);
                     Ok(())
                 });
             }
             if like {
                 section.add_item("Clear like state", |ctx| {
-                    ctx.command(move |client| {
-                        client.delete_sticker_multiple(LIKE_STICKER, items)?;
-                        Ok(())
-                    });
+                    delete_sticker(ctx, LIKE_STICKER, items);
                     Ok(())
                 });
             }
@@ -374,18 +221,24 @@ pub fn create_rating_modal<'a>(
         .build()
 }
 
+fn set_sticker(ctx: &Ctx, sticker: &'static str, value: String, items: Vec<Enqueue>) {
+    ctx.command(move |client| Ok(client.set_sticker_multiple(sticker, value, items)?));
+}
+
+fn delete_sticker(ctx: &Ctx, sticker: &'static str, items: Vec<Enqueue>) {
+    ctx.command(move |client| Ok(client.delete_sticker_multiple(sticker, items)?));
+}
+
 pub fn create_add_modal<'a>(
     opts: Vec<(String, AddOpts, (Vec<Enqueue>, Option<usize>))>,
     ctx: &Ctx,
 ) -> MenuModal<'a> {
     MenuModal::new(ctx)
-        .list_section(ctx, |section| {
-            let current_song_idx = ctx.find_current_song_in_queue().map(|(i, _)| i);
-            let mut section = section;
-
+        .list_section(ctx, |mut section| {
             for (label, options, (enqueue, hovered_idx)) in opts {
-                section = section.item(label, move |ctx| {
+                section.add_item(label, move |ctx| {
                     if !enqueue.is_empty() {
+                        let current_song_idx = ctx.find_current_song_in_queue().map(|(i, _)| i);
                         Client::resolve_and_enqueue(
                             ctx,
                             enqueue,
@@ -404,53 +257,54 @@ pub fn create_add_modal<'a>(
         .build()
 }
 
+fn playlist_names(ctx: &Ctx) -> Result<Vec<String>> {
+    let compare = StringCompare::builder().fold_case(true).build();
+    let playlists = ctx.query_sync(|client| Ok(client.list_playlists()?))?;
+    Ok(playlists
+        .into_iter()
+        .map(|playlist| playlist.name)
+        .sorted_by(|a, b| compare.compare(a, b))
+        .collect())
+}
+
+/// Rows shown before a list of playlists starts to scroll.
+const MAX_PLAYLIST_ROWS: usize = 12;
+
 pub fn create_save_modal<'a>(
     song_paths: Vec<String>,
-    initial_playlist_name: Option<String>,
+    initial_playlist_name: Option<&str>,
     duplicate_strategy: DuplicateStrategy,
     ctx: &Ctx,
 ) -> Result<MenuModal<'a>> {
-    let playlists = ctx
-        .query_sync(|client| Ok(client.list_playlists()?))?
-        .into_iter()
-        .sorted_by(|a, b| {
-            StringCompare::builder()
-                .fold_case(true)
-                .build()
-                .compare(&a.name, &b.name)
-        });
+    let playlists = playlist_names(ctx)?;
 
     Ok(MenuModal::new(ctx)
         .width(80)
-        .input_section(ctx, "New playlist", |mut sect| {
-            sect.add_initial_value(initial_playlist_name.unwrap_or_default(), ctx);
+        .input_section(ctx, "New playlist", |sect| {
+            ctx.input
+                .create_buffer(sect.buffer_id, initial_playlist_name.unwrap_or_default());
             let song_paths = song_paths.clone();
-            sect.add_action(|ctx, value| {
+            Some(sect.action(|ctx, value| {
                 if !value.is_empty() {
                     ctx.command(move |client| {
                         client.create_playlist(&value, song_paths)?;
                         Ok(())
                     });
                 }
-            });
-            Some(sect)
+            }))
         })
         .select_section(ctx, move |mut sect| {
             sect.action(move |ctx, playlist_name| {
                 add_to_playlist_or_show_modal(playlist_name, song_paths, duplicate_strategy, ctx);
                 Ok(())
             });
-            for mut playlist in playlists {
-                let playlist_name = std::mem::take(&mut playlist.name);
-                sect.add_item(playlist_name.clone(), playlist_name);
-                sect.add_max_height(12);
+            for playlist in playlists {
+                sect.add_item(playlist);
             }
+            sect.add_max_height(MAX_PLAYLIST_ROWS);
             Some(sect)
         })
-        .list_section(ctx, |mut section| {
-            section.add_item("Cancel", |_ctx| Ok(()));
-            Some(section)
-        })
+        .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
         .build())
 }
 
@@ -462,12 +316,11 @@ pub fn add_to_playlist_or_show_modal(
 ) {
     let pl_name = playlist_name.clone();
     let songs_in_playlist = match ctx.query_sync(move |client| {
-        let pl: HashSet<_> = client
+        Ok(client
             .list_playlist_info(&pl_name, None)?
             .into_iter()
             .map(|s| s.file)
-            .collect();
-        Ok(pl)
+            .collect::<HashSet<_>>())
     }) {
         Ok(v) => v,
         Err(err) => {
@@ -481,17 +334,12 @@ pub fn add_to_playlist_or_show_modal(
         .cloned()
         .partition(|s| songs_in_playlist.contains(s));
 
-    match duplicate_strategy {
-        DuplicateStrategy::None if !duplicate_songs.is_empty() => {}
-        DuplicateStrategy::NonDuplicate if !duplicate_songs.is_empty() => {
-            // add only non duplicate songs
-            ctx.command(move |client| {
-                client.add_to_playlist_multiple(&playlist_name, non_duplicate_songs)?;
-                Ok(())
-            });
-        }
-        DuplicateStrategy::Ask if !duplicate_songs.is_empty() => {
-            // show modal window
+    let songs = match duplicate_strategy {
+        _ if duplicate_songs.is_empty() => all_songs,
+        DuplicateStrategy::All => all_songs,
+        DuplicateStrategy::NonDuplicate => non_duplicate_songs,
+        DuplicateStrategy::None => return,
+        DuplicateStrategy::Ask => {
             let modal = create_duplicate_songs_modal(
                 playlist_name,
                 all_songs,
@@ -500,18 +348,10 @@ pub fn add_to_playlist_or_show_modal(
                 ctx,
             );
             modal!(ctx, modal);
+            return;
         }
-        DuplicateStrategy::All
-        | DuplicateStrategy::None
-        | DuplicateStrategy::NonDuplicate
-        | DuplicateStrategy::Ask => {
-            // add all songs
-            ctx.command(move |client| {
-                client.add_to_playlist_multiple(&playlist_name, all_songs)?;
-                Ok(())
-            });
-        }
-    }
+    };
+    ctx.command(move |client| Ok(client.add_to_playlist_multiple(&playlist_name, songs)?));
 }
 
 fn create_duplicate_songs_modal<'a>(
@@ -578,22 +418,14 @@ pub fn create_delete_modal<'a>(
     confirmation: bool,
     ctx: &Ctx,
 ) -> Result<MenuModal<'a>> {
-    let playlists = ctx
-        .query_sync(|client| Ok(client.list_playlists()?))?
-        .into_iter()
-        .sorted_by(|a, b| {
-            StringCompare::builder()
-                .fold_case(true)
-                .build()
-                .compare(&a.name, &b.name)
-        });
+    let playlists = playlist_names(ctx)?;
 
     Ok(MenuModal::new(ctx)
         .select_section(ctx, move |mut sect| {
             for playlist in playlists {
-                sect.add_item(playlist.name.clone(), playlist.name);
+                sect.add_item(playlist);
             }
-            sect.add_max_height(12);
+            sect.add_max_height(MAX_PLAYLIST_ROWS);
             sect.action(move |ctx, playlist| {
                 delete_from_playlist_or_show_confirmation(
                     playlist,
@@ -605,10 +437,7 @@ pub fn create_delete_modal<'a>(
             });
             Some(sect)
         })
-        .list_section(ctx, |mut sect| {
-            sect.add_item("Cancel", |_| Ok(()));
-            Some(sect)
-        })
+        .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
         .build())
 }
 
@@ -637,13 +466,10 @@ pub fn delete_from_playlist_or_show_confirmation(
         return Ok(());
     };
 
-    let mut songs_to_remove_in_playlist = Vec::new();
-    for (idx, song) in songs_in_playlist.into_iter().enumerate() {
-        if song_paths.contains(&song) {
-            songs_to_remove_in_playlist.push((idx, song));
-        }
-    }
-    let songs_to_remove = songs_to_remove_in_playlist.len();
+    let songs_to_remove = songs_in_playlist
+        .iter()
+        .filter(|song| song_paths.contains(*song))
+        .count();
 
     if songs_to_remove == 0 {
         status_warn!("No matching songs found in playlist");
@@ -653,15 +479,29 @@ pub fn delete_from_playlist_or_show_confirmation(
     let confirmation_message =
         format!("Remove {songs_to_remove} song(s) from playlist \"{playlist_name}\"?");
 
+    let song_paths = song_paths.clone();
     let delete_songs = move |ctx: &Ctx| {
         ctx.command(move |client| {
+            // The playlist may have changed while the user was asked, and only
+            // positions identify the songs to delete.
+            let songs = client.list_playlist_info(&playlist_name, None)?;
+            let positions = songs
+                .iter()
+                .positions(|song| song_paths.contains(&song.file))
+                .collect_vec();
+            let songs_to_remove = positions.len();
+            if songs_to_remove == 0 {
+                status_warn!("No matching songs found in playlist");
+                return Ok(());
+            }
             client.send_start_cmd_list()?;
-            for (idx, _path) in songs_to_remove_in_playlist.iter().rev() {
-                client.send_delete_from_playlist(&playlist_name, &SingleOrRange::single(*idx))?;
+            for position in positions.into_iter().rev() {
+                client
+                    .send_delete_from_playlist(&playlist_name, &SingleOrRange::single(position))?;
             }
             client.send_execute_cmd_list()?;
             client.read_ok()?;
-            status_info!("Removed {songs_to_remove} song(s) from playlist \"{playlist_name}\"",);
+            status_info!("Removed {songs_to_remove} song(s) from playlist \"{playlist_name}\"");
             Ok(())
         });
     };

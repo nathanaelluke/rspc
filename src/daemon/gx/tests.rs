@@ -494,6 +494,15 @@ async fn clearing_the_queue_ends_an_endless_one() {
     assert_eq!(f.engine.gx.snapshot()["endless"], false);
 }
 
+fn test_files(dir: &Path) -> Files {
+    Files {
+        saved: dir.join("queue.gx.json"),
+        queue: dir.join("queue.gx-queue.json"),
+        plays: dir.join("plays.jsonl"),
+        store: dir.join("gx.json"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queue_that_the_first_beta_set_aside_comes_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -512,12 +521,7 @@ async fn a_queue_that_the_first_beta_set_aside_comes_back() {
         player.queue.current = Some(entries[2].id);
         entries.iter().map(|entry| entry.id).collect::<Vec<_>>()
     };
-    Arc::get_mut(&mut engine).unwrap().gx.files = Some(Files {
-        saved: dir.path().join("queue.gx.json"),
-        queue: path.clone(),
-        plays: dir.path().join("plays.jsonl"),
-        store: dir.path().join("gx.json"),
-    });
+    Arc::get_mut(&mut engine).unwrap().gx.files = Some(test_files(dir.path()));
     engine.gx_reunite().await;
     {
         let player = engine.player.lock().await;
@@ -530,12 +534,55 @@ async fn a_queue_that_the_first_beta_set_aside_comes_back() {
     assert!(!path.exists());
     engine.gx_reunite().await;
     assert_eq!(engine.player.lock().await.queue.entries.len(), all.len());
+
+    // An unreadable backup must survive for manual recovery.
+    std::fs::write(&path, b"{").unwrap();
+    engine.gx_reunite().await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    assert!(engine.player.lock().await.random);
+}
+
+#[tokio::test]
+async fn recovered_ids_are_unique_and_the_next_add_cannot_reuse_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx = tokio::sync::mpsc::unbounded_channel().0;
+    let mut engine = Engine::new(true, dir.path().join("queue.json"), tx)
+        .await
+        .unwrap();
+    let path = dir.path().join("queue.gx-queue.json");
+    Arc::get_mut(&mut engine).unwrap().gx.files = Some(test_files(dir.path()));
+    let mut entry = engine.player.lock().await.queue.entries[0].clone();
+    entry.id = 5000;
+    let aside = json!({"entries": [entry, entry], "current": 9999});
+    std::fs::write(&path, aside.to_string()).unwrap();
+    engine.gx_reunite().await;
+
+    let mut queue = crate::daemon::queue::Queue::load(&engine.queue_path).unwrap();
+    assert_eq!(queue.entries.iter().filter(|e| e.id == entry.id).count(), 1);
+    assert_eq!(queue.current, None);
+    assert_eq!(queue.add(vec![entry.track], 0).unwrap(), [5001]);
+}
+
+#[tokio::test]
+async fn failed_session_write_is_retried_without_another_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = test_files(dir.path());
+    let saved = files.saved.clone();
+    std::fs::create_dir(&saved).unwrap();
+    let mut gx = Gx::new(true, &dir.path().join("queue.json"));
+    gx.files = Some(files);
+    gx.state().saved.endless = true;
+    gx.save();
+    assert!(gx.flush().await.is_err());
+    std::fs::remove_dir(&saved).unwrap();
+    gx.flush().await.unwrap();
+    assert!(read_json::<Saved>(&saved).endless);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn songs_that_fail_are_passed_a_few_times_only() {
     let f = Fixture::started().await;
-    for _ in 0..MAX_FAILED {
+    for _ in 0..session::MAX_FAILURES {
         let current = f.current().await;
         f.engine.gx_failed(current);
         f.until("next song", async |f: &Fixture| {
@@ -548,7 +595,19 @@ async fn songs_that_fail_are_passed_a_few_times_only() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.current().await, current);
 }
-const MAX_FAILED: usize = 3;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_chosen_after_a_failure_is_not_restarted() {
+    let mut f = Fixture::started().await;
+    f.tasks.shutdown().await;
+    f.engine.gx_failed(f.current().await);
+    let chosen = f.queue().await[2].0;
+    f.send(&["playid", &chosen.to_string()]).await;
+    f.send(&["seekcur", "60"]).await;
+    f.engine.gx_feed().await.unwrap();
+    assert_eq!(f.current().await, Some(chosen));
+    assert!(f.engine.playback().await.position_ms >= 60_000);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_song_goes_on_when_the_player_died_but_only_once() {
@@ -572,6 +631,37 @@ async fn a_song_goes_on_when_the_player_died_but_only_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_import_draws_the_map_once() {
+    let f = Fixture::new().await;
+    let mapped = async |maps: u64| {
+        f.until("a map", async |f: &Fixture| {
+            let state = f.engine.gx.state();
+            state.galaxy.is_some() && state.maps >= maps
+        })
+        .await;
+    };
+    f.send(&["rspc_gx"]).await;
+    mapped(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.send(&["rspc_gx_reload"]).await;
+    mapped(2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let state = f.engine.gx.state();
+    assert!(state.galaxy.is_some() && state.maps == 2, "{}", state.maps);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endless_queue_checks_a_map_that_is_there_already() {
+    let mut f = Fixture::new().await;
+    f.add("1").await;
+    f.tasks.shutdown().await;
+    f.send(&["rspc_gx_endless", "1"]).await;
+    let check = f.engine.gx.prepare.notified();
+    let limit = Duration::from_secs(1);
+    assert!(tokio::time::timeout(limit, check).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plays_are_remembered_and_the_map_is_described() {
     let f = Fixture::started().await;
     let songs = f.planned();
@@ -588,7 +678,7 @@ async fn plays_are_remembered_and_the_map_is_described() {
         serde_json::from_str(reply.strip_prefix("gx_stars: ").unwrap()).unwrap();
     let stars = map["stars"].as_array().unwrap();
     assert!(stars.len() > 800);
-    let regions = regions::VIEWS.map(|view| map["regions"][view].as_array().unwrap().len());
+    let regions = View::ALL.map(|view| map["regions"][view.name()].as_array().unwrap().len());
     assert!(regions[0] > 8 && regions.iter().all(|count| *count > 2));
     for star in stars {
         let star: Vec<i32> = serde_json::from_value(star.clone()).unwrap();
@@ -625,7 +715,6 @@ async fn plays_are_remembered_and_the_map_is_described() {
     }
     let map = format!("gx_map: {}", stars.len());
     assert!(report.lines().any(|line| line == map), "{report}");
-    drop(f.tasks);
 }
 
 #[tokio::test(flavor = "multi_thread")]

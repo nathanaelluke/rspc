@@ -33,6 +33,8 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 
 const MAX_GATES: usize = 2048;
+/// How often each path was edited, which is part of its pages' keys.
+const VERSIONS: &str = "catalog-versions.json";
 
 fn insert_named(items: &mut BTreeMap<String, String>, name: String, id: String) {
     let base = if items.contains_key(&name) {
@@ -74,7 +76,8 @@ pub struct Catalog {
     artwork: Mutex<artwork::Memory>,
     albums: Mutex<HashMap<String, Value>>,
     library_added: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
-    playlists: Mutex<BTreeMap<String, String>>,
+    /// IDs by the names that MPD clients see, and when they were read.
+    playlists: Mutex<Option<(std::time::Instant, BTreeMap<String, String>)>>,
     cache: Mutex<Pages>,
     gates: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     disk_writes: Mutex<()>,
@@ -90,7 +93,6 @@ pub struct Catalog {
     pub demo: bool,
     disk_root: std::path::PathBuf,
     tag_cache: Mutex<HashMap<String, (std::time::Instant, Vec<String>)>>,
-    playlist_fetched: Mutex<Option<std::time::Instant>>,
     artist_views: Mutex<HashMap<String, artist_views::ArtistView>>,
     artist_pages: Mutex<HashMap<(String, usize), artist_albums::ArtistPageView>>,
     artist_view_epoch: AtomicU64,
@@ -119,7 +121,7 @@ impl Catalog {
         let versions = if demo {
             HashMap::new()
         } else {
-            std::fs::read(disk_root.join("catalog-versions.json"))
+            std::fs::read(disk_root.join(VERSIONS))
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default()
@@ -130,7 +132,6 @@ impl Catalog {
             demo,
             disk_root,
             tag_cache: Mutex::new(HashMap::new()),
-            playlist_fetched: Mutex::new(None),
             artist_views: Mutex::new(HashMap::new()),
             artist_pages: Mutex::new(HashMap::new()),
             artist_view_epoch: AtomicU64::new(0),
@@ -150,7 +151,7 @@ impl Catalog {
             artwork: Mutex::new(Default::default()),
             albums: Mutex::new(HashMap::new()),
             library_added: Mutex::new(HashMap::new()),
-            playlists: Mutex::new(BTreeMap::new()),
+            playlists: Mutex::new(None),
             cache: Mutex::new(Default::default()),
             gates: Mutex::new(HashMap::new()),
             disk_writes: Mutex::new(()),
@@ -202,9 +203,28 @@ impl Catalog {
         self.albums.lock().await.clear();
         self.library_added.lock().await.clear();
         *self.people_cache.lock().await = None;
-        *self.playlist_fetched.lock().await = None;
+        self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
+        *self.playlists.lock().await = None;
         let _writes = self.disk_writes.lock().await;
-        let _ = tokio::fs::remove_dir_all(&self.disk_root).await;
+        match tokio::fs::remove_dir_all(&self.disk_root).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("clearing the catalog cache: {error}");
+            }
+            _ => {}
+        }
+        // Counting from zero after a restart would bring back pages from before
+        // later edits.
+        if let Err(error) = self.save_versions().await {
+            log::warn!("saving the catalog versions: {error:#}");
+        }
+    }
+
+    /// Callers hold `disk_writes`, so that older versions never replace newer ones.
+    async fn save_versions(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&*self.versions.lock().unwrap())?;
+        let file = self.disk_root.join(VERSIONS);
+        tokio::task::spawn_blocking(move || crate::paths::write_private_file_atomic(&file, &bytes))
+            .await?
     }
 
     async fn request_gate(&self, key: &str) -> Arc<Mutex<()>> {
@@ -398,13 +418,9 @@ impl Catalog {
                     .collect();
                 tokio::spawn(background::run(async move {
                     if let Ok(_guard) = gate.try_lock() {
-                        if this
-                            .cache
-                            .lock()
-                            .await
-                            .get(&key)
-                            .is_some_and(|entry| now().saturating_sub(entry.fetched) <= 300)
-                        {
+                        if this.cache.lock().await.get(&key).is_some_and(|entry| {
+                            now().saturating_sub(entry.fetched) <= background::max_age(&path)
+                        }) {
                             return;
                         }
                         let q: Vec<_> =
@@ -431,49 +447,27 @@ impl Catalog {
             .get(path, &[("limit", "100".into()), ("offset", "0".into())])
             .await?;
         let items = take_items(&mut first).context("Spotify response has no items array")?;
-        let total = first["total"].as_u64().map(|n| n as usize);
-        if let Some(total) = total {
-            ensure!(total <= 100_000, "library exceeds pagination limit");
-            let pages: Vec<(usize, Vec<Value>)> = stream::iter((100..total).step_by(100))
-                .map(|offset| async move {
-                    let mut page = self
-                        .get(
-                            path,
-                            &[("limit", "100".into()), ("offset", offset.to_string())],
-                        )
-                        .await?;
-                    let items = take_items(&mut page).context("missing page items")?;
-                    Ok::<_, anyhow::Error>((offset, items))
-                })
-                .buffer_unordered(4)
-                .try_collect()
-                .await?;
-            let mut pages = pages;
-            pages.sort_by_key(|(offset, _)| *offset);
-            return Ok(items
-                .into_iter()
-                .chain(pages.into_iter().flat_map(|(_, p)| p))
-                .collect());
-        }
-        let mut items = items;
-        let mut more = first["next"].is_string();
-        while more {
-            let offset = items.len();
-            ensure!(offset < 100_000, "pagination limit exceeded");
-            let mut page = self
-                .get(
-                    path,
-                    &[("limit", "100".into()), ("offset", offset.to_string())],
-                )
-                .await?;
-            let next = take_items(&mut page).context("missing page items")?;
-            if next.is_empty() {
-                break;
-            }
-            items.extend(next);
-            more = page["next"].is_string();
-        }
-        Ok(items)
+        let total = first["total"]
+            .as_u64()
+            .context("Spotify response has no total")?;
+        ensure!(total <= 100_000, "library exceeds pagination limit");
+        let pages: Vec<Vec<Value>> = stream::iter((100..total).step_by(100))
+            .map(|offset| async move {
+                let mut page = self
+                    .get(
+                        path,
+                        &[("limit", "100".into()), ("offset", offset.to_string())],
+                    )
+                    .await?;
+                take_items(&mut page).context("missing page items")
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        Ok(items
+            .into_iter()
+            .chain(pages.into_iter().flatten())
+            .collect())
     }
     pub async fn remember(self: &Arc<Self>, tracks: Vec<TrackInfo>) -> Vec<TrackInfo> {
         self.tracks.lock().await.remember(&tracks);
@@ -535,7 +529,9 @@ impl Catalog {
         if self.demo {
             return Ok(self.demo_followed_artists.lock().await.clone());
         }
-        let mut result = BTreeMap::new();
+        let mut result = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut cursors = std::collections::HashSet::new();
         let mut after: Option<String> = None;
         loop {
             let mut query = vec![("limit", "100".to_owned())];
@@ -549,8 +545,9 @@ impl Catalog {
             for mut artist in items {
                 if let (Value::String(id), Value::String(name)) =
                     (take(&mut artist, "id"), take(&mut artist, "name"))
+                    && known.insert(id.clone())
                 {
-                    result.insert(name, id);
+                    result.push((id, name));
                 }
             }
             if empty || !artists["next"].is_string() {
@@ -561,7 +558,7 @@ impl Catalog {
                 .context("missing artist cursor")?
                 .to_owned();
             ensure!(
-                after.as_ref() != Some(&next),
+                cursors.insert(next.clone()),
                 "artist pagination did not advance"
             );
             ensure!(
@@ -570,7 +567,8 @@ impl Catalog {
             );
             after = Some(next);
         }
-        Ok(result.into_iter().map(|(name, id)| (id, name)).collect())
+        result.sort_by(|(_, a), (_, b)| a.cmp(b));
+        Ok(result)
     }
     pub async fn artist_albums(self: &Arc<Self>, name: &str) -> Result<Vec<Value>> {
         if self.demo {
@@ -593,18 +591,22 @@ impl Catalog {
         if self.demo {
             return self.liked().await;
         }
+        let album = self.whole_album(id).await?;
+        self.album_tracks_many(&[album]).await
+    }
+    /// An album together with the URIs of its songs.
+    async fn whole_album(self: &Arc<Self>, id: &str) -> Result<Value> {
         let cached = self
             .albums
             .lock()
             .await
             .get(id)
-            .filter(|a| a["rspc_partial"] != true)
+            .filter(|album| album["rspc_partial"] != true)
             .cloned();
-        let album = match cached {
-            Some(a) => a,
-            None => self.get(&format!("albums/{id}"), &[]).await?,
-        };
-        self.album_tracks_many(&[album]).await
+        match cached {
+            Some(album) => Ok(album),
+            None => self.get(&format!("albums/{id}"), &[]).await,
+        }
     }
     async fn album_tracks_many(self: &Arc<Self>, albums: &[Value]) -> Result<Vec<TrackInfo>> {
         let uris: Vec<String> = albums
@@ -649,32 +651,21 @@ impl Catalog {
             .filter(|uri| !known.contains_key(*uri) && requested.insert(uri.as_str()))
             .cloned()
             .collect();
-        let chunks: Vec<Vec<String>> = missing.chunks(100).map(|c| c.to_vec()).collect();
-        let pages: Vec<(usize, Vec<TrackInfo>)> = stream::iter(chunks.into_iter().enumerate())
-            .map(|(i, chunk)| async move {
+        let pages: Vec<Vec<TrackInfo>> = stream::iter(missing.chunks(100).map(<[_]>::to_vec))
+            .map(|chunk| async move {
                 let ids = chunk
                     .iter()
                     .filter_map(|u| u.strip_prefix("spotify:track:"))
                     .collect::<Vec<_>>()
                     .join(",");
                 let page = self.get("tracks", &[("ids", ids)]).await?;
-                let tracks = page["tracks"]
-                    .as_array()
-                    .context("missing tracks")?
-                    .iter()
-                    .filter_map(track_from_json)
-                    .collect();
-                Ok::<_, anyhow::Error>((i, tracks))
+                let tracks = page["tracks"].as_array().context("missing tracks")?;
+                Ok::<_, anyhow::Error>(tracks.iter().filter_map(track_from_json).collect())
             })
-            .buffer_unordered(4)
+            .buffered(4)
             .try_collect()
             .await?;
-        let mut pages = pages;
-        pages.sort_by_key(|(i, _)| *i);
-        let fetched = self
-            .remember(pages.into_iter().flat_map(|(_, t)| t).collect())
-            .await;
-        for track in fetched {
+        for track in self.remember(pages.concat()).await {
             if let Some(uri) = &track.uri {
                 known.insert(uri.clone(), track);
             }
@@ -905,7 +896,10 @@ impl Catalog {
                     .iter()
                     .any(|f| f.tag == "albumartist" && f.op == "==");
                 if let Some(name) = artist.filter(|_| !album_artist) {
-                    self.artist_tracks(name).await?.as_ref().clone()
+                    match album {
+                        Some(album) => self.artist_release_tracks(name, album).await?,
+                        None => self.artist_tracks(name).await?.as_ref().clone(),
+                    }
                 } else {
                     let albums = if let Some(artist) = artist {
                         self.artist_albums(artist).await?
@@ -959,6 +953,13 @@ impl Catalog {
         {
             return Ok(values.clone());
         }
+        let state = || {
+            (
+                self.generation.load(Ordering::Relaxed),
+                self.content_revision.load(Ordering::Relaxed),
+            )
+        };
+        let before = state();
         let filters = filter::parse(query)?;
         let mut values = std::collections::BTreeSet::new();
         match tag.to_lowercase().as_str() {
@@ -1004,10 +1005,13 @@ impl Catalog {
         }
         let values: Vec<String> = values.into_iter().collect();
         let mut cache = self.tag_cache.lock().await;
-        if cache.len() > 128 {
-            cache.clear();
+        // The library may have changed while its values were collected.
+        if before == state() {
+            if cache.len() > 128 {
+                cache.clear();
+            }
+            cache.insert(cache_key, (std::time::Instant::now(), values.clone()));
         }
-        cache.insert(cache_key, (std::time::Instant::now(), values.clone()));
         Ok(values)
     }
 }

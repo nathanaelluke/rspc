@@ -3,11 +3,10 @@ use super::{client::Client, request};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 fn profile_path(username: &str) -> String {
-    // Form encoding writes a space as "+", which a path would take literally.
-    let escaped = url::form_urlencoded::byte_serialize(username.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20");
-    format!("/user-profile-view/v3/profile/{escaped}")
+    format!(
+        "/user-profile-view/v3/profile/{}",
+        request::segment(username)
+    )
 }
 async fn fetch(client: &Client, path: &str) -> Result<Value> {
     let body = request::read(|| client.get(path, "application/json"))

@@ -33,7 +33,7 @@ struct Args {
         help = "Use your existing MPD and rmpc configuration for local files"
     )]
     local: bool,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Path to the daemon's socket")]
     socket: Option<PathBuf>,
     #[arg(
         short,
@@ -89,25 +89,34 @@ enum Commands {
     },
 }
 
+impl Args {
+    fn validate_mode(&self) -> Result<()> {
+        match self.command {
+            Some(Commands::Login { .. } | Commands::Pair) if self.demo => {
+                bail!("Spotify login is unavailable in demo mode")
+            }
+            Some(Commands::History { .. }) if self.demo => {
+                bail!("History import is unavailable in demo mode")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 struct Paths {
     socket: PathBuf,
     config: PathBuf,
     queue: PathBuf,
     log: PathBuf,
 }
+/// A file that could not be written completely must not stay behind, because it
+/// would count as the user's own from then on.
 fn install_if_absent(path: &Path, content: &str) -> Result<()> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(mut file) => {
-            file.write_all(content.as_bytes())?;
-            Ok(())
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_private_file_atomic(path, content.as_bytes())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
+        found => Ok(found.map(|_| ())?),
     }
 }
 /// SHA-256 of the default configurations of earlier versions. Add the current
@@ -141,8 +150,8 @@ fn update_untouched(path: &Path, content: &str) -> Result<()> {
 impl Paths {
     fn new(args: &Args) -> Result<Self> {
         let config_dir = xdg("XDG_CONFIG_HOME", ".config").join("rspc");
-        let state_dir = xdg("XDG_STATE_HOME", ".local/state").join("rspc");
-        let cache_dir = xdg("XDG_CACHE_HOME", ".cache").join("rspc");
+        let state_dir = rspc::paths::state();
+        let cache_dir = rspc::paths::cache();
         for dir in [&config_dir, &state_dir, &cache_dir] {
             ensure_private_dir(dir)?;
         }
@@ -168,10 +177,7 @@ impl Paths {
                 .socket
                 .clone()
                 .unwrap_or_else(|| runtime.join("mpd.sock")),
-            config: args
-                .config
-                .clone()
-                .unwrap_or_else(|| config_dir.join("config.ron")),
+            config: args.config.clone().unwrap_or(config),
             queue: state_dir.join(if args.demo {
                 "demo-queue.json"
             } else {
@@ -269,7 +275,7 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // setsid is async-signal-safe; it separates engine lifetime from the terminal.
+    // SAFETY: setsid is async-signal-safe and takes no arguments.
     unsafe {
         child.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -340,9 +346,19 @@ async fn local(args: &Args) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
+    args.validate_mode()?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if matches!(args.command, Some(Commands::Daemon)) {
+        // SAFETY: Set glibc's process-wide arena limit before Tokio starts workers.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+    run(args)
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn run(args: Args) -> Result<()> {
     if args.local {
         return local(&args).await;
     }
@@ -359,10 +375,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Pair) => pair(&args, &paths).await,
         // The daemon notices either change by itself.
-        Some(Commands::Login { official: true, .. }) => {
-            anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
-            rspc::setup::official().await
-        }
+        Some(Commands::Login { official: true, .. }) => rspc::setup::official().await,
         Some(Commands::Login {
             no_official: true, ..
         }) => rspc::setup::unofficial(),
@@ -372,7 +385,6 @@ async fn main() -> Result<()> {
             new_key,
             ..
         }) => {
-            anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
             if repair && daemon_identity(&paths.socket).await.is_some() {
                 stop(&paths).await?;
             }
@@ -424,7 +436,9 @@ async fn main() -> Result<()> {
 
 async fn stop(paths: &Paths) -> Result<()> {
     request(&paths.socket, "rspc_shutdown").await?;
-    for _ in 0..100 {
+    // An unresponsive player gets several seconds before it is killed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
         if !paths.socket.exists() {
             println!("rspc daemon stopped");
             return Ok(());
@@ -435,16 +449,15 @@ async fn stop(paths: &Paths) -> Result<()> {
 }
 
 async fn pair(args: &Args, paths: &Paths) -> Result<()> {
-    anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
     start_daemon(args, paths).await?;
-    let _ = request(&paths.socket, "rspc_pair").await?;
+    request(&paths.socket, "rspc_pair").await?;
     println!("Select rspc in Spotify's device menu if it is not paired yet.");
     for _ in 0..300 {
         if request(&paths.socket, "rspc_diagnostics")
             .await?
             .contains("logged_in: 1\n")
         {
-            let _ = request(&paths.socket, "rspc_check_spotify").await?;
+            request(&paths.socket, "rspc_check_spotify").await?;
             println!("Spotify pairing verified for playback and library access.");
             return Ok(());
         }
@@ -472,7 +485,6 @@ async fn first_launch(args: &Args, paths: &Paths) -> Result<()> {
 
 /// Returns false if the user chose to continue without Spotify.
 async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Result<bool> {
-    anyhow::ensure!(!args.demo, "Spotify login is unavailable in demo mode");
     if daemon_identity(&paths.socket).await.is_some() {
         anyhow::ensure!(
             request(&paths.socket, "commands")
@@ -500,6 +512,25 @@ async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_are_installed_whole_and_never_over_an_existing_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.ron");
+        install_if_absent(&path, "default").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "default");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        install_if_absent(&path, "other").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "default");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        // The target may only be missing for now, such as on an unmounted disk.
+        let link = directory.path().join("link.ron");
+        symlink("missing.ron", &link).unwrap();
+        install_if_absent(&link, "default").unwrap();
+        assert!(link.is_symlink());
+    }
 
     #[test]
     fn only_an_untouched_configuration_is_brought_up_to_date() {
@@ -601,6 +632,29 @@ mod tests {
             server.await.unwrap();
         }
     }
+    #[test]
+    fn demo_cannot_change_spotify_credentials_or_import_real_history() {
+        for command in [
+            &["login"][..],
+            &["login", "--catalog"],
+            &["login", "--official"],
+            &["login", "--no-official"],
+            &["login", "--repair"],
+            &["login", "--new-key"],
+            &["pair"],
+            &["history", "plays.zip"],
+        ] {
+            let args = Args::try_parse_from(["rspc", "--demo"].iter().chain(command)).unwrap();
+            assert!(args.validate_mode().is_err(), "{command:?}");
+        }
+        for command in ["status", "daemon", "doctor", "stop"] {
+            Args::try_parse_from(["rspc", "--demo", command])
+                .unwrap()
+                .validate_mode()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn pairing_repair_and_catalog_login_cannot_run_together() {
         assert!(Args::try_parse_from(["rspc", "login", "--repair", "--catalog"]).is_err());

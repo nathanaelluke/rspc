@@ -2,7 +2,7 @@
 //! come from the ties between songs, the year of release, how known the song
 //! and its artist are, and when the user listened. Close together means
 //! similar. The map is this space drawn flat.
-use super::links::Direction;
+use super::{DAY, links::Direction};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use std::collections::HashMap;
 
@@ -80,14 +80,8 @@ impl Sound {
     }
 }
 
-/// The dimensions besides sound.
-#[derive(Clone, Copy, Debug)]
-pub enum Axis {
-    Released,
-    Plays,
-    Listeners,
-    Listened,
-}
+/// The dimensions besides sound: when it was released, plays, listeners and
+/// when the user listened.
 const AXES: usize = 4;
 /// How much a song moves away for being entirely different in one dimension.
 /// The direction decides first; these tell apart what belongs together.
@@ -113,16 +107,16 @@ impl Spot {
     ) -> Self {
         // A thousand times more listeners, 25 years or 4 years of listening.
         let known = |count: Option<u64>| count.map(|n| (n as f32 + 1.0).log10() / 3.0);
-        let mut axes = [None; AXES];
-        axes[Axis::Released as usize] = year.map(|year| year as f32 / 25.0);
-        // Spotify says 0 when it was fewer than 1,000 times.
-        axes[Axis::Plays as usize] = known(plays.map(|count| count.max(500)));
-        axes[Axis::Listeners as usize] = known(listeners);
-        axes[Axis::Listened as usize] = listened.map(|at| (at / 86_400) as f32 / 1461.0);
         Self {
             direction,
             sound,
-            axes,
+            axes: [
+                year.map(|year| year as f32 / 25.0),
+                // Spotify says 0 when it was fewer than 1,000 times.
+                known(plays.map(|count| count.max(500))),
+                known(listeners),
+                listened.map(|at| (at / DAY) as f32 / 1461.0),
+            ],
         }
     }
     /// 1 at the same spot. Everything unknown counts as no difference.

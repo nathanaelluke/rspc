@@ -25,6 +25,18 @@ pub fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn compress(stage: &Path, directory: &str, output: &Path, name: &str) -> Result<()> {
+    fs::create_dir_all(output)?;
+    crate::run(
+        Command::new("tar")
+            .arg("-czf")
+            .arg(output.join(name))
+            .arg("-C")
+            .arg(stage)
+            .arg(directory),
+    )
+}
+
 pub fn archive(root: &Path, target: &str, build: &Path, output: &Path) -> Result<()> {
     ensure!(TARGETS.contains(&target), "Unsupported release target");
     crate::licenses::check(root)?;
@@ -39,14 +51,11 @@ pub fn archive(root: &Path, target: &str, build: &Path, output: &Path) -> Result
             .arg(build.canonicalize()?)
             .env_remove("DESTDIR"),
     )?;
-    fs::create_dir_all(output)?;
-    crate::run(
-        Command::new("tar")
-            .arg("-czf")
-            .arg(output.join(format!("{prefix}-{target}.tar.gz")))
-            .arg("-C")
-            .arg(stage.path())
-            .arg(prefix),
+    compress(
+        stage.path(),
+        &prefix,
+        output,
+        &format!("{prefix}-{target}.tar.gz"),
     )
 }
 
@@ -99,14 +108,11 @@ pub fn source_archive(root: &Path, output: &Path) -> Result<()> {
         "[build]\njobs = 1\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
     )?;
     crate::licenses::check(&source)?;
-    fs::create_dir_all(output)?;
-    crate::run(
-        Command::new("tar")
-            .arg("-czf")
-            .arg(output.join(format!("{prefix}-source.tar.gz")))
-            .arg("-C")
-            .arg(stage.path())
-            .arg(prefix),
+    compress(
+        stage.path(),
+        &prefix,
+        output,
+        &format!("{prefix}-source.tar.gz"),
     )
 }
 

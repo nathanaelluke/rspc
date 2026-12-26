@@ -12,10 +12,10 @@ pub struct ScrollbarConfig {
     /// Third symbol is used for the scrollbar up button
     /// Fourth symbol is used for the scrollbar down button
     pub symbols: [String; 4],
-    /// Fall sback to border color for foreground and default color for
+    /// Falls back to border color for foreground and default color for
     /// background
     pub track_style: Style,
-    /// Fall sback to border color for foreground and default color for
+    /// Falls back to border color for foreground and default color for
     /// background
     pub ends_style: Style,
     // Falls back to blue for foreground and default color for background
@@ -39,20 +39,11 @@ impl Default for ScrollbarConfigFile {
                 "▲".to_owned(),
                 "▼".to_owned(),
             ],
-            track_style: Some(StyleFile {
-                fg: None,
-                bg: None,
-                modifiers: None,
-            }),
-            ends_style: Some(StyleFile {
-                fg: None,
-                bg: None,
-                modifiers: None,
-            }),
+            track_style: Some(StyleFile::default()),
+            ends_style: Some(StyleFile::default()),
             thumb_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
         }
     }

@@ -108,19 +108,19 @@ pub enum SortModeFile {
     Format {
         #[serde(default = "defaults::bool::<true>")]
         group_by_type: bool,
-        #[serde(default = "defaults::bool::<false>")]
+        #[serde(default)]
         reverse: bool,
     },
     SortFormat {
         #[serde(default = "defaults::bool::<true>")]
         group_by_type: bool,
-        #[serde(default = "defaults::bool::<false>")]
+        #[serde(default)]
         reverse: bool,
     },
     ModifiedTime {
         #[serde(default = "defaults::bool::<true>")]
         group_by_type: bool,
-        #[serde(default = "defaults::bool::<false>")]
+        #[serde(default)]
         reverse: bool,
     },
 }

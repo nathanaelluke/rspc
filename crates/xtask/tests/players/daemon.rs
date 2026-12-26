@@ -1,8 +1,7 @@
-mod support;
+use crate::support::{self, Harness, Protocol, contains, quote, state_is, wait};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{fs, io::BufRead, os::unix::fs::PermissionsExt, thread, time::Duration};
-use support::{Harness, Protocol, contains, quote, state_is, wait};
 
 #[test]
 fn auxiliary_panels_and_song_info_survive_terminal_resizes() -> Result<()> {

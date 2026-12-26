@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,6 +23,8 @@ use tokio::{
 pub const ROOT: &str = "Local Files";
 pub const PLAYLISTS: &str = "Local Playlists/";
 const PARTITION: &str = "rspc";
+/// Enough to list a library of several hundred thousand songs.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const DEFAULT_BINARY_LIMIT: usize = 8192;
 pub(super) const MAX_ARTWORK_CHUNK: usize = 1024 * 1024;
 
@@ -128,10 +130,7 @@ fn output_missing(error: &anyhow::Error) -> bool {
 }
 fn disconnected(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause.to_string() == "MPD disconnected"
-            || cause
-                .downcast_ref::<tokio::time::error::Elapsed>()
-                .is_some()
+        cause.is::<tokio::time::error::Elapsed>()
             || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
                 matches!(
                     error.kind(),
@@ -157,30 +156,27 @@ impl Wire {
         }
     }
     async fn open(settings: &Settings) -> Result<Self> {
-        let stream: Box<dyn Io> = if settings.address.starts_with('/') {
-            Box::new(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    UnixStream::connect(&settings.address),
-                )
-                .await
-                .context("MPD connection timed out")??,
-            )
-        } else {
-            Box::new(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    TcpStream::connect(&settings.address),
-                )
-                .await
-                .context("MPD connection timed out")??,
-            )
+        let address = &settings.address;
+        let connect = async {
+            let stream: Box<dyn Io> = if address.starts_with('/') {
+                Box::new(UnixStream::connect(address).await?)
+            } else {
+                Box::new(TcpStream::connect(address).await?)
+            };
+            Ok::<_, std::io::Error>(stream)
         };
+        let stream = tokio::time::timeout(Duration::from_secs(2), connect)
+            .await
+            .context("MPD connection timed out")??;
         let mut wire = Self::new(stream);
         let mut hello = String::new();
-        tokio::time::timeout(Duration::from_secs(2), wire.stream.read_line(&mut hello)).await??;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            (&mut wire.stream).take(1024).read_line(&mut hello),
+        )
+        .await??;
         ensure!(
-            hello.starts_with("OK MPD "),
+            hello.starts_with("OK MPD ") && hello.ends_with('\n'),
             "server is not an MPD instance"
         );
         if let Some(password) = &settings.password {
@@ -189,6 +185,23 @@ impl Wire {
                 .context("MPD authentication failed")?;
         }
         Ok(wire)
+    }
+    /// Connect to rspc's own partition, which must exist.
+    async fn open_player(settings: &Settings) -> Result<Self> {
+        let mut wire = Self::open(settings).await?;
+        wire.enter(PARTITION).await?;
+        Ok(wire)
+    }
+    async fn enter(&mut self, partition: &str) -> Result<()> {
+        self.command(&format!("partition {}", quote(partition)?))
+            .await
+            .map(|_| ())
+    }
+    async fn has_player_partition(&mut self) -> Result<bool> {
+        let partitions = self.command("listpartitions").await?;
+        Ok(String::from_utf8_lossy(&partitions)
+            .lines()
+            .any(|line| line.strip_prefix("partition: ") == Some(PARTITION)))
     }
     async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
         ensure!(!command.contains(['\n', '\r', '\0']), "invalid MPD command");
@@ -260,25 +273,36 @@ impl Wire {
         }
     }
     async fn response(&mut self) -> Result<Vec<u8>> {
+        self.read_response(MAX_RESPONSE_BYTES).await
+    }
+
+    async fn read_response(&mut self, limit: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
+        let mut line = Vec::new();
         loop {
-            let mut line = Vec::new();
-            ensure!(
-                self.stream.read_until(b'\n', &mut line).await? > 0 && line.last() == Some(&b'\n'),
-                "MPD disconnected"
-            );
+            line.clear();
+            // Bound the read itself, including when the peer never sends a newline.
+            let remaining = limit - out.len();
+            (&mut self.stream)
+                .take(remaining.max(3) as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
             if line == b"OK\n" {
                 return Ok(out);
+            }
+            ensure!(line.len() <= remaining, "MPD response is too large");
+            if line.last() != Some(&b'\n') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "MPD disconnected",
+                )
+                .into());
             }
             if line.starts_with(b"ACK ") {
                 return Err(
                     CommandFailure(String::from_utf8_lossy(&line).trim().to_owned()).into(),
                 );
             }
-            ensure!(
-                out.len() + line.len() <= 32 * 1024 * 1024,
-                "MPD response is too large"
-            );
             let binary = line
                 .strip_prefix(b"binary: ")
                 .map(|n| {
@@ -288,10 +312,11 @@ impl Wire {
                         .map_err(anyhow::Error::from)
                 })
                 .transpose()?;
-            out.extend(line);
+            out.extend_from_slice(&line);
             if let Some(n) = binary {
                 ensure!(n <= MAX_ARTWORK_CHUNK, "MPD binary chunk is too large");
                 let start = out.len();
+                ensure!(n < limit - start, "MPD response is too large");
                 out.resize(start + n + 1, 0);
                 self.stream.read_exact(&mut out[start..]).await?;
                 ensure!(out.last() == Some(&b'\n'), "invalid MPD binary terminator");
@@ -320,8 +345,9 @@ fn outputs(bytes: &[u8]) -> Vec<HashMap<String, String>> {
         .collect()
 }
 pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
-    let mut records: Vec<Vec<(String, String)>> = Vec::new();
-    for line in String::from_utf8_lossy(bytes).lines() {
+    let text = String::from_utf8_lossy(bytes);
+    let mut records: Vec<Vec<(&str, &str)>> = Vec::new();
+    for line in text.lines() {
         let Some((k, v)) = line.split_once(": ") else {
             continue;
         };
@@ -329,30 +355,24 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
             records.push(Vec::new());
         }
         if let Some(record) = records.last_mut() {
-            record.push((k.into(), v.into()));
+            record.push((k, v));
         }
     }
     records
         .into_iter()
         .filter_map(|r| {
-            let get = |key: &str| {
+            let values = |key: &'static str| {
                 r.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                    .map(|(_, v)| v.as_str())
+                    .filter(move |(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| *v)
             };
+            let get = |key| values(key).next();
+            let all = |key| values(key).map(str::to_owned).collect::<Vec<_>>();
             let file = get("file")?;
-            let artists: Vec<_> = r
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("Artist"))
-                .map(|(_, v)| v.clone())
-                .collect();
-            let artists = if artists.is_empty() {
-                get("AlbumArtist")
-                    .map(|v| vec![v.into()])
-                    .unwrap_or_default()
-            } else {
-                artists
-            };
+            let mut artists = all("Artist");
+            if artists.is_empty() {
+                artists.extend(get("AlbumArtist").map(str::to_owned));
+            }
             let duration = get("duration")
                 .or_else(|| get("Time"))
                 .and_then(|s| s.parse::<f64>().ok())
@@ -364,17 +384,9 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
                     .unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file))
                     .into(),
                 artists,
-                album_artists: r
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("AlbumArtist"))
-                    .map(|(_, v)| v.clone())
-                    .collect(),
+                album_artists: all("AlbumArtist"),
                 album: get("Album").unwrap_or_default().into(),
-                genres: r
-                    .iter()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case("Genre"))
-                    .map(|(_, value)| value.clone())
-                    .collect(),
+                genres: all("Genre"),
                 duration_ms: (duration * 1000.0) as u64,
                 id: None,
                 album_id: None,
@@ -406,7 +418,6 @@ pub struct Library {
     wire: Mutex<Option<Wire>>,
     cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
     unavailable: Mutex<Option<Instant>>,
-    watching: AtomicBool,
     done: watch::Sender<bool>,
 }
 impl Library {
@@ -420,20 +431,19 @@ impl Library {
             wire: Mutex::new(None),
             cached: Mutex::new(None),
             unavailable: Mutex::new(None),
-            watching: AtomicBool::new(false),
             done,
         }
     }
     pub fn watch(self: &Arc<Self>, tx: mpsc::UnboundedSender<AudioUpdate>) {
-        if self.watching.swap(true, Ordering::Relaxed) {
-            return;
-        }
         let weak = Arc::downgrade(self);
         let settings = self.settings.clone();
         let mut done = self.done.subscribe();
         tokio::spawn(async move {
             loop {
-                let connection = tokio::select! { _=done.changed()=>break, connection=Wire::open(&settings)=>connection };
+                let connection = tokio::select! {
+                    _ = done.changed() => break,
+                    connection = Wire::open(&settings) => connection,
+                };
                 if let Ok(mut wire) = connection {
                     loop {
                         let response = async {
@@ -443,13 +453,20 @@ impl Library {
                             wire.stream.flush().await?;
                             wire.response().await
                         };
-                        let response = tokio::select! { _=done.changed()=>return, response=response=>response };
+                        let response = tokio::select! {
+                            _ = done.changed() => return,
+                            response = response => response,
+                        };
                         if response.is_err() {
                             break;
                         }
-                        if weak.upgrade().is_none() {
+                        let Some(library) = weak.upgrade() else {
                             return;
-                        }
+                        };
+                        // This may wait for a long listing, so it must not
+                        // happen where the events of the player are handled.
+                        library.invalidate().await;
+                        drop(library);
                         if tx
                             .send(AudioUpdate {
                                 backend: Backend::Mpd,
@@ -462,7 +479,10 @@ impl Library {
                         }
                     }
                 }
-                tokio::select! { _=done.changed()=>break, _=tokio::time::sleep(Duration::from_secs(10))=>{} }
+                tokio::select! {
+                    _ = done.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
             }
         });
     }
@@ -527,7 +547,9 @@ impl Library {
             }
             .await;
             if let Err(error) = &result {
-                slot.take();
+                if !wire.synchronized {
+                    slot.take();
+                }
                 // Reads may be replayed after MPD expires an idle socket.
                 // Never replay a playlist edit that might already have applied.
                 if read_only && !retried && disconnected(error) {
@@ -565,7 +587,7 @@ impl Library {
             if !wire.synchronized {
                 wire = Wire::open(&self.settings).await?;
             }
-            wire.command("partition \"default\"").await?;
+            wire.enter("default").await?;
             wire.command(&format!("delpartition {partition}")).await?;
             Ok::<_, anyhow::Error>(())
         }
@@ -582,11 +604,9 @@ impl Library {
     }
     pub async fn all(&self) -> Result<Arc<Vec<TrackInfo>>> {
         let mut cached = self.cached.lock().await;
-        if let Some((at, tracks)) = cached
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+        if let Some((at, tracks)) = &*cached
+            && at.elapsed() < Duration::from_secs(30)
         {
-            let _ = at;
             return Ok(Arc::clone(tracks));
         }
         if self
@@ -624,7 +644,6 @@ impl Library {
     pub async fn resolve(&self, uri: &str) -> Result<Vec<TrackInfo>> {
         let file = uri.strip_prefix("mpd:").unwrap_or(uri);
         ensure!(!file.is_empty(), "empty local file URI");
-        quote(file)?;
         if file.starts_with('/')
             || file.starts_with("file://")
             || file.starts_with("http://")
@@ -639,6 +658,8 @@ impl Library {
             } else {
                 file.into()
             };
+            // The path becomes a line of its own, even if a URL hid a line break.
+            quote(&path)?;
             if path.starts_with('/') {
                 ensure!(
                     tokio::fs::metadata(&path)
@@ -691,6 +712,16 @@ struct Lease {
     enabled: bool,
     volume: Option<u8>,
 }
+async fn read_lease(path: &Path) -> Option<Lease> {
+    let result = match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(anyhow::Error::from),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => Err(error.into()),
+    };
+    result
+        .inspect_err(|error| log::warn!("cannot tell which MPD output rspc borrowed: {error:#}"))
+        .ok()
+}
 struct PlayerState {
     wire: Wire,
     lease: Option<Lease>,
@@ -713,25 +744,14 @@ impl Player {
         tx: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Result<Arc<Self>> {
         let mut wire = Wire::open(&settings).await?;
-        let partitions = wire.command("listpartitions").await?;
-        if !String::from_utf8_lossy(&partitions)
-            .lines()
-            .any(|l| l == format!("partition: {PARTITION}"))
-        {
+        if !wire.has_player_partition().await? {
             wire.command(&format!("newpartition {}", quote(PARTITION)?))
                 .await?;
         }
-        wire.command(&format!("partition {}", quote(PARTITION)?))
-            .await?;
-        let mut monitor = Wire::open(&settings).await?;
-        monitor
-            .command(&format!("partition {}", quote(PARTITION)?))
-            .await?;
+        wire.enter(PARTITION).await?;
+        let mut monitor = Wire::open_player(&settings).await?;
         let lease_path = crate::paths::state().join("mpd-output-lease.json");
-        let lease = tokio::fs::read(&lease_path)
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+        let lease = read_lease(&lease_path).await;
         let (done, _) = watch::channel(false);
         let player = Arc::new(Self {
             settings,
@@ -759,40 +779,31 @@ impl Player {
                     monitor.stream.flush().await?;
                     monitor.response().await
                 };
-                let reply = tokio::select! { _=stop.changed()=>break, reply=result=>reply };
+                let reply = tokio::select! {
+                    _ = stop.changed() => break,
+                    reply = result => reply,
+                };
                 let Some(player) = weak.upgrade() else { break };
-                if let Err(mut error) = reply {
+                let result = match reply {
                     // The idle connection and command connection have separate
                     // lifetimes. Reattach the watcher before interrupting audio.
-                    if disconnected(&error) {
-                        let reconnect = async {
-                            let mut wire = Wire::open(&player.settings).await?;
-                            wire.command(&format!("partition {}", quote(PARTITION)?))
-                                .await?;
-                            Ok::<_, anyhow::Error>(wire)
+                    Err(error) if disconnected(&error) => {
+                        let connection = tokio::select! {
+                            _ = stop.changed() => break,
+                            connection = Wire::open_player(&player.settings) => connection,
                         };
-                        if let Ok(wire) =
-                            tokio::select! { _=stop.changed()=>break, result=reconnect=>result }
-                        {
-                            monitor = wire;
-                            match player.observe().await {
-                                Ok(()) => continue,
-                                Err(latest) => error = latest,
+                        match connection {
+                            Ok(wire) => {
+                                monitor = wire;
+                                player.observe().await
                             }
+                            Err(_) => Err(error),
                         }
                     }
-                    player.closed.store(true, Ordering::Relaxed);
-                    player.emit(
-                        player.generation.load(Ordering::Relaxed),
-                        if disconnected(&error) {
-                            AudioEvent::ConnectionLost(error.to_string())
-                        } else {
-                            AudioEvent::Error(error.to_string())
-                        },
-                    );
-                    break;
-                }
-                if let Err(error) = player.observe().await {
+                    Err(error) => Err(error),
+                    Ok(_) => player.observe().await,
+                };
+                if let Err(error) = result {
                     player.closed.store(true, Ordering::Relaxed);
                     player.emit(
                         player.generation.load(Ordering::Relaxed),
@@ -821,10 +832,7 @@ impl Player {
     async fn ensure_connected(&self, p: &mut PlayerState) -> Result<()> {
         match p.wire.command("ping").await {
             Err(error) if disconnected(&error) => {
-                p.wire = Wire::open(&self.settings).await?;
-                p.wire
-                    .command(&format!("partition {}", quote(PARTITION)?))
-                    .await?;
+                p.wire = Wire::open_player(&self.settings).await?;
                 Ok(())
             }
             result => result.map(|_| ()),
@@ -842,29 +850,34 @@ impl Player {
             Err(error) => Err(error),
         }
     }
+    /// Move an output into rspc's partition and switch it on.
+    async fn take_output(wire: &mut Wire, name: &str) -> Result<bool> {
+        wire.enter(PARTITION).await?;
+        if !Self::move_output(wire, name).await? {
+            return Ok(false);
+        }
+        let reply = wire.command("outputs").await?;
+        let id = outputs(&reply)
+            .into_iter()
+            .find(|output| output.get("outputname").is_some_and(|other| other == name))
+            .and_then(|mut output| output.remove("outputid"))
+            .context("MPD output is missing")?;
+        wire.command(&format!("enableoutput {id}")).await?;
+        Ok(true)
+    }
     async fn forget_lease(&self, p: &mut PlayerState) {
         p.lease = None;
-        let _ = tokio::fs::remove_file(&self.lease_path).await;
+        if let Err(error) = tokio::fs::remove_file(&self.lease_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("removing {}: {error}", self.lease_path.display());
+        }
     }
     async fn claim(&self, p: &mut PlayerState) -> Result<()> {
         if let Some(lease) = p.lease.clone() {
-            p.wire
-                .command(&format!("partition {}", quote(PARTITION)?))
-                .await?;
             // A saved lease can survive a crash or an MPD restart. Reclaim
             // the recorded output if it has returned to the default partition.
-            if Self::move_output(&mut p.wire, &lease.name).await? {
-                let values = outputs(&p.wire.command("outputs").await?);
-                let output = values
-                    .iter()
-                    .find(|o| o.get("outputname") == Some(&lease.name))
-                    .context("MPD output is missing")?;
-                p.wire
-                    .command(&format!(
-                        "enableoutput {}",
-                        output.get("outputid").context("MPD output has no ID")?
-                    ))
-                    .await?;
+            if Self::take_output(&mut p.wire, &lease.name).await? {
                 return Ok(());
             }
             log::warn!(
@@ -873,7 +886,7 @@ impl Player {
             );
             self.forget_lease(p).await;
         }
-        p.wire.command("partition \"default\"").await?;
+        p.wire.enter("default").await?;
         let status = fields(&p.wire.command("status").await?);
         let reply = p.wire.command("outputs").await?;
         let wanted = std::env::var("RSPC_MPD_OUTPUT").ok();
@@ -881,11 +894,10 @@ impl Player {
             .into_iter()
             .find(|r| {
                 r.get("plugin").is_none_or(|p| p != "dummy")
-                    && wanted
-                        .as_ref()
-                        .map_or(r.get("outputenabled").is_some_and(|v| v == "1"), |n| {
-                            r.get("outputname") == Some(n)
-                        })
+                    && match &wanted {
+                        Some(name) => r.get("outputname") == Some(name),
+                        None => r.get("outputenabled").is_some_and(|v| v == "1"),
+                    }
             })
             .context("No enabled MPD output in the default partition; configure RSPC_MPD_OUTPUT")?;
         let lease = Lease {
@@ -895,26 +907,21 @@ impl Player {
                 .clone(),
             origin: "default".into(),
             enabled: output.get("outputenabled").is_some_and(|v| v == "1"),
-            volume: status.get("volume").and_then(|v| v.parse().ok()),
+            volume: status_volume(&status),
         };
         if status.get("state").is_some_and(|s| s == "play") {
             p.wire.command("pause 1").await?;
         }
-        crate::paths::write_private_file_atomic(&self.lease_path, &serde_json::to_vec(&lease)?)?;
-        p.lease = Some(lease.clone());
-        p.wire
-            .command(&format!("partition {}", quote(PARTITION)?))
-            .await?;
-        p.wire
-            .command(&format!("moveoutput {}", quote(&lease.name)?))
-            .await?;
-        let reply = p.wire.command("outputs").await?;
-        let output = outputs(&reply)
-            .into_iter()
-            .find(|o| o.get("outputname") == Some(&lease.name))
-            .context("MPD output move failed")?;
-        let id = output.get("outputid").context("MPD output move failed")?;
-        p.wire.command(&format!("enableoutput {id}")).await?;
+        let bytes = serde_json::to_vec(&lease)?;
+        let path = self.lease_path.clone();
+        tokio::task::spawn_blocking(move || crate::paths::write_private_file_atomic(&path, &bytes))
+            .await??;
+        let name = lease.name.clone();
+        p.lease = Some(lease);
+        ensure!(
+            Self::take_output(&mut p.wire, &name).await?,
+            "MPD output move failed"
+        );
         Ok(())
     }
     /// Start a track. Without a requested volume, MPD keeps its own.
@@ -1124,9 +1131,7 @@ impl Player {
         }
     }
     async fn release(&self, p: &mut PlayerState, lease: &Lease) -> Result<()> {
-        p.wire
-            .command(&format!("partition {}", quote(&lease.origin)?))
-            .await?;
+        p.wire.enter(&lease.origin).await?;
         if Self::move_output(&mut p.wire, &lease.name).await? {
             let reply = p.wire.command("outputs").await?;
             let output = outputs(&reply)
@@ -1153,28 +1158,23 @@ impl Player {
         Ok(())
     }
     async fn stop_inner(&self, p: &mut PlayerState) -> Result<()> {
-        let partitions = p.wire.command("listpartitions").await?;
-        let exists = String::from_utf8_lossy(&partitions)
-            .lines()
-            .any(|line| line == format!("partition: {PARTITION}"));
+        let exists = p.wire.has_player_partition().await?;
         if exists {
-            p.wire
-                .command(&format!("partition {}", quote(PARTITION)?))
-                .await?;
+            p.wire.enter(PARTITION).await?;
             p.wire.command("stop").await?;
         }
         if let Some(lease) = p.lease.clone() {
             self.release(p, &lease).await?;
         }
         if exists {
-            p.wire
-                .command(&format!("partition {}", quote(PARTITION)?))
-                .await?;
+            p.wire.enter(PARTITION).await?;
         }
         Ok(())
     }
     pub async fn shutdown(&self) {
-        let _ = self.stop().await;
+        if let Err(error) = self.stop().await {
+            log::warn!("returning the MPD output: {error:#}");
+        }
         self.done.send_replace(true);
     }
     pub fn diagnostics(&self) -> String {
@@ -1191,4 +1191,4 @@ impl Drop for Player {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

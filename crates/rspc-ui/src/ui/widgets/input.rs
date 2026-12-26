@@ -94,17 +94,9 @@ impl Widget for Input<'_> {
         let label_len = self.label.width() as u16;
         let label_len = if label_len > 0 { label_len + 2 } else { 0 };
         let [text_area, input_area] =
-            *Layout::horizontal([Constraint::Max(label_len), Constraint::Fill(1)])
+            Layout::horizontal([Constraint::Max(label_len), Constraint::Fill(1)])
                 .spacing(self.spacing)
-                .split(area)
-        else {
-            return;
-        };
-
-        let input_area = input_area.inner(Margin {
-            horizontal: 0,
-            vertical: 0,
-        });
+                .areas(area);
 
         let block_border_style = if self.focused {
             self.focused_style

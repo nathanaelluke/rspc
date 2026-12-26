@@ -1,5 +1,5 @@
 use anyhow::Result;
-use enum_map::{Enum, EnumMap, enum_map};
+use enum_map::{Enum, EnumMap};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -21,6 +21,7 @@ use crate::{
     shared::{
         id::{self, Id},
         keys::ActionEvent,
+        macros::status_error,
         mouse_event::{MouseEvent, MouseEventKind},
     },
     ui::{
@@ -32,25 +33,18 @@ use crate::{
     },
 };
 
-#[derive(derive_more::Debug)]
+#[derive(Debug)]
 pub struct AddRandomModal<'a> {
     id: Id,
     button_group_state: ButtonGroupState,
     button_group: ButtonGroup<'a>,
     active_input: InputType,
-    input_areas: EnumMap<InputAreas, Rect>,
+    input_areas: EnumMap<InputType, Rect>,
     selected_tag: AddRandom,
     count_buffer_id: BufferId,
 }
 
-#[derive(Debug, Enum)]
-enum InputAreas {
-    Tag,
-    Count,
-    Buttons,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Enum)]
 enum InputType {
     Tag,
     Count,
@@ -89,33 +83,35 @@ impl AddRandomModal<'_> {
             );
 
         let buffer_id = BufferId::new();
-        ctx.input.create_buffer(buffer_id, Some("5"));
+        ctx.input.create_buffer(buffer_id, "5");
         Self {
             id: id::new(),
             button_group_state,
             button_group,
             active_input: InputType::Tag,
-            input_areas: enum_map! {
-                _ => Rect::default(),
-            },
+            input_areas: EnumMap::default(),
             selected_tag: AddRandom::Song,
             count_buffer_id: buffer_id,
         }
     }
 
-    fn add_random(tag: AddRandom, count: &str, ctx: &Ctx) -> Result<()> {
-        Ok(ctx
-            .work_sender
+    fn confirm(&mut self, ctx: &Ctx) -> Result<()> {
+        let count = ctx.input.value(self.count_buffer_id);
+        let Ok(count) = count.trim().parse() else {
+            status_error!("Not a valid count: '{count}'");
+            return Ok(());
+        };
+        ctx.work_sender
             .send(WorkRequest::Command(Command::AddRandom {
-                tag,
-                count: count.parse()?,
-            }))?)
+                tag: self.selected_tag,
+                count,
+            }))?;
+        self.destroy(ctx)
     }
 
     fn destroy(&mut self, ctx: &Ctx) -> Result<()> {
         ctx.input.destroy_buffer(self.count_buffer_id);
-        self.hide(ctx)?;
-        Ok(())
+        self.hide(ctx)
     }
 }
 
@@ -195,9 +191,9 @@ impl Modal for AddRandomModal<'_> {
             _ => Style::default().reversed(),
         });
 
-        self.input_areas[InputAreas::Tag] = tag_area;
-        self.input_areas[InputAreas::Count] = count_area;
-        self.input_areas[InputAreas::Buttons] = buttons_area;
+        self.input_areas[InputType::Tag] = tag_area;
+        self.input_areas[InputType::Count] = count_area;
+        self.input_areas[InputType::Buttons] = buttons_area;
 
         frame.render_widget(combobox, tag_area);
         frame.render_widget(count, count_area);
@@ -211,79 +207,56 @@ impl Modal for AddRandomModal<'_> {
     }
 
     fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
-        match kind {
-            InputResultEvent::Push => {}
-            InputResultEvent::Pop => {}
-            InputResultEvent::Confirm => {
-                Self::add_random(
-                    self.selected_tag,
-                    &ctx.input.value(self.count_buffer_id),
-                    ctx,
-                )?;
-                self.destroy(ctx)?;
-            }
-            InputResultEvent::NoChange => {}
-            InputResultEvent::Cancel => {}
+        if matches!(kind, InputResultEvent::Confirm) {
+            self.confirm(ctx)?;
         }
         Ok(())
     }
 
     fn handle_key(&mut self, key: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
-        let action = key.claim_common();
+        let Some(action) = key.claim_common() else {
+            return Ok(());
+        };
         match self.active_input {
-            InputType::Tag => {
-                let Some(action) = action else {
-                    return Ok(());
-                };
-                match action {
-                    CommonAction::Down => {
-                        self.active_input = InputType::Count;
-                        ctx.render()?;
-                    }
-                    CommonAction::Up => {
-                        self.active_input = InputType::Buttons;
-                        self.button_group_state.last();
-                        ctx.render()?;
-                    }
-                    CommonAction::FocusInput | CommonAction::Confirm => {
-                        self.selected_tag = self.selected_tag.next();
-                        ctx.render()?;
-                    }
-                    CommonAction::Close => {
-                        self.destroy(ctx)?;
-                    }
-                    _ => {}
+            InputType::Tag => match action {
+                CommonAction::Down => {
+                    self.active_input = InputType::Count;
+                    ctx.render()?;
                 }
-            }
-            InputType::Count => {
-                let Some(action) = action else {
-                    return Ok(());
-                };
-                match action {
-                    CommonAction::Down => {
-                        self.active_input = InputType::Buttons;
-                        self.button_group_state.first();
-                        ctx.render()?;
-                    }
-                    CommonAction::Up => {
-                        self.active_input = InputType::Tag;
-                        ctx.render()?;
-                    }
-                    CommonAction::FocusInput | CommonAction::Confirm => {
-                        ctx.input.insert_mode(self.count_buffer_id);
-                        ctx.render()?;
-                    }
-                    CommonAction::Close => {
-                        self.destroy(ctx)?;
-                    }
-                    _ => {}
+                CommonAction::Up => {
+                    self.active_input = InputType::Buttons;
+                    self.button_group_state.last();
+                    ctx.render()?;
                 }
-            }
+                CommonAction::FocusInput | CommonAction::Confirm => {
+                    self.selected_tag = self.selected_tag.next();
+                    ctx.render()?;
+                }
+                CommonAction::Close => {
+                    self.destroy(ctx)?;
+                }
+                _ => {}
+            },
+            InputType::Count => match action {
+                CommonAction::Down => {
+                    self.active_input = InputType::Buttons;
+                    self.button_group_state.first();
+                    ctx.render()?;
+                }
+                CommonAction::Up => {
+                    self.active_input = InputType::Tag;
+                    ctx.render()?;
+                }
+                CommonAction::FocusInput | CommonAction::Confirm => {
+                    ctx.input.insert_mode(self.count_buffer_id);
+                    ctx.render()?;
+                }
+                CommonAction::Close => {
+                    self.destroy(ctx)?;
+                }
+                _ => {}
+            },
             InputType::Buttons => {
-                // handle switching between inputs and also handle buttons
-                let Some(action) = action else {
-                    return Ok(());
-                };
                 let state = &mut self.button_group_state;
                 match action {
                     CommonAction::Down => {
@@ -309,13 +282,10 @@ impl Modal for AddRandomModal<'_> {
                     }
                     CommonAction::Confirm => {
                         if state.selected == 0 {
-                            Self::add_random(
-                                self.selected_tag,
-                                &ctx.input.value(self.count_buffer_id),
-                                ctx,
-                            )?;
+                            self.confirm(ctx)?;
+                        } else {
+                            self.destroy(ctx)?;
                         }
-                        self.destroy(ctx)?;
                     }
                     _ => {}
                 }
@@ -328,7 +298,7 @@ impl Modal for AddRandomModal<'_> {
     fn handle_mouse_event(&mut self, event: MouseEvent, ctx: &mut Ctx) -> Result<()> {
         match event.kind {
             MouseEventKind::LeftClick
-                if self.input_areas[InputAreas::Tag].contains(event.into()) =>
+                if self.input_areas[InputType::Tag].contains(event.into()) =>
             {
                 if ctx.input.is_active(self.count_buffer_id) {
                     ctx.input.normal_mode();
@@ -337,7 +307,7 @@ impl Modal for AddRandomModal<'_> {
                 ctx.render()?;
             }
             MouseEventKind::DoubleClick | MouseEventKind::RightClick
-                if self.input_areas[InputAreas::Tag].contains(event.into()) =>
+                if self.input_areas[InputType::Tag].contains(event.into()) =>
             {
                 self.active_input = InputType::Tag;
                 if ctx.input.is_active(self.count_buffer_id) {
@@ -347,13 +317,13 @@ impl Modal for AddRandomModal<'_> {
                 ctx.render()?;
             }
             MouseEventKind::LeftClick
-                if self.input_areas[InputAreas::Count].contains(event.into()) =>
+                if self.input_areas[InputType::Count].contains(event.into()) =>
             {
                 self.active_input = InputType::Count;
                 ctx.render()?;
             }
             MouseEventKind::DoubleClick
-                if self.input_areas[InputAreas::Count].contains(event.into()) =>
+                if self.input_areas[InputType::Count].contains(event.into()) =>
             {
                 ctx.input.insert_mode(self.count_buffer_id);
                 ctx.render()?;
@@ -371,12 +341,7 @@ impl Modal for AddRandomModal<'_> {
             MouseEventKind::DoubleClick => {
                 match self.button_group.get_button_idx_at(event.into()) {
                     Some(0) => {
-                        Self::add_random(
-                            self.selected_tag,
-                            &ctx.input.value(self.count_buffer_id),
-                            ctx,
-                        )?;
-                        self.destroy(ctx)?;
+                        self.confirm(ctx)?;
                     }
                     Some(_) => {
                         self.destroy(ctx)?;
@@ -438,5 +403,25 @@ impl Modal for AddRandomModal<'_> {
             MouseEventKind::Drag { .. } => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::tests::fixtures::ctx;
+
+    #[rstest]
+    fn an_invalid_count_keeps_the_modal_and_its_text(ctx: Ctx) {
+        let mut modal = AddRandomModal::new(&ctx);
+        ctx.input.set_buffer("5x".into(), modal.count_buffer_id);
+
+        modal
+            .confirm(&ctx)
+            .expect("an invalid count is not a failure");
+
+        assert_eq!(ctx.input.value(modal.count_buffer_id), "5x");
     }
 }

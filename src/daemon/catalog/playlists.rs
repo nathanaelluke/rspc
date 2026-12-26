@@ -1,5 +1,8 @@
 use super::*;
-use crate::daemon::local;
+use crate::{
+    daemon::{local, queue::InvalidArgument},
+    spotify::PlaylistChange,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveMode {
@@ -13,7 +16,8 @@ impl Catalog {
         let changed = self.playlist_settings.lock().unwrap().refresh()?;
         if changed {
             self.warming.lock().await.clear();
-            *self.playlist_fetched.lock().await = None;
+            self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
+            *self.playlists.lock().await = None;
             *self.people_cache.lock().await = None;
         }
         Ok(changed)
@@ -30,14 +34,12 @@ impl Catalog {
                 .map(|name| (name.clone(), name.clone()))
                 .collect());
         }
-        if self
-            .playlist_fetched
-            .lock()
-            .await
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        if let Some((at, names)) = &*self.playlists.lock().await
+            && at.elapsed() < Duration::from_secs(30)
         {
-            return Ok(self.playlists.lock().await.clone());
+            return Ok(names.clone());
         }
+        let epoch = self.playlist_view_epoch.load(Ordering::Relaxed);
         let items = self.pages("me/playlists").await?;
         let mut names = BTreeMap::new();
         for item in items {
@@ -46,8 +48,11 @@ impl Catalog {
                 insert_named(&mut names, clean, id.into());
             }
         }
-        *self.playlists.lock().await = names.clone();
-        *self.playlist_fetched.lock().await = Some(std::time::Instant::now());
+        let mut cached = self.playlists.lock().await;
+        // A list requested before an edit must not outlive it.
+        if epoch == self.playlist_view_epoch.load(Ordering::Relaxed) {
+            *cached = Some((std::time::Instant::now(), names.clone()));
+        }
         Ok(names)
     }
     async fn playlist_id(self: &Arc<Self>, name: &str) -> Result<String> {
@@ -81,28 +86,41 @@ impl Catalog {
         if self.demo {
             return Ok(());
         }
-        let bytes = {
+        {
             let mut versions = self.versions.lock().unwrap();
             let value = versions.entry(path.to_owned()).or_default();
             *value = value.wrapping_add(1).max(1);
-            serde_json::to_vec(&*versions)?
-        };
-        self.invalidate_playlist_view(path).await;
-        let file = self.disk_root.join("catalog-versions.json");
-        tokio::task::spawn_blocking(move || crate::paths::write_private_file_atomic(&file, &bytes))
-            .await??;
-        self.cache.lock().await.forget(path);
-        Ok(())
-    }
-    async fn playlist_changed(&self, id: Option<&str>) -> Result<()> {
-        *self.people_cache.lock().await = None;
-        if let Some(id) = id {
-            self.invalidate_resource(&format!("playlists/{id}/tracks"))
-                .await?;
         }
-        self.invalidate_resource("me/playlists").await?;
-        *self.playlist_fetched.lock().await = None;
-        Ok(())
+        self.invalidate_playlist_view(path).await;
+        self.cache.lock().await.forget(path);
+        let _writes = self.disk_writes.lock().await;
+        self.save_versions().await
+    }
+    /// After an edit that failed: it may have arrived all the same, or the rows
+    /// that it was based on were too old. They stay visible without a connection.
+    pub(super) async fn expire_resource(&self, path: &str) {
+        self.cache.lock().await.expire(path);
+        self.invalidate_playlist_view(path).await;
+    }
+    /// Take in the result of an edit that Spotify was asked for.
+    async fn playlist_edited(&self, id: Option<&str>, result: Result<()>) -> Result<()> {
+        let tracks = id.map(|id| format!("playlists/{id}/tracks"));
+        let paths = tracks.iter().map(String::as_str).chain(["me/playlists"]);
+        let mut refreshed = Ok(());
+        for path in paths {
+            if result.is_ok() {
+                refreshed = refreshed.and(self.invalidate_resource(path).await);
+            } else {
+                self.expire_resource(path).await;
+            }
+        }
+        *self.people_cache.lock().await = None;
+        *self.playlists.lock().await = None;
+        result.and(refreshed)
+    }
+    async fn edit_playlist(&self, id: &str, change: PlaylistChange) -> Result<()> {
+        let result = crate::spotify::edit_playlist(id, change).await;
+        self.playlist_edited(Some(id), result).await
     }
     pub(super) async fn playlist_positions(
         self: &Arc<Self>,
@@ -184,15 +202,14 @@ impl Catalog {
         } else {
             None
         };
-        crate::spotify::edit_playlist(
+        self.edit_playlist(
             &id,
-            crate::spotify::PlaylistChange::Add {
+            PlaylistChange::Add {
                 uris: vec![uri.to_owned()],
                 position,
             },
         )
-        .await?;
-        self.playlist_changed(Some(&id)).await
+        .await
     }
     pub async fn playlist_remove(
         self: &Arc<Self>,
@@ -200,6 +217,16 @@ impl Catalog {
         start: usize,
         end: usize,
     ) -> Result<()> {
+        if self.demo && !name.starts_with(local::PLAYLISTS) {
+            let mut playlists = self.demo_playlists.lock().await;
+            let tracks = playlists.get_mut(name).context("playlist not found")?;
+            ensure!(
+                start <= end && end <= tracks.len(),
+                "playlist range out of bounds"
+            );
+            tracks.drain(start..end);
+            return Ok(());
+        }
         let positions = self.playlist_positions(name).await?;
         ensure!(
             start <= end && end <= positions.len(),
@@ -216,24 +243,14 @@ impl Catalog {
             }
             return Ok(());
         }
-        if self.demo {
-            self.demo_playlists
-                .lock()
-                .await
-                .get_mut(name)
-                .context("playlist not found")?
-                .drain(start..end);
-            return Ok(());
-        }
         let id = self.playlist_id(name).await?;
-        crate::spotify::edit_playlist(
+        self.edit_playlist(
             &id,
-            crate::spotify::PlaylistChange::Remove {
+            PlaylistChange::Remove {
                 entries: positions[start..end].to_vec(),
             },
         )
-        .await?;
-        self.playlist_changed(Some(&id)).await
+        .await
     }
     pub async fn playlist_move(
         self: &Arc<Self>,
@@ -242,6 +259,18 @@ impl Catalog {
         end: usize,
         to: usize,
     ) -> Result<()> {
+        if self.demo && !name.starts_with(local::PLAYLISTS) {
+            let mut playlists = self.demo_playlists.lock().await;
+            let tracks = playlists.get_mut(name).context("playlist not found")?;
+            ensure!(
+                from < end && end <= tracks.len() && to <= tracks.len(),
+                "playlist position out of range"
+            );
+            let moving: Vec<_> = tracks.drain(from..end).collect();
+            let at = to.min(tracks.len());
+            tracks.splice(at..at, moving);
+            return Ok(());
+        }
         let positions = self.playlist_positions(name).await?;
         ensure!(
             from < end && end <= positions.len() && to <= positions.len(),
@@ -257,14 +286,6 @@ impl Catalog {
                 .await?;
             return Ok(());
         }
-        if self.demo {
-            let mut playlists = self.demo_playlists.lock().await;
-            let tracks = playlists.get_mut(name).context("playlist not found")?;
-            let moving: Vec<_> = tracks.drain(from..end).collect();
-            let at = to.min(tracks.len());
-            tracks.splice(at..at, moving);
-            return Ok(());
-        }
         let id = self.playlist_id(name).await?;
         let entries = positions[from..end].to_vec();
         let remaining: Vec<_> = positions[..from].iter().chain(&positions[end..]).collect();
@@ -272,9 +293,8 @@ impl Catalog {
             || positions.last().map_or(0, |(p, _)| p + 1) - entries.len(),
             |(p, _)| p - entries.iter().filter(|(removed, _)| removed < p).count(),
         );
-        crate::spotify::edit_playlist(&id, crate::spotify::PlaylistChange::Move { entries, to })
-            .await?;
-        self.playlist_changed(Some(&id)).await
+        self.edit_playlist(&id, PlaylistChange::Move { entries, to })
+            .await
     }
     pub async fn playlist_clear(self: &Arc<Self>, name: &str) -> Result<()> {
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
@@ -293,8 +313,7 @@ impl Catalog {
             return Ok(());
         }
         let id = self.playlist_id(name).await?;
-        crate::spotify::edit_playlist(&id, crate::spotify::PlaylistChange::Clear).await?;
-        self.playlist_changed(Some(&id)).await
+        self.edit_playlist(&id, PlaylistChange::Clear).await
     }
     pub async fn playlist_rename(self: &Arc<Self>, name: &str, new: &str) -> Result<()> {
         ensure!(!new.is_empty(), "empty playlist name");
@@ -309,20 +328,20 @@ impl Catalog {
                 .await?;
             return Ok(());
         }
-        ensure!(
-            !self.playlist_names().await?.contains_key(new),
-            "playlist already exists"
-        );
         if self.demo {
             let mut playlists = self.demo_playlists.lock().await;
+            ensure!(!playlists.contains_key(new), "playlist already exists");
             let tracks = playlists.remove(name).context("playlist not found")?;
             playlists.insert(new.into(), tracks);
             return Ok(());
         }
+        ensure!(
+            !self.playlist_names().await?.contains_key(new),
+            "playlist already exists"
+        );
         let id = self.playlist_id(name).await?;
-        crate::spotify::edit_playlist(&id, crate::spotify::PlaylistChange::Rename(new.into()))
-            .await?;
-        self.playlist_changed(Some(&id)).await
+        self.edit_playlist(&id, PlaylistChange::Rename(new.into()))
+            .await
     }
     pub async fn playlist_delete(self: &Arc<Self>, name: &str) -> Result<()> {
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
@@ -340,8 +359,8 @@ impl Catalog {
             return Ok(());
         }
         let id = self.playlist_id(name).await?;
-        crate::spotify::remove_playlist(&id).await?;
-        self.playlist_changed(Some(&id)).await
+        let result = crate::spotify::remove_playlist(&id).await;
+        self.playlist_edited(Some(&id), result).await
     }
     pub async fn playlist_save(self: &Arc<Self>, name: &str, tracks: Vec<TrackInfo>) -> Result<()> {
         self.playlist_save_with_mode(name, tracks, "create").await
@@ -356,7 +375,7 @@ impl Catalog {
             "create" => SaveMode::Create,
             "replace" => SaveMode::Replace,
             "append" => SaveMode::Append,
-            _ => bail!("invalid playlist save mode"),
+            _ => bail!(InvalidArgument("invalid playlist save mode")),
         };
         ensure!(!name.is_empty(), "empty playlist name");
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
@@ -440,24 +459,29 @@ impl Catalog {
         let id = self.playlist_names().await?.get(name).cloned();
         if mode == SaveMode::Create {
             ensure!(id.is_none(), "playlist already exists");
-            crate::spotify::create_playlist(name, uris).await?;
-            return self.playlist_changed(None).await;
+            let result = crate::spotify::create_playlist(name, uris).await;
+            return self.playlist_edited(None, result).await;
         }
         let id = id.context("playlist not found")?;
         if mode == SaveMode::Append && uris.is_empty() {
             return Ok(());
         }
         let change = if mode == SaveMode::Replace {
-            crate::spotify::PlaylistChange::Replace { uris }
+            PlaylistChange::Replace { uris }
         } else {
-            crate::spotify::PlaylistChange::Add {
+            PlaylistChange::Add {
                 uris,
                 position: None,
             }
         };
-        let result = crate::spotify::edit_playlist(&id, change).await;
-        let refreshed = self.playlist_changed(Some(&id)).await;
-        result?;
-        refreshed
+        let result = self.edit_playlist(&id, change).await;
+        if result.is_err() {
+            // Long lists go out in parts, and some may have arrived.
+            let path = format!("playlists/{id}/tracks");
+            if let Err(error) = self.invalidate_resource(&path).await {
+                log::warn!("forgetting the old playlist: {error:#}");
+            }
+        }
+        result
     }
 }

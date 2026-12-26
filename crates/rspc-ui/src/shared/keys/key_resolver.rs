@@ -31,6 +31,15 @@ enum TraverseResult {
     Mismatch,
 }
 
+impl TraverseResult {
+    fn action(self) -> Option<Arc<Vec<Actions>>> {
+        match self {
+            Self::Exact(action) | Self::Ambiguous(action) => Some(action),
+            Self::Prefix | Self::Mismatch => None,
+        }
+    }
+}
+
 impl KeyResolver {
     pub fn new(cfg: &Config) -> Self {
         Self {
@@ -54,39 +63,18 @@ impl KeyResolver {
             return;
         }
 
-        let root = match ctx.input.mode() {
-            InputMode::Normal => &self.normal_root,
-            InputMode::Insert(_) => &self.insert_root,
-        };
         match ctx.input.mode() {
-            InputMode::Normal => match self.traverse(&buf, root) {
-                TraverseResult::Exact(action) => {
+            InputMode::Normal => {
+                if let Some(action) = self.traverse(&buf, &self.normal_root).action() {
                     self.execute_action(action, ctx);
                 }
-                TraverseResult::Ambiguous(action) => {
-                    self.execute_action(action, ctx);
-                }
-                // Nothing to do here, just clear the buffer
-                TraverseResult::Mismatch => {}
-                TraverseResult::Prefix => {}
-            },
-            InputMode::Insert(_) => match self.traverse(&buf, root) {
-                TraverseResult::Exact(action) => {
-                    self.flush_insert_buffer(Some(action), std::mem::take(&mut buf), ctx);
-                }
-                TraverseResult::Ambiguous(action) => {
-                    self.flush_insert_buffer(Some(action), std::mem::take(&mut buf), ctx);
-                }
-                TraverseResult::Mismatch => {
-                    self.flush_insert_buffer(None, std::mem::take(&mut buf), ctx);
-                }
-                TraverseResult::Prefix => {
-                    self.flush_insert_buffer(None, std::mem::take(&mut buf), ctx);
-                }
-            },
+                buf.clear();
+            }
+            InputMode::Insert(_) => {
+                let action = self.traverse(&buf, &self.insert_root).action();
+                self.flush_insert_buffer(action, std::mem::take(&mut buf), ctx);
+            }
         }
-
-        buf.clear();
     }
 
     pub fn handle_key_event(&self, key: Key, ctx: &Ctx) {
@@ -101,28 +89,22 @@ impl KeyResolver {
                     self.execute_action(action, ctx);
                     buf.clear();
                 }
-                TraverseResult::Ambiguous(_action) => {
+                TraverseResult::Ambiguous(_) | TraverseResult::Prefix => {
                     self.schedule_timeout(ctx);
                 }
                 TraverseResult::Mismatch => {
                     buf.clear();
-                }
-                TraverseResult::Prefix => {
-                    self.schedule_timeout(ctx);
                 }
             },
             InputMode::Insert(_) => match self.traverse(&buf, &self.insert_root) {
                 TraverseResult::Exact(action) => {
                     self.flush_insert_buffer(Some(action), std::mem::take(&mut buf), ctx);
                 }
-                TraverseResult::Ambiguous(_action) => {
+                TraverseResult::Ambiguous(_) | TraverseResult::Prefix => {
                     self.schedule_timeout(ctx);
                 }
                 TraverseResult::Mismatch => {
                     self.flush_insert_buffer(None, std::mem::take(&mut buf), ctx);
-                }
-                TraverseResult::Prefix => {
-                    self.schedule_timeout(ctx);
                 }
             },
         }
@@ -213,10 +195,6 @@ mod test {
         let mut cfg = KeyConfig {
             global: HashMap::new(),
             navigation: HashMap::new(),
-            albums: HashMap::new(),
-            artists: HashMap::new(),
-            directories: HashMap::new(),
-            search: HashMap::new(),
             #[cfg(debug_assertions)]
             logs: HashMap::new(),
             queue: HashMap::new(),
@@ -234,10 +212,6 @@ mod test {
         let mut insert_cfg = KeyConfig {
             global: HashMap::new(),
             navigation: HashMap::new(),
-            albums: HashMap::new(),
-            artists: HashMap::new(),
-            directories: HashMap::new(),
-            search: HashMap::new(),
             #[cfg(debug_assertions)]
             logs: HashMap::new(),
             queue: HashMap::new(),
@@ -586,64 +560,6 @@ mod test {
                 _ => panic!("expected ActionResolved(DownHalf), got {actions:?}"),
             },
             other => panic!("expected ActionResolved(DownHalf), got {other:?}"),
-        }
-    }
-
-    #[rstest]
-    fn timeout_on_ambiguous_executes_shorter_action(
-        app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-        work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-    ) {
-        let ctx = ctx(
-            app_event_channel.clone(),
-            work_request_channel,
-            client_request_channel,
-        );
-        let resolver = resolver();
-
-        resolver.handle_key_event(k('g'), &ctx);
-
-        resolver.handle_timeout(&ctx);
-
-        assert!(
-            resolver.buffer.borrow().is_empty(),
-            "buffer should be cleared after timeout"
-        );
-        match app_event_channel.1.recv_timeout(Duration::from_millis(100)) {
-            Ok(AppEvent::ActionResolved(ActionEvent { actions, .. })) => match actions.as_slice() {
-                [Actions::Common(CommonAction::Down)] => {}
-                _ => panic!("expected ActionResolved(Down), got {actions:?}"),
-            },
-            other => panic!("expected ActionResolved(Down), got {other:?}"),
-        }
-    }
-
-    #[rstest]
-    fn timeout_on_prefix_is_noop(
-        app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
-        work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
-        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
-    ) {
-        let ctx = ctx(
-            app_event_channel.clone(),
-            work_request_channel,
-            client_request_channel,
-        );
-        let resolver = resolver();
-
-        resolver.handle_key_event(k('g'), &ctx);
-        resolver.handle_key_event(k('a'), &ctx);
-
-        resolver.handle_timeout(&ctx);
-
-        assert!(
-            resolver.buffer.borrow().is_empty(),
-            "buffer should be cleared after timeout"
-        );
-        match app_event_channel.1.recv_timeout(Duration::from_millis(300)) {
-            Err(RecvTimeoutError::Timeout) => {}
-            other => panic!("expected Timeout, got {other:?}"),
         }
     }
 

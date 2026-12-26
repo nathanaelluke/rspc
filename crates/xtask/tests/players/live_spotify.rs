@@ -1,7 +1,6 @@
-mod support;
+use crate::support::{self, Harness};
 use anyhow::{Context, Result, ensure};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-use support::Harness;
 
 fn catalog_harness() -> Result<Harness> {
     let credentials = rspc::paths::cache().join("streaming_cache/credentials.json");

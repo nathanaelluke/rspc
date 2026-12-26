@@ -1,4 +1,4 @@
-use std::{ops::Not, sync::Arc};
+use std::sync::Arc;
 
 #[cfg(debug_assertions)]
 use crate::config::keys::LogsActions;
@@ -28,63 +28,32 @@ impl ActionEvent {
     }
 
     pub fn claim_global(&mut self) -> Option<&GlobalAction> {
-        let result = self
-            .already_handled
-            .not()
-            .then(|| self.actions.iter().find_map(|act| act.as_global()))
-            .flatten();
-        if result.is_some() {
-            self.already_handled = true;
-        }
-        result
+        self.claim(Actions::as_global)
     }
 
     pub fn claim_common(&mut self) -> Option<&CommonAction> {
-        let result = self
-            .already_handled
-            .not()
-            .then(|| self.actions.iter().find_map(|act| act.as_common()))
-            .flatten();
-        if result.is_some() {
-            self.already_handled = true;
-        }
-        result
+        self.claim(Actions::as_common)
     }
 
     pub fn claim_queue(&mut self) -> Option<&QueueActions> {
-        let result = self
-            .already_handled
-            .not()
-            .then(|| self.actions.iter().find_map(|act| act.as_queue()))
-            .flatten();
-        if result.is_some() {
-            self.already_handled = true;
-        }
-        result
+        self.claim(Actions::as_queue)
     }
 
     pub fn claim_gx(&mut self) -> Option<&GxActions> {
-        let result = self
-            .already_handled
-            .not()
-            .then(|| self.actions.iter().find_map(|act| act.as_gx()))
-            .flatten();
-        if result.is_some() {
-            self.already_handled = true;
-        }
-        result
+        self.claim(Actions::as_gx)
     }
 
     #[cfg(debug_assertions)]
     pub fn claim_logs(&mut self) -> Option<&LogsActions> {
-        let result = self
-            .already_handled
-            .not()
-            .then(|| self.actions.iter().find_map(|act| act.as_logs()))
-            .flatten();
-        if result.is_some() {
-            self.already_handled = true;
+        self.claim(Actions::as_logs)
+    }
+
+    fn claim<T>(&mut self, of_kind: impl Fn(&Actions) -> Option<&T>) -> Option<&T> {
+        if self.already_handled {
+            return None;
         }
-        result
+        let action = self.actions.iter().find_map(of_kind);
+        self.already_handled = action.is_some();
+        action
     }
 }

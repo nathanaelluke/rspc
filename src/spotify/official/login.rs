@@ -55,8 +55,7 @@ pub fn forget() -> Result<bool> {
 }
 
 pub async fn begin(client_id: &str) -> Result<Login> {
-    let api = "https://api.spotify.com/v1";
-    Login::new(client_id, account::TOKEN_URL, api, super::file()).await
+    Login::new(client_id, account::TOKEN_URL, super::BASE, super::file()).await
 }
 
 impl Login {
@@ -125,13 +124,13 @@ impl Login {
             .await
             .map_err(reqwest::Error::without_url)?;
         let status = answer.status();
-        let text = answer.text().await.map_err(reqwest::Error::without_url)?;
-        let profile: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let bytes = crate::spotify::client::read_body(answer, 1024 * 1024).await?;
+        let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         ensure!(
             status.is_success(),
             "Spotify does not let your app read your account ({}): {}",
             status.as_u16(),
-            profile["error"]["message"].as_str().unwrap_or(text.trim())
+            refusal(&profile, &bytes)
         );
         let user = profile["id"]
             .as_str()
@@ -234,4 +233,41 @@ async fn target(stream: &mut TcpStream) -> Option<String> {
     let head = String::from_utf8_lossy(&head);
     let mut words = head.lines().next()?.split(' ');
     (words.next()? == "GET").then(|| words.next().map(str::to_owned))?
+}
+
+/// Why Spotify refused. For apps in development it says so in plain text.
+fn refusal(profile: &serde_json::Value, body: &[u8]) -> String {
+    if let Some(message) = profile["error"]["message"].as_str() {
+        return message.into();
+    }
+    let text = String::from_utf8_lossy(body);
+    let text: String = (text.trim().chars())
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    if text.is_empty() {
+        "no reason given".into()
+    } else {
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refusal_in_plain_text_reaches_the_user() {
+        let refusal = |body: &str| {
+            let json = serde_json::from_str(body).unwrap_or_default();
+            super::refusal(&json, body.as_bytes())
+        };
+        assert_eq!(
+            refusal("The user may not be registered.\u{1b}\n"),
+            "The user may not be registered."
+        );
+        assert_eq!(
+            refusal(r#"{"error": {"message": "Not allowed"}}"#),
+            "Not allowed"
+        );
+        assert_eq!(refusal(""), "no reason given");
+    }
 }

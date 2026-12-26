@@ -1,6 +1,8 @@
-use std::sync::LazyLock;
+use std::{process::Command, sync::LazyLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::try_skip;
 
 pub static IS_TMUX: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("TMUX").is_ok_and(|v| !v.is_empty())
@@ -16,22 +18,62 @@ pub fn is_inside_tmux() -> bool {
     *IS_TMUX
 }
 
+fn run(args: &[&str]) -> Result<String> {
+    let output = Command::new("tmux")
+        .args(args)
+        .output()
+        .context("Failed to run tmux")?;
+    ensure!(
+        output.status.success(),
+        "tmux {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let stdout = String::from_utf8(output.stdout)?.trim().to_owned();
+    log::trace!(args:?, stdout; "tmux");
+
+    Ok(stdout)
+}
+
+/// Expands a tmux format for the pane rspc runs in.
+fn query(format: &str) -> Result<String> {
+    run(&["display-message", "-p", "-t", &TMUX_PANE, "-F", format])
+}
+
+const HOOKS: [&str; 4] = [
+    "session-window-changed",
+    "client-attached",
+    "client-detached",
+    "client-session-changed",
+];
+
+/// Hooks that tell rspc about changes of its visibility. They are removed on
+/// drop.
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct TmuxHooks {
-    commands: Vec<std::process::Command>,
+    pid: u32,
     pub(crate) visible: bool,
 }
 
 impl Drop for TmuxHooks {
     fn drop(&mut self) {
-        if !*IS_TMUX {
-            return;
+        let pid = self.pid;
+        for hook in HOOKS {
+            try_skip!(
+                run(&[
+                    "set-hook",
+                    "-u",
+                    "-t",
+                    &TMUX_PANE,
+                    &format!("{hook}[{pid}]")
+                ]),
+                "Failed to uninstall tmux hook"
+            );
         }
-
-        for command in &mut self.commands {
-            try_skip!(command.spawn(), "Failed to uninstall tmux hook");
-        }
+        try_skip!(
+            run(&["set-hook", "-gu", &format!("client-session-changed[{pid}]")]),
+            "Failed to uninstall tmux hook"
+        );
     }
 }
 
@@ -41,80 +83,49 @@ impl TmuxHooks {
             return Ok(None);
         }
 
-        log::debug!("in tmux installing hooks");
-        let mut commands = Vec::new();
-
-        let pid = std::process::id();
         let current_exe = std::env::current_exe()?;
         let current_exe = current_exe.to_string_lossy();
+        // Exists before the first hook does, so that a failure removes them all
+        let hooks = TmuxHooks {
+            pid: std::process::id(),
+            visible: true,
+        };
+        let pid = hooks.pid;
 
-        for hook in [
-            "session-window-changed",
-            "client-attached",
-            "client-detached",
-            "client-session-changed",
-        ] {
-            let mut cmd = std::process::Command::new("tmux");
-            let cmd = cmd.args([
+        for hook in HOOKS {
+            run(&[
                 "set-hook",
                 "-a",
                 "-t",
                 &TMUX_PANE,
                 &format!("{hook}[{pid}]"),
-                &format!("run-shell '{current_exe} remote --pid {pid} tmux {hook}'"),
-            ]);
-            log::debug!(cmd:?; "installing hook");
-            let stdout = cmd.output()?.stdout;
-            log::debug!(stdout:?; "hook installed");
-
-            let mut command = std::process::Command::new("tmux");
-            command.args([
-                "set-hook",
-                "-u",
-                "-t",
-                &TMUX_PANE,
-                &format!("{hook}[{pid}]"),
-                "run-shell",
-            ]);
-            commands.push(command);
+                &hook_command(&current_exe, pid, hook),
+            ])?;
         }
-
-        let mut cmd = std::process::Command::new("tmux");
-        let cmd = cmd.args([
+        run(&[
             "set-hook",
             "-a",
             "-g",
             &format!("client-session-changed[{pid}]"),
-            &format!("run-shell '{current_exe} remote --pid {pid} tmux client-session-changed'"),
-        ]);
-        log::debug!(cmd:?; "installing hook");
-        let stdout = cmd.output()?.stdout;
-        log::debug!(stdout:?; "hook installed");
-        let mut command = std::process::Command::new("tmux");
-        command.args(["set-hook", "-gu", &format!("client-session-changed[{pid}]")]);
-        commands.push(command);
+            &hook_command(&current_exe, pid, "client-session-changed"),
+        ])?;
 
-        Ok(Some(TmuxHooks {
-            commands,
-            visible: true,
-        }))
+        Ok(Some(hooks))
     }
 
     pub fn update_visible(&mut self) -> Result<()> {
-        let val = {
-            if !is_inside_tmux() {
-                true
-            } else if !session_has_attached_client()? {
-                false
-            } else {
-                is_in_visible_pane()?
-            }
-        };
-
-        self.visible = val;
-
+        self.visible = !is_in_tmux_and_hidden()?;
         Ok(())
     }
+}
+
+/// The command goes through the parser of tmux, its format expansion and then a
+/// shell. Shells and tmux share the rules for single quotes.
+fn hook_command(exe: &str, pid: u32, hook: &str) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let command = format!("{} remote --pid {pid} tmux {hook}", quote(exe));
+
+    format!("run-shell {}", quote(&command.replace('#', "##")))
 }
 
 pub fn environment() -> Result<Vec<(String, String)>> {
@@ -122,155 +133,74 @@ pub fn environment() -> Result<Vec<(String, String)>> {
         return Ok(Vec::new());
     }
 
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args(["show-environment", "-g"]);
-    let stdout = cmd.output()?.stdout;
-    let stdout = String::from_utf8_lossy(&stdout);
-
-    Ok(stdout
+    Ok(run(&["show-environment", "-g"])?
         .lines()
-        .filter_map(|line| {
-            line.trim()
-                .split_once('=')
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        })
+        .filter_map(|line| line.trim().split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect())
 }
 
-pub fn version() -> anyhow::Result<Option<String>> {
+pub fn version() -> Result<Option<String>> {
     if !*IS_TMUX {
         return Ok(None);
     }
 
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args([
-        "display-message",
-        "-p",
-        "-t",
-        &TMUX_PANE,
-        "-F",
-        "#{version}",
-    ]);
-    let stdout = cmd.output()?.stdout;
-    let stdout = String::from_utf8(stdout)?;
-    let stdout = stdout.trim();
-    log::trace!(stdout; "got tmux version");
-
-    Ok(Some(String::from_utf8_lossy(stdout.as_bytes()).to_string()))
+    query("#{version}").map(Some)
 }
 
-pub fn is_passthrough_enabled() -> anyhow::Result<bool> {
+pub fn is_passthrough_enabled() -> Result<bool> {
     if !*IS_TMUX {
         return Ok(false);
     }
 
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args(["show", "-Ap", "allow-passthrough"]);
-    let stdout = cmd.output()?.stdout;
-
-    Ok(String::from_utf8_lossy(&stdout).trim_end().ends_with("on"))
+    let value = run(&["show", "-Apv", "-t", &TMUX_PANE, "allow-passthrough"])?;
+    Ok(matches!(value.as_str(), "on" | "all"))
 }
 
-pub fn enable_passthrough() -> anyhow::Result<()> {
-    if !*IS_TMUX {
-        return Ok(());
+/// Images do not work without passthrough, but everything else does. So failing
+/// to enable it is not an error.
+pub fn enable_passthrough() {
+    if *IS_TMUX {
+        try_skip!(
+            run(&["set", "-p", "-t", &TMUX_PANE, "allow-passthrough", "on"]),
+            "Failed to enable tmux passthrough"
+        );
     }
-
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args(["set", "-p", "allow-passthrough"]);
-    match cmd.output() {
-        Ok(_) => Ok(()),
-        Err(e) => Err(anyhow::anyhow!("Failed to enable tmux passthrough, '{e}'")),
-    }
-}
-
-fn is_in_visible_pane() -> Result<bool> {
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args(["display-message", "-p", "-t", &TMUX_PANE, "-F", "#F"]);
-    let stdout = cmd.output()?.stdout;
-    let stdout = String::from_utf8(stdout)?;
-    let stdout = stdout.trim();
-    log::trace!(stdout; "got tmux pane visibility");
-
-    Ok(stdout.starts_with('*'))
-}
-
-#[derive(Debug)]
-pub enum StatusBarPosition {
-    Top,
-    Bottom,
 }
 
 /// Returns the (x, y) position of the top-left corner of the current tmux pane,
 /// adjusted for the status bar if it's enabled.
 pub fn pane_position() -> Result<(u16, u16)> {
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args([
-        "display-message",
-        "-p",
-        "-t",
-        &TMUX_PANE,
-        "-F",
+    parse_pane_position(&query(
         "#{pane_left}|#{pane_top}|#{status}|#{status-position}",
-    ]);
-    let stdout = cmd.output()?.stdout;
-    let stdout = String::from_utf8(stdout)?;
-    let stdout = stdout.trim();
-    log::trace!(stdout; "got tmux pane geometry");
-
-    let mut parts = stdout.split('|');
-    let x = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Failed to get pane x from tmux"))?
-        .parse::<u16>()?;
-    let y = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Failed to get pane top from tmux"))?
-        .parse::<u16>()?;
-    let enabled = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Failed to get pane top from tmux"))
-        .and_then(|enabled| match enabled {
-            "on" => Ok(true),
-            "off" => Ok(false),
-            _ => Err(anyhow::anyhow!(
-                "Unknown enabled state '{enabled}' for tmux bar info."
-            )),
-        })?;
-    let position = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Failed to get pane top from tmux"))
-        .and_then(|position| match position {
-            "top" => Ok(StatusBarPosition::Top),
-            "bottom" => Ok(StatusBarPosition::Bottom),
-            _ => Err(anyhow::anyhow!(
-                "Unknown position '{position}' for tmux bar info."
-            )),
-        })?;
-
-    let result = if enabled && matches!(position, StatusBarPosition::Top) {
-        (x, y + 1)
-    } else {
-        (x, y)
-    };
-
-    log::debug!(x, y, stdout:?; "calculated tmux pane position");
-
-    Ok(result)
+    )?)
 }
 
-fn session_has_attached_client() -> Result<bool> {
-    let mut cmd = std::process::Command::new("tmux");
-    let cmd = cmd.args(["list-panes", "-F", "#{session_attached}", "-t", &TMUX_PANE]);
-    let stdout = cmd.output()?.stdout;
-    let stdout = String::from_utf8(stdout)?;
-    let stdout = stdout.trim();
-    log::trace!(stdout; "got attached clients to tmux session");
-    let sum: u32 = stdout.lines().try_fold(0, |acc, line| -> Result<_> {
-        Ok(acc + line.parse::<u32>()?)
-    })?;
+fn parse_pane_position(geometry: &str) -> Result<(u16, u16)> {
+    let parts = geometry.split('|').collect::<Vec<_>>();
+    let [x, y, status, position] = parts[..] else {
+        bail!("Unexpected pane geometry from tmux: '{geometry}'");
+    };
+    let status_rows = match status {
+        "off" => 0,
+        "on" => 1,
+        rows => rows
+            .parse::<u16>()
+            .with_context(|| format!("Unknown tmux status bar state '{rows}'"))?,
+    };
+    let above = match position {
+        "top" => status_rows,
+        "bottom" => 0,
+        _ => bail!("Unknown tmux status bar position '{position}'"),
+    };
+    let context = || format!("Invalid pane position from tmux: '{geometry}'");
 
-    Ok(sum > 0)
+    Ok((
+        x.parse().with_context(context)?,
+        y.parse::<u16>()
+            .with_context(context)?
+            .saturating_add(above),
+    ))
 }
 
 /// Returns true when rspc is ran inside Tmux but its pane is not in a visible
@@ -280,18 +210,12 @@ pub fn is_in_tmux_and_hidden() -> Result<bool> {
         return Ok(false);
     }
 
-    let is_in_visible_pane = is_in_visible_pane()?;
-    if !is_in_visible_pane {
-        log::trace!("rspc is not in a visible Tmux pane");
-        return Ok(true);
-    }
+    let state = query("#{window_active}|#{session_attached}")?;
+    let (window_active, attached_clients) = state
+        .split_once('|')
+        .with_context(|| format!("Unexpected pane visibility from tmux: '{state}'"))?;
 
-    if !session_has_attached_client()? {
-        log::trace!(is_in_visible_pane; "rspc's tmux session has no attached clients");
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(window_active != "1" || attached_clients == "0")
 }
 
 /// [write!] except it wraps the given sequence in TMUX's pass through if tmux
@@ -312,18 +236,18 @@ macro_rules! tmux_write {
 macro_rules! tmux_write_bytes {
     ( $w:ident, $data:expr ) => {{
         if *crate::tmux::IS_TMUX {
-            $w.write_all("\x1bPtmux;".as_bytes())?;
+            $w.write_all(b"\x1bPtmux;")?;
 
             for b in $data {
                 let b = *b;
-                if b == b"\x1b"[0] {
+                if b == b'\x1b' {
                     $w.write_all(b"\x1b\x1b")?;
                 } else {
                     $w.write_all(&[b])?;
                 }
             }
 
-            $w.write_all("\x1b\\".as_bytes())?
+            $w.write_all(b"\x1b\\")?
         } else {
             $w.write_all(&$data)?
         }
@@ -333,4 +257,38 @@ macro_rules! tmux_write_bytes {
 pub(crate) use tmux_write;
 pub(crate) use tmux_write_bytes;
 
-use crate::try_skip;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("10|5|off|top", (10, 5); "no status bar")]
+    #[test_case("10|5|on|bottom", (10, 5); "status bar below")]
+    #[test_case("10|5|on|top", (10, 6); "status bar above")]
+    #[test_case("10|5|3|top", (10, 8); "status bar with several rows")]
+    fn pane_position_is_below_the_status_bar(geometry: &str, expected: (u16, u16)) {
+        assert_eq!(parse_pane_position(geometry).unwrap(), expected);
+    }
+
+    #[test_case(""; "empty")]
+    #[test_case("10|5|on"; "missing part")]
+    #[test_case("x|5|on|top"; "not a number")]
+    #[test_case("10|5|maybe|top"; "unknown state")]
+    fn unexpected_geometry_is_an_error(geometry: &str) {
+        assert!(parse_pane_position(geometry).is_err());
+    }
+
+    #[test]
+    fn hook_command_quotes_the_executable() {
+        assert_eq!(
+            hook_command("/usr/bin/rspc-ui", 7, "client-attached"),
+            r"run-shell ''\''/usr/bin/rspc-ui'\'' remote --pid 7 tmux client-attached'"
+        );
+        assert_eq!(
+            hook_command("/a b/#1", 7, "client-attached"),
+            r"run-shell ''\''/a b/##1'\'' remote --pid 7 tmux client-attached'"
+        );
+    }
+}

@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use ::serde::{Deserialize, Serialize};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use cava::{CavaTheme, CavaThemeFile};
-use itertools::Itertools;
 use level_styles::{LevelStyles, LevelStylesFile};
 use properties::{Alignment, SongFormat, SongFormatFile};
 use ratatui::style::{Color, Style};
@@ -14,7 +16,7 @@ use self::{
     progress_bar::{ProgressBarConfig, ProgressBarConfigFile},
     queue_table::{QueueTableColumns, QueueTableColumnsFile},
     scrollbar::ScrollbarConfig,
-    style::{StringColor, ToConfigOr},
+    style::{ToConfigOr, parse_color},
 };
 use crate::{
     config::theme::borders::{BorderSetLib, BorderSetLibFile},
@@ -74,7 +76,7 @@ pub struct UiConfig {
     pub header_column_widths: [u16; 3],
     pub header: HeaderConfig,
     #[debug("{}", default_album_art.len())]
-    pub default_album_art: &'static [u8],
+    pub default_album_art: Cow<'static, [u8]>,
     pub layout: SizedPaneOrSplit,
     pub components: HashMap<String, SizedPaneOrSplit>,
     pub format_tag_separator: String,
@@ -152,13 +154,12 @@ impl Default for UiConfigFile {
             modal_backdrop: false,
             borders_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             highlighted_item_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
                 modifiers: Some(Modifiers::Bold),
+                ..Default::default()
             }),
             current_item_style: Some(StyleFile {
                 fg: Some("black".to_string()),
@@ -167,8 +168,7 @@ impl Default for UiConfigFile {
             }),
             highlight_border_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             tab_bar: TabBarFile {
                 enabled: false,
@@ -181,11 +181,7 @@ impl Default for UiConfigFile {
                     bg: Some("blue".to_string()),
                     modifiers: Some(Modifiers::Bold),
                 }),
-                inactive_style: Some(StyleFile {
-                    fg: None,
-                    bg: None,
-                    modifiers: None,
-                }),
+                inactive_style: Some(StyleFile::default()),
             },
             browser_column_widths: vec![20, 38, 42],
             progress_bar: ProgressBarConfigFile::default(),
@@ -208,13 +204,12 @@ impl Default for UiConfigFile {
             multiple_tag_resolution_strategy: TagResolutionStrategy::default(),
             preview_label_style: StyleFile {
                 fg: Some("yellow".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             },
             preview_metadata_group_style: StyleFile {
                 fg: Some("yellow".to_string()),
-                bg: None,
                 modifiers: Some(Modifiers::Bold),
+                ..Default::default()
             },
             level_styles: LevelStylesFile::default(),
             components: defaults::components(),
@@ -235,7 +230,7 @@ pub enum AlbumSeparator {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TabBarFile {
     // deprecated
-    #[serde(default = "defaults::bool::<false>")]
+    #[serde(default)]
     pub(super) enabled: bool,
     pub(super) active_style: Option<StyleFile>,
     pub(super) inactive_style: Option<StyleFile>,
@@ -302,24 +297,20 @@ impl From<SymbolsFile> for SymbolsConfig {
             playlist: value.playlist,
             marker: value.marker,
             ellipsis: value.ellipsis.unwrap_or_else(|| "...".to_string()),
-            song_style: value
-                .song_style
-                .map(|s| s.to_config_or(None, None))
-                .transpose()
-                .unwrap_or_default(),
-            dir_style: value
-                .dir_style
-                .map(|s| s.to_config_or(None, None))
-                .transpose()
-                .unwrap_or_default(),
-            playlist_style: value
-                .playlist_style
-                .map(|s| s.to_config_or(None, None))
-                .transpose()
-                .unwrap_or_default(),
+            song_style: symbol_style(value.song_style),
+            dir_style: symbol_style(value.dir_style),
+            playlist_style: symbol_style(value.playlist_style),
         }
     }
 }
+
+fn symbol_style(style: Option<StyleFile>) -> Option<Style> {
+    style?
+        .to_config_or(None, None)
+        .inspect_err(|err| log::warn!("Ignoring the style of a symbol: {err:#}"))
+        .ok()
+}
+
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TagResolutionStrategy {
     First,
@@ -340,55 +331,37 @@ impl TagResolutionStrategy {
     }
 }
 
-// Converts all components while also resolving dependencies between them. If a
-// component is missing but is present in the source map it will be skipped and
-// the resolution will be retried in the next loop over. Only when component is
-// truly missing or a different kind of error occurs will the conversion fail.
+/// Converts all components, those that are used by others first.
 fn convert_components(
-    value: HashMap<String, PaneOrSplitFile>,
+    mut remaining: HashMap<String, PaneOrSplitFile>,
     border_set_lib: &BorderSetLib,
 ) -> Result<HashMap<String, SizedPaneOrSplit>> {
     let mut result = HashMap::new();
-    let mut components = value.into_iter().collect_vec();
 
-    let mut i = 0usize;
-    let mut last_size = components.len();
-    let mut same_size_count = 0;
-    loop {
-        let current = components.get(i.checked_rem(components.len()).unwrap_or(0));
-        match current {
-            Some((name, pane)) => match pane.convert(&result, border_set_lib) {
-                Ok(v) => {
-                    result.insert(name.to_owned(), v);
-                    components.remove(i % components.len());
+    while !remaining.is_empty() {
+        let mut waiting = HashMap::new();
+        let before = remaining.len();
+        let names = remaining.keys().cloned().collect::<HashSet<_>>();
+
+        for (name, pane) in remaining {
+            match pane.convert(&result, border_set_lib) {
+                Ok(converted) => {
+                    result.insert(name, converted);
                 }
-                Err(PaneConversionError::MissingComponent(missing_name))
-                    if components.iter().any(|(n, _)| n == &missing_name) =>
-                {
-                    i += 1;
+                Err(PaneConversionError::MissingComponent(missing)) if names.contains(&missing) => {
+                    waiting.insert(name, pane);
                 }
-                err @ Err(_) => {
-                    err?;
-                }
-            },
-            None => break,
+                Err(err) => return Err(err.into()),
+            }
         }
 
-        let remaining = components.len();
-        if last_size == remaining {
-            same_size_count += 1;
-        } else {
-            same_size_count = 0;
-        }
-
-        if same_size_count > remaining {
+        if waiting.len() == before {
             bail!(
                 "Failed to resolve components. Circular dependency detected. Components: {:?}",
-                components.iter().map(|(name, _)| name).collect::<Vec<_>>()
+                waiting.keys()
             );
         }
-
-        last_size = remaining;
+        remaining = waiting;
     }
 
     log::debug!(result:?; "Converted components");
@@ -396,15 +369,20 @@ fn convert_components(
     Ok(result)
 }
 
+fn three_widths(setting: &str, widths: &[u16]) -> Result<[u16; 3]> {
+    widths
+        .first_chunk()
+        .copied()
+        .with_context(|| format!("{setting} must contain 3 widths, got {}", widths.len()))
+}
+
 impl TryFrom<UiConfigFile> for UiConfig {
     type Error = anyhow::Error;
 
     #[allow(clippy::similar_names)]
     fn try_from(value: UiConfigFile) -> Result<Self, Self::Error> {
-        let bg_color = StringColor(value.background_color).to_color()?;
-        let header_bg_color = StringColor(value.header_background_color)
-            .to_color()?
-            .or(bg_color);
+        let bg_color = parse_color(value.background_color.as_deref())?;
+        let header_bg_color = parse_color(value.header_background_color.as_deref())?.or(bg_color);
         let fallback_border_fg = Color::White;
         let border_set_lib: BorderSetLib = value.border_symbol_sets.try_into()?;
         let components = convert_components(value.components, &border_set_lib)?;
@@ -418,11 +396,10 @@ impl TryFrom<UiConfigFile> for UiConfig {
             join_borders: value.join_borders,
             format_tag_separator: value.format_tag_separator,
             multiple_tag_resolution_strategy: value.multiple_tag_resolution_strategy,
-            modal_background_color: StringColor(value.modal_background_color)
-                .to_color()?
+            modal_background_color: parse_color(value.modal_background_color.as_deref())?
                 .or(bg_color),
             modal_backdrop: value.modal_backdrop,
-            text_color: StringColor(value.text_color).to_color()?,
+            text_color: parse_color(value.text_color.as_deref())?,
             header_background_color: header_bg_color,
             borders_style: value
                 .borders_style
@@ -439,17 +416,12 @@ impl TryFrom<UiConfigFile> for UiConfig {
             song_table_format: TryInto::<QueueTableColumns>::try_into(value.song_table_format)?.0,
             song_table_column_spacing: value.song_table_column_spacing,
             song_table_album_separator: value.song_table_album_separator,
-            header_column_widths: [
-                value.header_column_widths[0],
-                value.header_column_widths[1],
-                value.header_column_widths[2],
-            ],
+            header_column_widths: three_widths(
+                "header_column_widths",
+                &value.header_column_widths,
+            )?,
             header: value.header.try_into()?,
-            column_widths: [
-                value.browser_column_widths[0],
-                value.browser_column_widths[1],
-                value.browser_column_widths[2],
-            ],
+            column_widths: three_widths("browser_column_widths", &value.browser_column_widths)?,
             tab_bar: TabBar {
                 fill: value.tab_bar.fill,
                 padding: value.tab_bar.padding,
@@ -466,13 +438,12 @@ impl TryFrom<UiConfigFile> for UiConfig {
             },
             highlighted_item_style: value.highlighted_item_style.to_config_or(None, None)?,
             current_item_style: value.current_item_style.to_config_or(None, None)?,
-            default_album_art: value.default_album_art_path.map_or(
-                Ok(DEFAULT_ART),
-                |path| -> Result<_> {
-                    let path = tilde_expand(&path);
-                    Ok(std::fs::read(path.as_ref())?.leak())
-                },
-            )?,
+            default_album_art: match value.default_album_art_path {
+                Some(path) => std::fs::read(tilde_expand(&path).as_ref())
+                    .with_context(|| format!("Cannot read default_album_art_path '{path}'"))?
+                    .into(),
+                None => DEFAULT_ART.into(),
+            },
             browser_song_format: TryInto::<SongFormat>::try_into(value.browser_song_format)?,
             preview_label_style: value.preview_label_style.to_config_or(None, None)?,
             preview_metadata_group_style: value
@@ -482,5 +453,57 @@ impl TryFrom<UiConfigFile> for UiConfig {
             lyrics: value.lyrics.into(),
             border_symbol_sets: border_set_lib,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn theme(text: &str) -> Result<UiConfig> {
+        ron::from_str::<UiConfigFile>(text).unwrap().try_into()
+    }
+
+    #[test]
+    fn too_few_column_widths_are_a_config_error() {
+        for setting in ["header_column_widths", "browser_column_widths"] {
+            let error = theme(&format!("({setting}: [50, 50])")).unwrap_err();
+            assert!(error.to_string().contains(setting), "{error}");
+        }
+    }
+
+    #[test]
+    fn invalid_colors_in_a_property_pane_are_a_config_error() {
+        let error = theme(
+            r#"(components: {"a": Pane(Property(
+                content: [(kind: Text("x"), style: Some((fg: Some("no such color"))))]
+            ))})"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no such color"), "{error}");
+    }
+
+    #[test]
+    fn components_can_use_each_other_but_not_in_a_circle() {
+        let used = r#"
+            "a": Component("b"),
+            "b": Component("c"),
+            "c": Pane(Queue),
+        "#;
+        assert_eq!(
+            convert_components(
+                ron::from_str(&format!("{{{used}}}")).unwrap(),
+                &BorderSetLib::default()
+            )
+            .unwrap()
+            .len(),
+            3
+        );
+
+        let circle = r#"{"a": Component("b"), "b": Component("a")}"#;
+        let error = convert_components(ron::from_str(circle).unwrap(), &BorderSetLib::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("Circular dependency"));
     }
 }

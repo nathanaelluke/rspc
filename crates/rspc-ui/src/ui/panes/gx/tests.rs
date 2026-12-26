@@ -160,6 +160,27 @@ fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
 }
 
 #[rstest]
+fn a_problem_is_told_when_its_answer_arrives(mut ctx: Ctx, client_request_channel: Requests) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    let answer = |pane: &mut GxPane, text: &str| {
+        let session = GxSession {
+            inputs: [("released".to_owned(), text.to_owned())].into(),
+            ..GxSession::default()
+        };
+        let data = MpdQueryResult::Any(Box::new(session));
+        pane.on_query_finished(SESSION, data, true, &ctx)
+            .expect("session");
+    };
+    pane.set("released", "never", &ctx);
+    // This one was on its way before the change.
+    answer(&mut pane, "2020");
+    assert!(pane.changed.is_some());
+    answer(&mut pane, "never");
+    assert!(pane.changed.is_none());
+}
+
+#[rstest]
 fn names_can_be_clicked_while_nothing_moves(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
@@ -408,6 +429,27 @@ fn small_libraries_have_a_galaxy_too() {
 }
 
 #[test]
+fn hidden_or_replaced_maps_drop_click_targets() {
+    let mut map = Map::new();
+    map.load(stars());
+    let now = Instant::now();
+    draw_map(&mut map, (80, 30), now, false);
+    let label = Rect::new(0, 0, 80, 30)
+        .positions()
+        .find(|at| map.name_at(*at).is_some())
+        .expect("visible label");
+    draw_map(&mut map, (80, 3), now, false);
+    assert!(
+        Rect::new(0, 0, 80, 3)
+            .positions()
+            .all(|at| map.region_at(at).is_none())
+    );
+    draw_map(&mut map, (80, 30), now, false);
+    map.load(GxStars::default());
+    assert!(map.name_at(label).is_none());
+}
+
+#[test]
 fn only_music_turns_the_galaxy() {
     let mut map = Map::new();
     map.load(stars());
@@ -466,7 +508,7 @@ fn a_search_moves_the_galaxy_until_it_is_over() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let searching = GxSession {
-        working: Some("Looking".into()),
+        busy: true,
         ..session()
     };
     for lively in [false, true] {
@@ -478,6 +520,8 @@ fn a_search_moves_the_galaxy_until_it_is_over() {
             let now = at(step * 50);
             let (again, lines) = draw_session(&mut map, &searching, (80, 30), now, lively);
             assert!(again.is_some());
+            // Nothing needs to be said about it.
+            assert!(!lines.concat().contains(char::is_alphabetic));
             pictures.push(lines);
         }
         assert_ne!(pictures[8], pictures[18]);

@@ -6,19 +6,19 @@ use super::{StyleFile, style::ToConfigOr};
 
 #[derive(Debug, Default, Clone)]
 pub struct ProgressBarConfig {
-    /// Symbols for the rogress bar at the bottom of the screen
+    /// Symbols for the progress bar at the bottom of the screen
     /// First symbol is used for the start boundary of the progress bar
     /// Second symbol is used for the elapsed part of the progress bar
     /// Third symbol is used for the thumb
     /// Fourth symbol is used for the remaining part of the progress bar
     /// Fifth symbol is used for the end boundary of the progress bar
     pub symbols: [String; 5],
-    /// Fall sback to blue for foreground and black for background
+    /// Falls back to blue for foreground and black for background
     pub elapsed_style: Style,
     /// Thumb at the end of the elapsed part of the progress bar
-    /// Fall sback to blue for foreground and black for background
+    /// Falls back to blue for foreground and black for background
     pub thumb_style: Style,
-    /// Fall sback to black for foreground and default color for background
+    /// Falls back to black for foreground and default color for background
     /// For transparent track you should set the track symbol to empty string
     pub track_style: Style,
     /// Whether to use only the track symbol and style when the progress is
@@ -48,13 +48,11 @@ impl Default for ProgressBarConfigFile {
             ],
             elapsed_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             thumb_style: Some(StyleFile {
                 fg: Some("blue".to_string()),
-                bg: None,
-                modifiers: None,
+                ..Default::default()
             }),
             track_style: None,
             use_track_when_empty: true,

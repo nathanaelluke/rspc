@@ -12,28 +12,9 @@ pub enum Actions {
     Logs(LogsActions),
 }
 
-impl From<GlobalAction> for Actions {
-    fn from(value: GlobalAction) -> Self {
-        Actions::Global(value)
-    }
-}
-
 impl From<CommonAction> for Actions {
     fn from(value: CommonAction) -> Self {
         Actions::Common(value)
-    }
-}
-
-impl From<QueueActions> for Actions {
-    fn from(value: QueueActions) -> Self {
-        Actions::Queue(value)
-    }
-}
-
-#[cfg(debug_assertions)]
-impl From<LogsActions> for Actions {
-    fn from(value: LogsActions) -> Self {
-        Actions::Logs(value)
     }
 }
 

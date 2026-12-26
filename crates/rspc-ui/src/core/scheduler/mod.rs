@@ -51,10 +51,7 @@ where
     T: Clone + Send + 'static + std::fmt::Debug,
     P: TimeProvider + Clone + Send + 'static + std::fmt::Debug,
 {
-    /// Create a new scheduler. The [`args`] will be available to all the jobs
-    /// as a parameter by reference. Args must be [`Clone`] because it is cloned
-    /// every time the scheduler is started in order to move it to the jobs
-    /// thread.
+    /// Like [`Scheduler::new`], with a clock that tests can control.
     pub(crate) fn new_with_provider(args: T, time_provider: P) -> Self {
         let (add_job_tx, add_job_rx) = unbounded::<SchedulerCommand<T>>();
         Self {
@@ -89,19 +86,11 @@ where
                         let job = try_cont!(job, "Failed to process scheduler command");
                         match job {
                             SchedulerCommand::AddJob(job) => {
-                                 jobs.retain(|Reverse(existing_job)| match &existing_job {
-                                        JobOrRepeatedJob::Job(existing_job) => existing_job.id != job.id,
-                                        JobOrRepeatedJob::RepeatedJob(existing_job) => existing_job.id != job.id,
-                                    }
-                                );
+                                jobs.retain(|Reverse(existing): &Reverse<JobOrRepeatedJob<T>>| existing.id() != job.id);
                                 jobs.push(Reverse(JobOrRepeatedJob::Job(job)));
                             }
                             SchedulerCommand::AddRepeatedJob(job) => jobs.push(Reverse(JobOrRepeatedJob::RepeatedJob(job))),
-                            SchedulerCommand::CancelJob(id) => jobs.retain(|job| match &job.0 {
-                                    JobOrRepeatedJob::Job(job) => job.id != id,
-                                    JobOrRepeatedJob::RepeatedJob(job) => job.id != id,
-                                }
-                            ),
+                            SchedulerCommand::CancelJob(id) => jobs.retain(|Reverse(job)| job.id() != id),
                             SchedulerCommand::StopScheduler => break,
                         }
                     }
@@ -154,8 +143,6 @@ where
         timeout: Duration,
         callback: impl FnOnce(&T) -> Result<()> + Send + 'static,
     ) {
-        // Skip errors as this should never really happen, but still want to log it in
-        // case it does
         try_skip!(
             self.add_job_tx.send(SchedulerCommand::AddJob(Job::new(
                 id,
@@ -169,8 +156,6 @@ where
 
     /// Cancel a scheduled job.
     pub(crate) fn cancel(&self, id: Id) {
-        // Skip errors as this should never really happen, but still want to log it in
-        // case it does
         try_skip!(
             self.add_job_tx.send(SchedulerCommand::CancelJob(id)),
             "Failed to cancel job"
@@ -191,7 +176,7 @@ where
     /// Schedule a repeated job to run at the specified interval.
     /// First run will happen after the specified interval.
     /// A job must guarantee that it will not block the scheduler.
-    /// Returns a guard that cancels the job when dropped. Caencellation does
+    /// Returns a guard that cancels the job when dropped. Cancellation does
     /// not guarantee that the job will not run at least once more.
     #[must_use = "When the return value is dropped the job is cancelled"]
     pub(crate) fn repeated(
@@ -200,8 +185,6 @@ where
         callback: impl FnMut(&T) -> Result<()> + Send + 'static,
     ) -> TaskGuard<T> {
         let id = id::new();
-        // Skip errors as this should never really happen, but still want to log it in
-        // case it does
         try_skip!(
             self.add_job_tx
                 .send(SchedulerCommand::AddRepeatedJob(RepeatedJob::new(
@@ -260,6 +243,13 @@ enum JobOrRepeatedJob<T> {
 }
 
 impl<T> JobOrRepeatedJob<T> {
+    fn id(&self) -> Id {
+        match self {
+            JobOrRepeatedJob::Job(job) => job.id,
+            JobOrRepeatedJob::RepeatedJob(job) => job.id,
+        }
+    }
+
     fn run_at(&self) -> std::time::Instant {
         match self {
             JobOrRepeatedJob::Job(job) => job.run_at,
@@ -459,7 +449,7 @@ mod tests {
         let res = Arc::clone(&results);
         scheduler.schedule_replace(id, Duration::from_millis(10), move |()| {
             let mut results = res.lock().unwrap();
-            results.push(1);
+            results.push(2);
             Ok(())
         });
 
@@ -469,7 +459,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(*results.lock().unwrap(), vec![1]);
+        assert_eq!(*results.lock().unwrap(), vec![2]);
     }
 
     #[test]
@@ -526,9 +516,9 @@ mod tests {
         );
         let results = Arc::new(Mutex::new(Vec::new()));
 
-        for (i, _) in schedule_delays.iter().enumerate().take(6) {
+        for (i, delay) in schedule_delays.iter().enumerate().take(6) {
             let res = Arc::clone(&results);
-            scheduler.schedule(schedule_delays[i], move |()| {
+            scheduler.schedule(*delay, move |()| {
                 let mut results = res.lock().unwrap();
                 if results.len() < expected_results {
                     results.push(i + 1);

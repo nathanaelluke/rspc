@@ -39,46 +39,42 @@ pub fn init(
         .spawn(move || client_task(&client_rx, &event_tx, client, &config))
 }
 
-static HEALTHY: AtomicBool = AtomicBool::new(true);
-
-macro_rules! health {
-    ($e:expr, $msg:literal) => {
-        {
-            if HEALTHY.load(Ordering::Relaxed) == false {
-                log::error!("Client is not healhty. Trying to end threads and reconnect");
-                break;
-            }
-
-            match $e {
-                Ok(v) => v,
-                Err(e) => {
-                    log::error!(error:? = e; $msg);
-                    HEALTHY.store(false, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
+fn should_skip_request(newer: &VecDeque<ClientRequest>, request: &ClientRequest) -> bool {
+    let ClientRequest::Query(query) = request else {
+        return false;
     };
+    newer
+        .iter()
+        .any(|newer| matches!(newer, ClientRequest::Query(newer) if query.should_be_skipped(newer)))
 }
 
-fn should_skip_request(buffer: &VecDeque<ClientRequest>, request: &ClientRequest) -> bool {
-    buffer.iter().any(|request2| {
-        if let (ClientRequest::Query(q1), ClientRequest::Query(q2)) = (&request, &request2) {
-            q1.should_be_skipped(q2)
-        } else {
-            false
-        }
-    })
-}
-
-#[allow(clippy::single_match_else)]
 fn client_task(
     request_rx: &Receiver<ClientRequest>,
     event_tx: &Sender<AppEvent>,
     client: Client<'_>,
     config: &Config,
 ) {
-    // TODO probably a good idea to drop the channels on each reconnect loop
+    let healthy = &AtomicBool::new(true);
+    macro_rules! health {
+        ($e:expr, $msg:literal) => {
+            {
+                if !healthy.load(Ordering::Relaxed) {
+                    log::error!("MPD connection failed, stopping worker");
+                    break;
+                }
+
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!(error:? = e; $msg);
+                        healthy.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        };
+    }
+
     let mut first_loop = true;
     let (client_received_tx, client_received_rx) = &bounded::<()>(0);
     let (client_return_tx, client_return_rx) = &bounded::<Client<'_>>(1);
@@ -91,9 +87,7 @@ fn client_task(
         loop {
             log::trace!(first_loop; "Starting worker threads");
 
-            HEALTHY.store(true, Ordering::Relaxed);
-
-            let _ = client_received_rx.try_iter().collect::<Vec<_>>();
+            healthy.store(true, Ordering::Relaxed);
 
             log::trace!(first_loop; "Trying to get returned client");
             let mut client = match client_return_rx.recv() {
@@ -113,9 +107,13 @@ fn client_task(
                     .try_clone()
                     .expect("Client write clone to succeed");
 
+                // The idle thread owns the only sender until startup completes.
+                // If setting the timeout or entering idle fails, recv unblocks.
+                let (started_tx, started_rx) = bounded(0);
                 let idle = Builder::new()
                     .name("idle".to_string())
                     .spawn_scoped(s, move || {
+                        let mut startup = Some(started_tx);
                         'outer: loop {
                             log::trace!("Waiting to acquire client");
                             let client = health!(client_return_rx.recv(), "Failed to receive client from request thread");
@@ -129,21 +127,25 @@ fn client_task(
                             health!(client.enter_idle(None), "Failed to enter idle state");
 
                             log::trace!("Sending client received confirmation");
-                            health!(client_received_tx.send_timeout((), Duration::from_secs(3)), "Failed to send client received confirmation");
+                            if let Some(started) = startup.take() {
+                                health!(started.send(()), "Failed to signal idle startup");
+                            } else {
+                                health!(client_received_tx.send_timeout((), Duration::from_secs(3)), "Failed to send client received confirmation");
+                            }
 
                             log::trace!("Idle confirmation sent, waiting for events");
                             let events: Vec<IdleEvent> = loop {
                                 match client.read_response() {
                                     Ok(events) => break events,
                                     Err(MpdError::TimedOut(err)) => {
-                                        if !HEALTHY.load(Ordering::Relaxed) {
+                                        if !healthy.load(Ordering::Relaxed) {
                                             log::warn!(err:?; "Not healthy. Reading idle events timed out");
                                             break 'outer;
                                         }
                                     }
                                     Err(err) => {
                                         log::error!(err:?; "Encountered error while reading idle events");
-                                        HEALTHY.store(false, Ordering::Relaxed);
+                                        healthy.store(false, Ordering::Relaxed);
                                         break 'outer
                                     }
                                 }
@@ -171,11 +173,12 @@ fn client_task(
                     client_return_tx.send(client),
                     "Failed to request for client idle"
                 );
-                try_break!(client_received_rx.recv(), "Idle confirmation failed");
-
                 let work = Builder::new()
                     .name("request".to_string())
                     .spawn_scoped(s, move || {
+                        if started_rx.recv().is_err() {
+                            return;
+                        }
                         let mut buffer = VecDeque::new();
 
                         loop {
@@ -189,12 +192,12 @@ fn client_task(
                                         Ok(client) => ClientDropGuard::new(client_return_tx, client),
                                         Err(err) => {
                                             log::error!(err:?; "Failed to receive client from idle thread");
-                                            HEALTHY.store(false, Ordering::Relaxed);
+                                            healthy.store(false, Ordering::Relaxed);
                                             break;
                                         }
                                     };
 
-                                    if !HEALTHY.load(Ordering::Relaxed) {
+                                    if !healthy.load(Ordering::Relaxed) {
                                         log::error!("Received client from idle thread while not healthy. Breaking the loop.");
                                         break;
                                     }
@@ -240,21 +243,20 @@ fn client_task(
                                             "Failed to send work done success event"
                                         );
                                     }
-                                    Err(err) => match err.downcast_ref::<MpdError>() {
-                                        Some(MpdError::TimedOut(err)) => {
+                                    Err(err) => {
+                                        if let Some(MpdError::TimedOut(err)) = err.downcast_ref::<MpdError>() {
                                             status_error!(err:?; "Reading response from MPD timed out, will try to reconnect");
                                             health!(reconnect(&mut client, config), "Failed to reconnect");
-                                            client_write = health!(client.stream.try_clone(), "Client write clone to succeed");
+                                            client_write = health!(client.stream.try_clone(), "Failed to clone the MPD stream");
                                             health!(notify_reconnected(&client, event_tx), "Failed to send reconnected event");
-                                        },
-                                        _ => {
+                                        } else {
                                             log::error!(error:? = err; "Failed to handle client request");
                                             health!(
                                                 event_tx.send(AppEvent::WorkDone(Err(err))),
                                                 "Failed to send work done error event"
                                             );
-                                        },
-                                    },
+                                        }
+                                    }
                                 }
                             }
 
@@ -265,7 +267,7 @@ fn client_task(
                         }
 
                         log::error!("Work loop ended. Shutting down MPD client.");
-                        HEALTHY.store(false, Ordering::Relaxed);
+                        healthy.store(false, Ordering::Relaxed);
                         try_skip!(client_write.shutdown_both(), "Failed to shutdown MPD client");
                     })
                     .expect("failed to spawn thread");
@@ -278,9 +280,9 @@ fn client_task(
                     .expect("To be able to return the client");
             }
 
-            let wait_time = std::time::Duration::from_secs(1);
+            let wait_time = Duration::from_secs(1);
             log::debug!(wait_time:?; "Lost connection to MPD, waiting before trying again");
-            try_skip!(
+            try_break!(
                 event_tx.send(AppEvent::LostConnection),
                 "Failed to send lost connection event"
             );
@@ -366,7 +368,7 @@ fn check_connection(
     } else if reconnect(client, config).is_ok() {
         // empty the work queue after reconnect as they might no longer be
         // relevant
-        let _ = client_rx.try_iter().collect::<Vec<_>>();
+        client_rx.try_iter().for_each(drop);
         try_skip!(
             notify_reconnected(client, event_tx),
             "Failed to send reconnected event"

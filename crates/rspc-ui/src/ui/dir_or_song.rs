@@ -1,10 +1,12 @@
-use std::{borrow::Cow, cmp::Ordering, str::FromStr};
+use std::{borrow::Cow, cmp::Ordering, time::Duration};
+
+use chrono::{DateTime, Utc};
 
 use crate::{
     config::{
         ShowPlaylistsMode,
         sort_mode::{SortMode, SortOptions},
-        theme::{TagResolutionStrategy, properties::SongProperty},
+        theme::properties::SongProperty,
     },
     mpd::commands::{
         Song,
@@ -18,7 +20,7 @@ pub(crate) enum DirOrSong {
     Dir {
         name: String,
         full_path: String,
-        last_modified: chrono::DateTime<chrono::Utc>,
+        last_modified: DateTime<Utc>,
         playlist: bool,
     },
     Song(Song),
@@ -29,7 +31,7 @@ impl DirOrSong {
         DirOrSong::Dir {
             name,
             full_path: String::new(),
-            last_modified: chrono::Utc::now(),
+            last_modified: Utc::now(),
             playlist: false,
         }
     }
@@ -38,19 +40,12 @@ impl DirOrSong {
         DirOrSong::Dir {
             name,
             full_path: String::new(),
-            last_modified: chrono::Utc::now(),
+            last_modified: Utc::now(),
             playlist: true,
         }
     }
 
-    pub fn dir_name_or_file(&self) -> Cow<'_, str> {
-        match self {
-            DirOrSong::Dir { name, .. } => Cow::Borrowed(name),
-            DirOrSong::Song(song) => Cow::Borrowed(&song.file),
-        }
-    }
-
-    pub fn last_modified(&self) -> chrono::DateTime<chrono::Utc> {
+    pub fn last_modified(&self) -> DateTime<Utc> {
         match self {
             DirOrSong::Dir { last_modified, .. } => *last_modified,
             DirOrSong::Song(song) => song.last_modified,
@@ -75,55 +70,25 @@ impl Song {
 
 impl Ord for SongCustomSort<'_, '_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        match &self.opts.mode {
-            SortMode::Format(items) => {
-                let ignore_the = self.opts.ignore_leading_the;
-                let mut a_is_leading = true;
-                let mut b_is_leading = true;
-
-                for prop in items {
-                    let result = CmpByProp::song_cmp(
-                        self.song,
-                        other.song,
-                        prop,
-                        self.opts.fold_case,
-                        a_is_leading && ignore_the,
-                        b_is_leading && ignore_the,
-                    );
-
-                    // The property was not empty so we should no longer ignore leading "the"
-                    if !result.first_empty {
-                        a_is_leading = false;
-                    }
-                    if !result.second_empty {
-                        b_is_leading = false;
-                    }
-
-                    if result.ordering != Ordering::Equal {
-                        return if self.opts.reverse {
-                            result.ordering.reverse()
-                        } else {
-                            result.ordering
-                        };
-                    }
-                }
-
-                Ordering::Equal
-            }
-            SortMode::ModifiedTime => {
-                let result = self.song.last_modified.cmp(&other.song.last_modified);
-                if self.opts.reverse {
-                    result.reverse()
-                } else {
-                    result
-                }
-            }
+        let order = match &self.opts.mode {
+            SortMode::Format(properties) => compare_by_properties(
+                Sortable::Song(self.song),
+                Sortable::Song(other.song),
+                properties,
+                self.opts,
+            ),
+            SortMode::ModifiedTime => self.song.last_modified.cmp(&other.song.last_modified),
+        };
+        if self.opts.reverse {
+            order.reverse()
+        } else {
+            order
         }
     }
 }
 
 impl PartialOrd for SongCustomSort<'_, '_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -146,126 +111,50 @@ impl DirOrSong {
     }
 }
 
-impl Ord for DirOrSongCustomSort<'_, '_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // If grouping is enabled, we group dirs first, then songs and then
-        // playlists
-        if self.opts.group_by_type {
-            let type_order = match (self.dir_or_song, other.dir_or_song) {
-                (DirOrSong::Song(_), DirOrSong::Dir { playlist: true, .. }) => Some(Ordering::Less),
-                (
-                    DirOrSong::Song(_),
-                    DirOrSong::Dir {
-                        playlist: false, ..
-                    },
-                ) => Some(Ordering::Greater),
-                (DirOrSong::Dir { playlist: true, .. }, DirOrSong::Song(_)) => {
-                    Some(Ordering::Greater)
-                }
-                (
-                    DirOrSong::Dir {
-                        playlist: false, ..
-                    },
-                    DirOrSong::Song(_),
-                ) => Some(Ordering::Less),
-                (
-                    DirOrSong::Dir { playlist: true, .. },
-                    DirOrSong::Dir {
-                        playlist: false, ..
-                    },
-                ) => Some(Ordering::Greater),
-                (
-                    DirOrSong::Dir {
-                        playlist: false, ..
-                    },
-                    DirOrSong::Dir { playlist: true, .. },
-                ) => Some(Ordering::Less),
-                _ => None,
-            };
-
-            if let Some(order) = type_order {
-                return if self.opts.reverse {
-                    order.reverse()
-                } else {
-                    order
-                };
-            }
+impl DirOrSong {
+    /// Position of the item's type when items are grouped by it.
+    fn group(&self) -> u8 {
+        match self {
+            DirOrSong::Dir {
+                playlist: false, ..
+            } => 0,
+            DirOrSong::Song(_) => 1,
+            DirOrSong::Dir { playlist: true, .. } => 2,
         }
+    }
 
-        let order = match &self.opts.mode {
-            // directory grouping was already accounted above so we can now naively sort by
-            // mtime
-            SortMode::ModifiedTime => self
-                .dir_or_song
-                .last_modified()
-                .cmp(&other.dir_or_song.last_modified()),
-            // compare dirs against dirs, dirs against songs and songs against songs
-            SortMode::Format(items) => match (self.dir_or_song, other.dir_or_song) {
-                (DirOrSong::Dir { name: a, .. }, DirOrSong::Dir { name: b, .. }) => {
-                    StringCompare::from(self.opts).compare(a, b)
-                }
-                (DirOrSong::Song(a), DirOrSong::Song(b)) => {
-                    let ord = a
-                        .with_custom_sort(self.opts)
-                        .cmp(&b.with_custom_sort(self.opts));
-                    // have to undo the reverse here because songs' custom sort reverses already
-                    if self.opts.reverse {
-                        ord.reverse()
-                    } else {
-                        ord
-                    }
-                }
-                (a @ DirOrSong::Dir { name, .. }, DirOrSong::Song(song))
-                | (a @ DirOrSong::Song(song), DirOrSong::Dir { name, .. }) => {
-                    let mut is_leading = true;
-                    for prop in items {
-                        let cmp = StringCompare::builder()
-                            .ignore_leading_the(is_leading && self.opts.ignore_leading_the)
-                            .fold_case(self.opts.fold_case)
-                            .build();
+    fn as_sortable(&self) -> Sortable<'_> {
+        match self {
+            DirOrSong::Dir { name, .. } => Sortable::Dir(name),
+            DirOrSong::Song(song) => Sortable::Song(song),
+        }
+    }
+}
 
-                        let s = song.format(prop, "", TagResolutionStrategy::All);
-                        if let Some(s) = s {
-                            // The next compare should not ignore leading "the" if the resulting
-                            // format is not empty
-                            if !s.is_empty() {
-                                is_leading = false;
-                            }
-
-                            let result = if matches!(a, DirOrSong::Song(..)) {
-                                cmp.compare(s.as_ref(), name)
-                            } else {
-                                cmp.compare(name, s.as_ref())
-                            };
-
-                            if result != Ordering::Equal {
-                                return if self.opts.reverse {
-                                    result.reverse()
-                                } else {
-                                    result
-                                };
-                            }
-                        }
-                    }
-
-                    if matches!(a, DirOrSong::Song(_)) {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-            },
+impl Ord for DirOrSongCustomSort<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (self.dir_or_song, other.dir_or_song);
+        let group = if self.opts.group_by_type {
+            a.group().cmp(&b.group())
+        } else {
+            Ordering::Equal
         };
-        return if self.opts.reverse {
+        let order = group.then_with(|| match &self.opts.mode {
+            SortMode::ModifiedTime => a.last_modified().cmp(&b.last_modified()),
+            SortMode::Format(properties) => {
+                compare_by_properties(a.as_sortable(), b.as_sortable(), properties, self.opts)
+            }
+        });
+        if self.opts.reverse {
             order.reverse()
         } else {
             order
-        };
+        }
     }
 }
 
 impl PartialOrd for DirOrSongCustomSort<'_, '_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -287,260 +176,131 @@ impl LsInfoEntry {
                 last_modified,
                 playlist: false,
             }),
-            LsInfoEntry::Playlist(playlist) => match show_playlists_mode {
-                ShowPlaylistsMode::All => Some(DirOrSong::Dir {
+            LsInfoEntry::Playlist(playlist) => {
+                let shown = match show_playlists_mode {
+                    ShowPlaylistsMode::All => true,
+                    ShowPlaylistsMode::None => false,
+                    ShowPlaylistsMode::NonRoot => playlist.name != playlist.full_path,
+                };
+                shown.then_some(DirOrSong::Dir {
                     name: playlist.name,
                     full_path: playlist.full_path,
                     last_modified: playlist.last_modified,
                     playlist: true,
-                }),
-                ShowPlaylistsMode::None => None,
-                ShowPlaylistsMode::NonRoot if playlist.name == playlist.full_path => None,
-                ShowPlaylistsMode::NonRoot => Some(DirOrSong::Dir {
-                    name: playlist.name,
-                    full_path: playlist.full_path,
-                    last_modified: playlist.last_modified,
-                    playlist: true,
-                }),
-            },
-        }
-    }
-}
-
-pub struct CmpByProp {
-    pub ordering: Ordering,
-    pub first_empty: bool,
-    pub second_empty: bool,
-}
-
-impl CmpByProp {
-    fn opt_str<T: AsRef<str>>(
-        a: Option<T>,
-        b: Option<T>,
-        fold_case: bool,
-        a_ignore_leading_the: bool,
-        b_ignore_leading_the: bool,
-    ) -> Self {
-        match (a, b) {
-            (Some(a), Some(b)) => {
-                let a = a.as_ref();
-                let b = b.as_ref();
-                Self {
-                    ordering: StringCompare::builder()
-                        .fold_case(fold_case)
-                        .ignore_leading_the_in_a(a_ignore_leading_the)
-                        .ignore_leading_the_in_b(b_ignore_leading_the)
-                        .build()
-                        .compare(a, b),
-                    first_empty: a.is_empty(),
-                    second_empty: b.is_empty(),
-                }
+                })
             }
-            (_, Some(b)) => Self {
-                ordering: Ordering::Greater,
-                first_empty: true,
-                second_empty: b.as_ref().is_empty(),
-            },
-            (Some(a), _) => Self {
-                ordering: Ordering::Less,
-                first_empty: a.as_ref().is_empty(),
-                second_empty: true,
-            },
-            (None, None) => Self {
-                ordering: Ordering::Equal,
-                first_empty: true,
-                second_empty: true,
-            },
         }
     }
+}
 
-    fn opt_str_parse<T: AsRef<str>, N: FromStr + Ord>(
-        a: Option<T>,
-        b: Option<T>,
-        fold_case: bool,
-        a_ignore_leading_the: bool,
-        b_ignore_leading_the: bool,
-    ) -> Self {
-        match (a, b) {
-            (Some(a), Some(b)) => match (a.as_ref().parse::<N>(), b.as_ref().parse::<N>()) {
-                (Ok(a), Ok(b)) => Self {
-                    ordering: a.cmp(&b),
-                    first_empty: false,
-                    second_empty: false,
-                },
-                _ => Self::opt_str(
-                    Some(a),
-                    Some(b),
-                    fold_case,
-                    a_ignore_leading_the,
-                    b_ignore_leading_the,
-                ),
-            },
-            (_, Some(b)) => Self {
-                ordering: Ordering::Greater,
-                first_empty: true,
-                second_empty: b.as_ref().is_empty(),
-            },
-            (Some(a), _) => Self {
-                ordering: Ordering::Less,
-                first_empty: a.as_ref().is_empty(),
-                second_empty: true,
-            },
-            (None, None) => Self {
-                ordering: Ordering::Equal,
-                first_empty: true,
-                second_empty: true,
-            },
-        }
-    }
+#[derive(Clone, Copy)]
+enum Sortable<'a> {
+    Dir(&'a str),
+    Song(&'a Song),
+}
 
-    fn cmp<T: Ord>(a: Option<T>, b: Option<T>) -> Self {
-        match (a, b) {
-            (Some(a), Some(b)) => Self {
-                ordering: a.cmp(&b),
-                first_empty: false,
-                second_empty: false,
-            },
-            (_, Some(_)) => Self {
-                ordering: Ordering::Greater,
-                first_empty: true,
-                second_empty: false,
-            },
-            (Some(_), _) => Self {
-                ordering: Ordering::Less,
-                first_empty: false,
-                second_empty: true,
-            },
-            (None, None) => Self {
-                ordering: Ordering::Equal,
-                first_empty: true,
-                second_empty: true,
-            },
-        }
-    }
+/// The value of one property. Values of different kinds sort in the order of
+/// the variants, which keeps the order total: sorting panics otherwise.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey<'a> {
+    Number(i64),
+    Duration(Duration),
+    Time(DateTime<Utc>),
+    Text(Cow<'a, str>),
+}
 
-    pub fn song_cmp(
-        a: &Song,
-        b: &Song,
-        property: &SongProperty,
-        fold_case: bool,
-        ignore_the: bool,
-        ignore_the_other: bool,
-    ) -> CmpByProp {
+impl<'a> Sortable<'a> {
+    fn key(self, property: &SongProperty) -> Option<SortKey<'a>> {
+        let song = match self {
+            // A directory only has a name, which stands in for every property.
+            Sortable::Dir(name) => return Some(SortKey::Text(name.into())),
+            Sortable::Song(song) => song,
+        };
+        let tag = |name: &str| song.metadata.get(name).map(|tag| tag.join(""));
+        let text = |value: Cow<'a, str>| SortKey::Text(value);
+        let number = |value: Cow<'a, str>| match value.parse() {
+            Ok(number) => SortKey::Number(number),
+            Err(_) => SortKey::Text(value),
+        };
+        let count = |value: u32| SortKey::Number(value.into());
         match property {
-            SongProperty::Filename => CmpByProp::opt_str(
-                a.file_name(),
-                b.file_name(),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::FileExtension => CmpByProp::opt_str(
-                a.file_ext(),
-                b.file_ext(),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::File => CmpByProp::opt_str(
-                Some(&a.file),
-                Some(&b.file),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::Title => CmpByProp::opt_str(
-                a.metadata.get("title").map(|v| v.join("")),
-                b.metadata.get("title").map(|v| v.join("")),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::Artist => CmpByProp::opt_str(
-                a.metadata.get("artist").map(|v| v.join("")),
-                b.metadata.get("artist").map(|v| v.join("")),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::Album => CmpByProp::opt_str(
-                a.metadata.get("album").map(|v| v.join("")),
-                b.metadata.get("album").map(|v| v.join("")),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::Other(prop) => CmpByProp::opt_str(
-                a.metadata.get(prop).map(|v| v.join("")),
-                b.metadata.get(prop).map(|v| v.join("")),
-                fold_case,
-                ignore_the,
-                ignore_the_other,
-            ),
-            SongProperty::Track => {
-                let self_track = a.metadata.get("track").map(|v| v.join(""));
-                let other_track = b.metadata.get("track").map(|v| v.join(""));
-                CmpByProp::opt_str_parse::<_, i32>(
-                    self_track,
-                    other_track,
-                    fold_case,
-                    ignore_the,
-                    ignore_the_other,
-                )
-            }
-            SongProperty::Position => {
-                // last() is fine because position should never have multiple values
-                let self_pos = a.metadata.get("pos").map(|v| v.last());
-                let other_pos = b.metadata.get("pos").map(|v| v.last());
-                CmpByProp::opt_str_parse::<_, usize>(
-                    self_pos,
-                    other_pos,
-                    fold_case,
-                    ignore_the,
-                    ignore_the_other,
-                )
-            }
-            SongProperty::Disc => {
-                let self_disc = a.metadata.get("disc").map(|v| v.join(""));
-                let other_disc = b.metadata.get("disc").map(|v| v.join(""));
-                CmpByProp::opt_str_parse::<_, i32>(
-                    self_disc,
-                    other_disc,
-                    fold_case,
-                    ignore_the,
-                    ignore_the_other,
-                )
-            }
-            SongProperty::Duration => CmpByProp::cmp(a.duration, b.duration),
-            SongProperty::SampleRate() => CmpByProp::cmp(a.samplerate(), b.samplerate()),
-            SongProperty::Bits() => CmpByProp::cmp(a.bits(), b.bits()),
-            SongProperty::Channels() => CmpByProp::cmp(a.channels(), b.channels()),
-            SongProperty::Added() => CmpByProp::cmp(a.added, b.added),
-            SongProperty::LastModified() => {
-                CmpByProp::cmp(Some(a.last_modified), Some(b.last_modified))
-            }
+            SongProperty::Filename => song.file_name().map(text),
+            SongProperty::FileExtension => song.file_ext().map(text),
+            SongProperty::File => Some(SortKey::Text(song.file.as_str().into())),
+            SongProperty::Title => tag("title").map(text),
+            SongProperty::Artist => tag("artist").map(text),
+            SongProperty::Album => tag("album").map(text),
+            SongProperty::Other(name) => tag(name).map(text),
+            SongProperty::Track => tag("track").map(number),
+            SongProperty::Disc => tag("disc").map(number),
+            // A song never has more than one position.
+            SongProperty::Position => song
+                .metadata
+                .get("pos")
+                .map(|position| number(position.last().into())),
+            SongProperty::Duration => song.duration.map(SortKey::Duration),
+            SongProperty::SampleRate() => song.samplerate().map(count),
+            SongProperty::Bits() => song.bits().map(count),
+            SongProperty::Channels() => song.channels().map(count),
+            SongProperty::Added() => song.added.map(SortKey::Time),
+            SongProperty::LastModified() => Some(SortKey::Time(song.last_modified)),
         }
+    }
+}
+
+/// Compares the properties one after the other. A missing value comes last, and
+/// a directory comes before a song that is otherwise equal.
+fn compare_by_properties(
+    a: Sortable<'_>,
+    b: Sortable<'_>,
+    properties: &[SongProperty],
+    opts: &SortOptions,
+) -> Ordering {
+    // Only the first word of the whole text can be a leading "the".
+    let mut a_is_leading = true;
+    let mut b_is_leading = true;
+
+    for property in properties {
+        let (a, b) = (a.key(property), b.key(property));
+        let order = match (&a, &b) {
+            (Some(SortKey::Text(a)), Some(SortKey::Text(b))) => StringCompare::builder()
+                .fold_case(opts.fold_case)
+                .ignore_leading_the_in_a(a_is_leading && opts.ignore_leading_the)
+                .ignore_leading_the_in_b(b_is_leading && opts.ignore_leading_the)
+                .build()
+                .compare(a, b),
+            (Some(a), Some(b)) => a.cmp(b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+
+        let is_empty = |key: Option<SortKey<'_>>| match key {
+            Some(SortKey::Text(text)) => text.is_empty(),
+            key => key.is_none(),
+        };
+        a_is_leading &= is_empty(a);
+        b_is_leading &= is_empty(b);
+    }
+
+    match (a, b) {
+        (Sortable::Dir(a), Sortable::Dir(b)) => StringCompare::from(opts).compare(a, b),
+        (Sortable::Dir(_), Sortable::Song(_)) => Ordering::Less,
+        (Sortable::Song(_), Sortable::Dir(_)) => Ordering::Greater,
+        (Sortable::Song(_), Sortable::Song(_)) => Ordering::Equal,
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod ordtest {
-    use std::{
-        sync::{LazyLock, atomic::AtomicU32},
-        time::Duration,
-    };
+    use std::sync::{LazyLock, atomic::AtomicU32};
 
     use itertools::Itertools;
 
-    use super::DirOrSong;
-    use crate::{
-        config::{
-            sort_mode::{SortMode, SortOptions},
-            theme::properties::SongProperty,
-        },
-        mpd::commands::{Song, metadata_tag::MetadataTag},
-    };
+    use super::*;
+    use crate::{mpd::commands::metadata_tag::MetadataTag, ui::dirstack::DirStackItem as _};
 
     static LAST_ID: AtomicU32 = AtomicU32::new(1);
     static NOW: LazyLock<chrono::DateTime<chrono::Utc>> = LazyLock::new(chrono::Utc::now);
@@ -581,7 +341,7 @@ mod ordtest {
     fn assert_equivalent(actual: &[DirOrSong], expected: &[DirOrSong]) {
         assert_eq!(actual.len(), expected.len());
         for (a, b) in actual.iter().zip(expected.iter()) {
-            assert_eq!(a.dir_name_or_file(), b.dir_name_or_file());
+            assert_eq!(a.as_path(), b.as_path());
         }
     }
 
@@ -608,7 +368,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -645,7 +404,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -682,7 +440,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -719,7 +476,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -756,7 +512,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -793,7 +548,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -830,7 +584,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -849,7 +602,7 @@ mod ordtest {
         let sort = SortOptions {
             mode: SortMode::ModifiedTime,
             group_by_type: false,
-            reverse: false,
+            reverse: true,
             ignore_leading_the: false,
             fold_case: true,
         };
@@ -867,16 +620,15 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
-                song("a", &[]),
-                dir("b"),
-                song("c", &[]),
-                dir("d"),
-                song("e", &[]),
                 dir("f"),
+                song("e", &[]),
+                dir("d"),
+                song("c", &[]),
+                dir("b"),
+                song("a", &[]),
             ],
         );
     }
@@ -903,7 +655,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -940,7 +691,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -979,7 +729,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -1015,7 +764,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -1051,7 +799,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -1090,7 +837,6 @@ mod ordtest {
             .sorted_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)))
             .collect_vec();
 
-        dbg!(&result);
         assert_equivalent(
             &result,
             &[
@@ -1103,5 +849,44 @@ mod ordtest {
                 dir("d"),
             ],
         );
+    }
+
+    #[test]
+    fn mixed_items_have_a_total_order() {
+        let items = [
+            song("two", &[("track", "2"), ("title", "The b")]),
+            song("ten", &[("track", "10"), ("title", "b")]),
+            song("vinyl", &[("track", "1a")]),
+            song("untagged", &[]),
+            dir("1"),
+            dir("15"),
+            dir("3:45"),
+            dir("The b"),
+            dir("b"),
+        ];
+        for property in [
+            SongProperty::Track,
+            SongProperty::Title,
+            SongProperty::Duration,
+        ] {
+            let sort = SortOptions {
+                mode: SortMode::Format(vec![property, SongProperty::Title]),
+                group_by_type: false,
+                reverse: false,
+                ignore_leading_the: true,
+                fold_case: true,
+            };
+            let cmp = |a: &DirOrSong, b: &DirOrSong| {
+                a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
+            };
+            for (a, b) in items.iter().tuple_combinations() {
+                assert_eq!(cmp(a, b), cmp(b, a).reverse(), "{a:?} {b:?}");
+            }
+            for (a, b, c) in items.iter().permutations(3).map(|v| (v[0], v[1], v[2])) {
+                if cmp(a, b).is_le() && cmp(b, c).is_le() {
+                    assert!(cmp(a, c).is_le(), "{a:?} <= {b:?} <= {c:?}");
+                }
+            }
+        }
     }
 }

@@ -4,8 +4,26 @@ use super::galaxy::{Galaxy, Star};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-/// In the order that clients get them.
-pub const VIEWS: [&str; 4] = ["genre", "released", "plays", "listeners"];
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    Genre,
+    Released,
+    Plays,
+    Listeners,
+}
+impl View {
+    /// In the order that clients get them.
+    pub const ALL: [Self; 4] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
+    /// As in the protocol.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Genre => "genre",
+            Self::Released => "released",
+            Self::Plays => "plays",
+            Self::Listeners => "listeners",
+        }
+    }
+}
 /// Older songs share one region.
 const FIRST_DECADE: i32 = 1950;
 /// From ten to the power of these on, all songs share one region.
@@ -28,16 +46,28 @@ fn region(name: impl Into<String>, input: &'static str, text: impl Into<String>)
 }
 
 /// The regions on the way around the galaxy, and which one each star is in.
-pub fn divide(galaxy: &Galaxy, view: &str) -> (Vec<Region>, Vec<Option<usize>>) {
-    if view == "genre" {
-        return genres(galaxy);
+pub fn divide(galaxy: &Galaxy, view: View) -> (Vec<Region>, Vec<Option<usize>>) {
+    match view {
+        View::Genre => genres(galaxy),
+        View::Released => ranges(galaxy, |star| star.year.map(decade), released),
+        View::Plays => ranges(
+            galaxy,
+            |star| star.plays.map(|count| digits(count, MOST_PLAYS)),
+            |place| counted("plays", place, MOST_PLAYS),
+        ),
+        View::Listeners => ranges(
+            galaxy,
+            |star| star.listeners.map(|count| digits(count, MOST_LISTENERS)),
+            |place| counted("listeners", place, MOST_LISTENERS),
+        ),
     }
-    let place = |star: &Star| match view {
-        "released" => star.year.map(decade),
-        "plays" => star.plays.map(|count| digits(count, MOST_PLAYS)),
-        "listeners" => star.listeners.map(|count| digits(count, MOST_LISTENERS)),
-        _ => None,
-    };
+}
+
+fn ranges(
+    galaxy: &Galaxy,
+    place: impl Fn(&Star) -> Option<i32>,
+    region: impl Fn(i32) -> Region,
+) -> (Vec<Region>, Vec<Option<usize>>) {
     let places: Vec<_> = galaxy.stars.iter().map(place).collect();
     // Only regions with songs, in their order.
     let order: Vec<i32> = (places.iter().flatten().copied())
@@ -46,12 +76,7 @@ pub fn divide(galaxy: &Galaxy, view: &str) -> (Vec<Region>, Vec<Option<usize>>) 
         .collect();
     let index = |place: Option<i32>| order.binary_search(&place?).ok();
     let of = places.into_iter().map(index).collect();
-    let region = |place: &i32| match view {
-        "released" => released(*place),
-        "plays" => counted("plays", *place, MOST_PLAYS),
-        _ => counted("listeners", *place, MOST_LISTENERS),
-    };
-    (order.iter().map(region).collect(), of)
+    (order.into_iter().map(region).collect(), of)
 }
 
 fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
@@ -113,9 +138,9 @@ mod tests {
     fn the_text_of_a_region_finds_its_songs() {
         let (galaxy, _) = demo::galaxy();
         let now = chrono::Utc::now();
-        for view in VIEWS {
+        for view in View::ALL {
             let (regions, of) = divide(&galaxy, view);
-            assert!((3..=20).contains(&regions.len()), "{view}: {regions:?}");
+            assert!((3..=20).contains(&regions.len()), "{view:?}: {regions:?}");
             assert_eq!(of.len(), galaxy.stars.len());
             for (index, region) in regions.iter().enumerate() {
                 let mut inputs = wishes::Inputs::default();
@@ -127,7 +152,7 @@ mod tests {
                 let songs = (galaxy.stars.iter().zip(&of)).filter(|(_, of)| **of == Some(index));
                 assert!(songs.clone().count() > 0);
                 // Genres have songs of others nearby.
-                if view != "genre" {
+                if view != View::Genre {
                     assert!(
                         songs.clone().all(|(star, _)| filter.allows(star)),
                         "{region:?}"

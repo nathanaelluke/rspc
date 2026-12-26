@@ -31,14 +31,12 @@ use crate::{
 };
 
 #[derive(Debug)]
-#[allow(unused)]
 pub(crate) enum ClientRequest {
     Query(MpdQuery),
     QuerySync(MpdQuerySync),
     Command(MpdCommand),
 }
 
-#[allow(unused)]
 pub(crate) enum WorkRequest {
     IndexLyrics {
         lyrics_dir: String,
@@ -115,6 +113,7 @@ pub(crate) enum AppEvent {
         size: Option<Size>,
         replacement_id: Option<String>,
     },
+    #[cfg(debug_assertions)]
     Log(Vec<u8>),
     IdleEvent(IdleEvent),
     RequestRender,
@@ -153,7 +152,6 @@ pub(crate) enum AppEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Copy, Eq, Hash, PartialEq)]
-#[allow(dead_code)]
 pub enum Level {
     Trace,
     Debug,

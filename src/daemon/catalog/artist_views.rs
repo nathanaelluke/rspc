@@ -1,5 +1,6 @@
 //! Prepared discographies for the followed-artists browser.
 use super::*;
+use futures::{StreamExt, TryStreamExt, stream};
 use std::time::Instant;
 
 const FRESH_FOR: Duration = Duration::from_secs(300);
@@ -69,6 +70,39 @@ impl Catalog {
         Some(Arc::clone(&view.tracks))
     }
 
+    async fn release_tracks(self: &Arc<Self>, releases: Vec<Value>) -> Result<Vec<TrackInfo>> {
+        let albums: Vec<_> = stream::iter(releases)
+            .map(|album| async move {
+                // The official API lists releases without their songs.
+                match album["id"].as_str() {
+                    Some(id) if album["rspc_partial"] == true => self.whole_album(id).await,
+                    _ => Ok(album),
+                }
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        self.album_tracks_many(&albums).await
+    }
+
+    /// The songs on one release. Loading all of an artist can take a request
+    /// for each release.
+    pub(super) async fn artist_release_tracks(
+        self: &Arc<Self>,
+        name: &str,
+        album: &str,
+    ) -> Result<Vec<TrackInfo>> {
+        if let Some(tracks) = self.cached_artist_tracks(name).await {
+            return Ok(tracks.as_ref().clone());
+        }
+        let Some(id) = self.artist_id(name).await? else {
+            return Ok(Vec::new());
+        };
+        let mut releases = self.pages(&format!("artists/{id}/albums")).await?;
+        releases.retain(|release| release["name"] == album);
+        self.release_tracks(releases).await
+    }
+
     pub(super) async fn artist_tracks(self: &Arc<Self>, name: &str) -> Result<Arc<Vec<TrackInfo>>> {
         if let Some(tracks) = self.cached_artist_tracks(name).await {
             return Ok(tracks);
@@ -83,8 +117,8 @@ impl Catalog {
         let Some(id) = id else {
             return Ok(Arc::new(Vec::new()));
         };
-        let albums = self.pages(&format!("artists/{id}/albums")).await?;
-        let tracks = Arc::new(self.album_tracks_many(&albums).await?);
+        let releases = self.pages(&format!("artists/{id}/albums")).await?;
+        let tracks = Arc::new(self.release_tracks(releases).await?);
         let mut views = self.artist_views.lock().await;
         if tracks.len() <= MAX_TRACKS && epoch == self.artist_view_epoch.load(Ordering::Relaxed) {
             views.remove(name);

@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use crate::shared::{
     env::ENV,
-    terminal::tty::Tty,
+    terminal::tty::query_device_attrs,
     tmux::{self, IS_TMUX},
 };
 
@@ -23,25 +23,21 @@ pub enum Emulator {
 impl Emulator {
     pub fn detect() -> Result<Emulator> {
         // XTVERSION - https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-        let response = Tty::query_device_attrs("\x1b[>q")?;
-        let from_dev_attr = if response.contains("ghostty") {
-            Some(Emulator::Ghostty)
-        } else if response.contains("Konsole") {
-            Some(Emulator::Konsole)
-        } else if response.contains("foot") {
-            Some(Emulator::Foot)
-        } else if response.contains("kitty") {
-            Some(Emulator::Kitty)
-        } else if response.contains("WezTerm") {
-            Some(Emulator::WezTerm)
-        } else if response.contains("iTerm2") {
-            Some(Emulator::Iterm2)
-        } else {
-            None
-        };
+        let response = query_device_attrs("\x1b[>q")?;
+        let from_dev_attr = [
+            ("ghostty", Emulator::Ghostty),
+            ("Konsole", Emulator::Konsole),
+            ("foot", Emulator::Foot),
+            ("kitty", Emulator::Kitty),
+            ("WezTerm", Emulator::WezTerm),
+            ("iTerm2", Emulator::Iterm2),
+        ]
+        .into_iter()
+        .find(|(name, _)| response.contains(name))
+        .map(|(_, emulator)| emulator);
 
         if let Some(emul) = from_dev_attr {
-            log::debug!(emul:?; "Detected terminal emulator from DA1 response");
+            log::debug!(emul:?; "Detected terminal emulator from XTVERSION response");
             return Ok(emul);
         }
 
@@ -67,27 +63,14 @@ impl Emulator {
             return Ok(emul);
         }
 
-        let term_env = if !ENV
-            .var_os("WEZTERM_EXECUTABLE")
-            .unwrap_or_default()
-            .is_empty()
-        {
-            Some(Emulator::WezTerm)
-        } else if !ENV
-            .var_os("TABBY_CONFIG_DIRECTORY")
-            .unwrap_or_default()
-            .is_empty()
-        {
-            Some(Emulator::Tabby)
-        } else if !ENV
-            .var_os("VSCODE_INJECTION")
-            .unwrap_or_default()
-            .is_empty()
-        {
-            Some(Emulator::VSCode)
-        } else {
-            None
-        };
+        let term_env = [
+            ("WEZTERM_EXECUTABLE", Emulator::WezTerm),
+            ("TABBY_CONFIG_DIRECTORY", Emulator::Tabby),
+            ("VSCODE_INJECTION", Emulator::VSCode),
+        ]
+        .into_iter()
+        .find(|(var, _)| ENV.var_os(var).is_some_and(|v| !v.is_empty()))
+        .map(|(_, emulator)| emulator);
 
         if let Some(emul) = term_env {
             log::debug!(emul:?; "Detected terminal emulator from terminal specific env variable");

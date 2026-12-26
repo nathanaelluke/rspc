@@ -48,7 +48,9 @@ impl Api {
                 .filter(|saved| saved.len() == uris.len())
                 .context("Spotify did not say which items are saved")?;
             for (uri, saved) in uris.iter().zip(saved) {
-                let saved = saved.as_bool() == Some(true);
+                let saved = saved
+                    .as_bool()
+                    .context("Spotify returned an invalid library membership")?;
                 if saved && edit != CollectionEdit::Add {
                     remove.push(*uri);
                 } else if !saved && edit != CollectionEdit::Remove {
@@ -163,6 +165,11 @@ impl Api {
     }
 
     async fn append(&self, items: &str, uris: &[String], position: Option<usize>) -> Result<()> {
+        if let Some(position) = position {
+            position
+                .checked_add(uris.len())
+                .context("Playlist position is out of range")?;
+        }
         for (index, part) in uris.chunks(PLAYLIST).enumerate() {
             let done = index * PLAYLIST;
             let mut body = json!({"uris": part});
@@ -215,8 +222,10 @@ impl Api {
         let added = self
             .append(&format!("playlists/{}/items", checked(id)?), uris, None)
             .await;
-        if added.is_err() {
-            let _ = self.unlist(id).await;
+        if added.is_err()
+            && let Err(error) = self.unlist(id).await
+        {
+            log::warn!("could not remove the unfinished playlist: {error:#}");
         }
         self.playlist_edited(id).await;
         added

@@ -4,7 +4,8 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::config::theme::UiConfig;
 
@@ -109,13 +110,13 @@ pub fn fit(text: &str, width: usize) -> String {
     let dots = "...".len().min(width);
     let mut used = 0;
     let mut out = String::new();
-    for c in text.chars() {
-        let next = c.width().unwrap_or(0);
+    for grapheme in text.graphemes(true) {
+        let next = grapheme.width();
         if used + next + dots > width {
             break;
         }
         used += next;
-        out.push(c);
+        out.push_str(grapheme);
     }
     let kept = out.trim_end().len();
     used -= out[kept..].width();
@@ -143,6 +144,7 @@ mod tests {
         assert_eq!(fit("abcdef", 5), "ab...");
         assert_eq!(fit("ab cdef", 6), "ab... ");
         assert_eq!(fit("音楽音楽", 6), "音... ");
+        assert_eq!(fit("👩‍💻abcdef", 5), "👩‍💻...");
         for width in 0..12 {
             assert_eq!(fit("音楽 and more", width).width(), width);
         }

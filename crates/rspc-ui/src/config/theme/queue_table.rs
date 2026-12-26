@@ -1,6 +1,6 @@
 use std::num::{ParseFloatError, ParseIntError};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use itertools::Itertools;
 use ratatui::layout::Constraint;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use super::{
     StyleFile,
     properties::{
         Alignment, Property, PropertyFile, PropertyKindFileOrText, PropertyKindOrText,
-        SongProperty, SongPropertyFile, Transform, TransformFile,
+        SongProperty, SongPropertyFile,
     },
     style::ToConfigOr,
 };
@@ -61,8 +61,6 @@ impl std::str::FromStr for PercentOrLength {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SongTableColumnFile {
     /// Property to display in the column
-    /// Can be one of: `Duration`, `Filename`, `Artist`, `AlbumArtist`, `Title`,
-    /// `Album`, `Date`, `Genre` or `Comment`
     pub(super) prop: PropertyFile<SongPropertyFile>,
     /// Label to display in the column header
     /// If not set, the property name will be used
@@ -94,88 +92,54 @@ impl Default for QueueTableColumnsFile {
         QueueTableColumnsFile(vec![
             SongTableColumnFile {
                 prop: PropertyFile {
-                    kind: PropertyKindFileOrText::Property(SongPropertyFile::Artist),
-                    default: Some(Box::new(PropertyFile {
-                        kind: PropertyKindFileOrText::Text("Unknown".to_string()),
-                        style: None,
-                        default: None,
-                    })),
-                    style: None,
+                    default: Some(Box::new(PropertyFile::text("Unknown"))),
+                    ..PropertyFile::property(SongPropertyFile::Artist)
                 },
                 label: None,
-                label_prop: Some(PropertyFile {
-                    kind: PropertyKindFileOrText::Text("Artist".to_string()),
-                    default: None,
-                    style: None,
-                }),
+                label_prop: Some(PropertyFile::text("Artist")),
                 width_percent: None,
                 width: Some("20%".to_string()),
                 alignment: None,
             },
             SongTableColumnFile {
                 prop: PropertyFile {
-                    kind: PropertyKindFileOrText::Property(SongPropertyFile::Title),
-                    default: Some(Box::new(PropertyFile {
-                        kind: PropertyKindFileOrText::Text("Unknown".to_string()),
-                        style: None,
-                        default: None,
-                    })),
-                    style: None,
+                    default: Some(Box::new(PropertyFile::text("Unknown"))),
+                    ..PropertyFile::property(SongPropertyFile::Title)
                 },
                 label: None,
-                label_prop: Some(PropertyFile {
-                    kind: PropertyKindFileOrText::Text("Title".to_string()),
-                    default: None,
-                    style: None,
-                }),
+                label_prop: Some(PropertyFile::text("Title")),
                 width_percent: None,
                 width: Some("35%".to_string()),
                 alignment: None,
             },
             SongTableColumnFile {
                 prop: PropertyFile {
-                    kind: PropertyKindFileOrText::Property(SongPropertyFile::Album),
                     default: Some(Box::new(PropertyFile {
-                        kind: PropertyKindFileOrText::Text("Unknown Album".to_string()),
                         style: Some(StyleFile {
                             fg: Some("white".to_string()),
-                            bg: None,
-                            modifiers: None,
+                            ..Default::default()
                         }),
-                        default: None,
+                        ..PropertyFile::text("Unknown Album")
                     })),
                     style: Some(StyleFile {
                         fg: Some("white".to_string()),
-                        bg: None,
-                        modifiers: None,
+                        ..Default::default()
                     }),
+                    ..PropertyFile::property(SongPropertyFile::Album)
                 },
                 label: None,
-                label_prop: Some(PropertyFile {
-                    kind: PropertyKindFileOrText::Text("Album".to_string()),
-                    default: None,
-                    style: None,
-                }),
+                label_prop: Some(PropertyFile::text("Album")),
                 width_percent: None,
                 width: Some("30%".to_string()),
                 alignment: None,
             },
             SongTableColumnFile {
                 prop: PropertyFile {
-                    kind: PropertyKindFileOrText::Property(SongPropertyFile::Duration),
-                    default: Some(Box::new(PropertyFile {
-                        kind: PropertyKindFileOrText::Text("-".to_string()),
-                        style: None,
-                        default: None,
-                    })),
-                    style: None,
+                    default: Some(Box::new(PropertyFile::text("-"))),
+                    ..PropertyFile::property(SongPropertyFile::Duration)
                 },
                 label: None,
-                label_prop: Some(PropertyFile {
-                    kind: PropertyKindFileOrText::Text("Duration".to_string()),
-                    default: None,
-                    style: None,
-                }),
+                label_prop: Some(PropertyFile::text("Duration")),
                 width_percent: None,
                 width: Some("15%".to_string()),
                 alignment: Some(Alignment::Right),
@@ -202,45 +166,32 @@ impl TryFrom<QueueTableColumnsFile> for QueueTableColumns {
                     };
 
                     let label = match (v.label, v.label_prop) {
-                        (Some(_), Some(new)) | (None, Some(new)) => {
-                            new.convert_text_group_only()?
-                        }
-                        (Some(old), None) => text(old.clone()),
+                        (_, Some(label)) => label.convert_text_group_only()?,
+                        (Some(label), None) => text(label),
                         (None, None) => match &prop.kind {
-                            PropertyKindOrText::Text { .. } => text(String::new()),
-                            PropertyKindOrText::Sticker { .. } => text(String::new()),
-                            PropertyKindOrText::Transform { .. } => text(String::new()),
                             PropertyKindOrText::Property(prop) => text(prop.to_string()),
-                            PropertyKindOrText::Group(_) => text(String::new()),
+                            _ => text(String::new()),
                         },
+                    };
+
+                    let width = match (v.width, v.width_percent) {
+                        (Some(width), _) => match width.parse() {
+                            Ok(PercentOrLength::Ratio(_)) => {
+                                bail!("song_table_format cannot contain ratio widths.")
+                            }
+                            Ok(width) => width,
+                            Err(err) => bail!("Invalid width format: '{width}'. Error: {err}"),
+                        },
+                        (None, Some(percent)) => PercentOrLength::Percent(percent),
+                        (None, None) => {
+                            bail!("Invalid width config. Song table column width must be specified")
+                        }
                     };
 
                     Ok(SongTableColumn {
                         prop,
                         label,
-                        width: v
-                            .width
-                            .as_ref()
-                            .map_or_else(
-                                || -> Result<Option<PercentOrLength>> {
-                                    Ok(v.width_percent.map(PercentOrLength::Percent))
-                                },
-                                |width| -> Result<Option<PercentOrLength>> {
-                                    match width.parse() {
-                                        Ok(PercentOrLength::Ratio(_)) => {
-                                            bail!("song_table_format cannot contain ratio widths.")
-                                        }
-                                        Ok(val) => Ok(Some(val)),
-                                        Err(err) => {
-                                            bail!("Invalid width format: '{width}'. Error: {err}")
-                                        }
-                                    }
-                                },
-                            )
-                            .context("Failed to parse width in song table column width")?
-                            .context(
-                                "Invalid width config. Song table column width must be specified",
-                            )?,
+                        width,
                         alignment: v.alignment.unwrap_or(Alignment::Left),
                     })
                 })
@@ -250,47 +201,6 @@ impl TryFrom<QueueTableColumnsFile> for QueueTableColumns {
 }
 
 impl PropertyFile<SongPropertyFile> {
-    pub fn convert(self) -> Result<Property<SongProperty>> {
-        Ok(Property {
-            kind: match self.kind {
-                PropertyKindFileOrText::Text(value) => PropertyKindOrText::Text(value),
-                PropertyKindFileOrText::Transform(TransformFile::Truncate {
-                    content,
-                    length,
-                    from_start,
-                }) => PropertyKindOrText::Transform(Transform::Truncate {
-                    content: Box::new((*content).convert()?),
-                    length,
-                    from_start,
-                }),
-                PropertyKindFileOrText::Transform(TransformFile::Replace {
-                    content,
-                    replacements,
-                }) => PropertyKindOrText::Transform(Transform::Replace {
-                    content: Box::new((*content).convert()?),
-                    replacements: replacements
-                        .into_iter()
-                        .map(|r| -> Result<_> { Ok((r.r#match, r.replace.convert()?)) })
-                        .try_collect()?,
-                }),
-                PropertyKindFileOrText::Sticker(value) => PropertyKindOrText::Sticker(value),
-                PropertyKindFileOrText::Property(prop) => PropertyKindOrText::Property(prop.into()),
-                PropertyKindFileOrText::Group(group) => {
-                    let res: Vec<_> = group
-                        .into_iter()
-                        .map(|p| -> Result<Property<SongProperty>> { p.convert() })
-                        .try_collect()?;
-                    PropertyKindOrText::Group(res)
-                }
-            },
-            style: Some(self.style.to_config_or(None, None)?),
-            default: self
-                .default
-                .map(|v| -> Result<_> { Ok(Box::new((*v).convert()?)) })
-                .transpose()?,
-        })
-    }
-
     fn convert_text_group_only(self) -> Result<Property<SongProperty>> {
         Ok(Property {
             kind: match self.kind {

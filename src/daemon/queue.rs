@@ -12,6 +12,20 @@ impl std::fmt::Display for MissingQueueId {
 }
 impl std::error::Error for MissingQueueId {}
 
+/// A command argument that parses but makes no sense, which clients are told
+/// apart from a failure.
+#[derive(Debug)]
+pub struct InvalidArgument(pub &'static str);
+impl std::fmt::Display for InvalidArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for InvalidArgument {}
+
+pub const POSITION_OUT_OF_RANGE: InvalidArgument = InvalidArgument("queue position out of range");
+const RANGE_OUT_OF_BOUNDS: InvalidArgument = InvalidArgument("queue range out of bounds");
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u32,
@@ -88,7 +102,7 @@ impl Queue {
         self.entries
             .iter()
             .position(|e| e.id == id)
-            .ok_or_else(|| anyhow::Error::new(MissingQueueId(id)))
+            .context(MissingQueueId(id))
     }
     pub fn cursor(&self) -> Option<usize> {
         self.current.and_then(|id| self.index(id).ok())
@@ -127,7 +141,7 @@ impl Queue {
         let current = self.cursor();
         ensure!(
             !current.is_some_and(|index| moving.contains(&index)),
-            "cannot move the current song relative to itself"
+            InvalidArgument("cannot move the current song relative to itself")
         );
         let remaining = self.entries.len() - moving.len();
         let current = current.map(|index| {
@@ -144,13 +158,10 @@ impl Queue {
         } else {
             current.unwrap_or(0).checked_sub(offset)
         };
-        position.context("queue position out of range")
+        position.context(POSITION_OUT_OF_RANGE)
     }
     pub fn add(&mut self, tracks: Vec<TrackInfo>, position: usize) -> Result<Vec<u32>> {
-        ensure!(
-            position <= self.entries.len(),
-            "queue position out of range"
-        );
+        ensure!(position <= self.entries.len(), POSITION_OUT_OF_RANGE);
         ensure!(
             tracks.iter().all(|track| track.uri.is_some()),
             "track has no playable URI"
@@ -173,12 +184,12 @@ impl Queue {
     pub fn move_range(&mut self, start: usize, end: usize, destination: &str) -> Result<()> {
         ensure!(
             start < end && end <= self.entries.len(),
-            "queue range out of bounds"
+            RANGE_OUT_OF_BOUNDS
         );
         let position = self.position_excluding(destination, start..end)?;
         ensure!(
             position <= self.entries.len() - (end - start),
-            "queue position out of range"
+            POSITION_OUT_OF_RANGE
         );
         let moving: Vec<_> = self.entries.drain(start..end).collect();
         self.entries.splice(position..position, moving);
@@ -188,7 +199,7 @@ impl Queue {
     pub fn delete(&mut self, start: usize, end: usize) -> Result<()> {
         ensure!(
             start < end && end <= self.entries.len(),
-            "queue range out of bounds"
+            RANGE_OUT_OF_BOUNDS
         );
         self.entries.drain(start..end);
         self.changed();

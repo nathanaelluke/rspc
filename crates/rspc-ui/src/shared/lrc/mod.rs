@@ -1,9 +1,12 @@
 mod index;
 mod lyrics;
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 pub use index::LrcIndex;
 pub use lyrics::{Lrc, LrcMetadata};
 
@@ -15,42 +18,59 @@ pub struct LrcOffset {
 
 impl LrcOffset {
     pub fn from_millis(value: i64) -> Self {
-        if value < 0 {
-            Self {
-                negative: true,
-                value: Duration::from_millis(-value as u64),
-            }
-        } else {
-            Self {
-                negative: false,
-                value: Duration::from_millis(value as u64),
-            }
+        Self {
+            negative: value < 0,
+            value: Duration::from_millis(value.unsigned_abs()),
         }
     }
 }
 
-fn parse_length(input: &str) -> anyhow::Result<Duration> {
+fn parse_length(input: &str) -> Result<Duration> {
     let (minutes, seconds) = input.split_once(':').context("Invalid lrc length format")?;
     let minutes: u64 = minutes
         .parse()
         .context("Invalid minutes format in lrc length")?;
+    // Whole seconds are enough to tell songs apart
     let seconds: u64 = seconds
+        .split_once('.')
+        .map_or(seconds, |(seconds, _)| seconds)
         .parse()
         .context("Invalid seconds format in lrc length")?;
-    Ok(Duration::from_secs(minutes * 60 + seconds))
+    minutes
+        .checked_mul(60)
+        .and_then(|m| m.checked_add(seconds))
+        .map(Duration::from_secs)
+        .context("LRC length is too large")
+}
+
+/// Whether the file has lyrics in the LRC format or its enhanced variant.
+pub(crate) fn is_lrc_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc") || ext.eq_ignore_ascii_case("elrc"))
 }
 
 pub(crate) fn get_lrc_path(lyrics_dir: &str, song_file: &str) -> Result<PathBuf> {
-    let mut path: PathBuf = PathBuf::from(lyrics_dir);
+    let mut path = PathBuf::from(lyrics_dir);
     path.push(song_file);
-    let Some(stem) = path
-        .file_stem()
-        .map(|stem| format!("{}.lrc", stem.to_string_lossy()))
-    else {
-        bail!("No file stem for lyrics path: {}", path.display());
-    };
-
-    path.pop();
-    path.push(stem);
+    ensure!(
+        path.set_extension("lrc"),
+        "No file name in lyrics path: {}",
+        path.display()
+    );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrc_files_are_recognised_by_their_extension() {
+        for name in ["a.lrc", "a.LRC", "a.elrc", "a.b.Elrc"] {
+            assert!(is_lrc_file(Path::new(name)), "{name}");
+        }
+        for name in ["lrc", "a.txt", "a.xlrc", "a.lrc.bak"] {
+            assert!(!is_lrc_file(Path::new(name)), "{name}");
+        }
+    }
 }
