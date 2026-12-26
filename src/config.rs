@@ -34,8 +34,19 @@ impl PlaylistExclusions {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Config {
-    spotify: PlaylistExclusions,
+    spotify: SpotifySettings,
 }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SpotifySettings {
+    exclude_folders: Vec<String>,
+    exclude_playlists: Vec<String>,
+    crossfade: Option<u8>,
+}
+
+/// The longest overlap that Spotify offers.
+pub const MAX_CROSSFADE: u8 = 12;
 
 #[derive(Default)]
 pub struct PlaylistSettings {
@@ -43,6 +54,8 @@ pub struct PlaylistSettings {
     /// The version of the file seen last, whether or not it could be used.
     seen: Option<Option<SystemTime>>,
     pub rules: PlaylistExclusions,
+    /// Seconds that songs overlap. Without it, Spotify's own setting stays.
+    pub crossfade: Option<u8>,
 }
 impl PlaylistSettings {
     pub fn configure(&mut self, path: Option<PathBuf>) -> Result<()> {
@@ -64,12 +77,27 @@ impl PlaylistSettings {
         }
         metadata?;
         let text = std::fs::read_to_string(path)?;
-        let config: Config = ron::from_str(&text)
+        let config: Config = parse(&text)
             .with_context(|| format!("read Spotify settings from {}", path.display()))?;
-        let changed = config.spotify != self.rules;
-        self.rules = config.spotify;
+        let rules = PlaylistExclusions {
+            exclude_folders: config.spotify.exclude_folders,
+            exclude_playlists: config.spotify.exclude_playlists,
+        };
+        let changed = rules != self.rules;
+        self.rules = rules;
+        self.crossfade = config
+            .spotify
+            .crossfade
+            .map(|seconds| seconds.min(MAX_CROSSFADE));
         Ok(changed)
     }
+}
+
+fn parse(text: &str) -> ron::error::SpannedResult<Config> {
+    // `crossfade: 6` should not need an extension at the top of the file.
+    ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(text)
 }
 
 #[cfg(test)]
@@ -96,15 +124,16 @@ mod tests {
     }
     #[test]
     fn spotify_options_can_share_an_existing_rmpc_config() {
-        let config:Config=ron::from_str(r##"#![enable(implicit_some)]
+        let config: Config = parse(r##"#![enable(implicit_some)]
 #![enable(unwrap_newtypes)]
 #![enable(unwrap_variant_newtypes)]
 (address:"/tmp/mpd.sock",password:Some("fixture"),album_art:(method:Auto),
  tabs:[(name:"Queue",pane:Pane(Queue))],spotify:(exclude_folders:["archive"],exclude_playlists:["Old Mix"]))"##).unwrap();
         assert_eq!(config.spotify.exclude_folders, ["archive"]);
         assert_eq!(config.spotify.exclude_playlists, ["Old Mix"]);
-        let defaults: Config = ron::from_str("(address: \"/tmp/mpd.sock\",)").unwrap();
-        assert_eq!(defaults.spotify, PlaylistExclusions::default());
+        let defaults: Config = parse("(address: \"/tmp/mpd.sock\",)").unwrap();
+        assert!(defaults.spotify.exclude_folders.is_empty());
+        assert_eq!(defaults.spotify.crossfade, None);
     }
     #[test]
     fn a_broken_config_is_reported_once_and_keeps_the_previous_rules() {
@@ -136,7 +165,25 @@ mod tests {
     #[test]
     fn original_rmpc_example_needs_no_spotify_section() {
         let config: Config =
-            ron::from_str(include_str!("../crates/rspc-ui/assets/example_config.ron")).unwrap();
-        assert_eq!(config.spotify, PlaylistExclusions::default());
+            parse(include_str!("../crates/rspc-ui/assets/example_config.ron")).unwrap();
+        assert!(config.spotify.exclude_folders.is_empty());
+        assert!(config.spotify.exclude_playlists.is_empty());
+    }
+    #[test]
+    fn the_overlap_between_songs_is_read_and_limited() {
+        for (text, expected) in [
+            ("(spotify:(crossfade:6))", Some(6)),
+            ("(spotify:(crossfade:Some(0)))", Some(0)),
+            ("(spotify:(crossfade:None))", None),
+            ("(spotify:(crossfade:90))", Some(12)),
+            ("()", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.ron");
+            std::fs::write(&path, text).unwrap();
+            let mut settings = PlaylistSettings::default();
+            settings.configure(Some(path)).unwrap();
+            assert_eq!(settings.crossfade, expected, "{text}");
+        }
     }
 }

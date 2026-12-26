@@ -43,9 +43,9 @@ use crate::{
             info_list_modal::InfoListModal,
             menu::{
                 add_saved_library_actions, add_song_collection_actions,
-                add_to_playlist_or_show_modal, create_add_modal, create_delete_modal,
-                create_rating_modal, create_save_modal, delete_from_playlist_or_show_confirmation,
-                modal::MenuModal, update_selected_liked_songs,
+                add_to_playlist_or_show_modal, create_add_modal, create_rating_modal,
+                delete_from_playlist_or_show_confirmation, modal::MenuModal, open_delete_modal,
+                open_save_modal, update_selected_liked_songs,
             },
         },
         panes::search::inputs::{ActionResult, InputGroups, InputType, TextboxInput},
@@ -486,7 +486,12 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    add_to_playlist_or_show_modal(name, song_paths, duplicates_strategy, ctx);
+                    add_to_playlist_or_show_modal(
+                        name,
+                        |_| Ok(song_paths),
+                        duplicates_strategy,
+                        ctx,
+                    );
                 }
                 CommonAction::Save {
                     kind:
@@ -501,8 +506,7 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    let modal = create_save_modal(song_paths, None, duplicates_strategy, ctx)?;
-                    modal!(ctx, modal);
+                    open_save_modal(|_| Ok(song_paths), None, duplicates_strategy, ctx);
                 }
                 CommonAction::Save { .. } => {}
                 CommonAction::DeleteFromPlaylist {
@@ -521,10 +525,10 @@ impl SearchPane {
 
                     delete_from_playlist_or_show_confirmation(
                         name,
-                        &song_paths,
+                        |_| Ok(song_paths),
                         confirmation,
                         ctx,
-                    )?;
+                    );
                 }
                 CommonAction::DeleteFromPlaylist {
                     kind:
@@ -539,8 +543,7 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    let modal = create_delete_modal(song_paths, confirmation, ctx)?;
-                    modal!(ctx, modal);
+                    open_delete_modal(|_| Ok(song_paths), confirmation, ctx);
                 }
                 CommonAction::DeleteFromPlaylist { .. } => {}
             }
@@ -833,7 +836,12 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    add_to_playlist_or_show_modal(name, song_paths, duplicates_strategy, ctx);
+                    add_to_playlist_or_show_modal(
+                        name,
+                        |_| Ok(song_paths),
+                        duplicates_strategy,
+                        ctx,
+                    );
                 }
                 CommonAction::Save {
                     kind:
@@ -848,8 +856,7 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    let modal = create_save_modal(song_paths, None, duplicates_strategy, ctx)?;
-                    modal!(ctx, modal);
+                    open_save_modal(|_| Ok(song_paths), None, duplicates_strategy, ctx);
                 }
                 CommonAction::DeleteFromPlaylist {
                     kind:
@@ -867,10 +874,10 @@ impl SearchPane {
 
                     delete_from_playlist_or_show_confirmation(
                         name,
-                        &song_paths,
+                        |_| Ok(song_paths),
                         confirmation,
                         ctx,
-                    )?;
+                    );
                 }
                 CommonAction::DeleteFromPlaylist {
                     kind: DeleteKind::Modal { all, confirmation },
@@ -881,8 +888,7 @@ impl SearchPane {
                         return Ok(());
                     }
 
-                    let modal = create_delete_modal(song_paths, confirmation, ctx)?;
-                    modal!(ctx, modal);
+                    open_delete_modal(|_| Ok(song_paths), confirmation, ctx);
                 }
             }
         }
@@ -919,7 +925,8 @@ impl SearchPane {
 
                     let song_files = self.files(true);
                     section.add_item("Add all to playlist", move |ctx| {
-                        add_to_chosen_playlist(song_files, ctx)
+                        add_to_chosen_playlist(song_files, ctx);
+                        Ok(())
                     });
                 }
                 Some(section)

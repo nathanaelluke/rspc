@@ -18,7 +18,7 @@ use crate::{
         id::{self, Id},
         keys::ActionEvent,
         mouse_event::{MouseEvent, MouseEventKind},
-        mpd_client_ext::MpdClientExt,
+        mpd_client_ext::{MpdClientExt, QueuePlace},
         ytdlp::{DownloadId, DownloadState},
     },
     ui::{
@@ -291,7 +291,11 @@ impl ContextAction {
             Self::Add(path) => {
                 let cache_dir = ctx.config.cache_dir.clone();
                 ctx.command(move |client| {
-                    client.add_downloaded_file_to_queue(path, cache_dir.as_deref(), None)?;
+                    client.add_downloaded_file_to_queue(
+                        path,
+                        cache_dir.as_deref(),
+                        &QueuePlace::default(),
+                    )?;
                     Ok(())
                 });
             }

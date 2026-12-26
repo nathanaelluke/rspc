@@ -213,7 +213,11 @@ impl Api {
                     if pauses.get(&kind).is_none_or(|old| old.until < pause.until) {
                         pauses.insert(kind, pause);
                     }
-                    return Err(failure(status, message));
+                    return Err(if quota {
+                        super::request::quota_exceeded(message)
+                    } else {
+                        failure(status, message)
+                    });
                 }
                 _ if status.is_server_error() && method == Method::GET && attempt < ATTEMPTS => {
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;

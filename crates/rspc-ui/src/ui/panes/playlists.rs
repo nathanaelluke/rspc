@@ -13,13 +13,14 @@ use crate::{
     mpd::{
         client::Client,
         commands::Song,
+        errors::MpdError,
         mpd_client::{MpdClient, SingleOrRange},
     },
     shared::{
         cmp::StringCompare,
         ext::btreeset_ranges::BTreeSetRanges,
         keys::ActionEvent,
-        macros::{modal, status_info},
+        macros::{modal, status_error, status_info},
         mouse_event::MouseEvent,
         mpd_client_ext::MpdDelete,
     },
@@ -28,7 +29,7 @@ use crate::{
         UiEvent,
         browser::{BrowserPane, MoveDirection},
         dir_or_song::DirOrSong,
-        dirstack::{DirStack, DirStackItem},
+        dirstack::{DirStack, DirStackItem, Path},
         input::InputResultEvent,
         modals::input_modal::InputModal,
         widgets::browser::{Browser, BrowserArea},
@@ -43,11 +44,22 @@ pub struct PlaylistsPane {
     stack: DirStack<DirOrSong, ListState>,
     browser: Browser<DirOrSong>,
     initialized: bool,
+    /// Counts the moves inside playlists that were sent.
+    moves: u64,
 }
 
 const INIT: &str = "init";
 const REINIT: &str = "reinit";
 const FETCH_DATA: &str = "fetch_data";
+
+/// The playlists together with the songs of the one that is open.
+struct Refreshed {
+    playlists: Vec<DirOrSong>,
+    path: Path,
+    songs: Vec<Song>,
+    /// How many times songs had been moved when this was requested.
+    moves: u64,
+}
 
 impl PlaylistsPane {
     pub fn new() -> Self {
@@ -55,7 +67,96 @@ impl PlaylistsPane {
             stack: DirStack::default(),
             browser: Browser::new(),
             initialized: false,
+            moves: 0,
         }
+    }
+
+    /// Shows changed playlists and keeps the place. An open playlist is only
+    /// replaced once its songs are there too.
+    fn refresh(
+        &mut self,
+        data: Vec<DirOrSong>,
+        songs: Option<(Path, Vec<Song>)>,
+        ctx: &Ctx,
+    ) -> Result<()> {
+        let previous = self.stack.previous();
+        let root = previous.unwrap_or_else(|| self.stack.current());
+        let mut new_stack = DirStack::new(data);
+        new_stack
+            .current_mut()
+            .restore_selection(root, ctx.config.scrolloff);
+
+        if previous.is_some()
+            && let Some(path) = new_stack.next_path()
+        {
+            let songs = songs.filter(|(of, _)| *of == path).map(|(_, songs)| songs);
+            let Some(songs) = songs else {
+                let playlists = std::mem::take(&mut new_stack.current_mut().items);
+                self.request_open_playlist(playlists, path, ctx);
+                return Ok(());
+            };
+            let sort = ctx
+                .collection_sorts
+                .borrow()
+                .get(&format!("playlist:{path}"));
+            new_stack.insert(path, songs.into_iter().map(DirOrSong::Song).collect());
+            new_stack.enter();
+            new_stack
+                .current_mut()
+                .sort_songs(sort, ctx.config.scrolloff);
+            new_stack
+                .current_mut()
+                .restore_selection(self.stack.current(), ctx.config.scrolloff);
+        }
+
+        self.stack = new_stack;
+        if self.stack.path().is_empty()
+            && let Some(sel) = self.stack.current().selected()
+        {
+            self.fetch_data(sel, ctx)?;
+        }
+        ctx.render()?;
+        Ok(())
+    }
+
+    fn request_open_playlist(&self, playlists: Vec<DirOrSong>, path: Path, ctx: &Ctx) {
+        let moves = self.moves;
+        ctx.query()
+            .id(REINIT)
+            .replace_id("open_playlist")
+            .target(PaneType::Playlists)
+            .query(move |client| {
+                let songs = client.list_playlist_info(&path.to_string(), None)?;
+                Ok(MpdQueryResult::Any(Box::new(Refreshed {
+                    playlists,
+                    path,
+                    songs,
+                    moves,
+                })))
+            });
+    }
+
+    /// The new order is shown right away. It is only loaded again if the player
+    /// refuses it.
+    fn send_moves(&mut self, playlist: String, moves: Vec<(SingleOrRange, usize)>, ctx: &Ctx) {
+        self.moves += 1;
+        let compare = StringCompare::from(ctx.config.browser_song_sort.as_ref());
+        ctx.query()
+            .id(REINIT)
+            .target(PaneType::Playlists)
+            .query(move |client| {
+                for (from, to) in moves {
+                    match client.move_in_playlist(&playlist, &from, to) {
+                        Ok(()) => {}
+                        Err(err @ MpdError::Mpd(_)) => {
+                            status_error!("Cannot move songs: {}", err.detail_or_display());
+                            return list_playlists(client, &compare);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Ok(MpdQueryResult::Any(Box::new(())))
+            });
     }
 
     fn request_playlists(ctx: &Ctx, id: &'static str) {
@@ -64,20 +165,19 @@ impl PlaylistsPane {
             .id(id)
             .target(PaneType::Playlists)
             .replace_id(id)
-            .query(move |client| {
-                let result: Vec<_> = client
-                    .list_playlists()
-                    .context("Cannot list playlists")?
-                    .into_iter()
-                    .sorted_by(|a, b| compare.compare(&a.name, &b.name))
-                    .map(|playlist| DirOrSong::playlist_name_only(playlist.name))
-                    .collect();
-                Ok(MpdQueryResult::DirOrSong {
-                    data: result,
-                    path: None,
-                })
-            });
+            .query(move |client| list_playlists(client, &compare));
     }
+}
+
+fn list_playlists(client: &mut Client<'_>, compare: &StringCompare) -> Result<MpdQueryResult> {
+    let data = client
+        .list_playlists()
+        .context("Cannot list playlists")?
+        .into_iter()
+        .sorted_by(|a, b| compare.compare(&a.name, &b.name))
+        .map(|playlist| DirOrSong::playlist_name_only(playlist.name))
+        .collect();
+    Ok(MpdQueryResult::DirOrSong { data, path: None })
 }
 
 impl Pane for PlaylistsPane {
@@ -152,42 +252,19 @@ impl Pane for PlaylistsPane {
                 }
                 ctx.render()?;
             }
-            (REINIT, MpdQueryResult::DirOrSong { data, .. }) => {
-                let mut new_stack = DirStack::new(data);
-                let previous = self.stack.previous();
-                let root = previous.unwrap_or_else(|| self.stack.current());
-                new_stack
-                    .current_mut()
-                    .restore_selection(root, ctx.config.scrolloff);
-
-                if previous.is_some()
-                    && let Some(next_path) = new_stack.next_path()
-                {
-                    let playlist = next_path.to_string();
-                    let sort = ctx
-                        .collection_sorts
-                        .borrow()
-                        .get(&format!("playlist:{playlist}"));
-                    let songs = ctx.query_sync(move |client| {
-                        Ok(client.list_playlist_info(&playlist, None)?)
-                    })?;
-                    new_stack.insert(next_path, songs.into_iter().map(DirOrSong::Song).collect());
-                    new_stack.enter();
-                    new_stack
-                        .current_mut()
-                        .sort_songs(sort, ctx.config.scrolloff);
-                    new_stack
-                        .current_mut()
-                        .restore_selection(self.stack.current(), ctx.config.scrolloff);
+            (REINIT, MpdQueryResult::DirOrSong { data, .. }) => self.refresh(data, None, ctx)?,
+            (REINIT, MpdQueryResult::Any(data)) => {
+                if let Ok(answer) = data.downcast::<Refreshed>() {
+                    let Refreshed {
+                        playlists,
+                        path,
+                        songs,
+                        moves,
+                    } = *answer;
+                    // An older order would make the next move hit another song.
+                    let songs = (moves == self.moves).then_some((path, songs));
+                    self.refresh(playlists, songs, ctx)?;
                 }
-
-                self.stack = new_stack;
-                if self.stack.path().is_empty()
-                    && let Some(sel) = self.stack.current().selected()
-                {
-                    self.fetch_data(sel, ctx)?;
-                }
-                ctx.render()?;
             }
             _ => {}
         }
@@ -364,11 +441,11 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
                 MoveDirection::Down => (idx + 1).min(self.stack().current().items.len() - 1),
             };
 
+            if new_idx == idx {
+                return Ok(());
+            }
             let playlist = playlist.clone();
-            ctx.query_sync(move |client| {
-                client.move_in_playlist(&playlist, &SingleOrRange::single(idx), new_idx)?;
-                Ok(())
-            })?;
+            self.send_moves(playlist, vec![(SingleOrRange::single(idx), new_idx)], ctx);
             self.stack_mut().current_mut().items.swap(idx, new_idx);
             self.stack_mut()
                 .current_mut()
@@ -391,19 +468,25 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
 
             let playlist = playlist.clone();
             let ranges = self.stack().current().marked().ranges().collect_vec();
-
-            ctx.query_sync(move |client| {
-                for range in ranges {
-                    let idx = range.start();
-                    let new_idx = match direction {
-                        MoveDirection::Up => idx.saturating_sub(1),
-                        MoveDirection::Down => idx + 1,
-                    };
-                    client.move_in_playlist(&playlist, &(range.into()), new_idx)?;
+            let items = &mut self.stack.current_mut().items;
+            for range in &ranges {
+                let (first, last) = (*range.start(), *range.end());
+                match direction {
+                    MoveDirection::Up => items[first - 1..=last].rotate_left(1),
+                    MoveDirection::Down => items[first..=last + 1].rotate_right(1),
                 }
-
-                Ok(())
-            })?;
+            }
+            let moves = ranges
+                .into_iter()
+                .map(|range| {
+                    let to = match direction {
+                        MoveDirection::Up => range.start() - 1,
+                        MoveDirection::Down => range.start() + 1,
+                    };
+                    (range.into(), to)
+                })
+                .collect();
+            self.send_moves(playlist, moves, ctx);
 
             let marked = self.stack.current_mut().marked_mut();
             *marked = marked
@@ -413,8 +496,6 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
                     MoveDirection::Down => index + 1,
                 })
                 .collect();
-
-            return Ok(());
         }
         ctx.render()?;
 

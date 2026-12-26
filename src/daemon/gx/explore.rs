@@ -50,7 +50,10 @@ pub async fn learn(
         .into_iter()
         .collect::<HashSet<_>>()
         .into_iter()
-        .filter(|uri| uri.starts_with("spotify:track:") && !store.songs.contains_key(uri))
+        .filter(|uri| {
+            uri.starts_with("spotify:track:")
+                && store.songs.get(uri).is_none_or(|song| song.checked == 0)
+        })
         .collect();
     let chunks: Vec<Vec<String>> = missing
         .chunks(discover::BATCH)
@@ -197,8 +200,46 @@ fn leads(galaxy: &Galaxy, filter: &Filter, now: i64) -> Vec<Question> {
         .collect()
 }
 
+/// Start with exact matches, including discoveries. For narrow requests keep
+/// the era while looking for leads of adjacent popularity. The picker always
+/// applies the original limits to the songs that come back.
+fn starting_points(galaxy: &Galaxy, wishes: &Wishes, filter: &Filter, now: i64) -> Vec<Question> {
+    let mut questions = leads(galaxy, filter, now);
+    questions.extend(outposts(galaxy, filter, LEADS - questions.len()));
+    let mut wider = wishes.clone();
+    let mut used: HashSet<_> = questions
+        .iter()
+        .filter_map(|q| q.songs.first().cloned())
+        .collect();
+    for remove in [0, 1, 2] {
+        if questions.len() >= FEW_LEADS {
+            break;
+        }
+        let changed = match remove {
+            0 => wider.plays.take().is_some(),
+            1 => wider.listeners.take().is_some(),
+            _ => wider.released.take().is_some(),
+        };
+        if !changed {
+            continue;
+        }
+        let nearby = Filter::new(galaxy, &wider);
+        let mut more = leads(galaxy, &nearby, now);
+        more.extend(outposts(galaxy, &nearby, LEADS - more.len()));
+        questions.extend(
+            more.into_iter()
+                .filter(|q| q.songs.first().is_some_and(|uri| used.insert(uri.clone())))
+                .take(LEADS - questions.len()),
+        );
+    }
+    questions
+}
+
 /// New songs that fit, to go on from where the library ends.
 fn outposts(galaxy: &Galaxy, filter: &Filter, count: usize) -> Vec<Question> {
+    if count == 0 {
+        return Vec::new();
+    }
     let mut stars: Vec<&Star> = (galaxy.stars.iter())
         .filter(|star| star.heard.is_none() && streamed(star).is_some())
         .filter(|star| !star.spot.direction.is_empty() && filter.allows(star))
@@ -257,6 +298,9 @@ fn onward(answer: &Answer, store: &Store, filter: &Filter) -> Option<Question> {
 #[derive(Default)]
 struct Finds {
     songs: HashMap<String, Origin>,
+    /// Metadata already returned by playlist and search requests. Use it only
+    /// when the richer track descriptors are unavailable.
+    tracks: HashMap<String, crate::model::TrackInfo>,
     problem: Option<anyhow::Error>,
 }
 impl Finds {
@@ -270,10 +314,11 @@ impl Finds {
             self.songs.entry(uri).or_insert(origin);
         }
     }
-    fn check(&mut self, result: Result<()>) {
-        if let Err(error) = result {
+    fn optional<T: Default>(&mut self, result: Result<T>) -> T {
+        result.unwrap_or_else(|error| {
             self.problem = Some(error);
-        }
+            T::default()
+        })
     }
 }
 
@@ -318,7 +363,7 @@ async fn ask(
 }
 
 /// Remember what was found. An error only when nothing at all could be loaded.
-async fn keep(catalog: &Catalog, store: &mut Store, finds: Finds) -> Result<()> {
+async fn keep(catalog: &Catalog, store: &mut Store, mut finds: Finds) -> Result<()> {
     if finds.songs.is_empty() {
         return finds.problem.map_or(Ok(()), Err);
     }
@@ -328,6 +373,21 @@ async fn keep(catalog: &Catalog, store: &mut Store, finds: Finds) -> Result<()> 
     let learned = learn(catalog, store, finds.songs.keys().cloned()).await;
     let mut kept = false;
     for (uri, origin) in finds.songs {
+        if !store.songs.contains_key(&uri)
+            && let Some(track) = finds.tracks.remove(&uri)
+            && track.is_playable
+            && !track.artists.is_empty()
+        {
+            // Leave plays, listeners and tags unknown. A later lookup retries
+            // these records, and numeric filters still require real counts.
+            store.songs.insert(
+                uri.clone(),
+                Known {
+                    track: Arc::new(track),
+                    ..Default::default()
+                },
+            );
+        }
         if store.songs.contains_key(&uri) {
             store.found.entry(uri).or_insert(origin);
             kept = true;
@@ -364,23 +424,7 @@ impl<'a> Search<'a> {
         now: i64,
     ) -> Self {
         let filter = Filter::new(galaxy, wishes);
-        let mut questions = leads(galaxy, &filter, now);
-        // Nothing in the library may be as small or as old as what was typed.
-        // The way there still starts from it.
-        let wider = Wishes {
-            released: None,
-            plays: None,
-            listeners: None,
-            ..wishes.clone()
-        };
-        if questions.len() < FEW_LEADS && wider != *wishes {
-            questions.extend(leads(galaxy, &Filter::new(galaxy, &wider), now));
-        }
-        questions.extend(outposts(
-            galaxy,
-            &filter,
-            LEADS.saturating_sub(questions.len()),
-        ));
+        let mut questions = starting_points(galaxy, wishes, &filter, now);
         let next = |answer: &Answer| onward(answer, store, &filter);
         questions.extend(playlists.iter().filter_map(next));
         Self {
@@ -422,7 +466,7 @@ impl<'a> Search<'a> {
             store.listeners.extend(artists.listeners);
             store.related.extend(artists.related);
             store.met.extend(artists.met);
-            self.waiting.check(trail);
+            self.waiting.optional(trail);
             if let Err(error) = kept {
                 self.waiting.problem = Some(error);
             }
@@ -482,6 +526,9 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
             continue;
         };
         known.plays = facts.plays.or(known.plays);
+        if !facts.tags.is_empty() {
+            known.tags = Arc::new(facts.tags);
+        }
         if let Some(track) = track_from_json(&facts.song) {
             known.track = Arc::new(track);
         }
@@ -511,7 +558,7 @@ async fn songs_by(
     top: usize,
     albums: usize,
     finds: &mut Finds,
-) -> Result<()> {
+) {
     let mut wanted: Vec<(String, Origin)> = Vec::new();
     for (artist, origin) in artists {
         finds.add(artist.top_tracks.into_iter().take(top), &origin);
@@ -520,12 +567,11 @@ async fn songs_by(
     }
     for chunk in wanted.chunks(discover::BATCH) {
         let albums: Vec<_> = chunk.iter().map(|(album, _)| album.clone()).collect();
-        let mut songs = catalog.discover(discover::album_songs(&albums)).await?;
+        let mut songs = finds.optional(catalog.discover(discover::album_songs(&albums)).await);
         for (album, origin) in chunk {
             finds.add(sample(songs.remove(album).unwrap_or_default(), 3), origin);
         }
     }
-    Ok(())
 }
 
 /// More by artists the user likes, then by the artists around them, and then
@@ -576,7 +622,7 @@ async fn around_artists(
         .into_values()
         .map(|artist| (artist, Origin::Artist))
         .collect();
-    songs_by(catalog, by_favorites, 10, 4, finds).await?;
+    songs_by(catalog, by_favorites, 10, 4, finds).await;
     for (steps, count) in (1..).zip(RELATED) {
         let strangers = sample(trail.keys().cloned().collect(), STRANGERS);
         meet(catalog, store, strangers.iter().cloned()).await?;
@@ -594,7 +640,7 @@ async fn around_artists(
                     Some((artist, origin))
                 })
                 .collect();
-            songs_by(catalog, others, 4, 1, finds).await?;
+            songs_by(catalog, others, 4, 1, finds).await;
         }
         known.extend(trail.keys().cloned());
         let mut next: HashMap<String, String> = HashMap::new();
@@ -714,7 +760,7 @@ pub fn trim(galaxy: &mut Galaxy, wishes: &Wishes, store: &mut Store) {
             .into_iter()
             .collect();
     store.found.retain(|uri, _| kept.contains(uri));
-    galaxy.stars.retain(|star| {
+    galaxy.retain(|star| {
         let uri = star.track.uri.as_ref();
         star.heard.is_some() || uri.is_some_and(|uri| store.found.contains_key(uri))
     });
@@ -783,6 +829,85 @@ mod tests {
         assert_eq!(found, ["spotify:track:known"]);
         let none = finds(&["unknown"]);
         assert!(keep(&catalog, &mut store, none).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_metadata_can_supply_a_song_without_inventing_play_counts() {
+        let catalog = Catalog::new(true);
+        let mut store = Store::default();
+        let mut finds = Finds::default();
+        for id in ["playable", "unavailable"] {
+            let mut track = fixtures::track(id, "Song", "Artist");
+            track.is_playable = id == "playable";
+            let uri = track.uri.clone().unwrap();
+            finds.add([uri.clone()], &Origin::Artist);
+            finds.tracks.insert(uri, track);
+        }
+        keep(&catalog, &mut store, finds).await.unwrap();
+        assert_eq!(store.found.len(), 1);
+        let known = &store.songs["spotify:track:playable"];
+        assert_eq!(known.checked, 0);
+        assert_eq!(known.plays, None);
+        assert!(known.tags.is_empty());
+    }
+
+    #[test]
+    fn narrow_search_starts_with_matching_discoveries_before_popular_favorites() {
+        use crate::daemon::gx::{demo, wishes};
+        let (mut galaxy, _) = demo::galaxy();
+        let inputs = wishes::Inputs {
+            sound: "hip hop".into(),
+            released: "1990-2000".into(),
+            plays: "20k-100k".into(),
+            listeners: "200k".into(),
+            ..Default::default()
+        };
+        let (wishes, errors) = wishes::read(&inputs, chrono::Utc::now());
+        assert!(errors.is_empty());
+        let mut exact = HashSet::new();
+        let mut artists = HashSet::new();
+        for star in &mut galaxy.stars {
+            star.year = Some(2020);
+            if star.heard.is_none()
+                && star.tags.iter().any(|(tag, _)| tag == "hip hop")
+                && exact.len() < FEW_LEADS
+                && artists.insert(star.artist.clone())
+            {
+                star.year = Some(1996);
+                star.plays = Some(50_000);
+                star.listeners = Some(100_000);
+                exact.insert(streamed(star).unwrap().clone());
+            }
+        }
+        let filter = Filter::new(&galaxy, &wishes);
+        let questions = starting_points(&galaxy, &wishes, &filter, super::super::now());
+        assert_eq!(questions.len(), FEW_LEADS);
+        assert!(
+            questions
+                .iter()
+                .flat_map(|q| &q.songs)
+                .all(|uri| exact.contains(uri))
+        );
+        let ask = crate::daemon::gx::picker::Ask {
+            wishes: &wishes,
+            count: 5,
+            repeat: true,
+            without: &HashSet::new(),
+            artists: &[],
+            center: None,
+            flow: false,
+        };
+        let batch = crate::daemon::gx::picker::next_batch(
+            &galaxy,
+            &ask,
+            &Default::default(),
+            &mut Default::default(),
+            super::super::now(),
+            &mut rand::rng(),
+        )
+        .unwrap();
+        assert_eq!(batch.picks.len(), 5);
+        assert!(batch.picks.iter().all(|pick| exact.contains(&pick.uri)));
     }
 
     #[test]

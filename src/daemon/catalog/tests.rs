@@ -1,6 +1,50 @@
 use super::*;
 
 #[tokio::test]
+async fn search_during_an_outage_uses_loaded_songs_and_keeps_all_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    *catalog.cooldown.get_mut() = Some(std::time::Instant::now() + Duration::from_secs(30));
+    let catalog = Arc::new(catalog);
+    for path in ["me/tracks", "playlists/public/tracks"] {
+        cache_page(
+            &catalog,
+            path,
+            0,
+            vec![
+                json!({"track":playlist_track(1)}),
+                json!({"track":playlist_track(2)}),
+            ],
+            2,
+        );
+        catalog.playlist_view(path).await.unwrap();
+    }
+    let matches =
+        filter::parse("(Title contains 'SONG 2') AND (Artist contains 'playlist')").unwrap();
+    let tracks = catalog.spotify_find(&matches, true).await.unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].name, "Playlist song 2");
+    assert!(catalog.notice().unwrap().contains("cached Spotify matches"));
+    let missing = filter::parse("(Title contains 'absent')").unwrap();
+    assert!(catalog.spotify_find(&missing, true).await.is_err());
+}
+
+#[tokio::test]
+async fn people_keeps_followed_listeners_when_saved_playlists_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::new(false);
+    catalog.disk_root = dir.path().join("catalog");
+    *catalog.cooldown.get_mut() = Some(std::time::Instant::now() + Duration::from_secs(30));
+    let key = catalog.cache_key("me/following/users", &[]);
+    let page =
+        Cached::new(&json!({"items":[{"uri":"spotify:user:alice","name":"Alice"}]})).unwrap();
+    catalog.cache.get_mut().insert(key, Arc::new(page));
+    let (people, _) = Arc::new(catalog).browse_people("People").await.unwrap();
+    assert_eq!(people, ["People/profile/alice/Alice"]);
+}
+
+#[tokio::test]
 async fn random_library_pool_keeps_cached_likes_when_album_tracks_are_unavailable() {
     let directory = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);

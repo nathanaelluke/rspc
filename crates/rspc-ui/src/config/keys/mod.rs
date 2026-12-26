@@ -160,6 +160,7 @@ impl Default for KeyConfigFile {
             (s().char('m'),                       GxActions::NextView),
             (s().char('M'),                       GxActions::PreviousView),
             (s().char('d'),                       GxActions::NextView),
+            (s().char('D'),                       GxActions::Reset),
         ]);
 
         #[cfg(debug_assertions)]

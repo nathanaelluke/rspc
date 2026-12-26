@@ -23,6 +23,7 @@ use super::{
         outputs::Outputs,
         status::OnOffOneshot,
         stickers::{Sticker, Stickers, StickersWithFile},
+        update::Added,
     },
     errors::MpdError,
     proto_client::{ProtoClient, SocketClient},
@@ -134,6 +135,7 @@ pub trait MpdCommand {
     fn send_unmount(&mut self, name: &str) -> MpdResult<()>;
     fn send_list_mounts(&mut self) -> MpdResult<()>;
     fn send_add(&mut self, path: &str, position: Option<QueuePosition>) -> MpdResult<()>;
+    fn send_add_id(&mut self, path: &str, position: QueuePosition) -> MpdResult<()>;
     fn send_clear(&mut self) -> MpdResult<()>;
     fn send_swap_position(&mut self, song1: usize, song2: usize) -> MpdResult<()>;
     fn send_delete_id(&mut self, id: u32) -> MpdResult<()>;
@@ -262,6 +264,7 @@ pub trait MpdClient: Sized {
     fn list_mounts(&mut self) -> MpdResult<Mounts>;
     // Current queue
     fn add(&mut self, path: &str, position: Option<QueuePosition>) -> MpdResult<()>;
+    fn add_id(&mut self, path: &str, position: QueuePosition) -> MpdResult<Added>;
     fn clear(&mut self) -> MpdResult<()>;
     fn delete_id(&mut self, id: u32) -> MpdResult<()>;
     fn delete_from_queue(&mut self, songs: SingleOrRange) -> MpdResult<()>;
@@ -625,6 +628,11 @@ impl MpdClient for Client<'_> {
     // Current queue
     fn add(&mut self, uri: &str, position: Option<QueuePosition>) -> MpdResult<()> {
         self.send_add(uri, position).and_then(|()| self.read_ok())
+    }
+
+    fn add_id(&mut self, uri: &str, position: QueuePosition) -> MpdResult<Added> {
+        self.send_add_id(uri, position)
+            .and_then(|()| self.read_response())
     }
 
     fn clear(&mut self) -> MpdResult<()> {
@@ -1132,6 +1140,14 @@ impl<T: SocketClient> MpdCommand for T {
         let position_arg: String =
             position.map_or(String::new(), |v| format!(" {}", v.as_mpd_str()));
         self.execute(&format!("add {}{position_arg}", uri.quote_and_escape()))
+    }
+
+    fn send_add_id(&mut self, uri: &str, position: QueuePosition) -> MpdResult<()> {
+        self.execute(&format!(
+            "addid {} {}",
+            uri.quote_and_escape(),
+            position.as_mpd_str()
+        ))
     }
 
     fn send_clear(&mut self) -> MpdResult<()> {

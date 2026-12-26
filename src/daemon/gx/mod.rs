@@ -321,51 +321,73 @@ impl Gx {
         }
     }
 
-    pub fn snapshot(&self) -> serde_json::Value {
-        let state = self.state();
-        let saved = &state.saved;
-        let (_, mut problems) = wishes::read(&saved.inputs, chrono::Utc::now());
-        problems.extend(wishes::songs(&saved.inputs).1.map(|text| ("songs", text)));
-        if let Some((inputs, term)) = &state.unknown
-            && inputs.sound == saved.inputs.sound
-        {
-            problems.insert("sound", format!("Nothing was found for \"{term}\""));
+    #[cfg(test)]
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::from_str(&self.session_json()).unwrap()
+    }
+
+    pub fn session_json(&self) -> String {
+        #[derive(Serialize)]
+        struct Session<'a> {
+            endless: bool,
+            ready: bool,
+            busy: bool,
+            problem: Option<String>,
+            inputs: Inputs,
+            problems: std::collections::BTreeMap<&'static str, String>,
+            version: u64,
+            heard: usize,
+            new: usize,
+            picks: Vec<Shown<'a>>,
         }
-        let (heard, new) = state.galaxy.as_ref().map_or((0, 0), |galaxy| {
-            let new = galaxy.unheard();
-            (galaxy.stars.len() - new, new)
-        });
-        let wanted: HashSet<&str> = saved
-            .planned
-            .iter()
-            .map(|song| song.pick.uri.as_str())
-            .collect();
-        let stars = state.galaxy.iter().flat_map(|galaxy| galaxy.stars.iter());
-        let places: HashMap<&str, usize> = stars
-            .enumerate()
-            .filter_map(|(place, star)| Some((star.track.uri.as_deref()?, place)))
-            .filter(|(uri, _)| wanted.contains(uri))
-            .collect();
-        let picks: Vec<_> = saved
-            .planned
+
+        // Take one consistent snapshot. Playback can update history while a
+        // client is resolving the picks and encoding a long queue.
+        let state = self.state();
+        let galaxy = state.galaxy.clone();
+        let planned = state.saved.planned.clone();
+        let inputs = state.saved.inputs.clone();
+        let unknown = state
+            .unknown
+            .as_ref()
+            .filter(|(asked, _)| asked.sound == inputs.sound)
+            .map(|(_, term)| term.clone());
+        let mut session = Session {
+            endless: state.saved.endless,
+            ready: galaxy.is_some(),
+            busy: state.working,
+            problem: state.problem.clone(),
+            inputs,
+            problems: Default::default(),
+            version: state.version,
+            heard: 0,
+            new: 0,
+            picks: Vec::new(),
+        };
+        drop(state);
+        session.problems = wishes::read(&session.inputs, chrono::Utc::now()).1;
+        session
+            .problems
+            .extend(wishes::songs(&session.inputs).1.map(|text| ("songs", text)));
+        if let Some(term) = unknown {
+            session
+                .problems
+                .insert("sound", format!("Nothing was found for \"{term}\""));
+        }
+        if let Some(galaxy) = &galaxy {
+            session.new = galaxy.unheard();
+            session.heard = galaxy.stars.len() - session.new;
+        }
+        session.picks = planned
             .iter()
             .map(|song| Shown {
                 song,
-                star: places.get(song.pick.uri.as_str()).copied(),
+                star: galaxy
+                    .as_ref()
+                    .and_then(|galaxy| galaxy.location(&song.pick.uri)),
             })
             .collect();
-        json!({
-            "endless": saved.endless,
-            "ready": state.galaxy.is_some(),
-            "busy": state.working,
-            "problem": state.problem,
-            "inputs": saved.inputs,
-            "problems": problems,
-            "version": state.version,
-            "heard": heard,
-            "new": new,
-            "picks": picks,
-        })
+        serde_json::to_string(&session).expect("GX session is valid JSON")
     }
 
     /// Omit song titles and the typed vibe, which may name a person.
@@ -439,7 +461,7 @@ impl Gx {
         }
         let wishes = Self::wishes(inputs);
         let filter = picker::Filter::new(galaxy, &wishes);
-        let views = View::ALL.map(|view| regions::divide(galaxy, view));
+        let views = View::ALL.map(|view| galaxy.division(view));
         let small = |v: f32| (v * 1000.0).round() as i32;
         let stars: Vec<_> = galaxy
             .stars
@@ -675,17 +697,18 @@ impl Engine {
         (explored, searched): (i64, &HashMap<String, i64>),
         galaxy: &Galaxy,
         wishes: &Wishes,
+        retry: bool,
     ) -> bool {
         let now = now();
         if now - explored > EXPLORE_AFTER {
             return true;
         }
         let known = |term: &String| explore::is_known(&galaxy.about, searched, term, now);
-        // Wait a day if there was nothing left to find.
+        // Back off automatic searches for a day. An unfilled Add can retry.
         let barren = searched
             .get(&format!("{wishes:?}"))
             .is_some_and(|at| now - at < DAY);
-        !barren
+        (!barren || retry)
             && wishes::wants(wishes.heard, false)
             && (!wishes.vibes.iter().all(known) || self.gx.fresh(galaxy, wishes) < THIN)
     }
@@ -758,13 +781,17 @@ impl Engine {
             return Ok(false);
         }
         let store_file = self.gx.files.as_ref().map(|files| files.store.clone());
-        let (plays, looked) = {
+        let (plays, looked, retry) = {
             let state = self.gx.state();
-            (state.plays, state.looked.clone())
+            let retry = state
+                .orders
+                .iter()
+                .any(|order| order.asked == asked && order.rounds > 0);
+            (state.plays, state.looked.clone(), retry)
         };
         if let Some(galaxy) = &current {
             let due = looked.is_none_or(|(explored, searched)| {
-                self.gx_due((explored, &searched), galaxy, &wishes)
+                self.gx_due((explored, &searched), galaxy, &wishes, retry)
             });
             if plays < NEW_PLAYS && !due {
                 return Ok(false);
@@ -806,7 +833,7 @@ impl Engine {
             })
         };
         let (galaxy, mut store) = draw(store).await?;
-        let explore = self.gx_due((store.explored, &store.searched), &galaxy, &wishes);
+        let explore = self.gx_due((store.explored, &store.searched), &galaxy, &wishes, retry);
         if explore {
             self.gx.state().searching = true;
             self.gx_working();

@@ -40,9 +40,12 @@ pub struct Player {
     pub pending_ids: Vec<u32>,
     pub error: String,
     pub backend: Option<Backend>,
-    request: Option<u64>,
-    external: bool,
-    loading: Option<Instant>,
+    pub(super) request: Option<u64>,
+    pub(super) external: bool,
+    pub(super) loading: Option<Instant>,
+    setup_time: Duration,
+    /// Preparation and time to the first playing event for the last Spotify load.
+    last_spotify_start: Option<(Duration, Duration)>,
     /// The song that was stopped. Its player may report it once more.
     dismissed: Option<String>,
     shuffle: Option<Shuffle>,
@@ -309,7 +312,7 @@ pub struct Engine {
     announced_notice: std::sync::Mutex<Option<String>>,
     pub queue_path: PathBuf,
     saved_options: std::sync::Mutex<Options>,
-    soloist: RwLock<Option<Arc<Soloist>>>,
+    pub(super) soloist: RwLock<Option<Arc<Soloist>>>,
     soloist_init: Mutex<()>,
     soloist_epoch: AtomicU64,
     local_audio: RwLock<Option<Arc<super::local::Player>>>,
@@ -318,6 +321,7 @@ pub struct Engine {
     pub gx: super::gx::Gx,
     tx: mpsc::UnboundedSender<AudioUpdate>,
     dirty: AtomicBool,
+    pub(super) crossfade: super::crossfade::Crossfade,
 }
 
 pub(super) enum PlayTarget {
@@ -380,6 +384,8 @@ impl Engine {
                 request: None,
                 external: false,
                 loading: None,
+                setup_time: Duration::ZERO,
+                last_spotify_start: None,
                 dismissed: None,
                 shuffle: None,
                 skipping: false,
@@ -406,7 +412,12 @@ impl Engine {
             gx,
             tx,
             dirty: AtomicBool::new(false),
+            crossfade: Default::default(),
         }))
+    }
+    #[cfg(test)]
+    pub(super) fn expect_soloist(&self, epoch: u64) {
+        self.soloist_epoch.store(epoch, Ordering::Relaxed);
     }
     pub fn changed(&self, subs: Vec<&'static str>) {
         self.events.send_modify(|v| {
@@ -572,6 +583,7 @@ impl Engine {
     }
 
     pub(super) async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
+        let started = Instant::now();
         let (entry, previous_backend, backend, mut volume, restored) = {
             let p = self.player.lock().await;
             let entry = p
@@ -651,6 +663,7 @@ impl Engine {
             p.position_ms = position_ms;
             p.last_tick = Instant::now();
             p.loading = (!self.catalog.demo).then(Instant::now);
+            p.setup_time = started.elapsed();
             p.error.clear();
             p.external = false;
             p.backend = Some(backend);
@@ -661,9 +674,9 @@ impl Engine {
         }
         // The selection has changed even if its player fails from here on.
         self.mark_dirty();
-        self.record_listening(left);
-        if let Some(soloist) = soloist {
-            let result = async {
+        // Get the next Spotify song loading before writing history to disk.
+        let result = if let Some(soloist) = soloist {
+            async {
                 soloist.load(uri, volume).await?;
                 if position_ms > 0 {
                     soloist
@@ -672,11 +685,14 @@ impl Engine {
                 }
                 Ok::<_, anyhow::Error>(())
             }
-            .await;
-            if let Err(error) = result {
-                self.fail_inner(error.to_string()).await;
-                return Err(error);
-            }
+            .await
+        } else {
+            Ok(())
+        };
+        self.record_listening(left);
+        if let Err(error) = result {
+            self.fail_inner(error.to_string()).await;
+            return Err(error);
         }
         if let Some(local) = local {
             let request = request.context("missing local playback request")?;
@@ -1238,8 +1254,11 @@ impl Engine {
                 p.position_ms = position;
                 p.last_tick = Instant::now();
                 p.playing = playing;
-                if playing {
-                    p.loading = None;
+                if playing
+                    && let Some(start) = p.loading.take()
+                    && backend == Backend::Spotify
+                {
+                    p.last_spotify_start = Some((p.setup_time, start.elapsed()));
                 }
                 let track = if first {
                     p.queue
@@ -1471,6 +1490,15 @@ impl Engine {
         let queue_control = if p.external { "spotify" } else { "rspc" };
         let catalog_auth = crate::spotify::connection::description();
         let request = p.request.unwrap_or(0);
+        let timing = p
+            .last_spotify_start
+            .map_or_else(String::new, |(setup, load)| {
+                format!(
+                    "last_spotify_setup_ms: {}\nlast_spotify_load_ms: {}\n",
+                    setup.as_millis(),
+                    load.as_millis()
+                )
+            });
         drop(p);
         let n = self.soloist.read().await;
         let detail = n
@@ -1487,7 +1515,7 @@ impl Engine {
         let requests = crate::spotify::client::diagnostics();
         let gx = self.gx.diagnostics();
         format!(
-            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{}{local}{requests}{gx}error: {error}\n",
+            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{timing}{}{local}{requests}{gx}error: {error}\n",
             u8::from(loading),
             detail
         )

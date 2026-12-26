@@ -139,6 +139,14 @@ impl GxPane {
         }
     }
 
+    fn reset(&mut self, ctx: &Ctx) {
+        let names: Vec<_> = self.form.fields().map(|field| field.name).collect();
+        for name in names {
+            self.set(name, "", ctx);
+        }
+        self.form.fill(ctx, &self.session);
+    }
+
     fn activate(&mut self, ctx: &Ctx) {
         if let Some(buffer) = self.form.buffer() {
             ctx.input.insert_mode(buffer);
@@ -156,13 +164,7 @@ impl GxPane {
                     if self.session.endless { &["0"] } else { &["1"] },
                 );
             }
-            Row::Button(Action::Reset) => {
-                let names: Vec<_> = self.form.fields().map(|field| field.name).collect();
-                for name in names {
-                    self.set(name, "", ctx);
-                }
-                self.form.fill(ctx, &self.session);
-            }
+            Row::Button(Action::Reset) => self.reset(ctx),
             Row::View => self.view = self.view.step(true),
             Row::Field(_) | Row::Rule => {}
         }
@@ -377,7 +379,12 @@ impl Pane for GxPane {
         if Self::supported(ctx)
             && let Some(action) = event.claim_gx().copied()
         {
-            self.view = self.view.step(action == GxActions::NextView);
+            match action {
+                GxActions::Reset => self.reset(ctx),
+                GxActions::NextView | GxActions::PreviousView => {
+                    self.view = self.view.step(action == GxActions::NextView);
+                }
+            }
             ctx.render()?;
             return Ok(());
         }
@@ -410,7 +417,7 @@ impl Pane for GxPane {
                     if let Some(region) = self.map.name_at(at).cloned() {
                         self.toggle(&region, ctx);
                     } else if let Some(region) = self.map.region_at(at).map(ToOwned::to_owned) {
-                        let view = self.view.id();
+                        let view = self.map.view().id();
                         ctx.command(move |client| Ok(client.gx("play", &[view, &region])?));
                     }
                 }

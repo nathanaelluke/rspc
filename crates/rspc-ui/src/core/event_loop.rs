@@ -309,19 +309,19 @@ fn main_task<B: Backend<Error = std::io::Error> + std::io::Write>(
                     render_wanted = true;
                 }
                 AppEvent::WorkDone(Ok(result)) => match result {
-                    WorkDone::YtDlpPlaylistResolved { urls } => {
-                        ctx.ytdlp_manager.queue_download_many(urls);
+                    WorkDone::YtDlpPlaylistResolved { urls, place } => {
+                        ctx.ytdlp_manager.queue_download_many(urls, &place);
                         ctx.ytdlp_manager.download_next();
                     }
                     WorkDone::YtDlpDownloaded { id, result } => {
                         match ctx.ytdlp_manager.resolve_download(id, result) {
-                            Ok((path, position)) => {
+                            Ok((path, place)) => {
                                 let cache_dir = ctx.config.cache_dir.clone();
                                 ctx.command(move |client| {
                                     client.add_downloaded_file_to_queue(
                                         path,
                                         cache_dir.as_deref(),
-                                        position,
+                                        &place,
                                     )?;
                                     Ok(())
                                 });
@@ -563,6 +563,11 @@ fn main_task<B: Backend<Error = std::io::Error> + std::io::Write>(
                             }
                         }
                     },
+                    WorkDone::Continue(then) => {
+                        if let Err(err) = (then.0)(&ctx) {
+                            status_error!("{err}");
+                        }
+                    }
                     WorkDone::None => {}
                 },
                 AppEvent::WorkDone(Err(err)) => {

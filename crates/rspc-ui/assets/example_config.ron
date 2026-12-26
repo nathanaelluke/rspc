@@ -7,6 +7,10 @@
     theme: None,
     cache_dir: None,
     on_song_change: None,
+    // Uncomment to let Spotify songs overlap, by up to 12 seconds. 0 turns the
+    // overlap off. This changes the crossfade setting of your Spotify account,
+    // which Spotify's own apps can use too.
+    // spotify: (crossfade: 6),
     volume_step: 5,
     max_fps: 30,
     // Visual width / height limit for song info; None disables the limit.
@@ -141,6 +145,7 @@
             "m":          NextView,
             "M":          PreviousView,
             "d":          NextView,
+            "D":          Reset,
         },
     ),
     search: (

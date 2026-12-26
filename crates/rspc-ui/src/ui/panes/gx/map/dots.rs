@@ -51,6 +51,7 @@ pub fn cell(at: Point, area: Rect) -> Option<Position> {
 
 #[derive(Clone, Copy)]
 struct Cell {
+    owner: usize,
     bits: u8,
     rank: f64,
     color: Color,
@@ -64,6 +65,7 @@ pub struct Dots {
 impl Dots {
     pub fn new(area: Rect) -> Self {
         let empty = Cell {
+            owner: 0,
             bits: 0,
             rank: f64::MIN,
             color: Color::Reset,
@@ -83,7 +85,7 @@ impl Dots {
     }
 
     /// Fill one dot. `rank` says which color wins in a cell.
-    fn fill(&mut self, x: usize, y: usize, color: Color, rank: f64) {
+    fn fill(&mut self, index: usize, x: usize, y: usize, color: Color, rank: f64) {
         let (width, height) = self.size();
         if x >= width || y >= height {
             return;
@@ -91,6 +93,7 @@ impl Dots {
         let cell = &mut self.cells[y / 4 * (width / 2) + x / 2];
         cell.bits |= BITS[y % 4][x % 2];
         if rank >= cell.rank {
+            cell.owner = index;
             cell.rank = rank;
             cell.color = color;
         }
@@ -102,10 +105,18 @@ impl Dots {
         (x * width as f64, y * height as f64)
     }
 
-    pub fn star(&mut self, at: Point, color: Color, rank: f64) {
+    /// The star that supplied each visible cell's color.
+    pub fn visible(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cells
+            .iter()
+            .filter(|cell| cell.bits != 0)
+            .map(|cell| cell.owner)
+    }
+
+    pub fn star(&mut self, index: usize, at: Point, color: Color, rank: f64) {
         let (x, y) = self.place(at);
         if x >= 0.0 && y >= 0.0 {
-            self.fill(x as usize, y as usize, color, rank);
+            self.fill(index, x as usize, y as usize, color, rank);
         }
     }
 

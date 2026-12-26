@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::Result;
 use enum_map::EnumMap;
 use itertools::Itertools;
@@ -32,9 +30,9 @@ use crate::{
             input_modal::InputModal,
             menu::{
                 add_saved_library_actions, add_song_collection_actions,
-                add_to_playlist_or_show_modal, create_add_modal, create_delete_modal,
-                create_rating_modal, create_save_modal, delete_from_playlist_or_show_confirmation,
-                modal::MenuModal, song_sort_modal, update_selected_liked_songs,
+                add_to_playlist_or_show_modal, create_add_modal, create_rating_modal,
+                delete_from_playlist_or_show_confirmation, modal::MenuModal, open_delete_modal,
+                open_save_modal, song_sort_modal, update_selected_liked_songs,
             },
         },
         panes::Pane,
@@ -813,14 +811,7 @@ where
                         duplicates_strategy,
                     },
             } => {
-                let all_songs = self.song_paths(all, ctx)?;
-
-                if all_songs.is_empty() {
-                    status_warn!("No songs selected to save");
-                    return Ok(());
-                }
-
-                add_to_playlist_or_show_modal(name, all_songs, duplicates_strategy, ctx);
+                add_to_playlist_or_show_modal(name, self.song_paths(all), duplicates_strategy, ctx);
             }
             CommonAction::Save {
                 kind:
@@ -829,20 +820,12 @@ where
                         duplicates_strategy,
                     },
             } => {
-                let song_paths = self.song_paths(all, ctx)?;
-
-                if song_paths.is_empty() {
-                    status_warn!("No songs selected to save");
-                    return Ok(());
-                }
-
-                let modal = create_save_modal(
-                    song_paths,
-                    self.initial_playlist_name(all).as_deref(),
+                open_save_modal(
+                    self.song_paths(all),
+                    self.initial_playlist_name(all),
                     duplicates_strategy,
                     ctx,
-                )?;
-                modal!(ctx, modal);
+                );
             }
             CommonAction::DeleteFromPlaylist {
                 kind:
@@ -852,27 +835,23 @@ where
                         confirmation,
                     },
             } => {
-                let song_paths: HashSet<_> = self.song_paths(all, ctx)?.into_iter().collect();
-
-                if song_paths.is_empty() {
-                    status_warn!("No songs selected to delete");
-                    return Ok(());
-                }
-
-                delete_from_playlist_or_show_confirmation(name, &song_paths, confirmation, ctx)?;
+                let songs = self.song_paths(all);
+                delete_from_playlist_or_show_confirmation(
+                    name,
+                    |client| Ok(songs(client)?.into_iter().collect()),
+                    confirmation,
+                    ctx,
+                );
             }
             CommonAction::DeleteFromPlaylist {
                 kind: DeleteKind::Modal { all, confirmation },
             } => {
-                let song_paths: HashSet<_> = self.song_paths(all, ctx)?.into_iter().collect();
-
-                if song_paths.is_empty() {
-                    status_warn!("No songs selected to delete");
-                    return Ok(());
-                }
-
-                let modal = create_delete_modal(song_paths, confirmation, ctx)?;
-                modal!(ctx, modal);
+                let songs = self.song_paths(all);
+                open_delete_modal(
+                    |client| Ok(songs(client)?.into_iter().collect()),
+                    confirmation,
+                    ctx,
+                );
             }
         }
 
@@ -884,14 +863,15 @@ where
         ctx.command(move |client| Ok(client.set_sticker_multiple(sticker, value, items)?));
     }
 
-    fn song_paths(&self, all: bool, ctx: &Ctx) -> Result<Vec<String>> {
+    fn song_paths(
+        &self,
+        all: bool,
+    ) -> impl FnOnce(&mut Client<'_>) -> Result<Vec<String>> + Send + 'static {
         let list_songs = self.list_songs_in_items(all);
-        ctx.query_sync(move |client| {
-            Ok(list_songs(client)?
-                .into_iter()
-                .map(|song| song.file)
-                .collect())
-        })
+        move |client| {
+            let songs = list_songs(client)?;
+            Ok(songs.into_iter().map(|song| song.file).collect())
+        }
     }
 
     fn items<'a>(&'a self, all: bool) -> Box<dyn Iterator<Item = (usize, &'a T)> + 'a> {

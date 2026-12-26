@@ -23,7 +23,10 @@ impl Catalog {
             let mut names = BTreeMap::<String, String>::new();
             // Followed people have display names. Owners of saved playlists
             // are also discoverable when they are not followed themselves.
-            let following = self.get("me/following/users", &[]).await;
+            let (following, playlists) = tokio::join!(
+                self.get("me/following/users", &[]),
+                self.pages("me/playlists"),
+            );
             let following = following.unwrap_or_else(|error| {
                 log::debug!("followed people are unavailable: {error:#}");
                 Value::Null
@@ -40,7 +43,15 @@ impl Catalog {
                     names.insert(id.into(), name.into());
                 }
             }
-            for playlist in self.pages("me/playlists").await? {
+            let playlists = match playlists {
+                Ok(playlists) => playlists,
+                Err(error) if names.is_empty() => return Err(error),
+                Err(error) => {
+                    log::debug!("playlist owners are unavailable: {error:#}");
+                    Vec::new()
+                }
+            };
+            for playlist in playlists {
                 let Some(id) = playlist["owner"]["id"].as_str().filter(|id| !id.is_empty()) else {
                     continue;
                 };

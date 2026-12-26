@@ -6,7 +6,7 @@ use super::{
     history::folded,
     now,
     picker::{self, Ask, Batch, Pick},
-    regions::{self, View},
+    regions::View,
     wishes::{self, Wishes},
 };
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rand::seq::IteratorRandom;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Played songs of an endless queue that stay visible.
 const KEEP_PLAYED: usize = 50;
@@ -28,7 +28,7 @@ pub(super) const MAX_FAILURES: u32 = 3;
 const ROUNDS: u32 = 5;
 /// Target number of upcoming songs in endless mode.
 const AHEAD: usize = 5;
-const NOTHING_FITS: &str = "No songs fit everything you typed. Try to loosen a box.";
+const NOTHING_FITS: &str = "GX found no more matching songs in this search.";
 const NO_ANSWER: &str = "Spotify did not answer. Please try again in a moment.";
 
 struct Upcoming {
@@ -91,13 +91,30 @@ impl Engine {
             .await
             .entry
             .and_then(|entry| entry.track.uri);
-        let (names, of) = busy(|| regions::divide(&galaxy, view));
+        let (names, of) = busy(|| galaxy.division(view));
         let wanted = names.iter().position(|other| other.name == region);
-        let (star, _) = (galaxy.stars.iter().zip(of))
+        let candidates = galaxy
+            .stars
+            .iter()
+            .zip(of.iter().copied())
             .filter(|(star, _)| star.track.uri.is_some() && star.track.uri != current)
             .filter(|(star, _)| wishes::wants(heard, star.heard.is_some()))
-            .filter(|(_, of)| region.is_empty() || wanted.is_some() && *of == wanted)
-            .choose(&mut rand::rng())
+            .filter(|(_, of)| region.is_empty() || wanted.is_some() && *of == wanted);
+        // Some stars are placed by proximity alone. Prefer songs carrying
+        // the clicked genre whenever the heard setting leaves any available.
+        let tagged = |(star, _): &(&super::galaxy::Star, Option<usize>)| {
+            star.tags
+                .iter()
+                .any(|(tag, _)| super::vibe::contains_words(tag, region))
+        };
+
+        let matching = if view == View::Genre && !region.is_empty() {
+            candidates.clone().filter(tagged).choose(&mut rand::rng())
+        } else {
+            None
+        };
+        let (star, _) = matching
+            .or_else(|| candidates.choose(&mut rand::rng()))
             .with_context(|| format!("no songs are in {region}"))?;
         let track = self
             .catalog
@@ -226,12 +243,10 @@ impl Engine {
         });
         self.gx.state().saved.memory = memory;
         let batch = batch?;
-        let stars: HashMap<&str, &TrackInfo> = galaxy
-            .stars
-            .iter()
-            .filter_map(|star| Some((star.track.uri.as_deref()?, star.track.as_ref())))
-            .collect();
-        let track = |pick: &Pick| stars.get(pick.uri.as_str()).map(|track| (*track).clone());
+        let track = |pick: &Pick| {
+            let star = galaxy.stars.get(galaxy.location(&pick.uri)?)?;
+            Some(star.track.as_ref().clone())
+        };
         let (picks, tracks) = batch
             .picks
             .into_iter()

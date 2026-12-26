@@ -390,11 +390,7 @@ fn handle_client_request(client: &mut Client<'_>, request: ClientRequest) -> Res
             (command.callback)(client)?;
             Ok(WorkDone::None)
         }
-        ClientRequest::QuerySync(query) => {
-            let result = (query.callback)(client)?;
-            query.tx.send(result)?;
-            Ok(WorkDone::None)
-        }
+        ClientRequest::QueryThen(query) => Ok(WorkDone::Continue((query.callback)(client)?)),
     }
 }
 

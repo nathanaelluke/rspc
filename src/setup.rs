@@ -40,6 +40,19 @@ fn pending(player: bool, audio: bool, catalog: bool, key: bool, declined: bool) 
 /// Collect whatever is missing. Returns false if the user continues without
 /// Spotify, which is offered only when `optional`.
 pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
+    if !player_key(replace_key, optional)? {
+        return Ok(false);
+    }
+    if !spotify::login::catalog_available()? {
+        catalog().await.context(
+            "Browser login failed. For playback, run rspc pair and select rspc in Spotify's device menu",
+        )?;
+    }
+    Ok(true)
+}
+
+/// Phone pairing needs only the player's key, even on a new installation.
+pub fn player_key(replace_key: bool, optional: bool) -> Result<bool> {
     ensure!(
         soloist::binary().is_file(),
         "Soloist is missing; install spotify-soloist-bin (AUR), spotify-soloist (Homebrew cask), or use the rspc Nix package. See README.md for source installs."
@@ -56,9 +69,6 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
         };
         soloist::save_api_key(&key)?;
         println!("Key saved on this computer.\n");
-    }
-    if !spotify::login::catalog_available()? {
-        catalog().await?;
     }
     let _ = std::fs::remove_file(declined());
     Ok(true)

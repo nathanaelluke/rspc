@@ -19,17 +19,18 @@ type Row = [f32; DIMENSIONS];
 /// Where a song is, as a line of length one from the middle of all songs. Empty
 /// when nothing ties it to the others.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Direction(Vec<f32>);
+pub struct Direction(Option<std::sync::Arc<Row>>);
 impl Direction {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_none()
     }
     /// 1 for the same direction, 0 for unrelated ones, less for opposite ones.
+    #[inline]
     pub fn similarity(&self, other: &Self) -> f32 {
-        let (a, b) = (
-            self.0.as_chunks::<LANES>().0,
-            other.0.as_chunks::<LANES>().0,
-        );
+        let (Some(a), Some(b)) = (&self.0, &other.0) else {
+            return 0.0;
+        };
+        let (a, b) = (a.as_chunks::<LANES>().0, b.as_chunks::<LANES>().0);
         let mut lanes = [0.0_f32; LANES];
         for (a, b) in a.iter().zip(b) {
             for ((sum, a), b) in lanes.iter_mut().zip(a).zip(b) {
@@ -44,7 +45,9 @@ impl Direction {
     fn sum<'a>(directions: impl IntoIterator<Item = &'a Self>) -> Row {
         let mut sum = [0.0; DIMENSIONS];
         for direction in directions {
-            add(&mut sum, &direction.0, 1.0);
+            if let Some(row) = &direction.0 {
+                add(&mut sum, row.as_slice(), 1.0);
+            }
         }
         sum
     }
@@ -56,7 +59,7 @@ impl Direction {
     fn unit(row: &Row) -> Self {
         let mut row = *row;
         if normalize(&mut row) {
-            Self(row.to_vec())
+            Self(Some(row.into()))
         } else {
             Self::default()
         }

@@ -7,6 +7,7 @@ use ratatui::{style::Style, widgets::ListItem};
 use super::{events::AppEvent, mpd_client_ext::PartitionedOutput};
 use crate::{
     config::tabs::PaneType,
+    ctx::Ctx,
     mpd::{
         client::Client,
         commands::{Decoder, IdleEvent, Song, Status, Volume},
@@ -32,11 +33,15 @@ pub(crate) struct MpdQuery {
 }
 
 #[derive(derive_more::Debug)]
-pub(crate) struct MpdQuerySync {
+pub(crate) struct MpdQueryThen {
     #[debug(skip)]
-    pub callback: Box<dyn FnOnce(&mut Client<'_>) -> Result<MpdQueryResult> + Send>,
-    pub tx: Sender<MpdQueryResult>,
+    pub callback: Box<dyn FnOnce(&mut Client<'_>) -> Result<Continuation> + Send>,
 }
+
+/// What the interface does with an answer.
+#[derive(derive_more::Debug)]
+#[debug("Continuation")]
+pub(crate) struct Continuation(pub Box<dyn FnOnce(&Ctx) -> Result<()> + Send + Sync>);
 
 #[derive(derive_more::Debug)]
 pub struct MpdCommand {

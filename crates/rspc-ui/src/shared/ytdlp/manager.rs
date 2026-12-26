@@ -9,6 +9,7 @@ use crate::{
         events::WorkRequest,
         id::{self, Id},
         macros::{status_error, status_info},
+        mpd_client_ext::QueuePlace,
         ytdlp::{
             YtDlpDownloadError, YtDlpDownloadResult,
             error::YtDlpParseError,
@@ -35,7 +36,7 @@ pub struct YtDlpManager {
 #[derive(Debug, Clone)]
 pub struct QueuedYtDlpItem {
     pub state: DownloadState,
-    pub add_position: Option<QueuePosition>,
+    pub place: QueuePlace,
     pub inner: YtDlpItem,
 }
 
@@ -82,17 +83,18 @@ impl YtDlpManager {
         url: &str,
         position: Option<QueuePosition>,
     ) -> Result<(), YtDlpParseError> {
+        let place = QueuePlace::from(position);
         let resolved = YtDlpContent::from_str(url)?;
 
         match resolved {
             YtDlpContent::Single(host) => {
-                self.queue_download(host, position);
+                self.queue_download(host, place);
                 self.download_next();
             }
             YtDlpContent::Playlist(playlist) => {
                 if let Err(err) = self
                     .work_sender
-                    .send(WorkRequest::YtDlpResolvePlaylist { playlist })
+                    .send(WorkRequest::YtDlpResolvePlaylist { playlist, place })
                 {
                     status_error!(err:?; "Failed to send playlist download request");
                 } else {
@@ -145,21 +147,21 @@ impl YtDlpManager {
         }
     }
 
-    pub fn queue_download(&self, item: YtDlpItem, position: Option<QueuePosition>) {
+    pub fn queue_download(&self, item: YtDlpItem, place: QueuePlace) {
         self.queue.borrow_mut().insert(
             DownloadId::new(),
             QueuedYtDlpItem {
                 state: DownloadState::Queued,
-                add_position: position,
+                place,
                 inner: item,
             },
         );
     }
 
-    pub fn queue_download_many(&self, items: Vec<YtDlpItem>) {
+    pub fn queue_download_many(&self, items: Vec<YtDlpItem>, place: &QueuePlace) {
         status_info!("Queueing {} items for download", items.len());
         for item in items {
-            self.queue_download(item, None);
+            self.queue_download(item, place.clone());
         }
     }
 
@@ -167,7 +169,7 @@ impl YtDlpManager {
         &self,
         id: DownloadId,
         result: Result<YtDlpDownloadResult, YtDlpDownloadError>,
-    ) -> Result<(PathBuf, Option<QueuePosition>)> {
+    ) -> Result<(PathBuf, QueuePlace)> {
         let mut queue = self.queue.borrow_mut();
         let item = queue.get_mut(&id).context("Download ID not found")?;
 
@@ -180,7 +182,7 @@ impl YtDlpManager {
                     "File for {} was already downloaded, skipping download",
                     item.inner.id
                 );
-                return Ok((result.file_path, item.add_position));
+                return Ok((result.file_path, item.place.clone()));
             }
             Ok(result) => {
                 item.state = DownloadState::Completed {
@@ -192,7 +194,7 @@ impl YtDlpManager {
                     path: result.file_path.clone(),
                 };
                 status_info!("Downloaded {}", item.inner.id);
-                return Ok((result.file_path, item.add_position));
+                return Ok((result.file_path, item.place.clone()));
             }
             Err(YtDlpDownloadError::YtDlpError {
                 stdout,
@@ -255,7 +257,7 @@ mod tests {
                     filename: id.to_owned(),
                     kind: YtDlpHost::Youtube,
                 },
-                None,
+                QueuePlace::default(),
             );
         }
         let ids = manager.ids();

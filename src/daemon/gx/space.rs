@@ -125,9 +125,14 @@ impl Spot {
     }
     /// The difference in everything but the direction.
     pub fn apart(&self, other: &Self) -> f32 {
+        self.apart_from(&other.axes)
+    }
+
+    #[inline]
+    pub fn apart_from(&self, axes: &[Option<f32>; AXES]) -> f32 {
         self.axes
             .iter()
-            .zip(&other.axes)
+            .zip(axes)
             .zip(AXIS_WEIGHTS)
             .map(|((a, b), weight)| match (a, b) {
                 (Some(a), Some(b)) => (a - b).abs().min(1.0) * weight,
@@ -135,8 +140,8 @@ impl Spot {
             })
             .sum()
     }
-    /// The middle of several spots.
-    pub fn mean<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> Self {
+    /// The picker needs only these four coordinates for each successive turn.
+    pub fn mean_axes<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> [Option<f32>; AXES] {
         let mut axes = [None; AXES];
         for (index, axis) in axes.iter_mut().enumerate() {
             let values = spots
@@ -146,10 +151,14 @@ impl Spot {
             let (count, sum) = values.fold((0_u32, 0.0), |(n, sum), value| (n + 1, sum + value));
             *axis = (count > 0).then_some(sum / count as f32);
         }
+        axes
+    }
+
+    pub fn mean<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> Self {
         Self {
+            axes: Self::mean_axes(spots.clone()),
             direction: Direction::mean(spots.clone().into_iter().map(|spot| &spot.direction)),
             sound: Sound::mean(spots.into_iter().map(|spot| &spot.sound)),
-            axes,
         }
     }
 }

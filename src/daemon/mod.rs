@@ -1,4 +1,5 @@
 mod catalog;
+mod crossfade;
 mod engine;
 mod filter;
 mod gx;
@@ -247,6 +248,15 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         tasks.spawn(async move {
             if let Err(e) = audio.prepare_audio().await {
                 log::warn!("audio setup: {e}");
+            }
+        });
+        let fader = Arc::clone(&engine);
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(1));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                clock.tick().await;
+                fader.prepare_crossfade().await;
             }
         });
     }

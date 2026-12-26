@@ -26,7 +26,7 @@ use crate::{
         ext::duration::DurationExt,
         lrc::{LrcIndex, get_lrc_path},
         macros::status_error,
-        mpd_client_ext::MpdClientExt,
+        mpd_client_ext::{MpdClientExt, QueuePlace},
         ytdlp::{self, YtDlp, YtDlpHost},
     },
 };
@@ -509,12 +509,12 @@ fn download_and_add(
     url: &str,
     position: Option<QueuePosition>,
 ) -> Result<()> {
+    let place = QueuePlace::from(position);
     // Nothing is subscribed to any channel, so this idles until it is ended.
     client.enter_idle(Some(IdleEvent::Message))?;
     let downloaded = ytdlp::init_and_download(config, url, |path| {
         client.noidle()?;
-        let added =
-            client.add_downloaded_file_to_queue(path, config.cache_dir.as_deref(), position);
+        let added = client.add_downloaded_file_to_queue(path, config.cache_dir.as_deref(), &place);
         client.enter_idle(Some(IdleEvent::Message))?;
         added.context("Failed to add downloaded file to queue")
     });

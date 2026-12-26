@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use anyhow::Result;
 
-use super::{ListSection, create_save_modal, list_section::MenuItem};
+use super::{ListSection, list_section::MenuItem, open_save_modal};
 use crate::{
     config::keys::actions::DuplicateStrategy,
     ctx::Ctx,
@@ -145,15 +145,7 @@ pub fn add_song_collection_actions(
 ) {
     let playlist_songs = songs.clone();
     section.add_item("Add to playlist", move |ctx| {
-        let paths = ctx.query_sync(playlist_songs)?;
-        if paths.is_empty() {
-            status_warn!("No songs selected");
-            return Ok(());
-        }
-        modal!(
-            ctx,
-            create_save_modal(paths, None, DuplicateStrategy::Ask, ctx)?
-        );
+        open_save_modal(playlist_songs, None, DuplicateStrategy::Ask, ctx);
         Ok(())
     });
     if ctx.supported_commands.contains("rspc_library_add")

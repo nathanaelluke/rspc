@@ -6,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use bon::bon;
-use crossbeam::channel::{SendError, Sender, bounded};
+use crossbeam::channel::{SendError, Sender};
 
 use crate::{
     AppEvent, MpdCommand, MpdQuery, MpdQueryResult, WorkRequest,
@@ -30,7 +30,7 @@ use crate::{
         lrc::{Lrc, LrcIndex},
         macros::{status_error, status_warn},
         mpd_client_ext::MpdClientExt,
-        mpd_query::MpdQuerySync,
+        mpd_query::{Continuation, MpdQueryThen},
         ring_vec::RingVec,
         ytdlp::YtDlpManager,
     },
@@ -213,32 +213,25 @@ impl Ctx {
         }
     }
 
-    pub(crate) fn query_sync<T: Send + Sync + 'static>(
+    /// Asks the player and goes on with its answer once it is there. Never
+    /// waits, so the interface stays usable while the player is busy.
+    pub(crate) fn query_then<T: Send + Sync + 'static>(
         &self,
-        on_done: impl FnOnce(&mut Client<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (tx, rx) = bounded(1);
-        let query = MpdQuerySync {
-            callback: Box::new(|client| Ok(MpdQueryResult::Any(Box::new((on_done)(client)?)))),
-            tx,
+        query: impl FnOnce(&mut Client<'_>) -> Result<T> + Send + 'static,
+        then: impl FnOnce(&Ctx, T) -> Result<()> + Send + Sync + 'static,
+    ) {
+        let query = MpdQueryThen {
+            callback: Box::new(|client| {
+                let answer = query(client)?;
+                Ok(Continuation(Box::new(|ctx| then(ctx, answer))))
+            }),
         };
-
         if let Err(err) = self
             .client_request_sender
-            .send(ClientRequest::QuerySync(query))
+            .send(ClientRequest::QueryThen(query))
         {
             log::error!(error:? = err; "Failed to send query request");
-            bail!("Failed to send sync query request");
         }
-
-        if let MpdQueryResult::Any(any) = rx.recv()? {
-            if let Ok(val) = any.downcast::<T>() {
-                return Ok(*val);
-            }
-            bail!("Received unknown type answer for sync query request");
-        }
-
-        bail!("Received unknown MpdQueryResult for sync query request");
     }
 
     #[builder(finish_fn(name = query))]

@@ -5,7 +5,7 @@ use super::{
     queue::{Entry, InvalidArgument, MissingQueueId, Queue},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -116,6 +116,7 @@ const COMMANDS: &[&str] = &[
     "random",
     "single",
     "consume",
+    "crossfade",
     "idle",
     "noidle",
     "list",
@@ -280,47 +281,68 @@ pub fn words(line: &str) -> Result<Vec<String>> {
 pub fn clean(value: &str) -> String {
     value.replace(['\n', '\r', '\0'], " ")
 }
+fn append_field(reply: &mut String, prefix: &str, value: &str) {
+    reply.push_str(prefix);
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if matches!(byte, b'\n' | b'\r' | 0) {
+            // These single-byte characters are always UTF-8 boundaries.
+            reply.push_str(&value[start..i]);
+            reply.push(' ');
+            start = i + 1;
+        }
+    }
+    reply.push_str(&value[start..]);
+    reply.push('\n');
+}
+
 fn fields(prefix: &str, values: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let mut reply = String::new();
     for value in values {
-        reply.push_str(prefix);
-        reply.push_str(&clean(value.as_ref()));
-        reply.push('\n');
+        append_field(&mut reply, prefix, value.as_ref());
     }
     reply
 }
 
 pub fn song(entry: &Entry, position: Option<usize>) -> String {
+    let mut reply = String::with_capacity(256);
+    append_song(&mut reply, entry, position);
+    reply
+}
+
+/// Encode directly into the shared response buffer, including for large queues.
+fn append_song(s: &mut String, entry: &Entry, position: Option<usize>) {
     let t = &entry.track;
-    let mut s = format!(
-        "file: {}\nTitle: {}\nAlbum: {}\nTrack: {}\nDate: {}\nTime: {}\nduration: {:.3}\n",
-        clean(t.uri.as_deref().unwrap_or("")),
-        clean(&t.name),
-        clean(&t.album),
-        t.track_number,
-        clean(t.release_date.as_deref().unwrap_or("")),
+    append_field(s, "file: ", t.uri.as_deref().unwrap_or_default());
+    append_field(s, "Title: ", &t.name);
+    append_field(s, "Album: ", &t.album);
+    writeln!(s, "Track: {}", t.track_number).unwrap();
+    append_field(s, "Date: ", t.release_date.as_deref().unwrap_or_default());
+    writeln!(
+        s,
+        "Time: {}\nduration: {:.3}",
         t.duration_ms / 1000,
         t.duration_ms as f64 / 1000.0
-    );
+    )
+    .unwrap();
     if t.disc_number > 0 {
-        s.push_str(&format!("Disc: {}\n", t.disc_number));
+        writeln!(s, "Disc: {}", t.disc_number).unwrap();
     }
     for artist in &t.artists {
-        s.push_str(&format!("Artist: {}\n", clean(artist)));
+        append_field(s, "Artist: ", artist);
     }
     if let Some(added_at) = t.added_at {
-        s.push_str(&format!("Added: {}\n", added_at.to_rfc3339()));
+        writeln!(s, "Added: {}", added_at.to_rfc3339()).unwrap();
     }
     for genre in &t.genres {
-        s.push_str(&format!("Genre: {}\n", clean(genre)));
+        append_field(s, "Genre: ", genre);
     }
     for artist in t.album_artists() {
-        s.push_str(&format!("AlbumArtist: {}\n", clean(artist)));
+        append_field(s, "AlbumArtist: ", artist);
     }
     if let Some(position) = position {
-        s.push_str(&format!("Pos: {position}\nId: {}\n", entry.id));
+        writeln!(s, "Pos: {position}\nId: {}", entry.id).unwrap();
     }
-    s
 }
 fn arg(args: &[String], n: usize) -> Result<&str> {
     args.get(n)
@@ -360,11 +382,11 @@ fn queue_range(queue: &Queue, text: &str, by_id: bool) -> Result<(usize, usize)>
 }
 async fn list_songs(engine: &Engine, tracks: Vec<crate::model::TrackInfo>) -> Vec<u8> {
     let tracks = engine.catalog.remember(tracks).await;
-    tracks
-        .into_iter()
-        .map(|track| song(&Entry { id: 0, track }, None))
-        .collect::<String>()
-        .into_bytes()
+    let mut reply = String::with_capacity(tracks.len().min(4096) * 256);
+    for track in tracks {
+        append_song(&mut reply, &Entry { id: 0, track }, None);
+    }
+    reply.into_bytes()
 }
 
 #[cfg(test)]
@@ -432,7 +454,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
         }
         "rspc_gx" => {
             engine.gx_wanted();
-            format!("gx: {}\n", engine.gx.snapshot())
+            format!("gx: {}\n", engine.gx.session_json())
         }
         "rspc_gx_stars" => format!("gx_stars: {}\n", engine.gx.stars()),
         "rspc_gx_set" => {
@@ -528,6 +550,9 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 state.position_ms as f64 / 1000.0,
                 state.entry.as_ref().map_or(0, |e| e.track.duration_ms) as f64 / 1000.0
             );
+            if let Some(seconds) = engine.crossfade().filter(|seconds| *seconds > 0) {
+                s.push_str(&format!("xfade: {seconds}\n"));
+            }
             if let Some(i) = p.queue.cursor() {
                 s.push_str(&format!("song: {i}\nsongid: {}\n", p.queue.entries[i].id));
                 if let Some(index) = p.next_song_position(i)
@@ -573,20 +598,22 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 }
                 _ => (0, p.queue.entries.len()),
             };
-            p.queue
+            let entries = p
+                .queue
                 .entries
                 .iter()
                 .enumerate()
                 .skip(start)
-                .take(end.saturating_sub(start))
-                .map(|(i, e)| {
-                    if command == "plchangesposid" {
-                        format!("cpos: {i}\nId: {}\n", e.id)
-                    } else {
-                        song(e, Some(i))
-                    }
-                })
-                .collect()
+                .take(end.saturating_sub(start));
+            let mut reply = String::with_capacity(entries.len().min(4096) * 256);
+            for (i, entry) in entries {
+                if command == "plchangesposid" {
+                    writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
+                } else {
+                    append_song(&mut reply, entry, Some(i));
+                }
+            }
+            reply
         }
         "add" | "addid" => {
             let tracks = engine.catalog.resolve(arg(args, 1)?).await?;
@@ -748,6 +775,11 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             engine.sync_pending().await;
             engine.mark_dirty();
             engine.changed(vec!["options"]);
+            String::new()
+        }
+        "crossfade" => {
+            let seconds: u32 = arg(args, 1)?.parse()?;
+            engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
             String::new()
         }
         "list" => {

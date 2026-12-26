@@ -172,6 +172,14 @@ impl Spotify {
             }
             ("GET", ["search"]) => {
                 allowed(10);
+                if query["type"] != "track" {
+                    let mut answer = json!({});
+                    for kind in query["type"].split(',') {
+                        let row = json!({"id": id(1), "uri": format!("spotify:{kind}:{}", id(1)), "name": "Example"});
+                        answer[format!("{kind}s")] = Self::page(&[Value::Null, row], offset, limit);
+                    }
+                    return (200, answer);
+                }
                 let songs: Vec<_> = (0..500).map(|i| song(&track(i))).collect();
                 (200, json!({"tracks": Self::page(&songs, offset, limit)}))
             }
@@ -619,6 +627,25 @@ async fn albums_bring_all_their_songs() {
 }
 
 #[tokio::test]
+async fn gx_search_needs_one_request_and_skips_unavailable_rows() {
+    let f = Fixture::new().await;
+    for kinds in ["playlist", "playlist,artist,track,album"] {
+        let page = f
+            .get(
+                "search",
+                &[("q", "Example"), ("type", kinds), ("limit", "10")],
+            )
+            .await;
+        for kind in kinds.split(',') {
+            let rows = &page[format!("{kind}s")]["items"];
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["uri"], format!("spotify:{kind}:{}", id(1)));
+        }
+        assert_eq!(f.log().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn small_official_pages_become_the_pages_that_rspc_asks_for() {
     let f = Fixture::new().await;
     let releases = f.page(&format!("artists/{}/albums", id("a")), 0).await;
@@ -863,6 +890,16 @@ async fn library_pages_from_different_snapshots_are_not_combined() {
 }
 
 #[tokio::test]
+async fn diagnostics_do_not_wait_for_a_token_refresh() {
+    let f = Fixture::new().await;
+    let _refresh = f.api.account.lock().await;
+    let status = tokio::time::timeout(Duration::from_millis(100), f.api.description())
+        .await
+        .unwrap();
+    assert_eq!(status, "checking approval");
+}
+
+#[tokio::test]
 async fn limits_are_waited_for_or_reported_but_never_ignored() {
     let f = Fixture::new().await;
     let limited = |reason: Value| json!({"error": {"status": 429, "message": "Too many requests", "reason": reason}});
@@ -877,6 +914,7 @@ async fn limits_are_waited_for_or_reported_but_never_ignored() {
         error.downcast_ref::<ApiError>().unwrap().status.as_u16(),
         429
     );
+    assert!(error.downcast_ref::<ApiError>().unwrap().endpoint_quota);
     assert!(error.to_string().contains("quota"), "{error}");
     f.log();
     // Until then that kind of request is not sent at all; others are.

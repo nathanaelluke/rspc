@@ -412,7 +412,7 @@ pub fn next_batch(
             .into_iter()
             .chain((chosen.iter().rev().take(APART - 1)).map(|star| &star.spot));
         let length = Direction::length(around.clone().map(|spot| &spot.direction));
-        let around = Spot::mean(around);
+        let around = Spot::mean_axes(around);
         // The best ones, the most important conditions first.
         let mut best: [Option<(f32, usize)>; 6] = [None; 6];
         for (index, c) in candidates.iter_mut().enumerate() {
@@ -429,8 +429,16 @@ pub fn next_batch(
             } else {
                 0.0
             };
-            let score =
-                near - spot.apart(&around) + 0.2 * (c.previous - spot.apart(previous)) + c.value;
+            // The strictest winner qualifies for every fallback. Both distance
+            // penalties are nonnegative, so even a perfect fit cannot beat it
+            // below this bound. Keep ties for the usual last-wins rule.
+            let upper = near + 0.2 * c.previous + c.value;
+            if best[0].is_some_and(|(score, _)| upper < score) {
+                continue;
+            }
+            let score = near - spot.apart_from(&around)
+                + 0.2 * (c.previous - spot.apart(previous))
+                + c.value;
             let count = by_artist[c.artist];
             let other = if c.typed {
                 count < 2 * limit && last_artists[turn.wrapping_sub(1) % (APART - 1)] != c.artist
@@ -608,8 +616,8 @@ fn lead<'a>(
     // a way there.
     let from = memory.centers.back().filter(|_| ask.flow);
     let (tries, skip) = if from.is_some() { (72, 1) } else { (24, 0) };
+    let weights: f32 = cells.iter().map(|stars| (stars.len() as f32).sqrt()).sum();
     for _ in 0..tries {
-        let weights: f32 = cells.iter().map(|stars| (stars.len() as f32).sqrt()).sum();
         let mut left = rng.random_range(0.0..weights.max(f32::MIN_POSITIVE));
         let stars = cells
             .iter()

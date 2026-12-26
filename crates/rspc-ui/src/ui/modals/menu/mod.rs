@@ -257,9 +257,9 @@ pub fn create_add_modal<'a>(
         .build()
 }
 
-fn playlist_names(ctx: &Ctx) -> Result<Vec<String>> {
+fn playlist_names(client: &mut Client<'_>) -> Result<Vec<String>> {
     let compare = StringCompare::builder().fold_case(true).build();
-    let playlists = ctx.query_sync(|client| Ok(client.list_playlists()?))?;
+    let playlists = client.list_playlists()?;
     Ok(playlists
         .into_iter()
         .map(|playlist| playlist.name)
@@ -270,15 +270,46 @@ fn playlist_names(ctx: &Ctx) -> Result<Vec<String>> {
 /// Rows shown before a list of playlists starts to scroll.
 const MAX_PLAYLIST_ROWS: usize = 12;
 
-pub fn create_save_modal<'a>(
+/// Lets the user choose the playlist that these songs are added to.
+pub fn open_save_modal(
+    songs: impl FnOnce(&mut Client<'_>) -> Result<Vec<String>> + Send + 'static,
+    initial_playlist_name: Option<String>,
+    duplicate_strategy: DuplicateStrategy,
+    ctx: &Ctx,
+) {
+    ctx.query_then(
+        move |client| {
+            let songs = songs(client)?;
+            let playlists = if songs.is_empty() {
+                Vec::new()
+            } else {
+                playlist_names(client)?
+            };
+            Ok((songs, playlists))
+        },
+        move |ctx, (songs, playlists)| {
+            if songs.is_empty() {
+                status_warn!("No songs selected to save");
+                return Ok(());
+            }
+            let name = initial_playlist_name.as_deref();
+            modal!(
+                ctx,
+                create_save_modal(songs, playlists, name, duplicate_strategy, ctx)
+            );
+            Ok(())
+        },
+    );
+}
+
+fn create_save_modal<'a>(
     song_paths: Vec<String>,
+    playlists: Vec<String>,
     initial_playlist_name: Option<&str>,
     duplicate_strategy: DuplicateStrategy,
     ctx: &Ctx,
-) -> Result<MenuModal<'a>> {
-    let playlists = playlist_names(ctx)?;
-
-    Ok(MenuModal::new(ctx)
+) -> MenuModal<'a> {
+    MenuModal::new(ctx)
         .width(80)
         .input_section(ctx, "New playlist", |sect| {
             ctx.input
@@ -295,7 +326,12 @@ pub fn create_save_modal<'a>(
         })
         .select_section(ctx, move |mut sect| {
             sect.action(move |ctx, playlist_name| {
-                add_to_playlist_or_show_modal(playlist_name, song_paths, duplicate_strategy, ctx);
+                add_to_playlist_or_show_modal(
+                    playlist_name,
+                    |_| Ok(song_paths),
+                    duplicate_strategy,
+                    ctx,
+                );
                 Ok(())
             });
             for playlist in playlists {
@@ -305,30 +341,45 @@ pub fn create_save_modal<'a>(
             Some(sect)
         })
         .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
-        .build())
+        .build()
 }
 
 pub fn add_to_playlist_or_show_modal(
     playlist_name: String,
-    all_songs: Vec<String>,
+    songs: impl FnOnce(&mut Client<'_>) -> Result<Vec<String>> + Send + 'static,
     duplicate_strategy: DuplicateStrategy,
     ctx: &Ctx,
 ) {
     let pl_name = playlist_name.clone();
-    let songs_in_playlist = match ctx.query_sync(move |client| {
-        Ok(client
-            .list_playlist_info(&pl_name, None)?
-            .into_iter()
-            .map(|s| s.file)
-            .collect::<HashSet<_>>())
-    }) {
-        Ok(v) => v,
-        Err(err) => {
-            status_error!("Failed to fetch playlist info: {err}");
-            return;
-        }
-    };
+    ctx.query_then(
+        move |client| {
+            let songs = songs(client)?;
+            let present: HashSet<_> = if songs.is_empty() {
+                HashSet::new()
+            } else {
+                let present = client.list_playlist_info(&pl_name, None)?;
+                present.into_iter().map(|song| song.file).collect()
+            };
+            Ok((songs, present))
+        },
+        move |ctx, (songs, present)| {
+            if songs.is_empty() {
+                status_warn!("No songs selected to save");
+            } else {
+                add_songs(playlist_name, songs, &present, duplicate_strategy, ctx);
+            }
+            Ok(())
+        },
+    );
+}
 
+fn add_songs(
+    playlist_name: String,
+    all_songs: Vec<String>,
+    songs_in_playlist: &HashSet<String>,
+    duplicate_strategy: DuplicateStrategy,
+    ctx: &Ctx,
+) {
     let (duplicate_songs, non_duplicate_songs): (Vec<_>, Vec<_>) = all_songs
         .iter()
         .cloned()
@@ -413,14 +464,43 @@ fn create_duplicate_songs_modal<'a>(
         .build()
 }
 
-pub fn create_delete_modal<'a>(
-    song_paths: HashSet<String>,
+/// Lets the user choose the playlist that these songs are removed from.
+pub fn open_delete_modal(
+    songs: impl FnOnce(&mut Client<'_>) -> Result<HashSet<String>> + Send + 'static,
     confirmation: bool,
     ctx: &Ctx,
-) -> Result<MenuModal<'a>> {
-    let playlists = playlist_names(ctx)?;
+) {
+    ctx.query_then(
+        move |client| {
+            let songs = songs(client)?;
+            let playlists = if songs.is_empty() {
+                Vec::new()
+            } else {
+                playlist_names(client)?
+            };
+            Ok((songs, playlists))
+        },
+        move |ctx, (songs, playlists)| {
+            if songs.is_empty() {
+                status_warn!("No songs selected to delete");
+                return Ok(());
+            }
+            modal!(
+                ctx,
+                create_delete_modal(songs, playlists, confirmation, ctx)
+            );
+            Ok(())
+        },
+    );
+}
 
-    Ok(MenuModal::new(ctx)
+fn create_delete_modal<'a>(
+    song_paths: HashSet<String>,
+    playlists: Vec<String>,
+    confirmation: bool,
+    ctx: &Ctx,
+) -> MenuModal<'a> {
+    MenuModal::new(ctx)
         .select_section(ctx, move |mut sect| {
             for playlist in playlists {
                 sect.add_item(playlist);
@@ -429,29 +509,37 @@ pub fn create_delete_modal<'a>(
             sect.action(move |ctx, playlist| {
                 delete_from_playlist_or_show_confirmation(
                     playlist,
-                    &song_paths,
+                    |_| Ok(song_paths),
                     confirmation,
                     ctx,
-                )?;
+                );
                 Ok(())
             });
             Some(sect)
         })
         .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
-        .build())
+        .build()
 }
 
 pub fn delete_from_playlist_or_show_confirmation(
     playlist_name: String,
-    song_paths: &HashSet<String>,
+    songs: impl FnOnce(&mut Client<'_>) -> Result<HashSet<String>> + Send + 'static,
     confirmation: bool,
     ctx: &Ctx,
-) -> Result<()> {
+) {
     let pl_name = playlist_name.clone();
-    let Some(songs_in_playlist) =
-        ctx.query_sync(
-            move |client| match client.list_playlist_info(&pl_name, None) {
-                Ok(val) => Ok(Some(val.into_iter().map(|s| s.file).collect_vec())),
+    ctx.query_then(
+        move |client| {
+            let songs = songs(client)?;
+            if songs.is_empty() {
+                status_warn!("No songs selected to delete");
+                return Ok(None);
+            }
+            match client.list_playlist_info(&pl_name, None) {
+                Ok(present) => {
+                    let present = present.into_iter().map(|song| song.file).collect_vec();
+                    Ok(Some((songs, present)))
+                }
                 Err(MpdError::Mpd(MpdFailureResponse {
                     code: ErrorCode::NoExist,
                     ..
@@ -460,12 +548,24 @@ pub fn delete_from_playlist_or_show_confirmation(
                     Ok(None)
                 }
                 Err(err) => Err(err.into()),
-            },
-        )?
-    else {
-        return Ok(());
-    };
+            }
+        },
+        move |ctx, found| {
+            if let Some((songs, present)) = found {
+                delete_songs(playlist_name, songs, &present, confirmation, ctx);
+            }
+            Ok(())
+        },
+    );
+}
 
+fn delete_songs(
+    playlist_name: String,
+    song_paths: HashSet<String>,
+    songs_in_playlist: &[String],
+    confirmation: bool,
+    ctx: &Ctx,
+) {
     let songs_to_remove = songs_in_playlist
         .iter()
         .filter(|song| song_paths.contains(*song))
@@ -473,13 +573,12 @@ pub fn delete_from_playlist_or_show_confirmation(
 
     if songs_to_remove == 0 {
         status_warn!("No matching songs found in playlist");
-        return Ok(());
+        return;
     }
 
     let confirmation_message =
         format!("Remove {songs_to_remove} song(s) from playlist \"{playlist_name}\"?");
 
-    let song_paths = song_paths.clone();
     let delete_songs = move |ctx: &Ctx| {
         ctx.command(move |client| {
             // The playlist may have changed while the user was asked, and only
@@ -523,6 +622,4 @@ pub fn delete_from_playlist_or_show_confirmation(
     } else {
         delete_songs(ctx);
     }
-
-    Ok(())
 }

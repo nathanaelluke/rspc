@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context;
@@ -90,8 +90,46 @@ pub trait MpdClientExt {
         &mut self,
         path: PathBuf,
         cache_dir: Option<&Path>,
-        position: Option<QueuePosition>,
+        place: &QueuePlace,
     ) -> Result<(), MpdError>;
+}
+
+/// Where downloads go in the queue. The songs of one playlist share it, so each
+/// follows the one before, even if the player has moved on in the meantime.
+#[derive(Debug, Clone, Default)]
+pub struct QueuePlace {
+    position: Option<QueuePosition>,
+    /// The id of the last song that was added here.
+    last: Arc<Mutex<Option<u32>>>,
+}
+
+impl From<Option<QueuePosition>> for QueuePlace {
+    fn from(position: Option<QueuePosition>) -> Self {
+        Self {
+            position,
+            last: Arc::default(),
+        }
+    }
+}
+
+impl QueuePlace {
+    fn add(&self, client: &mut impl MpdClient, uri: &str) -> Result<(), MpdError> {
+        let Some(position) = self.position else {
+            return client.add(uri, None);
+        };
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let after = match *last {
+            Some(id) => (client.playlist_info()?.unwrap_or_default().iter())
+                .position(|song| song.id == id)
+                .map(|index| QueuePosition::Absolute(index + 1)),
+            None => None,
+        };
+        *last = Some(client.add_id(uri, after.unwrap_or(position))?.id);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,12 +498,12 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         &mut self,
         path: PathBuf,
         cache_dir: Option<&Path>,
-        position: Option<QueuePosition>,
+        place: &QueuePlace,
     ) -> Result<(), MpdError> {
         let uri = path
             .to_str()
             .with_context(|| format!("Path '{}' is not valid UTF-8", path.display()))?;
-        let err = match self.add(uri, position) {
+        let err = match place.add(self, uri) {
             Err(MpdError::Mpd(err)) if err.is_no_exist() => err,
             result => return result,
         };
@@ -501,7 +539,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         self.wait_for_update(job_id)?;
 
         log::debug!("Trying to add the downloaded files again");
-        self.add(uri, position)
+        place.add(self, uri)
     }
 }
 
@@ -627,5 +665,62 @@ mod tests {
             assert_eq!(queue_position, expected_position);
             assert_eq!(autoplay_idx, expected_autoplay);
         }
+    }
+
+    /// Three songs of a playlist are downloaded while the queue goes on.
+    #[test]
+    fn downloads_of_a_playlist_follow_each_other() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+            time::Duration,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mpd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"OK MPD 0.24.0\n").unwrap();
+            let mut answers = [
+                "Id: 7\nOK\n",
+                // The first one was moved to the third place meanwhile.
+                "file: a\nPos: 0\nId: 1\nfile: b\nPos: 1\nId: 2\nfile: x\nPos: 2\nId: 7\nOK\n",
+                "Id: 8\nOK\n",
+                // Neither is there any more.
+                "file: a\nPos: 0\nId: 1\nOK\n",
+                "Id: 9\nOK\n",
+            ]
+            .into_iter();
+            let mut asked = Vec::new();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let line = line.unwrap();
+                if line == "commands" || line.starts_with("binarylimit") {
+                    stream.write_all(b"OK\n").unwrap();
+                } else {
+                    stream
+                        .write_all(answers.next().unwrap().as_bytes())
+                        .unwrap();
+                    asked.push(line);
+                }
+            }
+            asked
+        });
+        let second = Duration::from_secs(1);
+        let address = crate::config::address::MpdAddress::SocketPath(path.to_str().unwrap().into());
+        let mut client =
+            crate::mpd::client::Client::init(address, None, "test", None, false, (second, second))
+                .unwrap();
+        let place = super::QueuePlace::from(Some(QueuePosition::RelativeAdd(0)));
+        for song in ["x", "y", "z"] {
+            // Each download has its own copy.
+            place.clone().add(&mut client, song).unwrap();
+        }
+        drop(client);
+        let asked = server.join().unwrap();
+        let added: Vec<_> = asked
+            .iter()
+            .filter(|line| line.starts_with("add"))
+            .collect();
+        assert_eq!(added, ["addid \"x\" +0", "addid \"y\" 3", "addid \"z\" +0"]);
     }
 }

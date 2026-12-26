@@ -12,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Why a new song is on the map.
@@ -206,6 +206,10 @@ pub struct Galaxy {
     pub words: Vocabulary,
     /// How much the user listens to an artist.
     pub fondness: HashMap<String, f32>,
+    /// These are shared by every filter applied to this map.
+    locations: OnceLock<HashMap<String, usize>>,
+    divisions: [OnceLock<super::regions::Division>; 4],
+    unseen: OnceLock<usize>,
     /// What Spotify knows about typed texts.
     pub about: HashMap<String, About>,
 }
@@ -402,7 +406,8 @@ impl Galaxy {
         // Audiobooks and radio plays have no genre, and neither has anyone
         // related to who made them. Music without a genre mostly has company.
         let spoken = |known: &Known| {
-            known.tags.is_empty()
+            known.checked != 0
+                && known.tags.is_empty()
                 && artist_uri(&known.track)
                     .and_then(|artist| store.related.get(&artist))
                     .is_some_and(|related| !related.iter().any(|uri| with_genres.contains(uri)))
@@ -477,8 +482,35 @@ impl Galaxy {
             words,
             fondness,
             about: store.about.clone(),
+            ..Default::default()
         }
     }
+
+    pub fn location(&self, uri: &str) -> Option<usize> {
+        self.locations
+            .get_or_init(|| {
+                self.stars
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, star)| Some((star.track.uri.clone()?, index)))
+                    .collect()
+            })
+            .get(uri)
+            .copied()
+    }
+
+    pub fn division(&self, view: super::regions::View) -> &super::regions::Division {
+        self.divisions[view as usize].get_or_init(|| super::regions::divide(self, view))
+    }
+
+    /// Indices are only valid for one ordering of the stars.
+    pub fn retain(&mut self, keep: impl FnMut(&Star) -> bool) {
+        self.stars.retain(keep);
+        self.locations.take();
+        self.unseen.take();
+        self.divisions = Default::default();
+    }
+
     /// The songs the user knows that go best with this one, each by another
     /// artist. Better none than some that do not fit.
     pub fn company(&self, lead: &Star, count: usize, wanted: impl Fn(&Star) -> bool) -> Vec<&Star> {
@@ -500,6 +532,10 @@ impl Galaxy {
     }
     /// Take over newer numbers.
     pub fn recount(&mut self, store: &Store) {
+        use super::regions::View;
+        for view in [View::Plays, View::Listeners] {
+            self.divisions[view as usize].take();
+        }
         for star in &mut self.stars {
             let known = star.track.uri.as_ref().and_then(|uri| store.songs.get(uri));
             if let Some(known) = known {
@@ -509,10 +545,12 @@ impl Galaxy {
         }
     }
     pub fn unheard(&self) -> usize {
-        self.stars
-            .iter()
-            .filter(|star| star.heard.is_none())
-            .count()
+        *self.unseen.get_or_init(|| {
+            self.stars
+                .iter()
+                .filter(|star| star.heard.is_none())
+                .count()
+        })
     }
 }
 
@@ -866,10 +904,18 @@ pub mod tests {
             ("2", "Obscure", vec!["other reader", "known"]),
             ("3", "Alone", vec![]),
             ("4", "Unknown", vec!["known"]),
+            ("5", "Pending", vec![]),
         ] {
             remember(&mut store, track(id, artist, artist), "", origin());
             let song = format!("spotify:track:{id}");
-            store.songs.get_mut(&song).unwrap().tags = Tags::default();
+            let known = store.songs.get_mut(&song).unwrap();
+            known.tags = Tags::default();
+            // Missing descriptors do not tell us that a track lacks genres.
+            if artist == "Pending" {
+                known.plays = None;
+            } else {
+                known.checked = NOW;
+            }
             let uri = |name: &str| format!("spotify:artist:{}", folded(name));
             let related = related.into_iter().map(uri).collect();
             store.related.insert(uri(artist), related);
@@ -878,7 +924,7 @@ pub mod tests {
         let collection = Collection::new(GxLibrary::default(), History::default());
         let galaxy = Galaxy::assemble(&collection, &mut store, NOW);
         let names: Vec<_> = galaxy.stars.iter().map(|s| s.track.name.as_str()).collect();
-        assert_eq!(names, ["Obscure", "Tune", "Unknown"]);
+        assert_eq!(names, ["Obscure", "Pending", "Tune", "Unknown"]);
     }
 
     #[test]

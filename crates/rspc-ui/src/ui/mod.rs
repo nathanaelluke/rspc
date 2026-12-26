@@ -301,71 +301,76 @@ impl<'ui> Ui<'ui> {
                     });
                 }
                 GlobalAction::Partition { name: None, .. } => {
-                    let result = ctx.query_sync(move |client| {
-                        let partitions = client.list_partitions()?;
-                        Ok(partitions.0)
-                    })?;
-                    let modal = MenuModal::new(ctx)
-                        .width(60)
-                        .list_section(ctx, |section| {
-                            if ctx.status.partition == "default" {
-                                None
-                            } else {
-                                let section = section.item("Switch to default partition", |ctx| {
-                                    ctx.command(move |client| {
-                                        client.switch_to_partition("default")?;
-                                        Ok(())
-                                    });
-                                    Ok(())
-                                });
+                    ctx.query_then(
+                        |client| Ok(client.list_partitions()?.0),
+                        |ctx, result| {
+                            let modal = MenuModal::new(ctx)
+                                .width(60)
+                                .list_section(ctx, |section| {
+                                    if ctx.status.partition == "default" {
+                                        None
+                                    } else {
+                                        let section =
+                                            section.item("Switch to default partition", |ctx| {
+                                                ctx.command(move |client| {
+                                                    client.switch_to_partition("default")?;
+                                                    Ok(())
+                                                });
+                                                Ok(())
+                                            });
 
-                                Some(section)
-                            }
-                        })
-                        .multi_section(ctx, |section| {
-                            let mut section = section
-                                .add_action("Switch", |ctx, label| {
-                                    ctx.command(move |client| {
-                                        client.switch_to_partition(&label)?;
-                                        Ok(())
-                                    });
+                                        Some(section)
+                                    }
                                 })
-                                .add_action("Delete", |ctx, label| {
-                                    ctx.command(move |client| {
-                                        client.delete_partition(&label)?;
-                                        Ok(())
-                                    });
-                                });
-                            let mut any_non_default = false;
-                            for partition in result
-                                .iter()
-                                .filter(|p| *p != "default" && **p != ctx.status.partition)
-                            {
-                                section = section.add_item(partition);
-                                any_non_default = true;
-                            }
+                                .multi_section(ctx, |section| {
+                                    let mut section = section
+                                        .add_action("Switch", |ctx, label| {
+                                            ctx.command(move |client| {
+                                                client.switch_to_partition(&label)?;
+                                                Ok(())
+                                            });
+                                        })
+                                        .add_action("Delete", |ctx, label| {
+                                            ctx.command(move |client| {
+                                                client.delete_partition(&label)?;
+                                                Ok(())
+                                            });
+                                        });
+                                    let mut any_non_default = false;
+                                    for partition in result
+                                        .iter()
+                                        .filter(|p| *p != "default" && **p != ctx.status.partition)
+                                    {
+                                        section = section.add_item(partition);
+                                        any_non_default = true;
+                                    }
 
-                            if any_non_default { Some(section) } else { None }
-                        })
-                        .input_section(ctx, "New partition:", |section| {
-                            let section = section.action(|ctx, value| {
-                                if !value.is_empty() {
-                                    ctx.command(move |client| {
-                                        client.send_start_cmd_list()?;
-                                        client.send_new_partition(&value)?;
-                                        client.send_switch_to_partition(&value)?;
-                                        client.send_execute_cmd_list()?;
-                                        client.read_ok()?;
-                                        Ok(())
+                                    if any_non_default { Some(section) } else { None }
+                                })
+                                .input_section(ctx, "New partition:", |section| {
+                                    let section = section.action(|ctx, value| {
+                                        if !value.is_empty() {
+                                            ctx.command(move |client| {
+                                                client.send_start_cmd_list()?;
+                                                client.send_new_partition(&value)?;
+                                                client.send_switch_to_partition(&value)?;
+                                                client.send_execute_cmd_list()?;
+                                                client.read_ok()?;
+                                                Ok(())
+                                            });
+                                        }
                                     });
-                                }
-                            });
-                            Some(section)
-                        })
-                        .list_section(ctx, |section| Some(section.item("Cancel", |_ctx| Ok(()))))
-                        .build();
+                                    Some(section)
+                                })
+                                .list_section(ctx, |section| {
+                                    Some(section.item("Cancel", |_ctx| Ok(())))
+                                })
+                                .build();
 
-                    modal!(ctx, modal);
+                            modal!(ctx, modal);
+                            Ok(())
+                        },
+                    );
                 }
                 GlobalAction::Command { command, .. } => match Args::parse_cli_line(command) {
                     Ok(Args {

@@ -12,13 +12,17 @@ use std::{
 use rstest::{fixture, rstest};
 
 use crate::{
+    MpdQueryResult,
     ctx::Ctx,
     mpd::commands::Song,
     tests::fixtures::ctx,
     ui::{
         browser::BrowserPane,
         dir_or_song::DirOrSong,
-        panes::{Pane, playlists::PlaylistsPane},
+        panes::{
+            Pane,
+            playlists::{FETCH_DATA, INIT, PlaylistsPane, REINIT, Refreshed},
+        },
     },
 };
 
@@ -152,13 +156,6 @@ mod on_idle_event {
         },
     };
 
-    fn playlists(names: &[&str]) -> MpdQueryResult {
-        MpdQueryResult::DirOrSong {
-            data: names.iter().map(|name| dir(name)).collect(),
-            path: None,
-        }
-    }
-
     #[rstest]
     fn refresh_handles_an_empty_library_and_the_first_playlist(
         mut screen: PlaylistsPane,
@@ -244,16 +241,19 @@ mod on_idle_event {
 
         let refreshed: Vec<_> = refreshed.split(' ').collect();
         let songs: Vec<_> = refreshed_songs.split(' ').map(song).collect();
-        let server = std::thread::spawn(move || {
-            let ClientRequest::QuerySync(query) = requests.recv().unwrap() else {
-                panic!("expected a request for the songs");
-            };
-            query.tx.send(MpdQueryResult::Any(Box::new(songs))).unwrap();
-        });
         screen
             .on_query_finished(REINIT, playlists(&refreshed), true, &ctx)
             .unwrap();
-        server.join().unwrap();
+        // The screen stays as it was until the songs are there.
+        assert_eq!(screen.stack.current().items.len(), 4);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(ClientRequest::Query(query)) if query.id == REINIT
+        ));
+        let answer = open_playlist(&refreshed, expected_playlist, songs, 0);
+        screen
+            .on_query_finished(REINIT, answer, true, &ctx)
+            .unwrap();
 
         assert_eq!(
             screen.stack.previous().and_then(|p| p.selected()),
@@ -264,6 +264,126 @@ mod on_idle_event {
             expected_song
         );
     }
+}
+
+mod moving {
+    use super::*;
+    use crate::{
+        shared::events::{AppEvent, ClientRequest, WorkRequest},
+        tests::fixtures::{app_event_channel, client_request_channel, work_request_channel},
+        ui::{browser::MoveDirection, dirstack::DirStackItem},
+    };
+    use crossbeam::channel::{Receiver, Sender};
+
+    const SONGS: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+    fn open(ctx: &Ctx) -> PlaylistsPane {
+        let mut screen = PlaylistsPane::new();
+        screen
+            .on_query_finished(INIT, playlists(&["list"]), true, ctx)
+            .unwrap();
+        screen.stack_mut().enter();
+        let songs = MpdQueryResult::DirOrSong {
+            data: SONGS.map(|name| DirOrSong::Song(song(name))).into(),
+            path: Some("list".into()),
+        };
+        screen
+            .on_query_finished(FETCH_DATA, songs, true, ctx)
+            .unwrap();
+        screen.stack.current_mut().select_idx(0, 0);
+        screen
+    }
+    fn order(screen: &PlaylistsPane) -> String {
+        (screen.stack.current().items.iter())
+            .map(DirStackItem::as_path)
+            .collect()
+    }
+
+    #[rstest]
+    fn an_older_order_does_not_undo_a_newer_move(
+        app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
+        work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
+        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+    ) {
+        let requests = client_request_channel.1.clone();
+        let ctx = ctx(
+            app_event_channel,
+            work_request_channel,
+            client_request_channel,
+        );
+        let mut screen = open(&ctx);
+        while requests.try_recv().is_ok() {}
+        // Nobody answers, and yet neither move waits.
+        screen.move_selected(MoveDirection::Down, &ctx).unwrap();
+        screen.move_selected(MoveDirection::Down, &ctx).unwrap();
+        assert_eq!(order(&screen), "bcade");
+        assert_eq!(requests.try_iter().count(), 2);
+
+        let after_one = ["b", "a", "c", "d", "e"].map(song).into();
+        screen
+            .on_query_finished(
+                REINIT,
+                open_playlist(&["list"], "list", after_one, 1),
+                true,
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(order(&screen), "bcade");
+        assert_eq!(requests.try_iter().count(), 1, "asks for the new order");
+
+        let after_both = ["b", "c", "a", "d", "e"].map(song).into();
+        screen
+            .on_query_finished(
+                REINIT,
+                open_playlist(&["list"], "list", after_both, 2),
+                true,
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(order(&screen), "bcade");
+        assert_eq!(screen.stack.current().selected().unwrap().as_path(), "a");
+        assert_eq!(requests.try_iter().count(), 0);
+    }
+
+    #[rstest]
+    #[case(MoveDirection::Up, "bcaed", [0, 1, 3])]
+    #[case(MoveDirection::Down, "adbce", [2, 3, 5])]
+    fn marked_songs_move_with_their_marks(
+        ctx: Ctx,
+        #[case] direction: MoveDirection,
+        #[case] expected: &str,
+        #[case] marks: [usize; 3],
+    ) {
+        let mut screen = open(&ctx);
+        let marked = match direction {
+            MoveDirection::Up => vec![1, 2, 4],
+            MoveDirection::Down => vec![1, 2],
+        };
+        let count = marked.len();
+        *screen.stack.current_mut().marked_mut() = marked.into_iter().collect();
+        screen.move_selected(direction, &ctx).unwrap();
+        assert_eq!(order(&screen), expected);
+        assert_eq!(
+            (screen.stack.current().marked().iter().copied()).collect::<Vec<_>>(),
+            marks[..count]
+        );
+    }
+}
+
+fn playlists(names: &[&str]) -> MpdQueryResult {
+    MpdQueryResult::DirOrSong {
+        data: names.iter().map(|name| dir(name)).collect(),
+        path: None,
+    }
+}
+
+fn open_playlist(names: &[&str], path: &str, songs: Vec<Song>, moves: u64) -> MpdQueryResult {
+    MpdQueryResult::Any(Box::new(Refreshed {
+        playlists: names.iter().map(|name| dir(name)).collect(),
+        path: path.into(),
+        songs,
+        moves,
+    }))
 }
 
 static LAST_ID: AtomicU32 = AtomicU32::new(1);

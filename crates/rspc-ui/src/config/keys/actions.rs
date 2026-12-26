@@ -366,12 +366,14 @@ pub enum GxActions {
     NextView,
     #[serde(alias = "PreviousMap", alias = "NextUpDimension")]
     PreviousView,
+    Reset,
 }
 
 impl ToDescription for GxActions {
     fn to_description(&self) -> Cow<'static, str> {
         match self {
             GxActions::NextView => "Arrange the galaxy by something else",
+            GxActions::Reset => "Clear all GX boxes",
             GxActions::PreviousView => "Arrange the galaxy by the previous thing",
         }
         .into()

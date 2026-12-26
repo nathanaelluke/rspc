@@ -64,7 +64,7 @@ impl Catalog {
                 ("type", "playlist".into()),
                 ("limit", "10".into()),
             ];
-            let page = self.get("search", &query).await;
+            let page = self.get("personal-search", &query).await;
             or_nothing("top songs", page)
         });
         let mut found: HashMap<String, Played> = HashMap::new();
@@ -184,7 +184,9 @@ impl Catalog {
         if let Err(error) = &result
             && error
                 .downcast_ref::<crate::spotify::ApiError>()
-                .is_some_and(|error| error.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                .is_some_and(|error| {
+                    !error.endpoint_quota && error.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                })
         {
             *self.cooldown.lock().await = Some(std::time::Instant::now() + Duration::from_secs(30));
         }

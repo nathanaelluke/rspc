@@ -312,6 +312,33 @@ fn names_of_other_views_fill_their_boxes(mut ctx: Ctx, client_request_channel: R
 }
 
 #[rstest]
+fn reset_clears_all_fields_and_preserves_playback_settings(
+    mut ctx: Ctx,
+    client_request_channel: Requests,
+) {
+    ctx.client_request_sender = client_request_channel.0.clone();
+    let mut pane = pane(&mut ctx);
+    pane.session.endless = true;
+    for name in [
+        "sound",
+        "released",
+        "plays",
+        "listeners",
+        "heard",
+        "known",
+        "songs",
+    ] {
+        pane.session.inputs.insert(name.into(), "test".into());
+    }
+    commands(&client_request_channel);
+    pane.reset(&ctx);
+    assert_eq!(commands(&client_request_channel), 7);
+    assert!(pane.session.inputs.values().all(String::is_empty));
+    assert!(pane.session.endless);
+    assert_eq!(pane.session.picks.len(), 10);
+}
+
+#[rstest]
 fn buttons_add_songs_and_switch_the_endless_queue(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
@@ -426,6 +453,33 @@ fn small_libraries_have_a_galaxy_too() {
             draw_map(&mut map, size, now, true);
         }
     }
+}
+
+#[test]
+fn the_visible_marker_wins_over_a_crowd_at_every_angle() {
+    let mut data = stars();
+    for star in &mut data.stars {
+        star[4] = 0;
+    }
+    // All neighboring stars have the other genre.
+    data.stars[7][4] = 1;
+    let mut map = Map::new();
+    map.load(data);
+    let start = Instant::now();
+    let mut positions = std::collections::HashSet::new();
+    for step in 0..108 {
+        let now = start + Duration::from_millis(step * 500);
+        let (_, lines) = draw_map(&mut map, (60, 18), now, true);
+        assert_eq!(lines.concat().matches('●').count(), 1);
+        for (y, line) in lines.iter().enumerate() {
+            if let Some(x) = line.chars().position(|c| c == '●') {
+                positions.insert((x, y));
+                let at = ratatui::layout::Position::new(x as u16, y as u16);
+                assert_eq!(map.region_at(at), Some("folk"));
+            }
+        }
+    }
+    assert!(positions.len() > 10);
 }
 
 #[test]
@@ -549,4 +603,64 @@ fn a_moving_map_has_one_timer() {
     assert!(wake(&mut next, at(143), slow));
     assert!(!wake(&mut next, at(200), slow));
     assert!(wake(&mut next, at(243), slow));
+}
+
+/// Compare release builds with a fixed camera path and terminal size.
+#[test]
+#[ignore = "manual release performance measurement"]
+fn measure_galaxy_frames() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut data = stars();
+    data.stars = data
+        .stars
+        .into_iter()
+        .cycle()
+        .take(10_000)
+        .enumerate()
+        .map(|(i, mut s)| {
+            s[0] += i32::try_from(i * 17 % 713).expect("a small number") - 356;
+            s[1] += i32::try_from(i * 79 % 619).expect("a small number") - 309;
+            s
+        })
+        .collect();
+    let mut map = Map::new();
+    map.load(data);
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let mut look = Look::new(&crate::config::theme::UiConfig::default());
+    look.background = Some(ratatui::style::Color::Rgb(16, 16, 16));
+    look.bright = ratatui::style::Color::Rgb(255, 255, 255);
+    let start = Instant::now();
+    for busy in [false, true] {
+        let session = GxSession { busy, ..session() };
+        let batch: Vec<_> = session.picks.iter().take(5).collect();
+        let mut digest = DefaultHasher::new();
+        let mut times = Vec::new();
+        for i in 0..220 {
+            let now = start + Duration::from_millis((if busy { 220 } else { 0 } + i) * 50);
+            let scene = Scene {
+                session: &session,
+                batch: &batch,
+                playing: Some(1),
+                lively: true,
+                view: View::Genre,
+                look: &look,
+                now,
+            };
+            buf.reset();
+            let before = Instant::now();
+            map.render(area, &mut buf, &scene);
+            times.push(before.elapsed().as_micros());
+            if i % 10 == 0 {
+                buf.content.hash(&mut digest);
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "10k stars busy={busy} median={}us p95={}us digest={:x}",
+            times[110],
+            times[209],
+            digest.finish()
+        );
+    }
 }

@@ -67,7 +67,10 @@ pub async fn look_up(
             continue;
         }
         match search(catalog, term, store).await {
-            Ok(meaning) => {
+            Ok(mut meaning) => {
+                finds
+                    .tracks
+                    .extend(std::mem::take(&mut meaning.finds.tracks));
                 finds.merge(meaning.finds.songs.clone());
                 playlists.extend(meaning.playlists.iter().cloned());
                 meanings.insert(term, meaning);
@@ -79,20 +82,33 @@ pub async fn look_up(
         return (Vec::new(), Some(error));
     }
     for (term, meaning) in meanings {
+        let expected = !meaning.finds.songs.is_empty();
         let songs = meaning.finds.songs.keys();
         let songs = songs
             .filter_map(|uri| {
                 let track = &store.songs.get(uri)?.track;
                 Some(key(&track.name, track.artists.first()?))
             })
-            .collect();
+            .collect::<HashSet<_>>();
+        if expected && songs.is_empty() {
+            // Another term succeeded, but this one is still unanswered.
+            unanswered = Some(anyhow::anyhow!("GX could not load the matching songs"));
+            continue;
+        }
         let about = About {
             artist: meaning.artist,
             means: meaning.means,
             songs,
         };
         store.about.insert(term.clone(), about);
-        store.searched.insert(term.clone(), now);
+        // A partial result is useful now, but should not hide a recovered
+        // source for a week.
+        let at = if meaning.finds.problem.is_some() {
+            now - WEEK + 300
+        } else {
+            now
+        };
+        store.searched.insert(term.clone(), at);
     }
     (playlists, unanswered)
 }
@@ -159,13 +175,24 @@ async fn search_for(
         catalog.get(&path, &part).await
     });
     let mut lists = Vec::new();
-    for page in futures::future::try_join_all(pages).await? {
-        lists.push(songs_in(&page));
+    let mut tracks = HashMap::new();
+    for reply in futures::future::join_all(pages).await {
+        match reply {
+            Ok(page) => lists.push(songs_in(&page, &mut tracks)),
+            Err(error) => meaning.finds.problem = Some(error),
+        }
+    }
+    for track in items(&page, "tracks").filter_map(track_from_json) {
+        if let Some(uri) = track.uri.clone() {
+            tracks.entry(uri).or_insert(track);
+        }
     }
     if !exactly {
         // The names of playlists show whether anyone means something else.
         let sure = !exact && !genre;
-        let title = title_called(catalog, &page, term, &lists, sure, store).await?;
+        let title = meaning
+            .finds
+            .optional(title_called(catalog, &page, term, &lists, sure, store).await);
         let plays = title.as_ref().and_then(|title| title.plays).unwrap_or(0);
         let found = match artist_called(&page, term) {
             Some((same, uri)) => {
@@ -175,7 +202,7 @@ async fn search_for(
                     // Others make the same mistake.
                     (false, false) => 10 * LISTENERS,
                 };
-                Box::pin(add_artist(
+                let result = Box::pin(add_artist(
                     catalog,
                     uri,
                     plays,
@@ -184,12 +211,14 @@ async fn search_for(
                     store,
                     &mut meaning,
                 ))
-                .await?
+                .await;
+                meaning.finds.optional(result)
             }
             None => false,
         };
         if !found && let Some(title) = title {
-            Box::pin(add_title(catalog, title, store, &mut meaning)).await?;
+            let result = Box::pin(add_title(catalog, title, store, &mut meaning)).await;
+            meaning.finds.optional(result);
         }
     }
     // Playlists with other names are only better than nothing.
@@ -211,18 +240,32 @@ async fn search_for(
             });
         }
     }
+    if meaning.finds.songs.is_empty()
+        && let Some(error) = meaning.finds.problem.take()
+    {
+        return Err(error);
+    }
+    tracks.retain(|uri, _| meaning.finds.songs.contains_key(uri));
+    meaning.finds.tracks = tracks;
     Ok(meaning)
 }
 
 fn items<'a>(page: &'a Value, kind: &str) -> impl Iterator<Item = &'a Value> {
     page[kind]["items"].as_array().into_iter().flatten()
 }
-fn songs_in(page: &Value) -> Vec<String> {
+fn songs_in(page: &Value, tracks: &mut HashMap<String, crate::model::TrackInfo>) -> Vec<String> {
     let songs = page["items"].as_array().into_iter().flatten();
     songs
         .filter_map(|item| {
-            let song = item.get("track").or_else(|| item.get("item"))?;
-            song["uri"].as_str().map(str::to_owned)
+            let song = item
+                .get("track")
+                .filter(|v| v.is_object())
+                .or_else(|| item.get("item"))?;
+            let uri = song["uri"].as_str()?.to_owned();
+            if let Some(track) = track_from_json(song) {
+                tracks.entry(uri.clone()).or_insert(track);
+            }
+            Some(uri)
         })
         .filter(|uri| uri.starts_with("spotify:track:"))
         .collect()
@@ -263,7 +306,7 @@ async fn others(catalog: &Catalog, artists: &[String], origin: &Origin) -> Resul
     if !artists.is_empty() {
         let found = catalog.discover(discover::neighbors(artists)).await?;
         let others = found.into_values().map(|artist| (artist, origin.clone()));
-        songs_by(catalog, others.collect(), 6, 2, &mut finds).await?;
+        songs_by(catalog, others.collect(), 6, 2, &mut finds).await;
     }
     Ok(finds)
 }
@@ -300,8 +343,8 @@ async fn add_artist(
     meaning.artist = Some(artist.name.clone());
     let related = artist.related.clone();
     let best: Vec<String> = artist.top_tracks.iter().take(TOGETHER).cloned().collect();
-    let mut finds = Finds::default();
-    let own = songs_by(catalog, vec![(artist, origin.clone())], 10, 20, &mut finds);
+    let finds = &mut meaning.finds;
+    let own = songs_by(catalog, vec![(artist, origin.clone())], 10, 20, finds);
     let others = others(catalog, &related, &origin);
     let alike = async {
         if best.is_empty() {
@@ -309,16 +352,15 @@ async fn add_artist(
         }
         catalog.discover(discover::more_like(&best)).await
     };
-    let (own, others, alike) = tokio::join!(own, others, alike);
-    own?;
+    let ((), others, alike) = tokio::join!(own, others, alike);
     meaning.core = finds.songs.keys().cloned().collect();
-    finds.merge(others?.songs);
-    let alike = alike?;
+    let others = finds.optional(others);
+    finds.merge(others.songs);
+    let alike = finds.optional(alike);
     finds.add(alike.iter().cloned(), &origin);
     if !alike.is_empty() {
         store.add_list(best.into_iter().chain(alike).collect());
     }
-    meaning.finds = finds;
     Ok(true)
 }
 
@@ -407,7 +449,9 @@ async fn add_title(
     };
     let best: Vec<String> = title.songs.iter().take(TOGETHER).cloned().collect();
     // What goes with an album is mostly by the same artist.
-    learn(catalog, store, best.iter().cloned()).await?;
+    meaning
+        .finds
+        .optional(learn(catalog, store, best.iter().cloned()).await);
     let artist = best.first().and_then(|uri| store.songs.get(uri));
     let artist = artist.and_then(|song| artist_uri(&song.track));
     let related = artist.and_then(|uri| store.related.get(&uri).cloned());
@@ -416,9 +460,11 @@ async fn add_title(
         catalog.discover(discover::more_like(&best)),
         others(catalog, &related, &origin),
     );
-    meaning.finds.merge(others?.songs);
+    let others = meaning.finds.optional(others);
+    meaning.finds.merge(others.songs);
+    let alike = meaning.finds.optional(alike);
     meaning.core = title.songs.iter().cloned().collect();
-    let all: Vec<String> = title.songs.into_iter().chain(alike?).collect();
+    let all: Vec<String> = title.songs.into_iter().chain(alike).collect();
     store.add_list(all.clone());
     meaning.finds.add(all.iter().cloned(), &origin);
     meaning.playlists.push(Answer {

@@ -4,6 +4,39 @@ use serde_json::{Value, json};
 use std::{fs, io::BufRead, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 #[test]
+fn capital_d_clears_gx_without_clearing_the_queue() -> Result<()> {
+    use support::TuiStep::{Key, WaitFor, WaitUntilGone};
+
+    let h = Harness::demo()?;
+    let before = h.raw("playlistinfo")?;
+    assert!(!before.is_empty());
+    h.raw("rspc_gx_set sound \"hip hop\"")?;
+    h.raw("rspc_gx_set released 1990-2000")?;
+    h.raw("rspc_gx_set songs 12")?;
+    h.tui_steps(
+        &[
+            Key(b"\t"),
+            WaitFor(b"1990-2000"),
+            Key(b"D"),
+            WaitUntilGone(b"1990-2000"),
+            WaitFor(b"<5>"),
+        ],
+        false,
+    )?;
+    let session = h.raw("rspc_gx")?;
+    let gx: Value = serde_json::from_str(session.trim().strip_prefix("gx: ").unwrap())?;
+    assert!(
+        gx["inputs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|input| input == "")
+    );
+    assert_eq!(before, h.raw("playlistinfo")?);
+    Ok(())
+}
+
+#[test]
 fn auxiliary_panels_and_song_info_survive_terminal_resizes() -> Result<()> {
     use support::TuiStep::{Key, Resize, WaitFor, WaitUntilGone};
 

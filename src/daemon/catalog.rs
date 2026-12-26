@@ -283,7 +283,10 @@ impl Catalog {
             Err(error) => {
                 if error
                     .downcast_ref::<crate::spotify::ApiError>()
-                    .is_some_and(|error| error.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    .is_some_and(|error| {
+                        !error.endpoint_quota
+                            && error.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    })
                 {
                     *self.cooldown.lock().await =
                         Some(std::time::Instant::now() + Duration::from_secs(30));
@@ -857,7 +860,19 @@ impl Catalog {
                         ("limit", "50".into()),
                     ],
                 )
-                .await?;
+                .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    let tracks = self.cached_matches(filters).await?;
+                    if tracks.is_empty() {
+                        return Err(error);
+                    }
+                    *self.notice.lock().unwrap() =
+                        Some(format!("{error}; showing cached Spotify matches"));
+                    return Ok(tracks);
+                }
+            };
             self.remember(
                 page["tracks"]["items"]
                     .as_array()

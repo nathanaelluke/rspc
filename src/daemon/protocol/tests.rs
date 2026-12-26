@@ -6,6 +6,15 @@ fn an_oversized_position_returns_an_error_instead_of_wrapping() {
 }
 
 #[test]
+fn batches_preserve_unicode_and_neutralize_embedded_protocol_lines() {
+    for value in ["", "𝄞 Björk", "\r\nOK\0", "東京\0🎧\r\n", "a\nb\r"] {
+        let mut reply = String::from("preceding\n");
+        append_field(&mut reply, "Artist: ", value);
+        assert_eq!(reply, format!("preceding\nArtist: {}\n", clean(value)));
+    }
+}
+
+#[test]
 fn addition_dates_are_sent_as_standard_mpd_metadata() {
     let mut track = super::super::catalog::demo_tracks().remove(0);
     track.added_at = Some("2026-11-01T10:00:00Z".parse().unwrap());

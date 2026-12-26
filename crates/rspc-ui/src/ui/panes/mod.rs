@@ -383,28 +383,30 @@ fn create_playlist_from(files: Vec<String>, ctx: &Ctx) {
 }
 
 /// Lets the user pick the playlist that these songs are added to.
-fn add_to_chosen_playlist(files: Vec<String>, ctx: &Ctx) -> Result<()> {
-    let playlists = ctx.query_sync(|client| {
+fn add_to_chosen_playlist(files: Vec<String>, ctx: &Ctx) {
+    let names = |client: &mut crate::mpd::client::Client<'_>| {
         let playlists = client.list_playlists()?;
         Ok(playlists.into_iter().map(|p| p.name).collect::<Vec<_>>())
-    })?;
-    modal!(
-        ctx,
-        SelectModal::builder()
-            .ctx(ctx)
-            .options(playlists)
-            .confirm_label("Add")
-            .title("Select a playlist")
-            .on_confirm(move |ctx, selected, _idx| {
-                ctx.command(move |client| {
-                    client.add_to_playlist_multiple(&selected, files)?;
+    };
+    ctx.query_then(names, move |ctx, playlists| {
+        modal!(
+            ctx,
+            SelectModal::builder()
+                .ctx(ctx)
+                .options(playlists)
+                .confirm_label("Add")
+                .title("Select a playlist")
+                .on_confirm(move |ctx, selected, _idx| {
+                    ctx.command(move |client| {
+                        client.add_to_playlist_multiple(&selected, files)?;
+                        Ok(())
+                    });
                     Ok(())
-                });
-                Ok(())
-            })
-            .build()
-    );
-    Ok(())
+                })
+                .build()
+        );
+        Ok(())
+    });
 }
 
 pub(crate) mod browser {

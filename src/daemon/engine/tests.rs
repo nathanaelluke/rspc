@@ -119,6 +119,32 @@ async fn queued_play_ids_survive_an_earlier_queue_reorder() {
 }
 
 #[tokio::test]
+async fn spotify_start_timing_uses_only_the_first_matching_playing_event() {
+    let (_dir, engine) = fixture().await;
+    {
+        let mut p = engine.player.lock().await;
+        p.request = Some(42);
+        p.backend = Some(Backend::Spotify);
+        p.setup_time = Duration::from_millis(3);
+        p.loading = Some(Instant::now() - Duration::from_secs(1));
+    }
+    let state = |request, playing| AudioEvent::State {
+        request,
+        playing,
+        position: 0,
+    };
+    engine.soloist_event(0, state(41, true)).await.unwrap();
+    engine.soloist_event(0, state(42, false)).await.unwrap();
+    assert!(engine.player.lock().await.last_spotify_start.is_none());
+    engine.soloist_event(0, state(42, true)).await.unwrap();
+    let timing = engine.player.lock().await.last_spotify_start.unwrap();
+    assert_eq!(timing.0, Duration::from_millis(3));
+    assert!(timing.1 >= Duration::from_secs(1));
+    engine.soloist_event(0, state(42, true)).await.unwrap();
+    assert_eq!(engine.player.lock().await.last_spotify_start, Some(timing));
+}
+
+#[tokio::test]
 async fn delayed_end_events_do_not_advance_a_new_play_request() {
     let (_dir, engine) = fixture().await;
     engine.play(0).await.unwrap();

@@ -93,11 +93,11 @@ fn handle_work_request(
             let result = ytdlp.download_single(&url);
             Ok(WorkDone::YtDlpDownloaded { id, result })
         }
-        WorkRequest::YtDlpResolvePlaylist { playlist } => {
+        WorkRequest::YtDlpResolvePlaylist { playlist, place } => {
             let urls = ytdlp
                 .context("Youtube support requires 'cache_dir' to be configured")?
                 .resolve_playlist_urls(&playlist)?;
-            Ok(WorkDone::YtDlpPlaylistResolved { urls })
+            Ok(WorkDone::YtDlpPlaylistResolved { urls, place })
         }
     }
 }

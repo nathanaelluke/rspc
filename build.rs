@@ -1,6 +1,7 @@
-const PROTOCOLS: [&str; 3] = [
+const PROTOCOLS: [&str; 4] = [
     "protocol/collection.proto",
     "protocol/discovery.proto",
+    "protocol/playback_settings.proto",
     "protocol/soloist_session.proto",
 ];
 

@@ -449,6 +449,7 @@ async fn stop(paths: &Paths) -> Result<()> {
 }
 
 async fn pair(args: &Args, paths: &Paths) -> Result<()> {
+    rspc::setup::player_key(false, false)?;
     start_daemon(args, paths).await?;
     request(&paths.socket, "rspc_pair").await?;
     println!("Select rspc in Spotify's device menu if it is not paired yet.");
@@ -458,7 +459,7 @@ async fn pair(args: &Args, paths: &Paths) -> Result<()> {
             .contains("logged_in: 1\n")
         {
             request(&paths.socket, "rspc_check_spotify").await?;
-            println!("Spotify pairing verified for playback and library access.");
+            println!("Spotify playback paired.");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -503,9 +504,9 @@ async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Res
     }
     start_daemon(args, paths).await?;
     request(&paths.socket, "rspc_login").await.context(
-        "The player could not sign in. If your Soloist key is wrong or was replaced, run rspc login --new-key",
+        "Automatic sign-in failed. Try rspc pair on the same network as your Spotify app. If your Soloist key changed, run rspc login --new-key",
     )?;
-    println!("Signed in to Spotify. Library and playback are ready.");
+    println!("Signed in to Spotify.");
     Ok(true)
 }
 

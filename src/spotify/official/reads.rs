@@ -95,9 +95,18 @@ impl Api {
                     .await?
             }
             ["artists", id, "albums"] => self.releases(id, window).await?,
-            ["search"] if parameter(query, "type") == Some("track") => {
-                self.search(parameter(query, "q").unwrap_or_default(), window)
-                    .await?
+            ["search"] => {
+                let text = parameter(query, "q").unwrap_or_default();
+                match parameter(query, "type") {
+                    Some("track") => self.search(text, window).await?,
+                    // GX asks for one page of each kind at the same time.
+                    Some(kinds @ ("playlist" | "playlist,artist,track,album"))
+                        if window.limit <= SEARCH =>
+                    {
+                        self.discovery_search(text, kinds, window).await?
+                    }
+                    _ => return Ok(None),
+                }
             }
             _ => return Ok(None),
         };
@@ -394,6 +403,38 @@ impl Api {
             })
             .collect();
         Ok(page(rows, window, total))
+    }
+
+    async fn discovery_search(&self, text: &str, kinds: &str, window: Window) -> Result<Value> {
+        ensure!(!text.trim().is_empty(), "Search text is empty");
+        let query = [
+            ("q", text.to_owned()),
+            ("type", kinds.to_owned()),
+            ("offset", window.offset.to_string()),
+            ("limit", window.limit.to_string()),
+        ];
+        let answer = self.read("search", &query).await?;
+        let mut result = json!({});
+        for kind in kinds.split(',') {
+            let key = format!("{kind}s");
+            let section = &answer[&key];
+            let items = section["items"]
+                .as_array()
+                .context("Missing Spotify search results")?;
+            let rows = items
+                .iter()
+                .filter(|row| row["uri"].is_string())
+                .filter_map(|row| match kind {
+                    "playlist" => records::playlist(row),
+                    "track" => records::song(row),
+                    "artist" => Some(records::artist(row)),
+                    "album" => Some(records::release(row)),
+                    _ => None,
+                })
+                .collect();
+            result[key] = page(rows, window, count(section));
+        }
+        Ok(result)
     }
 
     async fn search(&self, text: &str, mut window: Window) -> Result<Value> {

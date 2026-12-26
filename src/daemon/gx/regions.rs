@@ -46,7 +46,9 @@ fn region(name: impl Into<String>, input: &'static str, text: impl Into<String>)
 }
 
 /// The regions on the way around the galaxy, and which one each star is in.
-pub fn divide(galaxy: &Galaxy, view: View) -> (Vec<Region>, Vec<Option<usize>>) {
+pub type Division = (Vec<Region>, Vec<Option<usize>>);
+
+pub fn divide(galaxy: &Galaxy, view: View) -> Division {
     match view {
         View::Genre => genres(galaxy),
         View::Released => ranges(galaxy, |star| star.year.map(decade), released),
@@ -87,7 +89,16 @@ fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
     let far = |at: [f32; 2], to: [f32; 2]| (at[0] - to[0]).hypot(at[1] - to[1]);
     let nearest = |star: &Star| {
         let far = |label: usize| far(labels[label].at, star.at);
-        (0..labels.len()).min_by(|a, b| far(*a).total_cmp(&far(*b)))
+        // A strong genre tag is better evidence than a neighboring cluster.
+        let tagged = star
+            .tags
+            .iter()
+            .filter(|(_, weight)| *weight >= super::picker::SURE)
+            .filter_map(|(tag, _)| labels.iter().position(|label| label.name == *tag));
+        let closer = |a: &usize, b: &usize| far(*a).total_cmp(&far(*b));
+        tagged
+            .min_by(closer)
+            .or_else(|| (0..labels.len()).min_by(closer))
     };
     let of = galaxy.stars.iter().map(nearest).collect();
     let regions = labels
@@ -160,6 +171,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_strong_genre_tag_beats_a_nearer_unrelated_cluster() {
+        use crate::daemon::gx::space::Label;
+        let (mut galaxy, _) = demo::galaxy();
+        galaxy.labels = vec![
+            Label {
+                name: "indie folk".into(),
+                at: [1.0, 0.0],
+            },
+            Label {
+                name: "musicals".into(),
+                at: [-1.0, 0.0],
+            },
+        ];
+        galaxy.stars[0].at = [-1.0, 0.0];
+        galaxy.stars[0].tags = vec![("indie folk".into(), 1.0)].into();
+        let (regions, of) = divide(&galaxy, View::Genre);
+        assert_eq!(regions[of[0].unwrap()].name, "indie folk");
     }
 
     #[test]

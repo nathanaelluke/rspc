@@ -75,6 +75,13 @@ pub async fn update_saved_item(uri: &str, remove: bool) -> Result<usize> {
     let session = connection::current().await?;
     library::update_saved(&session, uri, remove).await
 }
+/// How many seconds songs overlap on this Spotify account.
+pub async fn crossfade() -> Result<u8> {
+    Ok(connection::current().await?.crossfade().await?)
+}
+pub async fn set_crossfade(seconds: u8) -> Result<()> {
+    Ok(connection::current().await?.set_crossfade(seconds).await?)
+}
 pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
     if let Some(api) = official::api().await {
         return api.create_playlist(name, &uris).await;
@@ -121,7 +128,11 @@ pub async fn get(
     q: &[(&str, String)],
     exclusions: &crate::config::PlaylistExclusions,
 ) -> Result<Value> {
-    if let Some(api) = official::api().await
+    // Personalized Spotify playlists and listener profiles are absent from
+    // the Web API. Their requests need not wait for a Web API token refresh.
+    if !matches!(path, "personal-search" | "me/following/users")
+        && !path.starts_with("users/")
+        && let Some(api) = official::api().await
         && let Some(answer) = api.get(path, q, exclusions).await?
     {
         return Ok(answer);
@@ -147,7 +158,7 @@ pub async fn get(
         ["albums", id, "tracks"] => catalog::album_tracks(&s, id, paging).await,
         ["artists", id, "albums"] => catalog::artist_albums(&s, id, paging).await,
         ["playlists", id, "tracks"] => playlists::playlist_items(&s, id, q).await,
-        ["search"] => search::search(&s, q).await,
+        ["search" | "personal-search"] => search::search(&s, q).await,
         _ => bail!("unsupported Spotify read: {path}"),
     }
 }

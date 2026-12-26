@@ -27,7 +27,7 @@ const FLIGHT_FRAME: Duration = Duration::from_millis(50);
 /// Radians in a second.
 const TURNING: f64 = 0.12;
 /// So many times faster it turns while the player looks for songs.
-const HURRY: f64 = 7.0;
+const HURRY: f64 = 2.0;
 /// Seconds to get most of the way to another speed.
 const EASE: f64 = 0.5;
 /// Meanwhile a ring of light goes out from the middle every so many seconds,
@@ -45,8 +45,6 @@ const REACH: f64 = 3.0;
 const HALO: f64 = 4.5;
 /// The part of all dots that stars fill at most. Others only give light.
 const FULL: f64 = 0.13;
-/// So many stars next to a click say which region it is.
-const VOTES: usize = 9;
 
 #[derive(Debug)]
 pub struct Map {
@@ -58,6 +56,8 @@ pub struct Map {
     regions: Vec<(GxRegion, Spot)>,
     /// Where the stars are on the screen, and how near.
     seen: Vec<(Point, f64)>,
+    /// Cell owners in drawing order, including the batch markers on top.
+    visible: Vec<usize>,
     /// Since when the stars fly, and from where.
     flight: Option<(Instant, Vec<(Point, f64)>)>,
     angle: f64,
@@ -136,6 +136,7 @@ impl Map {
             stars: Vec::new(),
             regions: Vec::new(),
             seen: Vec::new(),
+            visible: Vec::new(),
             flight: None,
             angle: 0.75,
             turned: None,
@@ -156,6 +157,7 @@ impl Map {
             let from = self.seen.iter().copied().cycle();
             (now, from.take(self.data.stars.len()).collect())
         });
+        self.visible.clear();
         self.arrange();
     }
 
@@ -223,32 +225,44 @@ impl Map {
         Some(&self.regions[*index].0)
     }
 
-    /// The region that most stars next to this place belong to. Its name is
-    /// empty in a galaxy without regions.
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    /// Hit the last frame, including the camera tilt and any flight between views.
+    /// The topmost mark in the clicked cell wins. Only gaps need a nearby star.
     pub fn region_at(&self, at: Position) -> Option<&str> {
         if !self.area.contains(at) {
             return None;
         }
         let view = FIRST_VIEW + self.view as usize;
-        let mut near: Vec<(f64, i32)> = (self.seen.iter().zip(&self.data.stars))
-            .map(|((place, _), star)| (rows_between(*place, at, self.area), star[view]))
-            .filter(|(far, region)| *far <= REACH && (*region >= 0 || self.regions.is_empty()))
-            .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near.truncate(VOTES);
-        let votes = |region: i32| near.iter().filter(|(_, other)| *other == region).count();
-        // The nearest one wins a tie.
-        let (_, region) = near.iter().rev().max_by_key(|(_, region)| votes(*region))?;
-        let region = usize::try_from(*region)
-            .ok()
-            .and_then(|at| self.regions.get(at));
-        Some(region.map_or("", |(region, _)| region.name.as_str()))
+        let mut nearest = None;
+        let mut distance = REACH;
+        for &index in self.visible.iter().rev() {
+            let place = self.seen[index].0;
+            let region = self.data.stars[index][view];
+            if cell(place, self.area) == Some(at) {
+                nearest = Some(region);
+                break;
+            }
+            let far = rows_between(place, at, self.area);
+            if far <= distance && (region >= 0 || self.regions.is_empty()) {
+                nearest = Some(region);
+                distance = far;
+            }
+        }
+        let region = nearest?;
+        if self.regions.is_empty() {
+            return Some("");
+        }
+        Some(&self.regions.get(usize::try_from(region).ok()?)?.0.name)
     }
 
     /// Draws the galaxy. Returns when it needs to be drawn again because it
     /// moves.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) -> Option<Duration> {
         self.names.clear();
+        self.visible.clear();
         if area.height < 4 || area.width < 20 {
             self.area = Rect::default();
             return None;
@@ -277,28 +291,34 @@ impl Map {
         self.turn(scene, busy);
         // Older picks may have been chosen on another version of the map.
         let current = self.version == Some(session.version);
-        let picks: Vec<(&GxPick, Point)> = (scene.batch.iter())
-            .filter_map(|pick| {
-                let star = pick.star.filter(|_| current)?;
-                Some((*pick, self.seen.get(star)?.0))
-            })
-            .collect();
-
-        let playing = (picks.iter())
-            .find(|(pick, _)| Some(pick.id) == scene.playing)
-            .and_then(|(_, at)| cell(*at, area));
-        let mut dots = Dots::new(area);
-        self.paint(area, buf, &mut dots, scene, playing);
-        dots.render(buf);
-
-        for (pick, at) in &picks {
-            let playing = Some(pick.id) == scene.playing;
-            if let Some(at) = cell(*at, area).filter(|_| !playing) {
-                buf.set_string(at.x, at.y, "●", Style::new().fg(look.heard));
+        let picks = scene.batch.iter().filter_map(|pick| {
+            let index = pick.star.filter(|_| current && self.dust.is_none())?;
+            let at = cell(self.seen.get(index)?.0, area)?;
+            Some((index, at, Some(pick.id) == scene.playing))
+        });
+        let mut playing = None;
+        let mut others = Vec::new();
+        for (index, at, active) in picks {
+            if active {
+                playing = Some((index, at));
+            } else {
+                others.push((index, at));
             }
         }
+        let mut dots = Dots::new(area);
+        self.paint(area, buf, &mut dots, scene, playing.map(|(_, at)| at));
+        dots.render(buf);
+        if self.dust.is_none() {
+            self.visible.extend(dots.visible());
+        }
+
+        for (index, at) in others {
+            self.visible.push(index);
+            buf.set_string(at.x, at.y, "○", look.dim);
+        }
         // The song that plays is above all others.
-        if let Some(at) = playing {
+        if let Some((index, at)) = playing {
+            self.visible.push(index);
             buf.set_string(at.x, at.y, "●", look.strong);
         }
         let message = problem.map(|text| write(area, buf, area.height - 1, text, look.text));
@@ -433,7 +453,7 @@ impl Map {
         playing: Option<Position>,
     ) {
         let look = scene.look;
-        let wave = self.wave(scene.now);
+        let wave = (self.pace > 1.0).then(|| self.wave(scene.now));
         // Dust comes out of the dark.
         let shine = 1.0 - self.left(scene.now);
         let size = (usize::from(area.width), usize::from(area.height));
@@ -443,10 +463,17 @@ impl Map {
         let crowd = Crowd::new(fitting, size, (3.0, 1.5));
         let light = |at: Position| {
             let glow = crowd.at((at.x - area.x).into(), (at.y - area.y).into());
-            let glow = 0.19 * shine * step(glow.clamp(0.0, 1.0).powf(0.7), 12);
+            let glow = if glow == 0.0 {
+                0.0
+            } else {
+                0.19 * shine * step(glow.clamp(0.0, 1.0).powf(0.7), 12)
+            };
             let halo = playing.map_or(0.0, |song| {
                 let (x, y) = (at.x.abs_diff(song.x), at.y.abs_diff(song.y));
                 // A cell is twice as high as it is wide.
+                if f64::from(x) >= 2.0 * HALO || f64::from(y) >= HALO {
+                    return 0.0;
+                }
                 let far = (f64::from(x) / 2.0).hypot(y.into());
                 0.3 * step((1.0 - far / HALO).max(0.0).powf(1.5), 12)
             });
@@ -456,7 +483,14 @@ impl Map {
         let behind: Vec<Color> = (look.background.iter())
             .flat_map(|dark| {
                 let light = &light;
-                (area.positions()).map(move |at| mix(*dark, look.bright, light(at)))
+                (area.positions()).map(move |at| {
+                    let part = light(at);
+                    if part == 0.0 {
+                        *dark
+                    } else {
+                        mix(*dark, look.bright, part)
+                    }
+                })
             })
             .collect();
         for (at, color) in area.positions().zip(&behind) {
@@ -484,9 +518,9 @@ impl Map {
             if turn >= if star.fits { fitting } else { others } {
                 continue;
             }
-            let lit = wave(star.spot.far());
+            let lit = wave.as_ref().map_or(0.0, |wave| wave(star.spot.far()));
             if !star.fits {
-                dots.star(*at, faint(*at, 0.12 + 0.6 * lit), lit);
+                dots.star(index, *at, faint(*at, 0.12 + 0.6 * lit), lit + near * 0.01);
                 continue;
             }
             // What is far away is darker.
@@ -498,9 +532,17 @@ impl Map {
                 let part = 0.35 + rare + glow * 0.35;
                 (mix(look.outside, look.heard, part), 1.0)
             };
-            let color = mix(color, look.bright, 0.8 * lit);
-            let color = mix(look.outside, color, shine);
-            dots.star(*at, color, weight + lit);
+            let color = if lit > 0.0 {
+                mix(color, look.bright, 0.8 * lit)
+            } else {
+                color
+            };
+            let color = if shine < 1.0 {
+                mix(look.outside, color, shine)
+            } else {
+                color
+            };
+            dots.star(index, *at, color, weight + lit + near * 0.01);
         }
     }
 }

@@ -784,6 +784,24 @@ async fn clearing_the_queue_wins_against_songs_that_are_being_chosen() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn empty_search_backoff_does_not_block_an_explicit_retry() {
+    let fixture = Fixture::new().await;
+    let galaxy = Galaxy::default();
+    let wishes = Wishes::default();
+    let searched = HashMap::from([(format!("{wishes:?}"), now())]);
+    assert!(
+        !fixture
+            .engine
+            .gx_due((now(), &searched), &galaxy, &wishes, false)
+    );
+    assert!(
+        fixture
+            .engine
+            .gx_due((now(), &searched), &galaxy, &wishes, true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn songs_of_a_genre_do_not_wait_for_the_search() {
     let f = Fixture::new().await;
     f.add("1").await;
@@ -805,4 +823,55 @@ async fn songs_of_a_genre_do_not_wait_for_the_search() {
         }
     }
     assert_eq!(songs(&faint, genre), 0);
+}
+
+/// No credentials or network. Run with cargo test --release --lib -- --ignored measure_picking --nocapture
+#[test]
+#[ignore = "manual release performance measurement"]
+fn measure_picking() {
+    use rand::{SeedableRng, rngs::SmallRng};
+    let (mut galaxy, _) = demo::galaxy();
+    galaxy.stars = galaxy
+        .stars
+        .into_iter()
+        .cycle()
+        .take(10_000)
+        .enumerate()
+        .map(|(i, mut star)| {
+            star.key = format!("song {i}");
+            Arc::make_mut(&mut star.track).uri = Some(format!("spotify:track:{i}"));
+            star
+        })
+        .collect();
+    let wishes = Wishes::default();
+    let history = History::default();
+    let mut rng = SmallRng::seed_from_u64(42);
+    for count in [5, 100, 500] {
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let ask = picker::Ask {
+                wishes: &wishes,
+                count,
+                repeat: false,
+                without: &HashSet::new(),
+                artists: &[],
+                center: None,
+                flow: false,
+            };
+            let start = Instant::now();
+            let batch = picker::next_batch(
+                &galaxy,
+                &ask,
+                &history,
+                &mut Memory::default(),
+                now(),
+                &mut rng,
+            )
+            .unwrap();
+            times.push(start.elapsed().as_micros());
+            assert_eq!(batch.picks.len(), count);
+        }
+        times.sort_unstable();
+        eprintln!("10k stars {count} picks median={}us", times[5]);
+    }
 }

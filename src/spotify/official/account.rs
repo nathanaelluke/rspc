@@ -147,7 +147,10 @@ impl Api {
     }
 
     pub(super) async fn description(&self) -> &'static str {
-        let mut account = self.account.lock().await;
+        // Phone pairing polls diagnostics. It must not wait for a Web API refresh.
+        let Ok(mut account) = self.account.try_lock() else {
+            return "checking approval";
+        };
         account.refresh(&self.file);
         let Some(approval) = &account.approval else {
             return "unofficial";
