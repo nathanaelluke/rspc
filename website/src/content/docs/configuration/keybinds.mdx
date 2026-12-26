@@ -1,0 +1,99 @@
+---
+title: Keybinds
+description: Default keybinds and how to change them
+sidebar:
+    order: 3
+---
+
+Keybinds are set under `keybinds` in `~/.config/rspc/config.ron`. They are vim-like by default. Your own keybinds are added to the defaults and replace whatever was on the same key, in all sections. Set `clear: true` inside `keybinds` if you want to start without any.
+
+How to write keys like `<C-a>` and `<S-Tab>`, and actions like `ExternalCommand`, `Save` and `Rate`, is described in the [rmpc documentation](https://rmpc.mierak.dev/configuration/).
+
+There are four sections:
+
+- `global` works everywhere
+- `navigation` works in lists
+- `queue` only works in the queue
+- `gx` only works in the GX tab. It is new in the `0.2.0` beta.
+
+## Default keybinds
+
+### Global
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `q` | `Quit` | Close the interface, the music keeps playing |
+| `?` | `ShowHelp` | Show all keybinds |
+| `:` | `CommandMode` | Enter command mode |
+| `p` | `TogglePause` | Pause or resume playback |
+| `S` | `Stop` | Stop playback |
+| `>` / `<` | `NextTrack` / `PreviousTrack` | Next or previous track in the queue |
+| `f` / `b` | `SeekForward` / `SeekBack` | Seek within the current track |
+| `.` / `,` | `VolumeUp` / `VolumeDown` | Change volume by `volume_step` |
+| `z` / `x` / `c` / `v` | `ToggleRepeat` / `ToggleRandom` / `ToggleConsume` / `ToggleSingle` | Toggle playback modes |
+| `<Tab>` / `gt` | `NextTab` | Switch to next tab |
+| `<S-Tab>` / `gT` | `PreviousTab` | Switch to previous tab |
+| `1` to `9`, `0` | `SwitchToTabIndex(1..10)` | Switch to tab by position |
+| `oI` / `oo` / `op` / `od` / `oP` | Song info / Outputs / Decoders / Downloads / Partition | Open one of these windows |
+| `<C-u>` / `<C-U>` | `Update` / `Rescan` | Update or rescan MPD's library |
+| `R` | `AddRandom` | Add random tracks to the queue |
+
+These have no key by default: `CrossfadeUp`, `CrossfadeDown`, `SeekToStart`, `ToggleSingleOnOff`, `ToggleConsumeOnOff`, `SwitchToTab("...")`, `Command(command: "...", description: "...")` and `ExternalCommand(...)`. `queue` also has `SortByColumn`.
+
+### Navigation
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `j` / `k` / `h` / `l` (and arrow keys) | `Down` / `Up` / `Left` / `Right` | Move cursor or columns |
+| `<C-w>j/k/h/l` (or `<C-Arrow>`) | `PaneDown` / `PaneUp` / `PaneLeft` / `PaneRight` | Focus an adjacent pane |
+| `gg` / `G` | `Top` / `Bottom` | Jump to top or bottom |
+| `<C-u>` / `<C-d>` | `UpHalf` / `DownHalf` | Jump half a screen |
+| `<C-b>` / `<C-f>` (or `PageUp` / `PageDown`) | `PageUp` / `PageDown` | Jump one screen |
+| `J` / `K` | `MoveDown` / `MoveUp` | Move marked or current items |
+| `<CR>` | `Confirm` | Enter directory or add and play |
+| `<Esc>` / `<C-c>` | `Close` | Close modal or cancel filter |
+| `m` | `Select` | Mark item without moving cursor |
+| `V` | `SelectRange` | Start or finish selecting a range |
+| `<C-Space>` | `InvertSelection` | Invert marked items |
+| `/` / `n` / `N` | `EnterSearch` / `NextResult` / `PreviousResult` | Filter current list |
+| `a` / `A` | `Add` / `AddAll` | Add item or all items to queue |
+| `D` | `Delete` | Delete item, playlist, or remove from Liked Songs |
+| `<C-r>` | `Rename` | Rename playlist |
+| `i` | `FocusInput` | Focus text input box |
+| `oi` | `ShowInfo` | Show info for item under cursor |
+| `<C-z>` | `ContextMenu()` | Open a menu for Liked Songs, saving albums, following artists and playlists |
+| `<C-s>s` / `<C-s>a` | `Save(...)` | Save selected or all items to a playlist |
+| `<C-s>l` | `ToggleLikedSongs` | Toggle selected or marked tracks in Spotify Liked Songs |
+| `<C-s>L` | `AddToLikedSongs(current: true)` | Add the currently playing track to Liked Songs |
+| `r` | `Rate()` | Rate the song |
+| `sr` / `st` / `sa` / `sA` / `sd` / `so` | `Sort(by: Recent \| Title \| Artist \| Album \| Duration \| Original)` | Sort songs in playlists, albums, or Liked Songs |
+| `ss` | `ReverseSort` | Reverse the current view order |
+
+### Queue
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `<CR>` | `Play` | Play track under cursor |
+| `d` / `D` | `Delete` / `DeleteAll` | Remove track or clear queue |
+| `C` | `JumpToCurrent` | Move cursor to playing track |
+| `X` | `Shuffle` | Shuffle the queue |
+
+### GX (`0.2.0` beta)
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `m` / `d` | `NextView` | Cycle the galaxy view forward (`Genre`, `Released`, `Song plays`, `Artist listeners`) |
+| `M` | `PreviousView` | Cycle the galaxy view backward |
+| `D` | `Reset` | Clear all seven text boxes. Comes in `v0.2.0-beta.4`, which is not released yet. |
+
+## Quotes in `Command`
+
+Since `0.2.0-beta.3`, `Command` splits its arguments like a shell does. Names with spaces need quotes:
+
+```ron
+global: {
+    "<C-p>": Command(command: "load \"My Playlist\"", description: "Load My Playlist"),
+}
+```
+
+Single and double quotes both work. Use double quotes if the name has a `'` in it, and `\\` for a backslash. This does not apply to `ExternalCommand`, which already takes a list of arguments.

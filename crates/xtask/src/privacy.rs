@@ -97,6 +97,17 @@ fn check_file(path: &Path, data: &[u8]) -> Vec<Finding> {
                     | "db7c4cbfc4497d4ce805d97ab417c18db2bd87bb835dfb425618fdc2f5fe4a17"
                     | "b892072acdeeb5dfc65a039f3afac80e67a19d1a48ad59df834ccf3fe17897dd"
             ),
+            // Two demos without an account, and a smaller assets/screenshot.png.
+            Some(
+                "website/src/content/docs/assets/gx.png"
+                | "website/src/content/docs/assets/home.png"
+                | "website/src/content/docs/assets/queue.png",
+            ) => matches!(
+                format!("{:x}", Sha256::digest(data)).as_str(),
+                "65cdf49a4bc42b5ab7c4b43a69606cec7dd9e045230ea7fdad67a0f6d5f5f13f"
+                    | "ded67582843aed59a30c6e65e6a5faf2f5b551dfbc5abad2e97ac4530a7f6418"
+                    | "2acf87dcc827a965754779251344b21fb39745f166ff07b93557b4b4f625599d"
+            ),
             _ => false,
         };
         return if reviewed {

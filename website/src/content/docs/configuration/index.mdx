@@ -1,0 +1,78 @@
+---
+title: General configuration
+description: Configuring rspc with RON files and environment variables
+sidebar:
+    order: 1
+---
+
+import { LinkCard } from "@astrojs/starlight/components";
+
+rspc is configured with [RON](https://github.com/ron-rs/ron) files, in the same format as rmpc 0.11. The first time you run it, it writes the default config and theme to:
+
+- `~/.config/rspc/config.ron`
+- `~/.config/rspc/themes/default.ron`
+
+If you have `$XDG_CONFIG_HOME` set, they go there instead of `~/.config`. Use `--config <PATH>` or `-c <PATH>` for a config file somewhere else.
+
+As long as you have not edited `config.ron`, rspc replaces it when a new version has a new default and keeps the old one as `config.ron.old`. Edited files and symlinks are never overwritten.
+
+## Printing the config
+
+```sh
+rspc -- config            # the example config of rspc-ui
+rspc -- config --current  # the config you are using
+```
+
+The example config has `theme: None`, which gives you rmpc's blue and yellow. The config that `rspc` installs has `theme: Some("default")`, which is the grey one.
+
+## Options from rmpc
+
+Most options come from rmpc and work the same way. They are all described in the [rmpc documentation](https://rmpc.mierak.dev/configuration/). These are the ones you are most likely to change:
+
+| Option | Info |
+| --- | --- |
+| `theme` | Name or path of a [theme](/rspc/configuration/theme/) |
+| `volume_step` | How much `VolumeUp` and `VolumeDown` change the volume, `5` by default |
+| `max_fps` | Frames per second at most, `30` by default |
+| `scrolloff`, `wrap_navigation` | Scrolling in lists |
+| `enable_mouse` | Mouse support |
+| `enable_config_hot_reload` | Apply changes without a restart |
+| `album_art` | Size, alignment and method: `Auto`, `Kitty`, `Sixel`, `Iterm2`, `UeberzugWayland`, `UeberzugX11` or `None` |
+| `cache_dir` | Where songs from [YouTube](/rspc/guides/youtube/) are downloaded to |
+| `on_song_change`, `on_resize` | Commands to run when the song or the size of the terminal changes |
+| `tabs` | Tabs and the panes in them |
+
+`address` and `password` do nothing in `~/.config/rspc/config.ron`, because `rspc` always connects the interface to its own daemon. See [Local music](/rspc/guides/local-music/) for how to set the address of MPD.
+
+## Options only in rspc
+
+### `spotify`
+
+Hides playlists and folders and sets the crossfade. See [Spotify configuration](/rspc/configuration/spotify/).
+
+### `song_info_max_aspect_ratio` and `modal_max_aspect_ratio`
+
+These stop the Song info, Selection info, Keybinds and Decoder plugins windows from getting too wide on an ultrawide terminal. Both are `Some(2.0)` by default, which is at most twice as wide as high. Set them to `None` for no limit:
+
+```ron
+song_info_max_aspect_ratio: None,
+modal_max_aspect_ratio: None,
+```
+
+### `GX` and `LikedSongs` panes
+
+You can use all of rmpc's panes in your tabs: `Queue`, `QueueHeader()`, `Artists`, `Albums`, `AlbumArtists`, `Playlists`, `Directories`, `Search`, `AlbumArt`, `Lyrics`, `ProgressBar`, `Volume`, `Cava`, `Property`, `Browser` and `Empty()`.
+
+rspc adds `Pane(LikedSongs)` for your Liked Songs on Spotify and `Pane(GX)` for [GX](/rspc/guides/gx/). `Pane(GX)` is only in the `0.2.0` beta, `v0.1.2` does not have it.
+
+## Environment variables
+
+| Variable | Info |
+| --- | --- |
+| `RSPC_MPD_ADDRESS` | Address or Unix socket of MPD |
+| `RSPC_MPD_PASSWORD` | Password for MPD |
+| `RSPC_MPD_OUTPUT` | Name of the MPD output that rspc should use |
+| `RSPC_SOLOIST_PATH` | Path to `soloist` |
+| `RSPC_SOLOIST_API_KEY` | Soloist API key, used instead of `~/.config/rspc/soloist-api-key` |
+
+The [FAQ](/rspc/faq/) has a list of the other places where rspc keeps its files.

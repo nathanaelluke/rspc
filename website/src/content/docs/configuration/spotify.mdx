@@ -1,0 +1,50 @@
+---
+title: Spotify configuration
+description: Hide folders and playlists and set the crossfade
+sidebar:
+    order: 2
+---
+
+These options go under `spotify` in `~/.config/rspc/config.ron`. If you use an rmpc config with `--config`, you can add `spotify` to that.
+
+```ron
+(
+    theme: Some("default"),
+    spotify: (
+        exclude_folders: ["archive"],
+        exclude_playlists: ["Old Mix"],
+        crossfade: 6,
+    ),
+    // ...
+)
+```
+
+Changes apply without a restart. If there is a mistake in the file, rspc tells you once and keeps using the previous settings until it is fixed.
+
+## `exclude_folders`
+
+Hides playlist folders and everything in them. The default config has `["archive"]` here.
+
+You can use the name of a folder (`"archive"`), its path (`"Music/Old"`) or its Spotify URI (`"spotify:folder:AbC"`). Names and paths are not case sensitive, URIs are.
+
+## `exclude_playlists`
+
+Hides single playlists, by name (`"Old Mix"`, not case sensitive) or by Spotify URI (`"spotify:playlist:XyZ"`).
+
+## `crossfade`
+
+How many seconds two Spotify tracks overlap, from `0` to `12`. Anything above `12` counts as `12`. This comes in `v0.2.0-beta.4`, which is not released yet.
+
+```ron
+spotify: (
+    crossfade: 6,
+),
+```
+
+`0` turns it off. If you leave `crossfade` out, rspc does not touch the setting your Spotify account already has.
+
+Be careful though, because this is a setting of your Spotify account and not only of rspc. Other Spotify apps can pick it up too.
+
+It only works between two Spotify tracks. Local files and streams do not overlap with anything. The last song in the queue is always played to its end. If you change the queue in the last few seconds of a song, the next one can start without an overlap.
+
+You can also change it with the `CrossfadeUp` and `CrossfadeDown` actions or with MPD's `crossfade` command. That lasts until rspc restarts or `config.ron` changes.

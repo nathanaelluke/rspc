@@ -1,0 +1,68 @@
+---
+title: Theme
+description: Change the colors and layout of rspc
+sidebar:
+    order: 4
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+The theme sets the colors, but also the layout, the columns in the queue, the header and the progress bar. The format is the same as in rmpc 0.11.
+
+`theme: Some("<name>")` is looked up in this order:
+
+1. `<config dir>/themes/<name>.ron`
+2. `<config dir>/themes/<name>`
+3. `<config dir>/<name>.ron`
+4. `<config dir>/<name>`
+5. `<name>` as a path, `~` works
+
+You can also pass a file with `rspc -- --theme <FILE>`.
+
+## Default theme
+
+The default theme is `~/.config/rspc/themes/default.ron`. It only uses greys:
+
+| Color | Used for |
+| --- | --- |
+| `#101010` | Background |
+| `#191919` | Top and bottom bar |
+| `#d4d4d4` | Text |
+| `#ffffff` on `#3a3a3a` | Selected row and tab |
+
+## Making your own
+
+<Steps>
+
+1. Copy the default theme:
+    ```sh
+    cp ~/.config/rspc/themes/default.ron ~/.config/rspc/themes/custom.ron
+    ```
+2. Use it in `~/.config/rspc/config.ron`:
+    ```ron
+    theme: Some("custom"),
+    ```
+3. Edit `custom.ron`. With `enable_config_hot_reload` you can see most changes right away. Restart `rspc` if a layout change does not show up.
+
+</Steps>
+
+If you would rather start from rmpc's default theme, `rspc -- theme` prints it.
+
+## Fields
+
+Every field is described in the [rmpc documentation](https://rmpc.mierak.dev/configuration/). These are the main ones:
+
+| Field | Info |
+| --- | --- |
+| `background_color`, `text_color`, `header_background_color` | Colors of the main window |
+| `modal_background_color`, `modal_backdrop` | Windows that open on top |
+| `borders_style`, `highlight_border_style`, `draw_borders`, `join_borders` | Borders |
+| `highlighted_item_style`, `current_item_style` | The song that is playing and the selected row |
+| `preview_label_style`, `preview_metadata_group_style` | Song details in the browser |
+| `tab_bar` | Padding, alignment and styles of the tabs |
+| `progress_bar`, `scrollbar` | Symbols and styles. `scrollbar: None` hides it. |
+| `symbols` | Symbols for `song`, `dir`, `playlist`, `marker` and `ellipsis` |
+| `song_table_format`, `song_table_column_spacing`, `song_table_album_separator` | Columns in the queue |
+| `browser_song_format`, `browser_column_widths` | Columns in the browser |
+| `layout`, `components` | What goes where in the main window |
+| `cava`, `lyrics` | Visualizer and lyrics |

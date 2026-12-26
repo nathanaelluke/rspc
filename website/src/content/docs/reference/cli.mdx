@@ -1,0 +1,84 @@
+---
+title: CLI and command mode
+description: Command line options and command mode
+sidebar:
+    order: 1
+---
+
+`rspc` without anything after it starts the daemon if it is not running and opens the interface. Commands for the player itself, like `play` or `volume`, go after `--`.
+
+## `rspc`
+
+```text
+Usage: rspc [OPTIONS] [-- <FRONTEND_ARGS>...] [COMMAND]
+```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--demo` | Start the [demo](/rspc/try-without-an-account/) |
+| `--local` | Only use MPD, with your rmpc config |
+| `--socket <SOCKET>` | Path of the daemon's Unix socket |
+| `-c, --config <CONFIG>` | Path of the config file |
+| `--frontend <FRONTEND>` | Path of `rspc-ui` |
+| `-h, --help` | Print help |
+| `-V, --version` | Print version |
+
+### Commands
+
+| Command | Description |
+| --- | --- |
+| `daemon` | Run the daemon in the foreground, for example from systemd |
+| `status` | Print what is playing. Does not start the daemon. |
+| `doctor` | Print the state of Spotify, MPD and the audio output, and any errors |
+| `pair` | Pair with a Spotify app over Spotify Connect |
+| `stop` | Stop the daemon and the music |
+| `history <PATH>` | Import your listening history from Spotify into GX, from a `.zip` or a folder (`0.2.0` beta) |
+| `login` | Sign in to Spotify |
+| `help` | Print help for `rspc` or a command |
+
+### `rspc login`
+
+| Option | Description |
+| --- | --- |
+| `--catalog` | Only sign in for the library and not for playback. Run `rspc stop` first. |
+| `--repair` | Restart Soloist and renew the login. Stops the music. |
+| `--new-key` | Enter a different Soloist API key. Stops the music. |
+| `--official` | Use Spotify's Web API for the library, playlists and search. [Needs an app of your own.](/rspc/spotify-setup/#using-spotifys-web-api) |
+| `--no-official` | Stop using Spotify's Web API |
+
+## `rspc-ui`
+
+Everything after `--` is passed to `rspc-ui`. Use this in scripts or for keybinds in your window manager:
+
+```sh
+rspc -- togglepause
+rspc -- add /path/to/song.flac
+rspc -- add https://example.org/stream
+rspc -- volume +5
+rspc -- remote switchtab "Queue"
+```
+
+These are the commands. `rspc -- help` explains them, and most are also in the [rmpc CLI reference](https://rmpc.mierak.dev/configuration/).
+
+| | |
+| --- | --- |
+| Playback | `play`, `pause`, `unpause`, `togglepause`, `stop`, `next`, `prev`, `seek`, `volume`, `repeat`, `random`, `single`, `consume`, `togglerepeat`, `togglerandom`, `togglesingle`, `toggleconsume`, `status`, `song` |
+| Queue | `clear`, `add`, `addrandom`, `save`, `load`, `queue` |
+| [YouTube](/rspc/guides/youtube/) | `addyt`, `searchyt` |
+| MPD | `listall`, `update`, `rescan`, `outputs`, `toggleoutput`, `enableoutput`, `disableoutput`, `decoders`, `mount`, `unmount`, `listmounts`, `listpartitions`, `sticker` |
+| Config | `config`, `theme`, `albumart`, `lyricsindex`, `debuginfo`, `version` |
+| Running instance | `remote` with `keybind`, `switchtab`, `query`, `status`, `set` or `indexlrc`, and `sendmessage` |
+
+## Command mode
+
+Press `:` in the interface to run most of these commands without leaving it:
+
+```text
+:volume +10
+:load "Chill Mix"
+:addyt https://www.youtube.com/watch?v=...
+```
+
+You can put these on a key too, see [Quotes in `Command`](/rspc/configuration/keybinds/#quotes-in-command).

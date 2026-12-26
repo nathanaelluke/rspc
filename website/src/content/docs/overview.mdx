@@ -1,0 +1,48 @@
+---
+title: Overview
+description: Overview of rspc features and how it works
+---
+
+I like rmpc's interface, but most of my music is on Spotify. rspc keeps that interface and adds Spotify to it, next to the local files and streams that MPD plays. Everything goes in the same queue.
+
+The latest stable release is `v0.1.2`. GX is only in the `0.2.0` beta for now. Crossfade comes in `v0.2.0-beta.4`, which is not released yet.
+
+## Features
+
+- Spotify tracks, local files and HTTP/HTTPS streams in one queue
+- Browse your saved albums, followed artists, Liked Songs and playlists from Spotify, as well as local directories and playlists
+- Music keeps playing after you close the interface
+- Album cover art if your terminal supports Kitty, Sixel or iTerm2, or via Überzug++
+- Cava visualizer and synchronized lyrics from `.lrc` files
+- Layout, tabs, keybinds and theme can all be changed in RON files
+- Sort the songs in playlists, albums and Liked Songs. The order is remembered for each of them.
+- Play audio from YouTube, SoundCloud and NicoVideo through `yt-dlp`. This needs MPD.
+- GX, a 3D galaxy of songs you know and songs you do not, which can add similar songs to the queue (`0.2.0` beta)
+- Crossfade between Spotify tracks (`0.2.0-beta.4`)
+- Command line interface for scripts and window manager keybinds
+
+## Interface
+
+![rspc queue tab showing album cover art on the left and the track table on the right](./assets/queue.png)
+
+This is the Queue tab, which rspc opens with. The other tabs are `Artists`, `Liked Songs`, `Albums`, `Playlists`, `Directories` and `Search`. The `0.2.0` beta also has `GX`.
+
+Playback runs in a daemon that is separate from the interface (`rspc-ui`), so you can close the window and the music keeps playing. Run `rspc` again to get the interface back.
+
+## How rspc relates to rmpc
+
+`rspc-ui` is derived from [rmpc](https://github.com/mierak/rmpc) 0.11. It uses the same format for `config.ron` and theme files, so you can bring your existing layout, keybinds and theme.
+
+The `rspc` daemon speaks the MPD protocol over a Unix socket and `rspc-ui` connects to it like it would to MPD.
+
+If you do not want Spotify at all, `rspc --local` connects `rspc-ui` straight to your MPD server and uses `~/.config/rmpc/config.ron`.
+
+## Soloist, librespot, and MPD
+
+Spotify tracks are played by Soloist, Spotify's official headless Connect player. You need Spotify Premium and your own [Soloist API key](/rspc/spotify-setup/) for it.
+
+Your library and the Spotify session are handled with protocol libraries from [librespot](https://github.com/librespot-org/librespot). If you would rather have your library, playlists and search read through Spotify's Web API, there is `rspc login --official`.
+
+Local files and streams are played by MPD `0.24` or newer. rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. You do not need MPD if you only listen to Spotify. There is a short gap when the queue moves between Spotify and MPD.
+
+rspc is not affiliated with Spotify, rmpc or librespot.

@@ -1,0 +1,47 @@
+---
+title: Local music and streams
+description: Playing local files and radio streams through MPD alongside Spotify
+sidebar:
+    order: 2
+---
+
+Local files and HTTP/HTTPS streams are played by [MPD](https://www.musicpd.org/) and go in the same queue as your Spotify tracks. You need MPD `0.24` or newer.
+
+## Connecting to MPD
+
+rspc looks for the address and password of MPD in this order:
+
+1. `RSPC_MPD_ADDRESS` and `RSPC_MPD_PASSWORD`
+2. `address` and `password` in `~/.config/rmpc/config.ron`, or in the file you pass with `--config`
+3. `127.0.0.1:6600` without a password
+
+rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. It takes an enabled output from the `default` partition. Set `RSPC_MPD_OUTPUT` to the name of an output if it takes the wrong one.
+
+There is a short gap when the queue moves between Spotify and MPD.
+
+## Finding your music
+
+Your files are under `Local Files` in the Directories tab and your MPD playlists are under `Local Playlists` in the Playlists tab. They also show up in Search, Albums and Artists since `v0.1.2`. If a song is both on Spotify and on your disk, the local one is used.
+
+You can add files and streams from the command line as well:
+
+```sh
+rspc -- add /path/to/song.flac
+rspc -- add https://example.org/stream
+```
+
+MPD can only play files from outside its `music_directory` if you connect to it with a Unix socket and not an IP address.
+
+## Without Spotify
+
+With `--local`, rspc is just an MPD client. It uses your normal MPD queue and `~/.config/rmpc/config.ron`.
+
+```sh
+rspc --local
+```
+
+Arguments for `rspc-ui` go after `--`:
+
+```sh
+rspc --local -- --config ~/.config/rmpc/config.ron
+```

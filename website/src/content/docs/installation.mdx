@@ -1,0 +1,117 @@
+---
+title: Installation
+description: How to install rspc on Linux and Apple Silicon macOS
+---
+
+import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
+
+rspc runs on Linux (`x86-64` and `AArch64`) and on Apple Silicon Macs with macOS 13 or newer. There is no Windows version and WSL is not tested. Spotify playback does not work on Intel Macs.
+
+The latest stable release is `v0.1.2`. If you want the GX tab you need the `0.2.0` beta. Crossfade comes in `v0.2.0-beta.4`, which is not released yet.
+
+## Steps
+
+<Steps>
+
+1. Install rspc using one of the [methods below](#installation-methods).
+2. Install and start [MPD](https://www.musicpd.org/) `0.24` or newer if you want to play local files, radio streams or audio from YouTube. You can skip this if you only use Spotify.
+3. Run `rspc`. It asks for what it needs to connect to Spotify, see [Spotify setup](/rspc/spotify-setup/). Press `Enter` at the prompt if you only want local music.
+
+</Steps>
+
+## Installation methods
+
+<Tabs>
+    <TabItem label="Homebrew">
+        This installs the stable release (`v0.1.2`) together with Soloist:
+
+        ```sh
+        brew install --cask nathanaelluke/tap/rspc
+        ```
+
+        The `0.2.0` beta is a separate cask. Remove the stable one first:
+
+        ```sh
+        rspc stop
+        brew uninstall --cask rspc
+        brew install --cask nathanaelluke/tap/rspc@beta
+        ```
+
+        To update the beta:
+
+        ```sh
+        rspc stop
+        brew update
+        brew upgrade --cask rspc@beta
+        ```
+    </TabItem>
+    <TabItem label="Nix">
+        The flake builds `rspc` together with Soloist:
+
+        ```sh
+        nix profile add github:nathanaelluke/rspc#rspc
+        ```
+
+        For a beta, remove the previous package first and put the tag in the flake URL:
+
+        ```sh
+        nix profile add github:nathanaelluke/rspc/v0.2.0-beta.3#rspc
+        ```
+
+        There is also a development shell if you have a checkout:
+
+        ```sh
+        nix develop
+        ```
+    </TabItem>
+    <TabItem label="Prebuilt binaries">
+        Download the archive for your platform and `SHA256SUMS` from the [GitHub Releases page](https://github.com/nathanaelluke/rspc/releases).
+
+        Verify the checksum before unpacking:
+
+        ```sh
+        sha256sum -c SHA256SUMS --ignore-missing
+        ```
+
+        Unpack the archive and put `rspc` and `rspc-ui` in the same directory on your `PATH`, for example `~/.local/bin`.
+
+        You also need:
+
+        - OpenSSL 3
+        - On Linux, `glibc` 2.35 or newer for `x86-64` and 2.39 or newer for `AArch64`
+        - [Soloist](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates) on your `PATH`, preferably `1.4` or newer. It is available as the `spotify-soloist` Homebrew cask and as `spotify-soloist-bin` on the AUR. If you keep it somewhere else, set `RSPC_SOLOIST_PATH`.
+    </TabItem>
+    <TabItem label="From source">
+        You need the [Rust toolchain](https://www.rust-lang.org/tools/install), `pkg-config`, the OpenSSL 3 development headers and `git`. If you use Nix, `nix develop` has all of them.
+
+        ```sh
+        git clone https://github.com/nathanaelluke/rspc.git
+        cd rspc
+        make build install
+        ```
+
+        `make install` puts both `rspc` and `rspc-ui` in `~/.local/bin`. Pass `PREFIX=/your/path` to install somewhere else. Without `make`:
+
+        ```sh
+        cargo build --release --locked -j1 -p rspc -p rspc-ui
+        ./scripts/install.sh --prefix "$HOME/.local"
+        ```
+
+        Soloist is not included when you build from source. Install `1.4` or newer on your `PATH` or set `RSPC_SOLOIST_PATH`.
+    </TabItem>
+</Tabs>
+
+## Upgrading
+
+The old daemon keeps running after an upgrade, so stop it once:
+
+```sh
+rspc stop
+rspc
+```
+
+This also stops the music. Your config in `~/.config/rspc/` is kept. If you never edited `config.ron`, rspc replaces it with the new default and saves the old one as `config.ron.old`.
+
+<Aside type="caution">
+    Soloist builds expire after 90 days. If Spotify stops playing after a few months, update Soloist, for example with `brew reinstall --cask spotify-soloist` or your AUR helper. Use `1.4` or newer, older versions show your API key on their command line.
+</Aside>

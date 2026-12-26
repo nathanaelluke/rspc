@@ -1,0 +1,318 @@
+/* The greys of config/themes/default.ron. */
+:root {
+    --sl-content-width: 54rem;
+    --sl-sidebar-width: 18rem;
+    /* Two lines: the status bar and the tabs. */
+    --sl-nav-height: 4.5rem;
+    --sl-text-h1: 1.75rem;
+    --sl-text-h2: 1.375rem;
+    --sl-text-h3: 1.125rem;
+    --sl-text-h4: 1rem;
+
+    --sl-color-white: #ffffff;
+    --sl-color-gray-1: #eeeeee;
+    --sl-color-gray-2: #d4d4d4;
+    --sl-color-gray-3: #a0a0a0;
+    --sl-color-gray-4: #707070;
+    --sl-color-gray-5: #3a3a3a;
+    --sl-color-gray-6: #1e1e1e;
+    --sl-color-gray-7: #191919;
+    --sl-color-black: #101010;
+    --sl-color-accent-low: #252525;
+    --sl-color-accent: #b0b0b0;
+    --sl-color-accent-high: #ffffff;
+    --sl-color-bg-nav: #191919;
+    --sl-color-bg-sidebar: #101010;
+    --sl-color-text-invert: #101010;
+}
+
+:root[data-theme="light"] {
+    --sl-color-white: #101010;
+    --sl-color-gray-1: #252525;
+    --sl-color-gray-2: #3a3a3a;
+    --sl-color-gray-3: #595959;
+    --sl-color-gray-4: #858585;
+    --sl-color-gray-5: #c4c4c4;
+    --sl-color-gray-6: #eeeeee;
+    --sl-color-gray-7: #f5f5f5;
+    --sl-color-black: #ffffff;
+    --sl-color-accent-low: #e2e2e2;
+    --sl-color-accent: #3a3a3a;
+    --sl-color-accent-high: #101010;
+    --sl-color-bg-nav: #f5f5f5;
+    --sl-color-bg-sidebar: #ffffff;
+    --sl-color-text-invert: #ffffff;
+}
+
+*,
+*::before,
+*::after {
+    border-radius: 0 !important;
+    transition: none !important;
+}
+@media screen {
+    *,
+    *::before,
+    *::after {
+        box-shadow: none !important;
+    }
+}
+::selection {
+    background: var(--sl-color-gray-4);
+    color: var(--sl-color-black);
+}
+html {
+    scrollbar-color: var(--sl-color-gray-4) var(--sl-color-black);
+}
+
+/* Header.astro draws its own bars from edge to edge. */
+header.header {
+    padding: 0 !important;
+    border: 0;
+}
+.site-title {
+    font-size: 1em;
+}
+site-search button[data-open-modal] {
+    width: auto;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--sl-color-gray-3);
+    font-size: 1em;
+}
+site-search button[data-open-modal]:hover {
+    color: var(--sl-color-white);
+}
+site-search button[data-open-modal] > svg {
+    display: none;
+}
+site-search button[data-open-modal] > span {
+    display: block !important;
+}
+site-search button[data-open-modal] > kbd {
+    font-family: inherit;
+    padding: 0;
+    background: none;
+    font-size: 1em;
+    color: var(--sl-color-gray-4);
+}
+starlight-theme-select label {
+    --sl-select-width: 8ch !important;
+    font-size: 1em;
+}
+starlight-theme-select svg {
+    display: none !important;
+}
+starlight-theme-select select {
+    padding: 0;
+    margin: 0;
+}
+.sl-menu-button {
+    top: 0.25rem;
+    width: 1.75rem;
+    height: 1.75rem;
+    padding: 0.25rem;
+    background: var(--sl-color-gray-5);
+    color: var(--sl-color-white);
+}
+
+/* The selected row, as in the queue. */
+.sidebar-content a,
+.sidebar-content .large {
+    font-size: var(--sl-text-sm);
+    font-weight: 400;
+}
+.sidebar-content a.large {
+    color: var(--sl-color-gray-2);
+}
+.sidebar-content a:hover {
+    color: var(--sl-color-white);
+}
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:hover {
+    background-color: var(--sl-color-gray-5);
+    color: var(--sl-color-white);
+    font-weight: 700;
+}
+.sidebar-content details {
+    margin-block: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--sl-color-gray-5);
+}
+.sidebar-content summary .large {
+    color: var(--sl-color-gray-3);
+}
+.sidebar-content summary svg {
+    display: none;
+}
+.sidebar-content summary::after {
+    content: "+";
+    color: var(--sl-color-gray-3);
+}
+.sidebar-content details[open] > summary::after {
+    content: "-";
+}
+.sidebar-content details ul li {
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+.right-sidebar-panel h2 {
+    font-size: var(--sl-text-sm);
+}
+
+.sl-markdown-content .sl-heading-wrapper.level-h2 {
+    margin-top: 2.5rem;
+    padding-bottom: 0.25rem;
+    border-bottom: 1px solid var(--sl-color-gray-5);
+}
+.sl-markdown-content .sl-anchor-link {
+    display: none;
+}
+.sl-markdown-content :not(pre) > code {
+    padding: 0.05em 0.35em;
+    background: var(--sl-color-gray-6);
+    font-size: 0.875em;
+}
+.sl-markdown-content :is(h1, h2, h3, h4) > code {
+    padding: 0;
+    background: none;
+    font-size: 1em;
+}
+.sl-markdown-content img {
+    border: 1px solid var(--sl-color-gray-5);
+}
+.content-panel + .content-panel {
+    border-top: 0;
+    padding-top: 0;
+}
+
+/* A pane with its name on the border. */
+.starlight-aside {
+    position: relative;
+    margin-top: 1.75rem !important;
+    padding: 1rem;
+    border: 1px solid var(--sl-color-gray-4);
+    background: none;
+}
+.starlight-aside__title {
+    position: absolute;
+    top: -0.85em;
+    left: 1ch;
+    padding-inline: 1ch;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-white);
+    font-size: 1em;
+}
+.starlight-aside__title svg {
+    display: none;
+}
+
+/* Numbers without circles or a line between them. */
+.sl-steps > li {
+    padding-inline-start: 3ch !important;
+}
+.sl-steps > li::before {
+    content: counter(steps-counter) "." !important;
+    width: auto !important;
+    background: none !important;
+    text-align: start !important;
+    font-size: 1em !important;
+    font-weight: 400 !important;
+    line-height: inherit !important;
+}
+.sl-steps > li::after {
+    display: none !important;
+}
+
+/* The app's tabs. */
+starlight-tabs [role="tablist"] {
+    border-bottom: 1px solid var(--sl-color-gray-5) !important;
+}
+starlight-tabs .tab {
+    margin: 0 !important;
+    white-space: nowrap;
+}
+starlight-tabs .tab > [role="tab"] {
+    padding: 0.1rem 1ch !important;
+    border: 0 !important;
+}
+starlight-tabs .tab > [role="tab"][aria-selected="true"] {
+    background: var(--sl-color-gray-5);
+}
+
+.pagination-links:not(:has(a)) {
+    display: none;
+}
+.pagination-links {
+    padding-top: 1rem;
+    border-top: 1px solid var(--sl-color-gray-5);
+}
+.pagination-links a {
+    padding: 0;
+    border: 0;
+    color: var(--sl-color-gray-3);
+}
+.pagination-links svg {
+    display: none;
+}
+.pagination-links .link-title {
+    font-size: 1em;
+}
+.pagination-links a:hover .link-title {
+    text-decoration: underline;
+}
+
+/* The word instead of an icon in a box. */
+.expressive-code .copy button {
+    width: auto !important;
+    height: auto !important;
+    padding: 0 0.5ch !important;
+    background: var(--sl-color-gray-6) !important;
+    color: var(--sl-color-gray-3);
+    font: inherit;
+    font-size: var(--sl-text-sm);
+}
+.expressive-code .copy button:hover {
+    color: var(--sl-color-white);
+}
+.expressive-code .copy button::before,
+.expressive-code .copy button div {
+    display: none !important;
+}
+.expressive-code .copy button::after {
+    content: "copy" !important;
+    position: static !important;
+    margin: 0 !important;
+    background: none !important;
+    mask: none !important;
+    -webkit-mask: none !important;
+}
+
+#starlight__search {
+    --sl-search-corners: 0;
+    --pagefind-ui-border-radius: 0;
+    --pagefind-ui-border-width: 1px;
+}
+
+/* Room for the front page's two panes. */
+:root[data-has-hero] {
+    --sl-content-width: 84rem;
+}
+
+site-search dialog {
+    background: var(--sl-color-gray-6);
+    border: 1px solid var(--sl-color-gray-4);
+}
+site-search dialog::backdrop {
+    background: rgb(0 0 0 / 0.5) !important;
+    backdrop-filter: none !important;
+}
+:focus-visible {
+    outline: 1px solid var(--sl-color-white);
+}
+
+site-search button[data-open-modal] kbd {
+    font-family: inherit;
+}

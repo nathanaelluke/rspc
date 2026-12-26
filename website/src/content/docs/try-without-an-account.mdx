@@ -1,0 +1,31 @@
+---
+title: Try without an account
+description: Try rspc without a Spotify account or MPD
+---
+
+rspc has a demo mode that works offline. You do not need a Spotify account, a Soloist API key or MPD for it.
+
+```sh
+rspc --demo
+```
+
+The songs, albums, artists, playlists and listening history in it are all made up.
+
+## What you can try
+
+- The Queue, Artists, Liked Songs, Albums, Playlists and Search tabs
+- Adding, moving, deleting and shuffling songs in the queue, and the repeat, random, single and consume modes
+- Your own keybinds, layout and theme
+- The GX tab, if you have the `0.2.0` beta
+- `rspc --demo status`, `rspc --demo doctor` and `rspc --demo stop`
+
+`login`, `pair` and `history` are disabled, because they would change your real login or listening history.
+
+## Files
+
+The demo uses your real `~/.config/rspc/config.ron` and theme. Everything else is kept apart from your normal rspc:
+
+- The socket is `rspc-demo/mpd.sock` instead of `rspc/mpd.sock`
+- The queue is saved in `~/.local/state/rspc/demo-queue.json`
+- The log is `demo.log`
+- Listening history is not saved

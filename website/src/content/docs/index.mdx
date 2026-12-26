@@ -1,0 +1,26 @@
+---
+title: rspc
+description: A terminal music player for Spotify, local files and streams
+template: splash
+hero:
+    title: rspc
+---
+
+import FrontPage from "../../components/FrontPage.astro";
+import home from "./assets/home.png";
+
+<FrontPage
+    title="Rusty Spotify Player Client"
+    text="rspc is a terminal music player for Spotify, local files and streams. It is based on rmpc and looks and works a lot like it."
+    image={home}
+    alt="Screenshot of the GX tab while a song from Blade Runner is playing"
+    rows={[
+        { text: "Overview", note: "What it can do", link: "/rspc/overview/" },
+        { text: "Installation", note: "Linux and macOS", link: "/rspc/installation/" },
+        { text: "Spotify setup", note: "Needs Premium", link: "/rspc/spotify-setup/" },
+        { text: "Demo", note: "Works without an account", link: "/rspc/try-without-an-account/" },
+        { text: "Configuration", note: "Options, keybinds and theme", link: "/rspc/configuration/" },
+        { text: "GX", note: "Find new music", link: "/rspc/guides/gx/" },
+        { text: "FAQ", note: "Common questions", link: "/rspc/faq/" },
+    ]}
+/>
