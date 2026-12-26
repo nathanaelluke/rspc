@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -175,13 +175,21 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
         serde_json::to_writer(&mut text, play)?;
         text.push(b'\n');
     }
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(path)?
-        .write_all(&text)
-        .context("write the listening history")
+        .open(path)?;
+    // A line that was cut short must not take the next one with it.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)?;
+    }
+    if last != *b"\n" {
+        text.insert(0, b'\n');
+    }
+    file.write_all(&text).context("write the listening history")
 }
 
 /// One entry of either download that Spotify offers: the full streaming
@@ -374,6 +382,8 @@ mod tests {
             .open(&path)
             .unwrap();
         file.write_all(b"{\"at\":17").unwrap();
+        // The line that was cut short does not take the next one with it.
+        history.add(play(1_710_000_200, "C", 200_000)).unwrap();
         let loaded = History::load(Some(path));
         assert_eq!(loaded.songs(), history.songs());
         let a = &loaded.songs()[&key("A", "Fixture")];

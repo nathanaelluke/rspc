@@ -679,6 +679,135 @@ fn recommendations_after_natural_end_do_not_take_over_the_rspc_queue() {
 }
 
 #[test]
+fn a_recommendation_that_comes_early_is_the_end_of_the_song() {
+    // After a seek, the next song may be here before the new position is.
+    let upcoming = |source: &str| {
+        json!({"type":"queue_changed","previous":[],"upcoming":[
+            {"source":source,"item":{"uri":"spotify:track:next"}}]})
+    };
+    let next = json!({"type":"track_changed","item":{"uri":"spotify:track:next"}});
+    let mut state = playing();
+    state.position = 100;
+    state.at = None;
+    assert!(state.event(&upcoming("autoplay")).is_empty());
+    let events = state.event(&next);
+    assert!(matches!(events[..], [AudioEvent::Ended { request: 7 }]));
+    assert_eq!(state.request, 7);
+
+    // What someone lined up on another device is not a recommendation.
+    let mut state = playing();
+    state.position = 100;
+    state.at = None;
+    state.event(&upcoming("queue"));
+    let events = state.event(&next);
+    assert!(matches!(events[..], [AudioEvent::ExternalState { .. }]));
+
+    // The next song has its own recommendations.
+    let mut state = playing();
+    state.event(&upcoming("autoplay"));
+    state.reserve("spotify:track:b", 8);
+    assert!(state.recommended.is_empty());
+}
+
+#[test]
+fn an_idle_player_close_to_the_end_is_done() {
+    for (position, status, done) in [
+        (298_000, "idle", true),
+        (291_000, "idle", true),
+        (150_000, "idle", false),
+        (298_000, "paused", false),
+        (299_900, "paused", true),
+        (298_000, "buffering", false),
+    ] {
+        let mut state = playing();
+        state.duration = 300_000;
+        state.position = position;
+        state.at = None;
+        let events = state.event(&json!({"type":"playback_changed","status":status}));
+        let ended = |event: &AudioEvent| matches!(event, AudioEvent::Ended { .. });
+        assert_eq!(events.iter().any(ended), done, "{position} {status}");
+    }
+}
+
+#[test]
+fn only_a_player_that_stays_idle_has_dropped_the_song() {
+    let mut state = playing();
+    state.reserve("spotify:track:b", 8);
+    let later = |state: &mut State| state.at = Instant::now().checked_sub(DROPPED);
+    later(&mut state);
+    assert!(!state.dropped(), "it is still loading");
+    state.event(&json!({"type":"playback_changed","status":"idle"}));
+    assert!(!state.dropped(), "it may still begin");
+    later(&mut state);
+    assert!(state.dropped());
+    state.manual_pause = true;
+    assert!(!state.dropped());
+    state.manual_pause = false;
+    state.event(&json!({"type":"playback_state","status":"playing","is_active":true,"item":{"uri":"spotify:track:b"}}));
+    later(&mut state);
+    assert!(!state.dropped());
+}
+
+#[tokio::test]
+async fn a_dropped_song_is_asked_for_once_more() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let auth = json!({"type":"auth_state","logged_in":true,"is_active":true});
+        socket
+            .send(Message::Text(auth.to_string().into()))
+            .await
+            .unwrap();
+        let mut plays = 0;
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            let mut replies = vec![json!({"type":"command_result","command":command["command"]})];
+            if command["command"] == "play" {
+                assert_eq!(command["uri"], "spotify:track:test");
+                plays += 1;
+                replies.push(json!({"type":"playback_changed","status":"idle"}));
+            }
+            for reply in replies {
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            if plays == 2 {
+                return;
+            }
+        }
+        panic!("the song was not asked for again");
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let (tx, _updates) = mpsc::unbounded_channel();
+    let soloist = Soloist::from_socket(3, socket, None, None, tx);
+    let until = async |what: &dyn Fn(&State) -> bool| {
+        while !what(&soloist.state.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    until(&|state| state.logged_in).await;
+    soloist.reserve("spotify:track:test", 10_000).unwrap();
+    soloist.load("spotify:track:test", None).await.unwrap();
+    until(&|state| state.status == "idle").await;
+    // Not before the player had its time.
+    soloist.ask_again().await.unwrap();
+    assert!(!soloist.state.lock().unwrap().repeated);
+    soloist.state.lock().unwrap().at = Instant::now().checked_sub(DROPPED);
+    soloist.ask_again().await.unwrap();
+    assert!(soloist.state.lock().unwrap().repeated);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
 fn finishing_queue_accepts_the_next_local_track_and_a_later_explicit_remote_resume() {
     let mut state = playing();
     state.position = state.duration;

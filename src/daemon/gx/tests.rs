@@ -148,6 +148,54 @@ async fn songs_fit_what_was_typed_when_they_were_asked_for() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_best_songs_so_far_come_while_the_search_goes_on() {
+    let mut f = Fixture::new().await;
+    f.send(&["clear"]).await;
+    f.send(&["rspc_gx_set", "released", "1990 to 1993"]).await;
+    f.until("an answer", async |f: &Fixture| {
+        let state = f.engine.gx.state();
+        state.galaxy.is_some() && state.answered == state.asked && state.asked > 0
+    })
+    .await;
+    // Only the test says when the search is over.
+    f.tasks.shutdown().await;
+    f.tasks.spawn(Arc::clone(&f.engine).gx_feeder());
+    let fresh = {
+        let (galaxy, inputs) = {
+            let mut state = f.engine.gx.state();
+            state.searching = true;
+            (state.galaxy.clone().unwrap(), state.saved.inputs.clone())
+        };
+        f.engine.gx.fresh(&galaxy, &Gx::wishes(&inputs))
+    };
+    let first = picker::choice(fresh);
+    assert!((1..19).contains(&first), "{first}");
+    f.send(&["rspc_gx_add", "30"]).await;
+    f.until("the first songs", async |f: &Fixture| {
+        f.queue().await.len() == first
+    })
+    .await;
+    // The same map gives no more.
+    f.engine.gx.feed.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.queue().await.len(), first);
+    // The next one does.
+    let galaxy = f.engine.gx.state().galaxy.clone().unwrap();
+    f.engine.gx_publish(galaxy);
+    f.until("more songs", async |f: &Fixture| {
+        (first + 1..30).contains(&f.queue().await.len())
+    })
+    .await;
+    f.engine.gx.state().searching = false;
+    f.engine.gx.feed.notify_one();
+    f.until("all songs", async |f: &Fixture| f.queue().await.len() == 30)
+        .await;
+    let planned = f.planned();
+    let songs: HashSet<_> = planned.iter().map(|song| &song.pick.uri).collect();
+    assert_eq!(songs.len(), 30);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_song_from_the_galaxy_replaces_the_current_one() {
     let f = Fixture::new().await;
     f.send(&["rspc_gx"]).await;
@@ -195,7 +243,7 @@ async fn a_song_from_the_galaxy_replaces_the_current_one() {
             let right = |song: &Planned| song.id == last && song.pick.heard == heard;
             assert!(f.planned().iter().any(right));
         }
-        let map = f.engine.gx.stars();
+        let map: serde_json::Value = serde_json::from_str(&f.engine.gx.stars()).unwrap();
         for star in map["stars"].as_array().unwrap() {
             assert_eq!(star[3] == 1, (star[2] == 1) == heard);
         }
@@ -566,5 +614,106 @@ async fn plays_are_remembered_and_the_map_is_described() {
         gx["heard"].as_u64().unwrap() + gx["new"].as_u64().unwrap(),
         stars.len() as u64
     );
+
+    // A report must not say who or what someone listens to.
+    f.send(&["rspc_gx_set", "sound", "somebody's name"]).await;
+    f.send(&["rspc_gx_set", "released", "1990-"]).await;
+    let report = f.engine.diagnostics().await;
+    assert!(!report.contains("somebody"), "{report}");
+    for line in ["gx_endless: 1", "gx_vibe: 1", "gx_released: 1990-"] {
+        assert!(report.lines().any(|other| other == line), "{report}");
+    }
+    let map = format!("gx_map: {}", stars.len());
+    assert!(report.lines().any(|line| line == map), "{report}");
     drop(f.tasks);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_in_gx_does_not_stop_the_player() {
+    use std::sync::atomic::AtomicU32;
+    let f = Fixture::new().await;
+    f.engine.gx.state().searching = true;
+    let runs = Arc::new(AtomicU32::new(0));
+    let part = keep_running(Arc::clone(&f.engine), |engine| {
+        let runs = Arc::clone(&runs);
+        async move {
+            // A lock that is held at that time must not stay closed.
+            let _state = engine.gx.state();
+            assert!(runs.fetch_add(1, Ordering::Relaxed) > 0, "expected");
+        }
+    });
+    part.await;
+    assert_eq!(runs.load(Ordering::Relaxed), 2);
+    assert!(!f.engine.gx.state().searching);
+    assert!(f.engine.gx.snapshot()["problem"].is_string());
+    f.send(&["clear"]).await;
+    f.add("5").await;
+    assert!(f.engine.gx.snapshot()["problem"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_wish_ends_the_search_unless_songs_wait_for_it() {
+    let mut f = Fixture::new().await;
+    f.tasks.shutdown().await;
+    let ends = |asked| {
+        let engine = Arc::clone(&f.engine);
+        tokio::spawn(async move { engine.gx_moved_on(asked).await })
+    };
+    let asked = || f.engine.gx.state().asked;
+    f.send(&["rspc_gx_set", "sound", "jazz"]).await;
+    let search = ends(asked());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The number of songs changes nothing about the search.
+    f.send(&["rspc_gx_set", "songs", "7"]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!search.is_finished());
+    f.send(&["rspc_gx_set", "sound", "folk"]).await;
+    search.await.unwrap();
+
+    let search = ends(asked());
+    f.send(&["rspc_gx_add"]).await;
+    f.send(&["rspc_gx_set", "sound", "metal"]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!search.is_finished());
+    // Whoever clears the queue does not wait for its songs anymore.
+    f.send(&["clear"]).await;
+    search.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_the_queue_wins_against_songs_that_are_being_chosen() {
+    let f = Fixture::new().await;
+    f.add("1").await;
+    for _ in 0..30 {
+        f.send(&["rspc_gx_add", "60"]).await;
+        tokio::time::sleep(Duration::from_millis(rand::random_range(0..15))).await;
+        f.send(&["clear"]).await;
+        assert!(f.queue().await.is_empty());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.queue().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_of_a_genre_do_not_wait_for_the_search() {
+    let f = Fixture::new().await;
+    f.add("1").await;
+    let galaxy = f.engine.gx.state().galaxy.clone().unwrap();
+    let songs = |galaxy: &Galaxy, text: &str| {
+        let mut inputs = Inputs::default();
+        inputs.set("sound", text);
+        f.engine.gx.choice(galaxy, &Gx::wishes(&inputs), 5)
+    };
+    let genre = &galaxy.labels[0].name;
+    assert!(songs(&galaxy, genre) > 0, "{genre}");
+    // This could be anything.
+    assert_eq!(songs(&galaxy, "songs about the moon"), 0);
+    // Songs with only a little of it are no reason to hurry.
+    let mut faint = galaxy.as_ref().clone();
+    for star in &mut faint.stars {
+        for (_, weight) in Arc::make_mut(&mut star.tags) {
+            *weight *= 0.5;
+        }
+    }
+    assert_eq!(songs(&faint, genre), 0);
 }

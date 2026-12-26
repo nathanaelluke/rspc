@@ -25,57 +25,21 @@ use crate::{
 
 /// The row to begin with.
 const FIRST_BOX: usize = 2;
-/// Between the two boxes of a range.
-const BETWEEN: &str = " – ";
-
-#[derive(Debug, Clone, Copy)]
-struct TextBox {
-    buffer: BufferId,
-    /// What happens while it is empty.
-    empty: &'static str,
-}
 
 #[derive(Debug)]
 pub struct Field {
     /// Its name in the protocol.
     pub name: &'static str,
     label: &'static str,
-    first: TextBox,
-    /// The other end of a range.
-    last: Option<TextBox>,
+    buffer: BufferId,
+    /// What happens while it is empty.
+    empty: &'static str,
 }
 
 impl Field {
-    fn boxes(&self) -> impl Iterator<Item = TextBox> {
-        std::iter::once(self.first).chain(self.last)
-    }
-
-    /// What the player gets to know: "1990 to 2005", "1990 to" or "to 2005".
+    /// What the player gets to know.
     pub fn value(&self, ctx: &Ctx) -> String {
-        let text = |text_box: TextBox| ctx.input.value(text_box.buffer).trim().to_owned();
-        let first = text(self.first);
-        let last = self.last.map(text).unwrap_or_default();
-        // Both ends may be typed into one box.
-        let whole = first.contains(" to ") || first.starts_with("to ") || first.ends_with(" to");
-        match (first.is_empty(), last.is_empty()) {
-            (_, true) if self.last.is_none() || first.is_empty() || whole => first,
-            (_, true) => format!("{first} to"),
-            (true, false) => format!("to {last}"),
-            (false, false) => format!("{first} to {last}"),
-        }
-    }
-
-    fn split<'a>(&self, value: &'a str) -> (&'a str, &'a str) {
-        if self.last.is_none() {
-            return (value, "");
-        }
-        if let Some(first) = value.strip_suffix(" to") {
-            return (first, "");
-        }
-        if let Some(last) = value.strip_prefix("to ") {
-            return ("", last);
-        }
-        value.split_once(" to ").unwrap_or((value, ""))
+        ctx.input.value(self.buffer).trim().to_owned()
     }
 }
 
@@ -101,47 +65,32 @@ pub enum Row {
 pub struct Form {
     rows: Vec<Row>,
     focused: usize,
-    /// The second box of a range is focused.
-    at_last: bool,
     offset: usize,
     area: Rect,
-    /// Where the second boxes begin.
-    middle: u16,
 }
 
 impl Form {
     pub fn new(ctx: &Ctx) -> Self {
-        let text_box = |empty| {
+        let field = |name, label, empty| {
             let buffer = BufferId::new();
             ctx.input.create_buffer(buffer, None);
-            TextBox { buffer, empty }
-        };
-        let field = |name, label, empty| {
             Row::Field(Field {
                 name,
                 label,
-                first: text_box(empty),
-                last: None,
-            })
-        };
-        let range = |name, label| {
-            Row::Field(Field {
-                name,
-                label,
-                first: text_box("<Any>"),
-                last: Some(text_box("<Any>")),
+                buffer,
+                empty,
             })
         };
         let rows = vec![
             Row::View,
             Row::Rule,
             field("sound", "Vibe", "<Any>"),
-            range("released", "Released"),
-            range("plays", "Song plays"),
-            range("listeners", "Artist listeners"),
+            field("released", "Released", "<Any>"),
+            field("plays", "Song plays", "<Any>"),
+            field("listeners", "Artist listeners", "<Any>"),
             Row::Rule,
             field("heard", "Song heard", "<Half>"),
-            field("known", "Artist heard", "<Half>"),
+            field("known", "Artist heard", "<Most>"),
             Row::Rule,
             field("songs", "Songs", "<5>"),
             Row::Button(Action::Add),
@@ -152,10 +101,8 @@ impl Form {
         Self {
             rows,
             focused: FIRST_BOX,
-            at_last: false,
             offset: 0,
             area: Rect::default(),
-            middle: 0,
         }
     }
 
@@ -167,9 +114,7 @@ impl Form {
     }
 
     pub fn owns(&self, id: BufferId) -> bool {
-        self.fields()
-            .flat_map(Field::boxes)
-            .any(|text_box| text_box.buffer == id)
+        self.fields().any(|field| field.buffer == id)
     }
 
     pub fn focused(&self) -> &Row {
@@ -178,11 +123,10 @@ impl Form {
 
     /// The box that typing goes to.
     pub fn buffer(&self) -> Option<BufferId> {
-        let Row::Field(field) = self.focused() else {
-            return None;
-        };
-        let last = field.last.filter(|_| self.at_last);
-        Some(last.unwrap_or(field.first).buffer)
+        match self.focused() {
+            Row::Field(field) => Some(field.buffer),
+            _ => None,
+        }
     }
 
     /// Focus the row at this place, if there is one.
@@ -197,18 +141,8 @@ impl Form {
             .is_some_and(|row| !matches!(row, Row::Rule));
         if found {
             self.focused = index;
-            self.at_last = at.x >= self.middle;
         }
         found
-    }
-
-    /// Go to the other box of a range. False if there is none.
-    pub fn side(&mut self, last: bool) -> bool {
-        let range = matches!(self.focused(), Row::Field(field) if field.last.is_some());
-        if range {
-            self.at_last = last;
-        }
-        range
     }
 
     pub fn first(&mut self) {
@@ -239,15 +173,12 @@ impl Form {
     /// Show what the player knows, except where the user is typing.
     pub fn fill(&self, ctx: &Ctx, session: &GxSession) {
         for field in self.fields() {
-            if field.boxes().any(|b| ctx.input.is_active(b.buffer)) {
+            if ctx.input.is_active(field.buffer) {
                 continue;
             }
             let value = session.inputs.get(field.name).map_or("", String::as_str);
-            let (first, last) = field.split(value);
-            for (text_box, text) in field.boxes().zip([first, last]) {
-                if ctx.input.value(text_box.buffer) != text {
-                    ctx.input.set_buffer(text.to_owned(), text_box.buffer);
-                }
+            if ctx.input.value(field.buffer) != value {
+                ctx.input.set_buffer(value.to_owned(), field.buffer);
             }
         }
     }
@@ -282,9 +213,6 @@ impl Form {
         // The label, a colon and two spaces.
         let start = (area.x + label_width as u16 + 3).min(area.right());
         let values = area.right() - start;
-        // Boxes far apart would not look like one range.
-        let half = (values.saturating_sub(BETWEEN.width() as u16) / 2).min(12);
-        self.middle = start + half + 2;
 
         for (index, y) in (self.offset..self.rows.len()).zip(0..rows) {
             let focused = index == self.focused;
@@ -303,21 +231,12 @@ impl Form {
                 }
                 Row::Field(field) => {
                     let label = aligned_label(field.label, label_width);
-                    let typing = field.boxes().any(|b| ctx.input.is_active(b.buffer));
+                    let typing = ctx.input.is_active(field.buffer);
                     let head = if typing { look.active } else { style };
                     let head_area = place(line.x, start - line.x);
                     buf.set_style(head_area, head);
                     put(buf, head_area, 0, &label, head);
-                    if let Some(last) = field.last {
-                        // Only the box that typing would go to is lit.
-                        let lit = |lit| if lit { style } else { look.text };
-                        let [near, far] = [place(start, half), place(start + half + 3, half)];
-                        render_box(field.first, near, buf, ctx, lit(!self.at_last), look);
-                        put(buf, place(start + half, 3), 0, BETWEEN, look.dim);
-                        render_box(last, far, buf, ctx, lit(self.at_last), look);
-                    } else {
-                        render_box(field.first, place(start, values), buf, ctx, style, look);
-                    }
+                    render_box(field, place(start, values), buf, ctx, style, look);
                     if session.problems.contains_key(field.name) && !typing && line.width > 1 {
                         put(buf, place(line.right() - 1, 1), 0, "!", look.selected);
                     }
@@ -343,21 +262,14 @@ fn button(label: &str, area: Rect, buf: &mut Buffer, style: Style) {
         .render(area, buf);
 }
 
-fn render_box(
-    text_box: TextBox,
-    area: Rect,
-    buf: &mut Buffer,
-    ctx: &Ctx,
-    style: Style,
-    look: &Look,
-) {
-    let typing = ctx.input.is_active(text_box.buffer);
+fn render_box(field: &Field, area: Rect, buf: &mut Buffer, ctx: &Ctx, style: Style, look: &Look) {
+    let typing = ctx.input.is_active(field.buffer);
     let style = if typing { look.text } else { style };
     if area.is_empty() {
         return;
     }
     buf.set_style(area, style);
-    let text = ctx.input.value(text_box.buffer);
+    let text = ctx.input.value(field.buffer);
     if !typing && !text.is_empty() {
         // The beginning says more than the end, where the cursor was.
         put(buf, area, 0, &fit(&text, area.width.into()), style);
@@ -365,10 +277,10 @@ fn render_box(
     }
     Input::builder()
         .ctx(ctx)
-        .buffer_id(text_box.buffer)
+        .buffer_id(field.buffer)
         .borderless(true)
         .label("")
-        .placeholder(text_box.empty)
+        .placeholder(field.empty)
         .focused(typing)
         .input_style(style)
         .build()

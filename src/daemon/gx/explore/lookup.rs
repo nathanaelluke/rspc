@@ -37,8 +37,13 @@ const HALF: f32 = 0.5;
 /// How long an answer counts.
 pub const WEEK: i64 = 7 * DAY;
 
-pub fn is_known(store: &Store, term: &str, now: i64) -> bool {
-    store.about.contains_key(term) && store.searched.get(term).is_some_and(|at| now - at < WEEK)
+pub fn is_known(
+    about: &HashMap<String, About>,
+    searched: &HashMap<String, i64>,
+    term: &str,
+    now: i64,
+) -> bool {
+    about.contains_key(term) && searched.get(term).is_some_and(|at| now - at < WEEK)
 }
 
 /// Look up what was typed. Its songs are known after this, before the longer
@@ -53,7 +58,7 @@ pub async fn look_up(
     let mut playlists = Vec::new();
     let mut meanings: HashMap<&String, Meaning> = HashMap::new();
     for term in &wishes.vibes {
-        if is_known(store, term, now) || meanings.contains_key(term) {
+        if is_known(&store.about, &store.searched, term, now) || meanings.contains_key(term) {
             continue;
         }
         match search(catalog, term, store).await {
@@ -120,7 +125,7 @@ async fn search_for(
     store: &mut Store,
 ) -> Result<Meaning> {
     // What songs have as a genre is one, even if someone sings under that name.
-    let tags = || store.songs.values().flat_map(|song| &song.tags);
+    let tags = || store.songs.values().flat_map(|song| song.tags.iter());
     let genre = tags().any(|(tag, _)| contains_words(tag, term));
     let exactly = tags().any(|(tag, _)| tag == term);
     let kinds = if exactly {

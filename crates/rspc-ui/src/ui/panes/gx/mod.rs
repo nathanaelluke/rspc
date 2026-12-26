@@ -213,11 +213,10 @@ impl GxPane {
                 }
             }
             CommonAction::Left | CommonAction::Right => {
-                let right = matches!(action, CommonAction::Right);
                 if !matches!(self.form.focused(), Row::View) {
-                    return self.form.side(right);
+                    return false;
                 }
-                self.view = self.view.step(right);
+                self.view = self.view.step(matches!(action, CommonAction::Right));
             }
             CommonAction::Delete => {
                 if let Some(buffer) = self.form.buffer() {

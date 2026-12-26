@@ -6,7 +6,7 @@ pub(crate) use library::CollectionEdit;
 mod protocol {
     include!(concat!(env!("OUT_DIR"), "/spotify-protocol/mod.rs"));
 }
-mod client;
+pub(crate) mod client;
 pub(crate) mod connect_auth;
 pub mod connection;
 pub mod login;

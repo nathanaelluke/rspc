@@ -115,7 +115,8 @@ impl Spot {
         let known = |count: Option<u64>| count.map(|n| (n as f32 + 1.0).log10() / 3.0);
         let mut axes = [None; AXES];
         axes[Axis::Released as usize] = year.map(|year| year as f32 / 25.0);
-        axes[Axis::Plays as usize] = known(plays);
+        // Spotify says 0 when it was fewer than 1,000 times.
+        axes[Axis::Plays as usize] = known(plays.map(|count| count.max(500)));
         axes[Axis::Listeners as usize] = known(listeners);
         axes[Axis::Listened as usize] = listened.map(|at| (at / 86_400) as f32 / 1461.0);
         Self {
@@ -126,8 +127,11 @@ impl Spot {
     }
     /// 1 at the same spot. Everything unknown counts as no difference.
     pub fn similarity(&self, other: &Self) -> f32 {
-        let apart: f32 = self
-            .axes
+        self.direction.similarity(&other.direction) - self.apart(other)
+    }
+    /// The difference in everything but the direction.
+    pub fn apart(&self, other: &Self) -> f32 {
+        self.axes
             .iter()
             .zip(&other.axes)
             .zip(AXIS_WEIGHTS)
@@ -135,8 +139,7 @@ impl Spot {
                 (Some(a), Some(b)) => (a - b).abs().min(1.0) * weight,
                 _ => 0.0,
             })
-            .sum();
-        self.direction.similarity(&other.direction) - apart
+            .sum()
     }
     /// The middle of several spots.
     pub fn mean<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> Self {
@@ -478,16 +481,23 @@ pub fn labels(words: &Vocabulary, songs: &[(&Sound, Point)]) -> Vec<Label> {
         .iter()
         .filter(|(sound, _)| !sound.is_empty())
         .collect();
+    // From left to right, so that only a strip needs to be looked at.
+    let mut across = known.clone();
+    across.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+    let around = |center: Point| {
+        let first = across.partition_point(|(_, at)| at[0] < center[0] - REGION);
+        let strip = across[first..].iter();
+        strip
+            .take_while(move |(_, at)| at[0] < center[0] + REGION)
+            .filter(move |(_, at)| near(&center, at, REGION, REGION))
+    };
     let least = (known.len() / 200).max(4);
     let mut centers: Vec<(usize, Point)> = known
         .iter()
         .step_by((known.len() / 600).max(1))
         .map(|(_, center)| {
             let (mut count, mut at) = (0_usize, [0.0, 0.0]);
-            for (_, place) in known
-                .iter()
-                .filter(|(_, at)| near(center, at, REGION, REGION))
-            {
+            for (_, place) in around(*center) {
                 count += 1;
                 at[0] += place[0];
                 at[1] += place[1];
@@ -505,12 +515,7 @@ pub fn labels(words: &Vocabulary, songs: &[(&Sound, Point)]) -> Vec<Label> {
         if chosen.iter().any(|other| near(&other.at, &at, 0.3, 0.16)) {
             continue;
         }
-        let here = Sound::mean(
-            known
-                .iter()
-                .filter(|(_, place)| near(&at, place, REGION, REGION))
-                .map(|(sound, _)| *sound),
-        );
+        let here = Sound::mean(around(at).map(|(sound, _)| *sound));
         let used: Vec<_> = chosen.iter().map(|label| label.name.as_str()).collect();
         if let Some(name) = words.name_except(&here, &used) {
             let name = name.to_owned();

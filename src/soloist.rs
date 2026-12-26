@@ -26,6 +26,9 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// A player that does nothing for this long has dropped the song it was asked
+/// for.
+const DROPPED: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct State {
     logged_in: bool,
@@ -46,6 +49,10 @@ struct State {
     volume: Option<u8>,
     received_auth: bool,
     awaiting_play: bool,
+    /// The song was asked for a second time.
+    repeated: bool,
+    /// What Spotify would play after this song. Nobody chose these.
+    recommended: Vec<String>,
 }
 impl State {
     fn volume_event(&mut self, snapshot: &Value) -> Option<AudioEvent> {
@@ -73,6 +80,16 @@ impl State {
         self.at = Some(Instant::now());
         self.speed = 0.0;
         self.status = "loading".into();
+        self.repeated = false;
+        self.recommended.clear();
+    }
+    /// The player stopped instead of loading the song. This happens when its
+    /// last song ends at the same moment.
+    fn dropped(&self) -> bool {
+        self.request != 0
+            && !(self.confirmed || self.ended || self.awaiting_play || self.manual_pause)
+            && matches!(self.status.as_str(), "idle" | "paused")
+            && self.at.is_some_and(|at| at.elapsed() >= DROPPED)
     }
     fn set_active(&mut self, active: bool) {
         self.active = active;
@@ -110,6 +127,14 @@ impl State {
             out.extend(self.volume_event(v));
             return out;
         }
+        if kind == "queue_changed" {
+            let upcoming = v["upcoming"].as_array().into_iter().flatten();
+            self.recommended = upcoming
+                .filter(|next| next["source"] == "autoplay")
+                .filter_map(|next| next["item"]["uri"].as_str().map(str::to_owned))
+                .collect();
+            return out;
+        }
         if (kind == "device_changed" || kind == "playback_state")
             && let Some(active) = v["is_active"].as_bool()
         {
@@ -141,9 +166,10 @@ impl State {
             track_changed = uri != self.uri;
             if uri != self.uri && self.confirmed && !self.ended && self.request != 0 {
                 self.ended = true;
-                if old_duration > 0
-                    && old_position.saturating_add((old_duration / 10).min(2000)) >= old_duration
-                {
+                // The position may be out of date, for example after seeking.
+                let near_end = old_duration > 0
+                    && old_position.saturating_add((old_duration / 10).min(2000)) >= old_duration;
+                if near_end || self.recommended.iter().any(|next| next == uri) {
                     self.finishing = true;
                     out.push(AudioEvent::Ended {
                         request: self.request,
@@ -202,11 +228,17 @@ impl State {
                 // Playback resumed from Spotify after an MPD stop.
                 self.follow_external();
             }
+            // Only an end makes the player idle. It may come early after a seek.
+            let close = match status {
+                "idle" => (old_duration / 10).clamp(250, 10_000),
+                "paused" if !self.manual_pause => 250,
+                _ => 0,
+            };
             if self.confirmed
                 && !self.ended
-                && (status == "idle" || (status == "paused" && !self.manual_pause))
+                && close > 0
                 && old_duration > 0
-                && old_position.saturating_add(250) >= old_duration
+                && old_position.saturating_add(close) >= old_duration
             {
                 self.ended = true;
                 self.finishing = true;
@@ -560,8 +592,7 @@ impl Soloist {
         if !private_key {
             command.arg("-k").arg(key);
         }
-        process::die_with_daemon(&mut command);
-        let mut child = command
+        command
             .arg("-D")
             .arg(&data)
             .arg("-C")
@@ -570,9 +601,8 @@ impl Soloist {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .context("starting Soloist")?;
+            .kill_on_drop(true);
+        let mut child = process::start(command).await.context("starting Soloist")?;
         let id = child.id().context("Soloist has no process id")?;
         if let Err(error) = process::record(&data, id) {
             log::warn!("could not record the player's process: {error:#}");
@@ -913,6 +943,20 @@ impl Soloist {
             state.duration = duration;
             state.awaiting_play = false;
         }
+        self.send("play", json!({"uri":uri})).await
+    }
+    /// Ask once more for a song that the player dropped.
+    pub async fn ask_again(&self) -> Result<()> {
+        let uri = {
+            let mut state = self.state.lock().unwrap();
+            if state.repeated || !state.dropped() {
+                return Ok(());
+            }
+            state.repeated = true;
+            state.status = "loading".into();
+            state.requested.clone()
+        };
+        log::info!("asking Soloist for the same song again");
         self.send("play", json!({"uri":uri})).await
     }
     pub async fn play(&self) -> Result<()> {

@@ -34,16 +34,57 @@ pub fn unroll(places: impl Iterator<Item = [i32; 2]>) -> Vec<Point> {
         .collect();
     // Each one gets its turn among those that are about as far out.
     let wide = (places.len() as f64 * RING).ceil() as usize;
+    let mut sorted = turns.clone();
+    sorted.sort_by(f64::total_cmp);
+    let turns: Vec<usize> = turns
+        .iter()
+        .map(|turn| sorted.partition_point(|other| other < turn))
+        .collect();
+    let mut ring = Ring::new(turns.len());
+    let (mut first, mut end) = (0, 0);
     let mut unrolled = vec![(0.0, 0.0); places.len()];
     for (rank, index) in order.into_iter().enumerate() {
-        let ring = &turns[rank.saturating_sub(wide)..(rank + wide).min(turns.len())];
-        let before = ring.iter().filter(|turn| **turn < turns[rank]).count();
+        while end < (rank + wide).min(turns.len()) {
+            ring.change(turns[end], 1);
+            end += 1;
+        }
+        while first < rank.saturating_sub(wide) {
+            ring.change(turns[first], -1);
+            first += 1;
+        }
         unrolled[index] = (
-            before as f64 / ring.len() as f64,
+            f64::from(ring.before(turns[rank])) / (end - first) as f64,
             rank as f64 / places.len() as f64,
         );
     }
     unrolled
+}
+
+/// Counts what is before a place without looking at all of it (a Fenwick tree).
+/// Large libraries would take too long otherwise.
+struct Ring(Vec<i32>);
+
+impl Ring {
+    fn new(places: usize) -> Self {
+        Self(vec![0; places + 1])
+    }
+
+    fn change(&mut self, place: usize, by: i32) {
+        let mut at = place + 1;
+        while let Some(count) = self.0.get_mut(at) {
+            *count += by;
+            at += at & at.wrapping_neg();
+        }
+    }
+
+    fn before(&self, place: usize) -> i32 {
+        let (mut at, mut count) = (place, 0);
+        while at > 0 {
+            count += self.0[at];
+            at &= at - 1;
+        }
+        count
+    }
 }
 
 /// A place on the spiral, which turns as a whole.
@@ -74,6 +115,23 @@ impl Spot {
         Self {
             at: (far * cos, far * sin),
             above: above * thick,
+        }
+    }
+
+    /// How far from the middle it is. The rim is at 1.
+    pub fn far(self) -> f64 {
+        self.at.0.hypot(self.at.1)
+    }
+
+    /// On the way here from the dark around the galaxy, with this part of the
+    /// way left. It winds in, like dust that falls together.
+    pub fn coming(self, left: f64) -> Self {
+        let (sin, cos) = (left * (2.6 - self.far())).sin_cos();
+        let (x, y) = self.at;
+        let size = 1.0 + left * 1.5;
+        Self {
+            at: ((x * cos - y * sin) * size, (x * sin + y * cos) * size),
+            above: self.above * (1.0 + left * 6.0),
         }
     }
 
@@ -119,6 +177,22 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyone_gets_the_turn_among_those_as_far_out() {
+        let plane: Vec<[i32; 2]> = (0..300).map(|i| [i * 37 % 41 - 20, i * 53 % 43]).collect();
+        let far = |i: usize| f64::from(plane[i][0]).hypot(plane[i][1].into());
+        let turn = |i: usize| f64::from(plane[i][1]).atan2(plane[i][0].into());
+        let mut order: Vec<usize> = (0..300).collect();
+        order.sort_by(|a, b| far(*a).total_cmp(&far(*b)));
+        let unrolled = unroll(plane.iter().copied());
+        for (rank, index) in order.iter().enumerate() {
+            let ring = &order[rank.saturating_sub(24)..(rank + 24).min(300)];
+            let before = ring.iter().filter(|i| turn(**i) < turn(*index)).count();
+            assert_eq!(unrolled[*index].0, before as f64 / ring.len() as f64);
+        }
+        assert_eq!(unroll(std::iter::empty()).len(), 0);
+    }
 
     #[test]
     fn neighbors_on_the_plane_stay_neighbors() {

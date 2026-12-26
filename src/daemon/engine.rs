@@ -43,6 +43,8 @@ pub struct Player {
     request: Option<u64>,
     external: bool,
     loading: Option<Instant>,
+    /// The song that was stopped. Its player may report it once more.
+    dismissed: Option<String>,
     shuffle: Option<Shuffle>,
     volume_source: VolumeSource,
     /// The user asked for the next song.
@@ -375,6 +377,7 @@ impl Engine {
                 request: None,
                 external: false,
                 loading: None,
+                dismissed: None,
                 shuffle: None,
                 skipping: false,
                 volume_source: match options.volume {
@@ -414,6 +417,7 @@ impl Engine {
         self.dirty.store(true, Ordering::Relaxed);
     }
     pub async fn flush(&self) -> Result<()> {
+        self.gx.flush().await;
         if self.dirty.swap(false, Ordering::Relaxed) {
             let queue = self.player.lock().await.queue.clone();
             let path = self.queue_path.clone();
@@ -731,6 +735,9 @@ impl Engine {
         let left = {
             let mut p = self.player.lock().await;
             let left = p.leaving();
+            if let Some(at) = p.queue.cursor() {
+                p.dismissed = p.queue.entries[at].track.uri.clone();
+            }
             p.stopped = true;
             p.playing = false;
             p.loading = None;
@@ -1159,6 +1166,8 @@ impl Engine {
                     });
                 let (index, added) = match index {
                     Some(i) => (i, false),
+                    // The queue was cleared since.
+                    None if p.stopped && !playing && p.dismissed == track.uri => return Ok(()),
                     None => {
                         let end = p.queue.entries.len();
                         p.queue.add(vec![track.clone()], end)?;
@@ -1407,14 +1416,16 @@ impl Engine {
             }
         } else {
             let _control = self.control.lock().await;
-            let timeout = self
-                .player
-                .lock()
-                .await
-                .loading
-                .is_some_and(|at| at.elapsed() > Duration::from_secs(20));
-            if timeout {
+            let loading = self.player.lock().await.loading;
+            if loading.is_some_and(|at| at.elapsed() > Duration::from_secs(20)) {
                 self.fail_inner("Audio did not start within 20 seconds. Check rspc doctor; retry play to reconnect.".into()).await;
+            } else if loading.is_some() {
+                let soloist = self.soloist.read().await.clone();
+                if let Some(soloist) = soloist
+                    && let Err(error) = soloist.ask_again().await
+                {
+                    log::debug!("asking for a song again: {error:#}");
+                }
             }
         }
         Ok(())
@@ -1456,8 +1467,10 @@ impl Engine {
             .as_ref()
             .map(|p| p.diagnostics())
             .unwrap_or_else(|| "mpd_connected: 0\n".into());
+        let requests = crate::spotify::client::diagnostics();
+        let gx = self.gx.diagnostics();
         format!(
-            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{}{local}error: {error}\n",
+            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{}{local}{requests}{gx}error: {error}\n",
             u8::from(loading),
             detail
         )

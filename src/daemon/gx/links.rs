@@ -10,6 +10,9 @@ pub const DIMENSIONS: usize = 128;
 /// its companions.
 const STEPS: usize = 2;
 const LANES: usize = 8;
+const MAX_THREADS: usize = 4;
+/// Fewer songs are not worth another thread.
+const LEAST_PER_THREAD: usize = 1000;
 
 type Row = [f32; DIMENSIONS];
 
@@ -36,11 +39,19 @@ impl Direction {
         lanes.iter().sum()
     }
     pub fn mean<'a>(directions: impl IntoIterator<Item = &'a Self>) -> Self {
+        Self::unit(&Self::sum(directions))
+    }
+    fn sum<'a>(directions: impl IntoIterator<Item = &'a Self>) -> Row {
         let mut sum = [0.0; DIMENSIONS];
         for direction in directions {
             add(&mut sum, &direction.0, 1.0);
         }
-        Self::unit(&sum)
+        sum
+    }
+    /// How long all of these are one after the other. The similarity to their
+    /// middle is the sum of the similarities to each, divided by this.
+    pub fn length<'a>(directions: impl IntoIterator<Item = &'a Self>) -> f32 {
+        length(&Self::sum(directions))
     }
     fn unit(row: &Row) -> Self {
         let mut row = *row;
@@ -57,9 +68,12 @@ fn add(sum: &mut Row, row: &[f32], weight: f32) {
         *sum += value * weight;
     }
 }
+fn length(row: &Row) -> f32 {
+    row.iter().map(|v| v * v).sum::<f32>().sqrt()
+}
 /// False for a row without a length.
 fn normalize(row: &mut Row) -> bool {
-    let length = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let length = length(row);
     if length < 1e-6 {
         return false;
     }
@@ -133,15 +147,26 @@ pub fn directions(songs: usize, mut kinds: Vec<Ties>) -> Vec<Direction> {
         rows.push(kind.names.iter().map(|name| random(name)).collect());
     }
     let mut total = vec![[0.0; DIMENSIONS]; songs];
+    // Songs do not depend on each other, so the result is always the same.
+    let part = songs
+        .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS)))
+        .max(LEAST_PER_THREAD);
     for step in 0..STEPS {
         let mut places = vec![[0.0; DIMENSIONS]; songs];
-        for (kind, rows) in kinds.iter().zip(&rows) {
-            for (place, ties) in places.iter_mut().zip(&kind.songs) {
-                for (tie, weight) in ties {
-                    add(place, &rows[*tie], *weight);
-                }
+        std::thread::scope(|scope| {
+            for (index, places) in places.chunks_mut(part).enumerate() {
+                let (kinds, rows) = (&kinds, &rows);
+                scope.spawn(move || {
+                    for (kind, rows) in kinds.iter().zip(rows) {
+                        for (place, ties) in places.iter_mut().zip(&kind.songs[index * part..]) {
+                            for (tie, weight) in ties {
+                                add(place, &rows[*tie], *weight);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
         center(&mut places, &kinds);
         for (total, place) in total.iter_mut().zip(&places) {
             add(total, place, 1.0);
@@ -149,17 +174,22 @@ pub fn directions(songs: usize, mut kinds: Vec<Ties>) -> Vec<Direction> {
         if step + 1 == STEPS {
             break;
         }
-        for (kind, rows) in kinds.iter().zip(&mut rows) {
-            rows.fill([0.0; DIMENSIONS]);
-            for (place, ties) in places.iter().zip(&kind.songs) {
-                for (tie, weight) in ties {
-                    add(&mut rows[*tie], place, *weight);
-                }
+        std::thread::scope(|scope| {
+            for (kind, rows) in kinds.iter().zip(&mut rows) {
+                let places = &places;
+                scope.spawn(move || {
+                    rows.fill([0.0; DIMENSIONS]);
+                    for (place, ties) in places.iter().zip(&kind.songs) {
+                        for (tie, weight) in ties {
+                            add(&mut rows[*tie], place, *weight);
+                        }
+                    }
+                    for row in rows {
+                        normalize(row);
+                    }
+                });
             }
-            for row in rows {
-                normalize(row);
-            }
-        }
+        });
     }
     total.iter().map(Direction::unit).collect()
 }

@@ -79,6 +79,8 @@ pub struct Catalog {
     gates: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     disk_writes: Mutex<()>,
     limit: Semaphore,
+    /// The same for the many small questions of GX.
+    discovery: Semaphore,
     foreground: AtomicUsize,
     content_revision: AtomicU64,
     warming: Mutex<background::WarmPlan>,
@@ -153,6 +155,7 @@ impl Catalog {
             gates: Mutex::new(HashMap::new()),
             disk_writes: Mutex::new(()),
             limit: Semaphore::new(4),
+            discovery: Semaphore::new(8),
             foreground: AtomicUsize::new(0),
             content_revision: AtomicU64::new(0),
             warming: Mutex::new(Default::default()),

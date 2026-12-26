@@ -410,6 +410,22 @@ async fn mixer_reports_cannot_replace_a_newer_volume_or_change_it_while_stopped(
 }
 
 #[tokio::test]
+async fn a_late_report_does_not_bring_back_a_song_that_was_cleared() {
+    let (_dir, engine) = fixture().await;
+    engine.play(0).await.unwrap();
+    let song = engine.player.lock().await.queue.entries[0].track.clone();
+    engine.clear_queue().await;
+    engine.stop().await;
+    let report = external(song.clone(), false);
+    engine.soloist_event(0, report).await.unwrap();
+    assert!(engine.player.lock().await.queue.entries.is_empty());
+    // It may still be played from another device.
+    let report = external(song, true);
+    engine.soloist_event(0, report).await.unwrap();
+    assert_eq!(engine.player.lock().await.queue.entries.len(), 1);
+}
+
+#[tokio::test]
 async fn initial_remote_snapshot_updates_real_mpd_status_and_preserves_the_queue() {
     let (dir, engine) = fixture().await;
     engine.soloist_epoch.store(1, Ordering::Relaxed);

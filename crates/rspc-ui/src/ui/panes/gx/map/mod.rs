@@ -26,6 +26,17 @@ const FLIGHT: Duration = Duration::from_millis(700);
 const FLIGHT_FRAME: Duration = Duration::from_millis(50);
 /// Radians in a second.
 const TURNING: f64 = 0.12;
+/// So many times faster it turns while the player looks for songs.
+const HURRY: f64 = 7.0;
+/// Seconds to get most of the way to another speed.
+const EASE: f64 = 0.5;
+/// Meanwhile a ring of light goes out from the middle every so many seconds,
+/// and is this wide.
+const WAVE: f64 = 1.7;
+const WAVE_WIDTH: f64 = 0.13;
+/// Without a map there is dust, which takes about so many seconds to gather.
+const DUST: usize = 1400;
+const GATHERING: f64 = 2.2;
 /// Where the regions begin in the numbers of a star.
 const FIRST_VIEW: usize = 4;
 /// How many rows a click may be away from a star.
@@ -51,6 +62,12 @@ pub struct Map {
     flight: Option<(Instant, Vec<(Point, f64)>)>,
     angle: f64,
     turned: Option<Instant>,
+    /// How fast it turns: 1 while music plays, and more during a search.
+    pace: f64,
+    /// Since when it does not rest, for the waves.
+    waiting: Option<Instant>,
+    /// Since when there is only dust.
+    dust: Option<Instant>,
     /// Where the names are on the screen.
     names: Vec<(Rect, usize)>,
     area: Rect,
@@ -122,6 +139,9 @@ impl Map {
             flight: None,
             angle: 0.75,
             turned: None,
+            pace: 0.0,
+            waiting: None,
+            dust: None,
             names: Vec::new(),
             area: Rect::default(),
         }
@@ -130,9 +150,33 @@ impl Map {
     pub fn load(&mut self, map: GxStars) {
         self.version = Some(map.version);
         self.data = map;
-        // These stars are others, so they cannot fly.
-        self.flight = None;
+        // These stars are others, so they cannot fly. Only dust becomes them.
+        let dust = self.dust.take().and(self.turned);
+        self.flight = dust.filter(|_| !self.seen.is_empty()).map(|now| {
+            let from = self.seen.iter().copied().cycle();
+            (now, from.take(self.data.stars.len()).collect())
+        });
         self.arrange();
+    }
+
+    /// A galaxy of nobody's songs, for as long as there is no map.
+    fn gather(&mut self, now: Instant) {
+        self.dust = Some(now);
+        self.stars = (0..DUST)
+            .map(|index| {
+                let part = |by: f64| (index as f64 * by).fract();
+                Star {
+                    spot: Spot::new(
+                        (part(0.618_034), index as f64 / DUST as f64),
+                        part(0.754_878) * 2.0 - 1.0,
+                        None,
+                    ),
+                    heard: index % 9 == 0,
+                    fits: true,
+                }
+            })
+            .collect();
+        self.seen.clear();
     }
 
     /// Give every star its place in this view.
@@ -212,17 +256,24 @@ impl Map {
             (None, Some(problem)) => Some((problem, look.text)),
             (None, None) => None,
         };
-        if self.stars.is_empty() {
-            let text = news.map_or("Getting ready", |(text, _)| text);
+        let empty = self.stars.is_empty() || self.dust.is_some();
+        let busy = session.working.is_some() || empty && session.problem.is_none();
+        if empty && !busy {
+            let text = news.map_or("", |(text, _)| text);
             write(area, buf, area.height / 2, text, look.dim);
+            self.stars.clear();
+            self.dust = None;
             return None;
         }
-        if self.view != scene.view {
+        if self.stars.is_empty() {
+            self.gather(scene.now);
+        }
+        if self.view != scene.view && self.dust.is_none() {
             self.view = scene.view;
             self.flight = Some((scene.now, std::mem::take(&mut self.seen)));
             self.arrange();
         }
-        self.turn(scene);
+        self.turn(scene, busy);
         // Older picks may have been chosen on another version of the map.
         let current = self.version == Some(session.version);
         let picks: Vec<(&GxPick, Point)> = (scene.batch.iter())
@@ -236,7 +287,7 @@ impl Map {
             .find(|(pick, _)| Some(pick.id) == scene.playing)
             .and_then(|(_, at)| cell(*at, area));
         let mut dots = Dots::new(area);
-        self.paint(area, buf, &mut dots, look, playing);
+        self.paint(area, buf, &mut dots, scene, playing);
         dots.render(buf);
 
         for (pick, at) in &picks {
@@ -251,7 +302,7 @@ impl Map {
         }
         let message = news.map(|(text, style)| write(area, buf, area.height - 1, text, style));
         // Names that move would be in the way.
-        if self.flight.is_some() {
+        if busy || self.flight.is_some() || self.pace > 1.0 {
             return Some(FLIGHT_FRAME);
         }
         if !scene.lively {
@@ -260,20 +311,34 @@ impl Map {
         scene.lively.then_some(FRAME)
     }
 
-    /// Turn on. It rests while nothing plays.
-    fn turn(&mut self, scene: &Scene<'_>) {
-        if scene.lively
-            && let Some(last) = self.turned
-        {
-            let time = scene.now.duration_since(last).as_secs_f64().min(0.5);
-            self.angle = (self.angle + time * TURNING) % std::f64::consts::TAU;
-        }
+    /// Turn on. It rests while nothing plays and nobody waits for songs.
+    fn turn(&mut self, scene: &Scene<'_>, busy: bool) {
+        let time = self.turned.map_or(0.0, |last| {
+            scene.now.duration_since(last).as_secs_f64().min(0.5)
+        });
         self.turned = Some(scene.now);
-        if scene.lively || self.seen.is_empty() || self.flight.is_some() {
+        let usual = f64::from(u8::from(scene.lively));
+        let wanted = if busy { HURRY } else { usual };
+        self.pace += (wanted - self.pace) * (1.0 - (-time / EASE).exp());
+        // There is no need to see the last bit of it.
+        if !busy && self.pace < 1.2 {
+            self.pace = usual;
+        }
+        if self.pace <= 1.0 {
+            self.waiting = None;
+        } else if self.waiting.is_none() {
+            self.waiting = Some(scene.now);
+        }
+        self.angle = (self.angle + time * TURNING * self.pace) % std::f64::consts::TAU;
+        if self.pace > 0.0 || self.seen.is_empty() || self.flight.is_some() {
             let camera = Camera::new(self.angle);
+            let left = self.left(scene.now);
             self.seen.clear();
-            self.seen
-                .extend(self.stars.iter().map(|star| star.spot.seen(&camera)));
+            self.seen.extend(
+                self.stars
+                    .iter()
+                    .map(|star| star.spot.coming(left).seen(&camera)),
+            );
         }
         let Some((since, from)) = &self.flight else {
             return;
@@ -289,6 +354,28 @@ impl Map {
         for ((to, near), (from, was)) in self.seen.iter_mut().zip(from) {
             *to = (between(from.0, to.0), between(from.1, to.1));
             *near = between(*was, *near);
+        }
+    }
+
+    /// The part of its way that the dust still has to go.
+    fn left(&self, now: Instant) -> f64 {
+        self.dust.map_or(0.0, |since| {
+            let time = now.duration_since(since).as_secs_f64();
+            (-time / GATHERING).exp()
+        })
+    }
+
+    /// How much of the light that goes out from the middle is this far away.
+    fn wave(&self, now: Instant) -> impl Fn(f64) -> f64 + use<> {
+        let time = self
+            .waiting
+            .map_or(0.0, |since| now.duration_since(since).as_secs_f64() / WAVE);
+        let strength = ((self.pace - 1.0) / (HURRY - 1.0)).clamp(0.0, 1.0);
+        // It leaves the galaxy before the next one begins.
+        let ring = time.fract() * (1.0 + 4.0 * WAVE_WIDTH) - WAVE_WIDTH;
+        move |far| {
+            let light = (-((far - ring) / WAVE_WIDTH).powi(2)).exp();
+            step(strength * light, 8)
         }
     }
 
@@ -341,9 +428,13 @@ impl Map {
         area: Rect,
         buf: &mut Buffer,
         dots: &mut Dots,
-        look: &Look,
+        scene: &Scene<'_>,
         playing: Option<Position>,
     ) {
+        let look = scene.look;
+        let wave = self.wave(scene.now);
+        // Dust comes out of the dark.
+        let shine = 1.0 - self.left(scene.now);
         let size = (usize::from(area.width), usize::from(area.height));
         let fitting = (self.stars.iter().zip(&self.seen))
             .filter(|(star, _)| star.fits)
@@ -351,7 +442,7 @@ impl Map {
         let crowd = Crowd::new(fitting, size, (3.0, 1.5));
         let light = |at: Position| {
             let glow = crowd.at((at.x - area.x).into(), (at.y - area.y).into());
-            let glow = 0.19 * step(glow.clamp(0.0, 1.0).powf(0.7), 12);
+            let glow = 0.19 * shine * step(glow.clamp(0.0, 1.0).powf(0.7), 12);
             let halo = playing.map_or(0.0, |song| {
                 let (x, y) = (at.x.abs_diff(song.x), at.y.abs_diff(song.y));
                 // A cell is twice as high as it is wide.
@@ -392,25 +483,23 @@ impl Map {
             if turn >= if star.fits { fitting } else { others } {
                 continue;
             }
+            let lit = wave(star.spot.far());
             if !star.fits {
-                dots.star(*at, faint(*at, 0.12), 0.0);
+                dots.star(*at, faint(*at, 0.12 + 0.6 * lit), lit);
                 continue;
             }
             // What is far away is darker.
             let glow = step(crowd.near(*at).min(1.0) * (0.45 + near * 0.75), 8);
-            if star.heard {
-                dots.star(
-                    *at,
-                    mix(look.new, look.bright, 0.25 + rare + glow * (0.75 - rare)),
-                    2.0,
-                );
+            let (color, weight) = if star.heard {
+                let part = 0.25 + rare + glow * (0.75 - rare);
+                (mix(look.new, look.bright, part), 2.0)
             } else {
-                dots.star(
-                    *at,
-                    mix(look.outside, look.heard, 0.35 + rare + glow * 0.35),
-                    1.0,
-                );
-            }
+                let part = 0.35 + rare + glow * 0.35;
+                (mix(look.outside, look.heard, part), 1.0)
+            };
+            let color = mix(color, look.bright, 0.8 * lit);
+            let color = mix(look.outside, color, shine);
+            dots.star(*at, color, weight + lit);
         }
     }
 }

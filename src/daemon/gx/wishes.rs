@@ -37,6 +37,31 @@ impl Inputs {
         *slot = value.trim().chars().take(MAX_TEXT).collect();
         true
     }
+    /// Show ranges from 0.2.0-beta.2 the way they are typed now, if that means
+    /// the same. See `with_ends`.
+    pub fn join_ends(&mut self, now: DateTime<Utc>) {
+        let slots: [fn(&mut Self) -> &mut String; 3] = [
+            |inputs| &mut inputs.released,
+            |inputs| &mut inputs.plays,
+            |inputs| &mut inputs.listeners,
+        ];
+        for slot in slots {
+            let old = slot(self).clone();
+            let texts = match (old.strip_suffix(" to"), old.strip_prefix("to ")) {
+                (Some(least), _) => [least.to_owned(), format!("{least}-")],
+                (_, Some(most)) => [most.to_owned(), format!("-{most}")],
+                _ => continue,
+            };
+            let meaning = read(self, now);
+            for text in texts {
+                *slot(self) = text;
+                if read(self, now) == meaning {
+                    break;
+                }
+                slot(self).clone_from(&old);
+            }
+        }
+    }
 }
 
 /// The least and the most.
@@ -54,6 +79,19 @@ pub fn artist_size(listeners: u64) -> usize {
 /// the others.
 pub const SHARES: [f32; 3] = [0.4, 0.4, 0.2];
 
+/// Spotify does not say how often a song was played before this many times.
+/// Such songs have a count of 0.
+const COUNTED_FROM: u64 = 1000;
+/// Whether a song was played this often for certain.
+pub fn played(range: Range, count: u64) -> bool {
+    let (least, most) = range;
+    if count == 0 {
+        least <= 1 && most >= COUNTED_FROM - 1
+    } else {
+        (least..=most).contains(&count)
+    }
+}
+
 /// Whether songs of this kind are wanted at all, by the share of heard ones.
 pub fn wants(share: Option<f32>, heard: bool) -> bool {
     share.is_none_or(|share| if heard { share > 0.0 } else { share < 1.0 })
@@ -69,11 +107,11 @@ pub struct Wishes {
     pub released: Option<(i32, i32)>,
     /// How often a song was played on Spotify.
     pub plays: Option<Range>,
-    /// How many people listen to its artist each month.
+    /// How many people listen to the best known of its artists each month.
     pub listeners: Option<Range>,
     /// The share of songs you have heard before.
     pub heard: Option<f32>,
-    /// The share of the new songs that are by artists you listen to.
+    /// The share of songs by artists you have heard before.
     pub known: Option<f32>,
 }
 impl Wishes {
@@ -135,6 +173,11 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static s
             }
         }
     }
+    if let Some((_, most)) = wishes.plays
+        && most < COUNTED_FROM - 1
+    {
+        problems.insert("plays", "Spotify only counts from 1,000 plays".to_owned());
+    }
     // A box of its own says it better.
     if inputs.released.trim().is_empty() {
         wishes.released = said.released;
@@ -173,7 +216,8 @@ fn tidy(text: &str) -> String {
     for (from, to) in [
         ("’", "'"),
         ("‘", "'"),
-        ("—", "–"),
+        ("—", "-"),
+        ("–", "-"),
         ("−", "-"),
         ("..", " to "),
         ("≥", " at least "),
@@ -193,9 +237,9 @@ fn tidy(text: &str) -> String {
         .strip_prefix("between ")
         .and_then(|text| text.split_once(" and "))
     {
-        // An empty second box leaves its mark behind the last word.
+        // See `with_ends`.
         let most = most.strip_suffix(" to").unwrap_or(most);
-        return format!("{least} to {most}");
+        return format!("{least} - {most}");
     }
     text.to_owned()
 }
@@ -235,19 +279,19 @@ fn share(text: &str) -> Option<f32> {
     (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
 }
 
-/// Boxes come in pairs, and "a to" means that the second one is empty. Texts
-/// like "last 3 months" say everything in one box.
+/// Ranges had two boxes in 0.2.0-beta.2, which saved "a to" when the second one
+/// was empty, even for texts that say everything like "last 3 years".
 fn with_ends<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
     let whole = || text.strip_suffix(" to").or(text.strip_prefix("to "));
     read(text).or_else(|| read(whole()?.trim()))
 }
 /// Both sides of "a-b", "a to b" and similar.
 fn sides(text: &str) -> Option<(&str, &str)> {
-    [" - ", "–", " to ", "-"]
+    [" - ", " to ", "-"]
         .iter()
         .find_map(|between| text.split_once(between))
         .map(|(a, b)| (a.trim(), b.trim()))
-        // The mark of an empty box is not a side.
+        // What `with_ends` takes off is not a side.
         .filter(|(a, b)| !a.starts_with("to ") && !b.ends_with(" to"))
 }
 /// These leave out what is typed.
@@ -601,6 +645,35 @@ mod tests {
     }
 
     #[test]
+    fn ranges_from_two_boxes_are_shown_as_one() {
+        for (old, new) in [
+            ("1990 to", "1990-"),
+            ("to 2005", "-2005"),
+            ("90s to", "90s-"),
+            ("1990 to 2005", "1990 to 2005"),
+            ("last 3 years to", "last 3 years"),
+            ("to last year", "-last year"),
+            ("nonsense to", "nonsense to"),
+        ] {
+            let mut inputs = Inputs {
+                released: old.into(),
+                ..Default::default()
+            };
+            let before = read(&inputs, now()).0;
+            inputs.join_ends(now());
+            assert_eq!(inputs.released, new);
+            assert_eq!(read(&inputs, now()).0, before, "{old}");
+        }
+        let mut inputs = Inputs {
+            plays: "10k to".into(),
+            listeners: "to 1.5m".into(),
+            ..Default::default()
+        };
+        inputs.join_ends(now());
+        assert_eq!((&*inputs.plays, &*inputs.listeners), ("10k-", "1.5m"));
+    }
+
+    #[test]
     fn release_years_accept_common_spellings() {
         for (text, expected) in [
             ("1994", (1994, 1994)),
@@ -618,7 +691,16 @@ mod tests {
             ("last 5 years", (2022, i32::MAX)),
             ("new", (2025, i32::MAX)),
             ("this year", (2026, 2026)),
-            // One of the two boxes is empty.
+            ("1990-", (1990, i32::MAX)),
+            ("1990 -", (1990, i32::MAX)),
+            ("-2005", (i32::MIN, 2005)),
+            ("- 2005", (i32::MIN, 2005)),
+            ("90s-", (1990, i32::MAX)),
+            ("-90s", (i32::MIN, 1999)),
+            ("2015–2020", (2015, 2020)),
+            ("2015–", (2015, i32::MAX)),
+            ("88-", (1988, i32::MAX)),
+            // One side is open.
             ("2010 to", (2010, i32::MAX)),
             ("90s to", (1990, i32::MAX)),
             ("to 90s", (i32::MIN, 1999)),
@@ -729,13 +811,22 @@ mod tests {
             ("5 M", (0, 5_000_000)),
             ("1.5M to 10m", (1_500_000, 10_000_000)),
             ("500K to 1B", (500_000, 1_000_000_000)),
-            // Two boxes with numbers of different sizes.
+            ("10k-", (10_000, u64::MAX)),
+            ("10k –", (10_000, u64::MAX)),
+            ("-200k", (0, 200_000)),
+            ("- 1.5m", (0, 1_500_000)),
+            ("100-500k", (100_000, 500_000)),
+            ("100-500,000", (100, 500_000)),
+            ("500-1k", (500, 1000)),
+            // "to" means the same as "-".
             ("500 to 1k", (500, 1000)),
             ("500 to 5m", (500, 5_000_000)),
             ("88 to 1k", (88, 1000)),
             ("1 to 5k", (1000, 5000)),
+            ("1-5k", (1000, 5000)),
             ("0 to 5k", (0, 5000)),
-            ("1.5 to 5m", (1_000_000, 5_000_000)),
+            ("100 to 500k", (100_000, 500_000)),
+            ("between 100 and 500k", (100_000, 500_000)),
             ("5m to 1m", (1_000_000, 5_000_000)),
             // Many ways to say it.
             ("1 million to", (1_000_000, u64::MAX)),
@@ -769,9 +860,9 @@ mod tests {
     fn every_box_forgives() {
         let mut inputs = Inputs::default();
         for (name, text) in [
-            ("released", " 88 to 95"),
-            ("plays", "500 to 1K"),
-            ("listeners", "to 1.5M"),
+            ("released", " 88-95"),
+            ("plays", "500-1K"),
+            ("listeners", "-1.5M"),
             ("heard", "70 %"),
             ("known", "50/50"),
             ("songs", "0.1k"),
@@ -807,6 +898,91 @@ mod tests {
         let (wishes, _) = read(&inputs, now());
         assert_eq!(wishes.released, Some((1990, 1999)));
         assert_eq!((wishes.listeners, wishes.heard), (None, Some(0.5)));
+    }
+
+    #[test]
+    fn no_text_breaks_anything() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::IndexedRandom};
+        let parts = [
+            "-",
+            "–",
+            " to ",
+            "to",
+            " ",
+            "0",
+            "9",
+            "88",
+            "1.5",
+            ",",
+            ".",
+            "k",
+            "m",
+            "'",
+            "’",
+            "s",
+            "%",
+            "/",
+            "~",
+            "<",
+            ">=",
+            "+",
+            "last ",
+            "between ",
+            " and ",
+            "years",
+            " ago",
+            "early ",
+            "90s",
+            "niche",
+            "no ",
+            "songs like ",
+            " by ",
+            "but ",
+            "without ",
+            "é",
+            "ß",
+            "東京",
+            "İ",
+            "🎵",
+            "\u{0}",
+            "\u{202e}",
+            "e999",
+            "nan",
+            "inf",
+            "99999999999999999999",
+            "\"",
+        ];
+        let mut rng = SmallRng::seed_from_u64(1);
+        for _ in 0..5_000 {
+            let count = rng.random_range(0..8);
+            let text: String = (0..count)
+                .map(|_| *parts.choose(&mut rng).unwrap())
+                .collect();
+            let mut inputs = Inputs::default();
+            for name in [
+                "sound",
+                "released",
+                "plays",
+                "listeners",
+                "heard",
+                "known",
+                "songs",
+            ] {
+                assert!(inputs.set(name, &text));
+            }
+            let (wishes, _) = read(&inputs, now());
+            for range in [wishes.plays, wishes.listeners].into_iter().flatten() {
+                assert!(range.0 <= range.1, "{text:?}: {range:?}");
+            }
+            assert!(
+                wishes.released.is_none_or(|(first, last)| first <= last),
+                "{text:?}"
+            );
+            for share in [wishes.heard, wishes.known].into_iter().flatten() {
+                assert!((0.0..=1.0).contains(&share), "{text:?}: {share}");
+            }
+            assert!((1..=MAX_SONGS).contains(&songs(&inputs).0));
+        }
     }
 
     #[test]

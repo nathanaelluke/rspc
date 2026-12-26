@@ -14,7 +14,7 @@ const FEW: usize = 3;
 const LEAST: f32 = 0.55;
 
 /// What Spotify knows about a typed text.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct About {
     /// The artist with this name.
@@ -190,10 +190,7 @@ impl<'a> Unwanted<'a> {
 }
 
 fn by(star: &Star, name: &str) -> bool {
-    star.track
-        .artists
-        .iter()
-        .any(|artist| plain(artist) == name)
+    star.names.iter().any(|artist| artist == name)
 }
 
 /// One spelling for a name: "Björk" is "bjork", "The Beatles" are "beatles"

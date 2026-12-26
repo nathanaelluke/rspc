@@ -1,8 +1,9 @@
 //! Puts what the picker chooses into the ordinary queue: a number of songs, or
 //! always more before the queue runs out.
 use super::{
-    Order, Planned,
+    Order, Planned, busy,
     galaxy::Galaxy,
+    history::folded,
     now,
     picker::{self, Ask, Batch, Pick},
     read_json, regions,
@@ -29,6 +30,7 @@ const ROUNDS: u32 = 5;
 /// once.
 const AHEAD: usize = 5;
 const NOTHING_FITS: &str = "No songs fit everything you typed. Try to loosen a box.";
+const NO_ANSWER: &str = "Spotify did not answer. Please try again in a moment.";
 
 struct Upcoming {
     batch: Batch,
@@ -57,6 +59,9 @@ impl Engine {
                     inputs,
                     asked,
                     added: HashSet::new(),
+                    artists: Vec::new(),
+                    drawn: None,
+                    useful: false,
                     center: None,
                     rounds: 0,
                 });
@@ -87,7 +92,7 @@ impl Engine {
             .entry
             .and_then(|entry| entry.track.uri);
         ensure!(regions::VIEWS.contains(&view), "unknown GX view: {view}");
-        let (names, of) = regions::divide(&galaxy, view);
+        let (names, of) = busy(|| regions::divide(&galaxy, view));
         let wanted = names.iter().position(|other| other.name == region);
         let (star, _) = (galaxy.stars.iter().zip(of))
             .filter(|(star, _)| star.track.uri.is_some() && star.track.uri != current)
@@ -95,7 +100,10 @@ impl Engine {
             .filter(|(_, of)| region.is_empty() || wanted.is_some() && *of == wanted)
             .choose(&mut rand::rng())
             .with_context(|| format!("no songs are in {region}"))?;
-        let track = self.catalog.remember(vec![star.track.clone()]).await;
+        let track = self
+            .catalog
+            .remember(vec![star.track.as_ref().clone()])
+            .await;
         let track = track.into_iter().next().context("missing song")?;
         let title = track.name.clone();
         let artist = track.artists.first().cloned().unwrap_or_default();
@@ -179,7 +187,9 @@ impl Engine {
         {
             let mut state = self.gx.state();
             state.orders.clear();
+            state.cleared += 1;
             state.dry = false;
+            self.gx.typed.notify_waiters();
             if !state.saved.endless && state.saved.planned.is_empty() {
                 return;
             }
@@ -198,18 +208,23 @@ impl Engine {
 
     /// The next batch, with everything needed to play.
     fn gx_choose(&self, galaxy: &Galaxy, ask: &Ask) -> Option<Upcoming> {
-        let mut state = self.gx.state();
-        let mut memory = std::mem::take(&mut state.saved.memory);
-        let empty = Default::default();
-        let history = state.history.as_ref().unwrap_or(&empty);
-        let batch = picker::next_batch(galaxy, ask, history, &mut memory, now(), &mut rand::rng());
-        state.saved.memory = memory;
-        drop(state);
+        // Nothing else changes the memory, and the player needs the rest.
+        let (history, mut memory) = {
+            let state = self.gx.state();
+            (
+                state.history.clone().unwrap_or_default(),
+                state.saved.memory.clone(),
+            )
+        };
+        let batch = busy(|| {
+            picker::next_batch(galaxy, ask, &history, &mut memory, now(), &mut rand::rng())
+        });
+        self.gx.state().saved.memory = memory;
         let batch = batch?;
         let stars: HashMap<&str, &TrackInfo> = galaxy
             .stars
             .iter()
-            .filter_map(|star| Some((star.track.uri.as_deref()?, &star.track)))
+            .filter_map(|star| Some((star.track.uri.as_deref()?, star.track.as_ref())))
             .collect();
         let track = |pick: &Pick| stars.get(pick.uri.as_str()).map(|track| (*track).clone());
         let (picks, tracks) = batch
@@ -233,8 +248,8 @@ impl Engine {
             }
         };
         let mut added = Vec::new();
-        while let Some(order) = self.gx_order(&galaxy) {
-            added.extend(self.gx_fill(&galaxy, order).await?);
+        while let Some((order, most, cleared)) = self.gx_order(&galaxy) {
+            added.extend(self.gx_fill(&galaxy, order, most, cleared).await);
         }
         let _control = self.control.lock().await;
         let mut changed = !added.is_empty();
@@ -248,6 +263,7 @@ impl Engine {
                 count: wishes::songs(&inputs).0,
                 repeat: true,
                 without: &HashSet::new(),
+                artists: &[],
                 center: None,
                 flow: true,
             };
@@ -259,20 +275,31 @@ impl Engine {
                     self.gx_problem(NOTHING_FITS);
                     break;
                 };
-                added.extend(self.gx_append(next, true).await?);
+                match self.gx_append(next, true).await {
+                    Ok(ids) => added.extend(ids),
+                    Err(error) => {
+                        self.gx_problem(&format!("{error:#}"));
+                        break;
+                    }
+                }
                 changed = true;
                 self.gx_restock(&galaxy, &wishes);
             }
-        }
-        if let Some(id) = added.first()
-            && std::mem::take(&mut self.gx.state().dry)
-        {
-            self.play_inner(PlayTarget::Id(*id)).await?;
         }
         if changed {
             self.gx.save();
             self.queue_changed().await;
             self.gx_changed();
+        }
+        // The user may have removed some already.
+        let first = {
+            let queue = &self.player.lock().await.queue;
+            added.into_iter().find(|id| queue.index(*id).is_ok())
+        };
+        if let Some(id) = first
+            && std::mem::take(&mut self.gx.state().dry)
+        {
+            self.play_inner(PlayTarget::Id(id)).await?;
         }
         Ok(())
     }
@@ -304,29 +331,54 @@ impl Engine {
         }
     }
 
-    /// The next songs to add. Those for what was just typed may still be on
-    /// their way, unless there are enough already.
-    fn gx_order(&self, galaxy: &Galaxy) -> Option<Order> {
-        let mut state = self.gx.state();
-        let order = state.orders.first()?;
-        let ready = order.asked <= state.answered && !state.searching || {
-            let wishes = super::Gx::wishes(&order.inputs);
-            let fresh = state.fresh(galaxy, &wishes);
-            picker::stocked(fresh, order.count)
+    /// The next songs to add, how many of them now, and how often the queue was
+    /// cleared before. While others are on their way, every map gives a few of
+    /// the best that it has.
+    fn gx_order(&self, galaxy: &Galaxy) -> Option<(Order, usize, u64)> {
+        let (count, asked, hurry) = {
+            let state = self.gx.state();
+            let order = state.orders.first()?;
+            let hurry = order.asked > state.answered || state.searching;
+            if hurry && order.drawn == Some(state.maps) {
+                return None;
+            }
+            let hurry = hurry.then(|| super::Gx::wishes(&order.inputs));
+            (order.count, order.asked, hurry)
         };
-        ready.then(|| state.orders.remove(0))
+        let most = hurry.map_or(count, |wishes| self.gx.choice(galaxy, &wishes, count));
+        let mut state = self.gx.state();
+        // The user may have cleared the queue in the meantime.
+        let same = |order: &Order| order.asked == asked && order.count == count;
+        if most == 0 || !state.orders.first().is_some_and(same) {
+            return None;
+        }
+        let mut order = state.orders.remove(0);
+        order.drawn = Some(state.maps);
+        Some((order, most, state.cleared))
     }
 
     /// Whether an endless queue has all it needs to choose well.
     fn gx_may_go_on(&self, galaxy: &Galaxy) -> bool {
-        let state = self.gx.state();
-        let wishes = super::Gx::wishes(&state.saved.inputs);
-        state.saved.endless
-            && (!state.searching || picker::stocked(state.fresh(galaxy, &wishes), AHEAD))
+        let wishes = {
+            let state = self.gx.state();
+            // A search may be about to begin.
+            let searching = state.searching || state.asked > state.answered;
+            if !state.saved.endless || !searching {
+                return state.saved.endless;
+            }
+            super::Gx::wishes(&state.saved.inputs)
+        };
+        self.gx.choice(galaxy, &wishes, AHEAD) == AHEAD
     }
 
     /// Add the songs that were asked for, all similar and each only once.
-    async fn gx_fill(&self, galaxy: &Galaxy, mut order: Order) -> Result<Vec<u32>> {
+    async fn gx_fill(
+        &self,
+        galaxy: &Galaxy,
+        mut order: Order,
+        most: usize,
+        cleared: u64,
+    ) -> Vec<u32> {
         let wishes = super::Gx::wishes(&order.inputs);
         let mut present: HashSet<String> = {
             let player = self.player.lock().await;
@@ -337,10 +389,12 @@ impl Engine {
         };
         present.extend(order.added.iter().cloned());
         let mut batches: Vec<Upcoming> = Vec::new();
-        let mut left = order.count;
+        let mut left = most;
+        let more_to_come = most < order.count;
         // Songs that were picked before come back only when no search finds
         // others.
-        let may_search = wishes::wants(wishes.heard, false) && order.rounds < ROUNDS;
+        let may_search =
+            more_to_come || wishes::wants(wishes.heard, false) && order.rounds < ROUNDS;
         let mut search = false;
         let mut repeat = !may_search;
         while left > 0 {
@@ -349,15 +403,17 @@ impl Engine {
                 count: left,
                 repeat,
                 without: &present,
+                artists: &order.artists,
                 center: order.center.as_deref(),
                 flow: false,
             };
             let Some(next) = self.gx_choose(galaxy, &ask) else {
-                if repeat {
+                if repeat || more_to_come {
                     break;
                 }
                 // The last search must have been of use to try another one.
-                search = order.rounds == 0 || !batches.is_empty();
+                let answered = self.gx.state().failed_at.is_none();
+                search = answered && (order.rounds == 0 || order.useful || !batches.is_empty());
                 if search {
                     break;
                 }
@@ -366,6 +422,8 @@ impl Engine {
             };
             left -= next.tracks.len();
             present.extend(next.batch.picks.iter().map(|pick| pick.uri.clone()));
+            let artists = next.tracks.iter().filter_map(|track| track.artists.first());
+            order.artists.extend(artists.map(|name| folded(name)));
             order
                 .center
                 .get_or_insert_with(|| next.batch.center.clone());
@@ -375,36 +433,55 @@ impl Engine {
         }
         let _control = self.control.lock().await;
         let mut ids = Vec::new();
+        if self.gx.state().cleared != cleared {
+            return ids;
+        }
         for batch in batches {
             let uris = batch.batch.picks.iter().map(|pick| pick.uri.clone());
             order.added.extend(uris);
-            ids.extend(self.gx_append(batch, false).await?);
+            match self.gx_append(batch, false).await {
+                Ok(more) => ids.extend(more),
+                Err(error) => {
+                    self.gx_problem(&format!("{error:#}"));
+                    return ids;
+                }
+            }
         }
+        if more_to_come {
+            order.count -= most - left;
+            order.useful |= left < most;
+            self.gx.state().orders.insert(0, order);
+            return ids;
+        }
+        // The search was for this order, unless the boxes still say the same.
+        self.gx.typed.notify_waiters();
         self.gx_restock(galaxy, &wishes);
         if search {
             let mut state = self.gx.state();
             state.asked += 1;
             order.asked = state.asked;
             order.count = left;
+            order.useful = false;
             order.rounds += 1;
             state.orders.insert(0, order);
             self.gx.prepare.notify_one();
         } else if order.added.is_empty() {
             let mut state = self.gx.state();
             state.dry &= state.saved.endless;
+            let offline = state.failed_at.is_some();
             drop(state);
-            self.gx_problem(NOTHING_FITS);
+            self.gx_problem(if offline { NO_ANSWER } else { NOTHING_FITS });
         } else if left > 0 {
             let count = order.added.len();
             let songs = if count == 1 { "song fits" } else { "songs fit" };
             self.gx_problem(&format!("Only {count} more {songs} what you typed."));
         }
-        Ok(ids)
+        ids
     }
 
     /// Look for more songs before the last ones are used up.
     fn gx_restock(&self, galaxy: &Galaxy, wishes: &Wishes) {
-        if self.gx.state().fresh(galaxy, wishes) < super::THIN {
+        if self.gx.fresh(galaxy, wishes) < super::THIN {
             self.gx.prepare.notify_one();
         }
     }
@@ -499,7 +576,9 @@ impl Engine {
         }
         let next = {
             let mut player = self.player.lock().await;
-            let index = player.queue.index(failed)?;
+            let Ok(index) = player.queue.index(failed) else {
+                return Ok(());
+            };
             player.queue.delete(index, index + 1)?;
             player.queue.current
         };

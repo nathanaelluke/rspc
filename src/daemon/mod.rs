@@ -138,6 +138,11 @@ impl Drop for Connected {
     }
 }
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
+    // Every thread would keep memory of its own that others cannot use.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
     let lock = std::fs::OpenOptions::new()
@@ -250,8 +255,14 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
             }
         });
     }
-    tasks.spawn(Arc::clone(&engine).gx_feeder());
-    tasks.spawn(Arc::clone(&engine).gx_mapper());
+    tasks.spawn(gx::keep_running(
+        Arc::clone(&engine),
+        engine::Engine::gx_feeder,
+    ));
+    tasks.spawn(gx::keep_running(
+        Arc::clone(&engine),
+        engine::Engine::gx_mapper,
+    ));
     let mut shutdown = engine.shutdown.subscribe();
     let persist = Arc::clone(&engine);
     let (persist_stop, mut persist_end) = tokio::sync::oneshot::channel::<()>();

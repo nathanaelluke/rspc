@@ -3,14 +3,17 @@ use super::{
     history::{History, Listening, folded, key, month},
     links::{self, Direction, Ties},
     space::{self, Label, Point, Spot, Vocabulary},
-    vibe::About,
+    vibe::{About, plain},
 };
 use crate::{
     daemon::catalog::{GxLibrary, Played},
     model::TrackInfo,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 /// Why a new song is on the map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,14 +28,40 @@ pub enum Origin {
     Search { term: String },
 }
 
+/// Genres and moods with their weights.
+pub type Tags = Arc<Vec<(String, f32)>>;
+
 /// What is remembered about a song from the catalog.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Known {
-    pub track: TrackInfo,
+    /// Shared with the map, which has the same songs.
+    #[serde(with = "shared")]
+    pub track: Arc<TrackInfo>,
     pub plays: Option<u64>,
-    pub tags: Vec<(String, f32)>,
+    #[serde(with = "shared")]
+    pub tags: Tags,
     pub at: Option<Point>,
+    /// When Spotify was asked about it, in seconds since 1970.
+    pub checked: i64,
+}
+
+/// What is shared in memory is written down like anything else.
+mod shared {
+    use super::Arc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Arc<T>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(to)
+    }
+    pub fn deserialize<'a, T: Deserialize<'a>, D: Deserializer<'a>>(
+        from: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(from).map(Arc::new)
+    }
 }
 
 /// Changes when stored places or facts would no longer suit the space.
@@ -56,6 +85,8 @@ pub struct Store {
     pub songs: HashMap<String, Known>,
     /// Monthly listeners by artist.
     pub listeners: HashMap<String, Option<u64>>,
+    /// When Spotify was asked about them.
+    pub met: HashMap<String, i64>,
     /// Artists with the same listeners, by artist.
     pub related: HashMap<String, Vec<String>>,
     /// Songs that Spotify considers to go together, the latest last.
@@ -81,6 +112,16 @@ impl Store {
             layout: LAYOUT,
             ..Default::default()
         }
+    }
+    /// The monthly listeners of the best known of its artists. Nothing if one
+    /// of them is missing.
+    pub fn listeners(&self, track: &TrackInfo) -> Option<u64> {
+        let artists = track.artist_refs.iter();
+        let counts = artists.map(|artist| {
+            let uri = format!("spotify:artist:{}", artist.id.as_ref()?);
+            self.listeners.get(&uri).copied().flatten()
+        });
+        counts.collect::<Option<Vec<u64>>>()?.into_iter().max()
     }
     pub fn add_list(&mut self, songs: Vec<String>) {
         self.lists.push_back(songs);
@@ -139,11 +180,13 @@ pub fn middle(year: i32) -> i64 {
 
 #[derive(Clone, Debug)]
 pub struct Star {
-    pub track: TrackInfo,
+    pub track: Arc<TrackInfo>,
     pub key: String,
     /// The first artist, folded for comparisons.
     pub artist: String,
-    pub tags: Vec<(String, f32)>,
+    /// All artists as they may be typed.
+    pub names: Vec<String>,
+    pub tags: Tags,
     pub spot: Spot,
     pub at: Point,
     pub year: Option<i32>,
@@ -151,6 +194,8 @@ pub struct Star {
     pub listeners: Option<u64>,
     /// Absent for songs that are new to the user.
     pub heard: Option<Heard>,
+    /// The user has heard something by one of its artists.
+    pub known_artist: bool,
     pub origin: Option<Origin>,
 }
 
@@ -174,10 +219,11 @@ pub struct Collection {
     pub seen: HashSet<String>,
     /// The songs of each playlist, by key.
     pub playlists: Vec<(String, Vec<String>)>,
-    pub history: History,
+    pub history: Arc<History>,
 }
 impl Collection {
-    pub fn new(library: GxLibrary, history: History) -> Self {
+    pub fn new(library: GxLibrary, history: impl Into<Arc<History>>) -> Self {
+        let history = history.into();
         Self {
             heard: heard_songs(&library, &history),
             seen: library
@@ -254,9 +300,14 @@ pub fn is_local(track: &TrackInfo) -> bool {
         .as_ref()
         .is_some_and(|uri| uri.starts_with("mpd:"))
 }
+/// The artist it is mostly by.
 pub fn artist_uri(track: &TrackInfo) -> Option<String> {
     let id = track.artist_refs.first()?.id.as_ref()?;
     Some(format!("spotify:artist:{id}"))
+}
+pub fn artist_uris(track: &TrackInfo) -> impl Iterator<Item = String> {
+    let ids = track.artist_refs.iter().filter_map(|a| a.id.as_ref());
+    ids.map(|id| format!("spotify:artist:{id}"))
 }
 fn year(track: &TrackInfo) -> Option<i32> {
     track
@@ -288,35 +339,47 @@ impl Galaxy {
                     .filter_map(|artist| artist.id.as_ref())
                     .any(|id| store.banned.contains(&format!("spotify:artist:{id}")))
         };
+        let met: HashSet<String> = (heard.values())
+            .flat_map(|(track, _)| &track.artists)
+            .map(|artist| folded(artist))
+            .collect();
         let star = |key: String, uri: &str, own: Option<&TrackInfo>, heard: Option<Heard>| {
             let known = store.songs.get(uri);
-            let mut track = known.map(|known| &known.track).or(own)?.clone();
-            if let Some(own) = own {
-                track.added_at = own.added_at;
+            let mut track = match (known, own) {
+                (Some(known), _) => Arc::clone(&known.track),
+                (None, own) => Arc::new(own?.clone()),
+            };
+            if let Some(own) = own
+                && track.added_at != own.added_at
+            {
+                Arc::make_mut(&mut track).added_at = own.added_at;
             }
             if banned(&track) || !track.is_playable {
                 return None;
             }
             let tags = match known {
-                Some(known) if !known.tags.is_empty() => known.tags.clone(),
-                _ => track
-                    .genres
-                    .iter()
-                    .flat_map(|genres| genres.split([';', ',', '/']))
-                    .map(|genre| (genre.trim().to_lowercase(), 0.8))
-                    .filter(|(genre, _)| !genre.is_empty())
-                    .collect(),
+                Some(known) if !known.tags.is_empty() => Arc::clone(&known.tags),
+                _ => Arc::new(
+                    track
+                        .genres
+                        .iter()
+                        .flat_map(|genres| genres.split([';', ',', '/']))
+                        .map(|genre| (genre.trim().to_lowercase(), 0.8))
+                        .filter(|(genre, _)| !genre.is_empty())
+                        .collect(),
+                ),
             };
             Some(Star {
                 key,
                 artist: folded(track.artists.first().map_or("", String::as_str)),
+                names: track.artists.iter().map(|name| plain(name)).collect(),
                 tags,
                 spot: Spot::default(),
                 at: known.and_then(|known| known.at).unwrap_or([f32::NAN; 2]),
                 year: year(&track),
                 plays: known.and_then(|known| known.plays),
-                listeners: artist_uri(&track)
-                    .and_then(|uri| store.listeners.get(&uri).copied().flatten()),
+                listeners: store.listeners(&track),
+                known_artist: track.artists.iter().any(|name| met.contains(&folded(name))),
                 heard,
                 origin: store.found.get(uri).cloned(),
                 track,
@@ -439,6 +502,16 @@ impl Galaxy {
             .take(count)
             .collect()
     }
+    /// Take over newer numbers.
+    pub fn recount(&mut self, store: &Store) {
+        for star in &mut self.stars {
+            let known = star.track.uri.as_ref().and_then(|uri| store.songs.get(uri));
+            if let Some(known) = known {
+                star.plays = known.plays;
+                star.listeners = store.listeners(&known.track);
+            }
+        }
+    }
     pub fn unheard(&self) -> usize {
         self.stars
             .iter()
@@ -468,13 +541,18 @@ fn directions(
         for (tag, weight) in words.weights(&star.tags) {
             genres[tag].push((song, weight));
         }
-        let Some(page) = pages.get(star.artist.as_str()) else {
-            artists.entry(&star.artist).or_default().push((song, 1.0));
-            continue;
-        };
+        let page = pages.get(star.artist.as_str()).unwrap_or(&star.artist);
         artists.entry(page).or_default().push((song, 1.0));
-        for other in store.related.get(page).into_iter().flatten() {
-            artists.entry(other).or_default().push((song, RELATED));
+    }
+    // Songs by the same artist are tied to the same others.
+    let mut own: Vec<_> = (artists.iter())
+        .map(|(artist, songs)| (*artist, songs.clone()))
+        .collect();
+    own.sort_unstable_by_key(|(artist, _)| *artist);
+    for (artist, songs) in own {
+        for other in store.related.get(artist).into_iter().flatten() {
+            let songs = songs.iter().map(|(song, _)| (*song, RELATED));
+            artists.entry(other).or_default().extend(songs);
         }
     }
     let mut by_genre = Ties::new(GENRES, count);
@@ -555,9 +633,10 @@ pub mod tests {
             store.found.insert(uri.clone(), origin);
         }
         let known = Known {
-            track,
+            track: Arc::new(track),
             plays: Some(1000),
-            tags: vec![(genre.into(), 0.9)],
+            checked: 0,
+            tags: Arc::new(vec![(genre.into(), 0.9)]),
             at: None,
         };
         store.songs.insert(uri, known);
@@ -635,6 +714,56 @@ pub mod tests {
     }
 
     #[test]
+    fn every_artist_of_a_song_counts() {
+        let mut store = Store::default();
+        let together = |id: &str, artists: &[&str]| {
+            let mut song = track(id, id, artists[0]);
+            let all = artists.iter().map(|name| track(id, id, name));
+            song.artist_refs = all.flat_map(|track| track.artist_refs).collect();
+            song.artists = artists.iter().map(|name| (*name).to_owned()).collect();
+            song
+        };
+        for song in [
+            together("alone", &["small"]),
+            together("guest", &["small", "star"]),
+            together("stranger", &["small", "nobody"]),
+        ] {
+            remember(&mut store, song, "folk", Some(Origin::Artist));
+        }
+        for (artist, listeners) in [("small", Some(900)), ("star", Some(9_000_000))] {
+            let uri = format!("spotify:artist:{artist}");
+            store.listeners.insert(uri, listeners);
+        }
+        let library = GxLibrary {
+            liked: vec![track("x", "Liked", "Star")],
+            ..Default::default()
+        };
+        let collection = Collection::new(library, History::default());
+        let mut galaxy = Galaxy::assemble(&collection, &mut store, NOW);
+        let find = |galaxy: &Galaxy, name: &str| {
+            let star = galaxy.stars.iter().find(|star| star.track.name == name);
+            star.map(|star| (star.listeners, star.known_artist))
+        };
+        assert_eq!(find(&galaxy, "alone"), Some((Some(900), false)));
+        assert_eq!(find(&galaxy, "guest"), Some((Some(9_000_000), true)));
+        assert_eq!(find(&galaxy, "stranger"), Some((None, false)));
+
+        // Newer numbers count without another map.
+        store
+            .listeners
+            .insert("spotify:artist:nobody".into(), Some(5));
+        store
+            .listeners
+            .insert("spotify:artist:small".into(), Some(1200));
+        store.songs.get_mut("spotify:track:alone").unwrap().plays = Some(7);
+        galaxy.recount(&store);
+        assert_eq!(find(&galaxy, "alone"), Some((Some(1200), false)));
+        assert_eq!(find(&galaxy, "stranger"), Some((Some(1200), false)));
+        let alone = galaxy.stars.iter().find(|star| star.track.name == "alone");
+        assert_eq!(alone.unwrap().plays, Some(7));
+    }
+
+    #[test]
     fn what_was_played_elsewhere_is_known() {
         let mut store = Store::default();
         for id in ["a", "b", "c"] {
@@ -707,7 +836,7 @@ pub mod tests {
             tracks.push(track);
         }
         for uri in ["spotify:track:0", "spotify:track:1", "spotify:track:2"] {
-            store.songs.get_mut(uri).unwrap().tags.clear();
+            store.songs.get_mut(uri).unwrap().tags = Tags::default();
         }
         let list = [2, 4, 6, 20, 22].map(|i| format!("spotify:track:{i}"));
         store.add_list(list.to_vec());
@@ -744,7 +873,7 @@ pub mod tests {
         ] {
             remember(&mut store, track(id, artist, artist), "", origin());
             let song = format!("spotify:track:{id}");
-            store.songs.get_mut(&song).unwrap().tags.clear();
+            store.songs.get_mut(&song).unwrap().tags = Tags::default();
             let uri = |name: &str| format!("spotify:artist:{}", folded(name));
             let related = related.into_iter().map(uri).collect();
             store.related.insert(uri(artist), related);

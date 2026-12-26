@@ -28,7 +28,8 @@ const REPUTATION: i32 = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT as i32;
 pub struct Facts {
     /// In the format of `track_from_json`.
     pub song: Value,
-    /// How often it was played by everyone, when Spotify says so.
+    /// How often it was played by everyone. 0 when Spotify hides that it was
+    /// fewer than 1,000 times.
     pub plays: Option<u64>,
     /// Genres and moods with their weights, strongest first.
     pub tags: Vec<(String, f32)>,
@@ -103,9 +104,8 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
                 }
             }
             _ => {
-                if let Some(count) = Reputation::parse_from_bytes(&data)
-                    .ok()
-                    .and_then(|found| count(found.total_plays))
+                if let Ok(found) = Reputation::parse_from_bytes(&data)
+                    && let Ok(count) = u64::try_from(found.total_plays)
                 {
                     plays.insert(uri, count);
                 }

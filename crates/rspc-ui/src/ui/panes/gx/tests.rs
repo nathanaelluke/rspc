@@ -132,10 +132,10 @@ fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
     for expected in [
         "Map             :  Genre",
         "Vibe            :  <Any>",
-        "Released        :  <Any>   – <Any>",
-        "Artist listeners:  <Any>   – <Any>",
+        "Released        :  <Any>",
+        "Artist listeners:  <Any>",
         "Song heard      :  <Half>",
-        "Artist heard    :  <Half>",
+        "Artist heard    :  <Most>",
         "Songs           :  <5>",
         "Add to queue",
         "Endless         :  Off",
@@ -218,44 +218,26 @@ fn a_click_next_to_stars_plays_a_song_from_there(mut ctx: Ctx, client_request_ch
 }
 
 #[rstest]
-fn ranges_have_two_boxes(mut ctx: Ctx, client_request_channel: Requests) {
+fn a_range_is_typed_into_one_box(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     pane.act(&CommonAction::Down, &ctx);
-    let mut write = |pane: &mut GxPane, side: CommonAction, text: &str| {
-        assert!(pane.act(&side, &ctx));
+    for text in ["1990-2005", "1990-", "-2005", ""] {
         pane.activate(&ctx);
         let buffer = pane.form.buffer().expect("a box");
         assert!(ctx.input.is_active(buffer) && pane.owns_input_buffer(buffer));
-        ctx.input.set_buffer(text.into(), buffer);
+        ctx.input.set_buffer(format!(" {text} "), buffer);
         pane.handle_insert_mode(InputResultEvent::Confirm, &mut ctx)
             .expect("confirm");
         ctx.input.normal_mode();
-        pane.session.inputs["released"].clone()
-    };
-    let (left, right) = (CommonAction::Left, CommonAction::Right);
-    assert_eq!(write(&mut pane, left.clone(), "1990"), "1990 to");
-    assert_eq!(write(&mut pane, right.clone(), " 2005 "), "1990 to 2005");
-    assert_eq!(write(&mut pane, left.clone(), ""), "to 2005");
-    assert_eq!(write(&mut pane, right, ""), "");
-    // Both ends in one box.
-    assert_eq!(write(&mut pane, left, "80s to 90s"), "80s to 90s");
+        assert_eq!(pane.session.inputs["released"], text);
 
-    let shown = |pane: &mut GxPane, value: &str| {
-        pane.session.inputs.insert("released".into(), value.into());
         pane.form.fill(&ctx, &pane.session);
-        let line = draw(pane, (120, 30), &ctx)[3].clone();
-        line.chars().skip(19).take(17).collect::<String>()
-    };
-    assert_eq!(shown(&mut pane, "80s to 90s"), "80s     – 90s    ");
-    assert_eq!(shown(&mut pane, "to 2005"), "<Any>   – 2005   ");
-    assert_eq!(shown(&mut pane, "1990 to"), "1990    – <Any>  ");
-    assert_eq!(shown(&mut pane, "90s"), "90s     – <Any>  ");
-    // Long texts show their beginning.
-    assert!(shown(&mut pane, "september 2001 to").starts_with("sept"));
-    // Other boxes have only one side.
-    pane.act(&CommonAction::Top, &ctx);
-    pane.act(&CommonAction::Down, &ctx);
+        let line = draw(&mut pane, (120, 30), &ctx)[3].clone();
+        let shown: String = line.chars().skip(19).take(17).collect();
+        let expected = if text.is_empty() { "<Any>" } else { text };
+        assert_eq!(shown.trim_end(), expected);
+    }
     assert!(!pane.act(&CommonAction::Right, &ctx));
 }
 
@@ -370,11 +352,20 @@ fn boxes_are_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Request
 /// and its lines.
 fn draw_map(
     map: &mut Map,
+    size: (u16, u16),
+    now: Instant,
+    lively: bool,
+) -> (Option<Duration>, Vec<String>) {
+    draw_session(map, &session(), size, now, lively)
+}
+
+fn draw_session(
+    map: &mut Map,
+    session: &GxSession,
     (width, height): (u16, u16),
     now: Instant,
     lively: bool,
 ) -> (Option<Duration>, Vec<String>) {
-    let session = session();
     let batch: Vec<_> = session.picks.iter().take(5).collect();
     let look = Look::new(&crate::config::theme::UiConfig::default());
     let area = Rect::new(0, 0, width, height);
@@ -383,7 +374,7 @@ fn draw_map(
         area,
         &mut buf,
         &Scene {
-            session: &session,
+            session,
             batch: &batch,
             playing: Some(1),
             lively,
@@ -433,6 +424,69 @@ fn only_music_turns_the_galaxy() {
     let (again, paused) = render(3, false);
     assert!(again.is_none());
     assert_eq!(render(60, false).1, paused);
+}
+
+#[test]
+fn dust_gathers_until_there_is_a_map() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut map = Map::new();
+    let mut nothing = GxSession::default();
+    let (again, first) = draw_session(&mut map, &nothing, (80, 30), at(0), false);
+    assert!(again.is_some());
+    let (_, later) = draw_session(&mut map, &nothing, (80, 30), at(900), false);
+    assert_ne!(first, later);
+    // Nobody can click on dust.
+    assert_eq!(map.region_at((40, 15).into()), None);
+
+    // The songs take over from there, and then it rests.
+    map.load(stars());
+    let (again, _) = draw_map(&mut map, (80, 30), at(1000), false);
+    assert!(again.is_some());
+    let mut rest = |ms| draw_map(&mut map, (80, 30), at(ms), false).0.is_none();
+    let steps: Vec<bool> = (0..100).map(|step| rest(1100 + step * 50)).collect();
+    assert!(steps.ends_with(&[true]));
+
+    // There is nothing to wait for when it went wrong.
+    let mut map = Map::new();
+    draw_session(&mut map, &nothing, (80, 30), at(0), false);
+    nothing.problem = Some("no songs".into());
+    let (again, lines) = draw_session(&mut map, &nothing, (80, 30), at(100), false);
+    assert!(again.is_none());
+    assert!(lines[15].contains("no songs"));
+    assert!(
+        !lines
+            .concat()
+            .contains(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+    );
+}
+
+#[test]
+fn a_search_moves_the_galaxy_until_it_is_over() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let searching = GxSession {
+        working: Some("Looking".into()),
+        ..session()
+    };
+    for lively in [false, true] {
+        let mut map = Map::new();
+        map.load(stars());
+        let usual = draw_map(&mut map, (80, 30), at(0), lively).0;
+        let mut pictures = Vec::new();
+        for step in 1..20 {
+            let now = at(step * 50);
+            let (again, lines) = draw_session(&mut map, &searching, (80, 30), now, lively);
+            assert!(again.is_some());
+            pictures.push(lines);
+        }
+        assert_ne!(pictures[8], pictures[18]);
+        // It slows down first.
+        let mut after = |ms| draw_map(&mut map, (80, 30), at(ms), lively).0;
+        assert!(after(1000).is_some());
+        let last = (21..100).map(|step| after(step * 50)).last();
+        assert_eq!(last, Some(usual));
+    }
 }
 
 #[test]

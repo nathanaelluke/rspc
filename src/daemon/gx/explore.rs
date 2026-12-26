@@ -4,7 +4,7 @@
 mod lookup;
 
 use super::{
-    galaxy::{Collection, Galaxy, Known, Origin, Star, Store, artist_uri},
+    galaxy::{Collection, Galaxy, Known, Origin, Star, Store, artist_uri, artist_uris},
     picker::Filter,
     space::Spot,
     wishes::{SHARES, Wishes, artist_size},
@@ -23,7 +23,7 @@ use std::{
 
 pub use lookup::{WEEK, is_known, look_up};
 
-const PARALLEL: usize = 6;
+const PARALLEL: usize = 8;
 /// Places in the library to start from.
 const LEADS: usize = 24;
 /// Songs in one question. Several say better than one what is meant.
@@ -38,7 +38,7 @@ const STRANGERS: usize = 400;
 /// Artists to choose, right next to the user's own and one step further.
 const RELATED: [usize; 2] = [90, 70];
 /// Keeps the map readable and its file small.
-const MAX_FOUND: usize = 7000;
+pub const MAX_FOUND: usize = 7000;
 pub const DAY: i64 = 24 * 60 * 60;
 
 /// Load what is not known yet about these songs and their artists.
@@ -76,10 +76,11 @@ pub async fn learn(
                         continue;
                     };
                     let known = Known {
-                        track,
+                        track: Arc::new(track),
                         plays: facts.plays,
-                        tags: facts.tags,
+                        tags: Arc::new(facts.tags),
                         at: None,
+                        checked: super::now(),
                     };
                     store.songs.insert(uri, known);
                 }
@@ -92,7 +93,7 @@ pub async fn learn(
     let artists: HashSet<String> = store
         .songs
         .values()
-        .filter_map(|known| artist_uri(&known.track))
+        .flat_map(|known| artist_uris(&known.track))
         .collect();
     let circles = meet(catalog, store, artists).await;
     problem.map_or(circles, Err)
@@ -125,6 +126,7 @@ async fn meet(
                 for artist in chunk {
                     let (listeners, related) = circles.remove(&artist).unwrap_or_default();
                     store.related.insert(artist.clone(), related);
+                    store.met.insert(artist.clone(), super::now());
                     store.listeners.insert(artist, listeners);
                 }
             }
@@ -244,9 +246,8 @@ fn onward(answer: &Answer, store: &Store, filter: &Filter) -> Option<Question> {
             let Some(known) = store.songs.get(*uri) else {
                 return false;
             };
-            let listeners = artist_uri(&known.track)
-                .and_then(|artist| store.listeners.get(&artist).copied().flatten());
-            filter.leads_on(known, listeners) && artists.insert(known.track.artists.first())
+            filter.leads_on(known, store.listeners(&known.track))
+                && artists.insert(known.track.artists.first())
         })
         .take(TOGETHER)
         .collect();
@@ -320,105 +321,183 @@ async fn ask(
     answers
 }
 
-/// Remember what was found. Returns how many songs are new; an error only when
-/// nothing at all could be loaded.
-async fn keep(catalog: &Catalog, store: &mut Store, finds: Finds) -> Result<usize> {
+/// Remember what was found. An error only when nothing at all could be loaded.
+async fn keep(catalog: &Catalog, store: &mut Store, finds: Finds) -> Result<()> {
     if finds.songs.is_empty() {
-        return finds.problem.map_or(Ok(0), Err);
+        return finds.problem.map_or(Ok(()), Err);
     }
     if let Some(error) = finds.problem {
         log::debug!("GX: some searches failed: {error:#}");
     }
     learn(catalog, store, finds.songs.keys().cloned(), |_, _| ()).await?;
-    let mut added = 0;
     for (uri, origin) in finds.songs {
-        if store.songs.contains_key(&uri) && !store.found.contains_key(&uri) {
-            store.found.insert(uri, origin);
-            added += 1;
+        if store.songs.contains_key(&uri) {
+            store.found.entry(uri).or_insert(origin);
         }
     }
-    Ok(added)
+    Ok(())
 }
 
-/// Look for new songs near those that fit the wishes, and near these
-/// playlists. Returns how many were found.
-pub async fn explore(
-    catalog: &Arc<Catalog>,
-    galaxy: &Galaxy,
-    wishes: &Wishes,
-    playlists: Vec<Answer>,
-    store: &mut Store,
-    now: i64,
-) -> Result<usize> {
-    let filter = Filter::new(galaxy, wishes);
-    let mut questions = leads(galaxy, &filter, now);
-    // Nothing in the library may be as small or as old as what was typed. The
-    // way there still starts from it.
-    let wider = Wishes {
-        released: None,
-        plays: None,
-        listeners: None,
-        ..wishes.clone()
-    };
-    if questions.len() < FEW_LEADS && wider != *wishes {
-        questions.extend(leads(galaxy, &Filter::new(galaxy, &wider), now));
-    }
-    questions.extend(outposts(
-        galaxy,
-        &filter,
-        LEADS.saturating_sub(questions.len()),
-    ));
-    let onward_from = playlists.iter();
-    questions.extend(onward_from.filter_map(|answer| onward(answer, store, &filter)));
-    // Artists do not depend on songs, so both searches run at the same time.
-    let mut artists = Store::default();
-    artists.listeners.clone_from(&store.listeners);
-    artists.related.clone_from(&store.related);
-    let mut others = Finds::default();
-    let (mut finds, trail) = tokio::join!(
-        around_songs(catalog, wishes, &filter, questions, store),
-        around_artists(catalog, galaxy, &filter, &mut artists, &mut others, now),
-    );
-    store.listeners.extend(artists.listeners);
-    store.related.extend(artists.related);
-    for (uri, origin) in others.songs {
-        finds.songs.entry(uri).or_insert(origin);
-    }
-    finds.check(others.problem.map_or(Ok(()), Err));
-    finds.check(trail);
-    keep(catalog, store, finds).await
+/// Looks for new songs near those that fit the wishes, and near playlists. The
+/// songs of each step are ready before the next one starts.
+pub struct Search<'a> {
+    catalog: &'a Catalog,
+    galaxy: &'a Galaxy,
+    filter: Filter<'a>,
+    questions: Vec<Question>,
+    /// What was found around artists, until the next step learns about it.
+    waiting: Finds,
+    step: usize,
+    steps: usize,
 }
-
-/// Songs that go with these questions, and others that go with the answers.
-async fn around_songs(
-    catalog: &Catalog,
-    wishes: &Wishes,
-    filter: &Filter<'_>,
-    mut questions: Vec<Question>,
-    store: &mut Store,
-) -> Finds {
-    let mut finds = Finds::default();
-    // What Spotify answers is about as popular as what it is asked about, so
-    // the way to other sizes takes several steps.
-    let steps = if wishes.sized() { 3 } else { 2 };
-    for step in 1..=steps {
-        let mut answers = ask(catalog, questions, store, &mut finds).await;
-        if step == steps {
-            break;
+impl<'a> Search<'a> {
+    pub fn new(
+        catalog: &'a Catalog,
+        galaxy: &'a Galaxy,
+        wishes: &'a Wishes,
+        playlists: &[Answer],
+        store: &Store,
+        now: i64,
+    ) -> Self {
+        let filter = Filter::new(galaxy, wishes);
+        let mut questions = leads(galaxy, &filter, now);
+        // Nothing in the library may be as small or as old as what was typed.
+        // The way there still starts from it.
+        let wider = Wishes {
+            released: None,
+            plays: None,
+            listeners: None,
+            ..wishes.clone()
+        };
+        if questions.len() < FEW_LEADS && wider != *wishes {
+            questions.extend(leads(galaxy, &Filter::new(galaxy, &wider), now));
         }
-        let songs = answers.iter().flat_map(|answer| answer.songs.clone());
-        let learned = learn(catalog, store, songs, |_, _| ()).await;
-        finds.check(learned);
-        if !wishes.sized() {
+        questions.extend(outposts(
+            galaxy,
+            &filter,
+            LEADS.saturating_sub(questions.len()),
+        ));
+        let onward_from = playlists.iter();
+        questions.extend(onward_from.filter_map(|answer| onward(answer, store, &filter)));
+        Self {
+            catalog,
+            galaxy,
+            filter,
+            questions,
+            waiting: Finds::default(),
+            step: 0,
+            // What Spotify answers is about as popular as what it is asked
+            // about, so the way to other sizes takes several steps.
+            steps: if wishes.sized() { 3 } else { 2 },
+        }
+    }
+
+    /// Returns whether there is more to do. An error only if this step found
+    /// nothing at all.
+    pub async fn step(&mut self, store: &mut Store, now: i64) -> Result<bool> {
+        let questions = std::mem::take(&mut self.questions);
+        let mut finds = std::mem::take(&mut self.waiting);
+        self.step += 1;
+        let last = self.step == self.steps;
+        let answers = if self.step == 1 {
+            // Artists do not depend on songs, so both searches run at the same
+            // time.
+            let mut artists = Store::default();
+            artists.listeners.clone_from(&store.listeners);
+            artists.related.clone_from(&store.related);
+            artists.met.clone_from(&store.met);
+            let (catalog, filter) = (self.catalog, &self.filter);
+            let songs = async {
+                let answers = ask(catalog, questions, store, &mut finds).await;
+                let found = std::mem::take(&mut finds);
+                (answers, keep(catalog, store, found).await)
+            };
+            let waiting = &mut self.waiting;
+            let trail = around_artists(catalog, self.galaxy, filter, &mut artists, waiting, now);
+            let ((answers, kept), trail) = tokio::join!(songs, trail);
+            store.listeners.extend(artists.listeners);
+            store.related.extend(artists.related);
+            store.met.extend(artists.met);
+            self.waiting.check(trail);
+            if let Err(error) = kept {
+                self.waiting.problem = Some(error);
+            }
+            answers
+        } else {
+            let answers = ask(self.catalog, questions, store, &mut finds).await;
+            keep(self.catalog, store, finds).await?;
+            answers
+        };
+        if !last {
+            self.go_on(answers, store);
+        }
+        Ok(!last)
+    }
+
+    fn go_on(&mut self, mut answers: Vec<Answer>, store: &Store) {
+        let sized = self.filter.sized();
+        if !sized {
             answers.shuffle(&mut rand::rng());
         }
-        questions = answers
+        self.questions = answers
             .iter()
-            .filter_map(|answer| onward(answer, store, filter))
-            .take(if wishes.sized() { LEADS } else { ONWARD })
+            .filter_map(|answer| onward(answer, store, &self.filter))
+            .take(if sized { LEADS } else { ONWARD })
             .collect();
     }
-    finds
+}
+
+/// Ask again about what was not checked for a week, the oldest first. The
+/// numbers of plays and listeners change all the time. Returns whether there
+/// was anything to ask.
+pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<bool> {
+    const AT_ONCE: usize = PARALLEL * discover::BATCH;
+    fn oldest<'a>(items: impl Iterator<Item = (i64, &'a String)>, now: i64) -> Vec<String> {
+        let mut old: Vec<_> = items.filter(|(at, _)| now - at >= WEEK).collect();
+        old.sort_unstable();
+        let old = old.into_iter().take(AT_ONCE);
+        old.map(|(_, uri)| uri.clone()).collect()
+    }
+    let songs = store.songs.iter().map(|(uri, known)| (known.checked, uri));
+    let songs = oldest(songs, now);
+    let asked = |uri: &String| store.met.get(uri).copied().unwrap_or(0);
+    let artists = oldest(store.listeners.keys().map(|uri| (asked(uri), uri)), now);
+    if songs.is_empty() && artists.is_empty() {
+        return Ok(false);
+    }
+    let facts = songs.chunks(discover::BATCH);
+    let facts = facts.map(|chunk| catalog.discover(discover::facts(chunk)));
+    let circles = artists.chunks(discover::BATCH);
+    let circles = circles.map(|chunk| catalog.discover(discover::circles(chunk)));
+    let (facts, circles) = tokio::try_join!(
+        futures::future::try_join_all(facts),
+        futures::future::try_join_all(circles),
+    )?;
+    for (uri, facts) in facts.into_iter().flatten() {
+        let Some(known) = store.songs.get_mut(&uri) else {
+            continue;
+        };
+        known.plays = facts.plays.or(known.plays);
+        if let Some(track) = track_from_json(&facts.song) {
+            known.track = Arc::new(track);
+        }
+    }
+    for (uri, (listeners, related)) in circles.into_iter().flatten() {
+        if listeners.is_some() {
+            store.listeners.insert(uri.clone(), listeners);
+        }
+        if !related.is_empty() {
+            store.related.insert(uri, related);
+        }
+    }
+    // What does not exist anymore needs no other try soon.
+    for uri in &songs {
+        if let Some(known) = store.songs.get_mut(uri) {
+            known.checked = now;
+        }
+    }
+    store.met.extend(artists.into_iter().map(|uri| (uri, now)));
+    Ok(true)
 }
 
 /// Top songs and a few from the albums, so that not only hits turn up.
@@ -570,8 +649,26 @@ fn by_size<T>(items: impl IntoIterator<Item = (usize, T)>, count: usize) -> Vec<
     chosen
 }
 
+/// The songs of what was typed lately, the last first, but only so many that
+/// others have room as well.
+fn searched_for(store: &Store) -> HashSet<&String> {
+    let mut terms: Vec<_> = (store.about.iter())
+        .filter_map(|(term, about)| Some((store.searched.get(term)?, term, about)))
+        .collect();
+    terms.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    let mut songs = HashSet::new();
+    for (_, _, about) in terms {
+        if songs.len() + about.songs.len() > MAX_FOUND / 2 {
+            break;
+        }
+        songs.extend(&about.songs);
+    }
+    songs
+}
+
 /// Forget finds when there are too many. What fits the wishes stays first,
-/// then what suits the user, for artists of every size.
+/// then what was typed before and what suits the user, for artists of every
+/// size.
 pub fn trim(galaxy: &mut Galaxy, wishes: &Wishes, store: &mut Store) {
     if store.found.len() <= MAX_FOUND {
         return;
@@ -587,6 +684,7 @@ pub fn trim(galaxy: &mut Galaxy, wishes: &Wishes, store: &mut Store) {
         stars.shuffle(&mut rand::rng());
         stars.iter().take(300).map(|star| &star.spot).collect()
     };
+    let typed_before = searched_for(store);
     let mut fit: Vec<(f32, usize, &String)> = galaxy
         .stars
         .iter()
@@ -597,9 +695,10 @@ pub fn trim(galaxy: &mut Galaxy, wishes: &Wishes, store: &mut Store) {
                 .map(|other| other.similarity(&star.spot))
                 .fold(-1.0, f32::max);
             let wanted = f32::from(u8::from(typed && filter.allows(star)));
+            let before = f32::from(u8::from(typed_before.contains(&star.key)));
             let chance = rand::rng().random_range(0.0..0.2);
             Some((
-                3.0 * wanted + nearest + chance,
+                6.0 * wanted + 3.0 * before + nearest + chance,
                 star.listeners.map_or(0, artist_size),
                 star.track.uri.as_ref()?,
             ))
@@ -614,6 +713,24 @@ pub fn trim(galaxy: &mut Galaxy, wishes: &Wishes, store: &mut Store) {
     galaxy.stars.retain(|star| {
         let uri = star.track.uri.as_ref();
         star.heard.is_some() || uri.is_some_and(|uri| store.found.contains_key(uri))
+    });
+    let left = galaxy.stars.iter().map(|star| star.key.as_str()).collect();
+    ask_again(&left, wishes, store);
+}
+
+/// Whatever lost most of its songs can be searched for once more.
+fn ask_again(left: &HashSet<&str>, wishes: &Wishes, store: &mut Store) {
+    let Store {
+        about, searched, ..
+    } = store;
+    let current = format!("{wishes:?}");
+    searched.retain(|asked, _| match about.get(asked) {
+        Some(about) => {
+            let songs = about.songs.iter();
+            let kept = songs.filter(|key| left.contains(key.as_str())).count();
+            2 * kept >= about.songs.len()
+        }
+        None => *asked == current,
     });
 }
 
@@ -631,8 +748,9 @@ pub fn forget(store: &mut Store, collection: &Collection) {
     let artists: HashSet<String> = store
         .songs
         .values()
-        .filter_map(|known| artist_uri(&known.track))
+        .flat_map(|known| artist_uris(&known.track))
         .collect();
+    store.met.retain(|uri, _| artists.contains(uri));
     store.listeners.retain(|uri, _| artists.contains(uri));
     store.related.retain(|uri, _| artists.contains(uri));
 }
@@ -640,6 +758,43 @@ pub fn forget(store: &mut Store, collection: &Collection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_typed_lately_keeps_its_songs() {
+        let mut store = Store::default();
+        for (term, at, count) in [("old", 1, 2000), ("new", 2, 1000), ("newer", 3, 2000)] {
+            let about = crate::daemon::gx::vibe::About {
+                songs: (0..count).map(|i| format!("{term} {i}")).collect(),
+                ..Default::default()
+            };
+            store.about.insert(term.into(), about);
+            store.searched.insert(term.into(), at);
+        }
+        let songs = searched_for(&store);
+        assert_eq!(songs.len(), 3000);
+        assert!(!songs.contains(&"old 1".to_owned()));
+    }
+
+    #[test]
+    fn what_lost_its_songs_is_searched_for_again() {
+        let mut store = Store::default();
+        for (term, songs) in [("kept", ["a", "b", "c"]), ("lost", ["c", "d", "e"])] {
+            let about = crate::daemon::gx::vibe::About {
+                songs: songs.map(str::to_owned).into(),
+                ..Default::default()
+            };
+            store.about.insert(term.into(), about);
+        }
+        let (now, before) = (Wishes::default(), "other wishes");
+        let current = format!("{now:?}");
+        for asked in ["kept", "lost", before, &current] {
+            store.searched.insert(asked.into(), 1);
+        }
+        ask_again(&HashSet::from(["a", "b", "c"]), &now, &mut store);
+        let mut left: Vec<_> = store.searched.keys().cloned().collect();
+        left.sort_unstable();
+        assert_eq!(left, [current, "kept".into()]);
+    }
 
     #[test]
     fn sizes_share_the_room_and_leave_none_empty() {

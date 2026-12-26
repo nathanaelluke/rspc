@@ -172,11 +172,11 @@ impl Catalog {
         };
         ensure!(!self.demo, "demo backend has no Spotify connection");
         ensure!(!resting().await, "Spotify is cooling down");
-        // Leave most slots to the interface.
+        let _permit = self.discovery.acquire().await?;
+        // The interface goes first.
         while self.foreground.load(Ordering::Relaxed) > 0 || self.limit.available_permits() < 2 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let _permit = self.limit.acquire().await?;
         ensure!(!resting().await, "Spotify is cooling down");
         let result = tokio::time::timeout(Duration::from_secs(20), request)
             .await

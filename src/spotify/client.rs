@@ -7,11 +7,25 @@ use librespot_protocol::playlist4_external::{ListChanges, SelectedListContent};
 use protobuf::Message;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const COLLECTION_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// How many requests there were since the start, and how many of them Spotify
+/// refused because there were too many.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn diagnostics() -> String {
+    format!(
+        "spotify_requests: {}\nspotify_requests_refused: {}\n",
+        REQUESTS.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed)
+    )
+}
 
 pub struct Client {
     #[cfg(test)]
@@ -424,12 +438,14 @@ impl Client {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Error> {
         self.check_cooldown().await?;
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
         let response = request
             .send()
             .await
             .map_err(|error| Error::unavailable(error.without_url()))?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
             let delay = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)

@@ -169,10 +169,11 @@ fn invent() -> (Galaxy, History) {
             store.songs.insert(
                 uri.clone(),
                 Known {
-                    track: track.clone(),
+                    track: track.clone().into(),
                     plays: Some((artist.2 as f32 * rng.random_range(0.2..30.0)) as u64),
-                    tags,
+                    tags: tags.into(),
                     at: None,
+                    checked: end,
                 },
             );
             if new {
@@ -210,7 +211,7 @@ fn invent() -> (Galaxy, History) {
             }
         }
     }
-    let collection = Collection::new(library, history);
+    let collection = Collection::new(library, history.clone());
     let galaxy = Galaxy::assemble(&collection, &mut store, end);
-    (galaxy, collection.history)
+    (galaxy, history)
 }

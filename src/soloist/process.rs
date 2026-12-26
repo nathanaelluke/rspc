@@ -3,6 +3,7 @@
 use anyhow::Result;
 use std::{
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -84,10 +85,35 @@ pub(super) fn stop_orphan(data: &Path) {
     }
 }
 
+/// Start the player so that it stops together with the daemon.
+///
+/// What Linux waits for is the end of the thread that started the player, not
+/// of the daemon. Tokio may end any of its threads, so this has one of its own.
+pub(super) async fn start(
+    mut command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static STARTER: LazyLock<std::sync::mpsc::Sender<Job>> = LazyLock::new(|| {
+        let (jobs, waiting) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || waiting.into_iter().for_each(|job| job()));
+        jobs
+    });
+    die_with_daemon(&mut command);
+    let runtime = tokio::runtime::Handle::current();
+    let (done, child) = tokio::sync::oneshot::channel();
+    let job = move || {
+        let _runtime = runtime.enter();
+        let _ = done.send(command.spawn());
+    };
+    let gone = || std::io::Error::other("the thread that starts the player is gone");
+    STARTER.send(Box::new(job)).map_err(|_| gone())?;
+    child.await.map_err(|_| gone())?
+}
+
 /// On Linux the kernel stops the player as soon as the daemon dies. Elsewhere
 /// the next daemon does it with `stop_orphan`.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub(super) fn die_with_daemon(command: &mut tokio::process::Command) {
+fn die_with_daemon(command: &mut tokio::process::Command) {
     #[cfg(target_os = "linux")]
     {
         let daemon = std::process::id();
@@ -121,6 +147,22 @@ mod tests {
     }
     fn write(data: &Path, owner: &str, player: &str) {
         std::fs::write(record_file(data), format!("{owner}\n{player}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_player_outlives_the_thread_that_asked_for_it() {
+        let runtime = tokio::runtime::Handle::current();
+        let asked = tokio::task::spawn_blocking(move || {
+            let asking = std::thread::spawn(move || {
+                let mut command = tokio::process::Command::new("sleep");
+                command.arg("30").kill_on_drop(true);
+                runtime.block_on(start(command)).unwrap()
+            });
+            asking.join().unwrap()
+        });
+        let mut player = asked.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(player.try_wait().unwrap().is_none());
     }
 
     #[test]
