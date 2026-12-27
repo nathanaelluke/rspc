@@ -55,7 +55,6 @@ export default defineConfig({
                 styleOverrides: { borderRadius: "0", codeFontSize: "0.875rem" },
             },
             components: {
-                Hero: "./src/components/Hero.astro",
                 Header: "./src/components/Header.astro",
                 SocialIcons: "./src/components/GitHubLink.astro",
             },

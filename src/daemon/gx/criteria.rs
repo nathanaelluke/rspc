@@ -71,7 +71,7 @@ pub fn wants(share: Option<f32>, heard: bool) -> bool {
 }
 
 /// Parsed criteria.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Criteria {
     /// Vibe texts to match, in lowercase.
     pub vibes: Vec<String>,
@@ -88,6 +88,10 @@ pub struct Criteria {
     pub known: Option<f32>,
 }
 impl Criteria {
+    /// Identifies these criteria in the list of past searches.
+    pub fn key(&self) -> String {
+        serde_json::to_string(self).expect("criteria are valid JSON")
+    }
     /// Whether a popularity limit is set.
     pub fn sized(&self) -> bool {
         self.plays.is_some() || self.listeners.is_some()
@@ -106,7 +110,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
     let mut explain = |name, text: &str, help: &str| {
         problems.insert(name, format!("\"{text}\" is not understood. Try {help}"));
     };
-    let released = tidy(&inputs.released);
+    let released = normalize_input(&inputs.released);
     if !released.is_empty() {
         criteria.released = years(&released, now.year());
         if criteria.released.is_none() {
@@ -126,7 +130,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
             &mut criteria.listeners,
         ),
     ] {
-        let text = tidy(text);
+        let text = normalize_input(text);
         if !text.is_empty() {
             *slot = counts(&text, sizes);
             if slot.is_none() {
@@ -138,7 +142,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
         ("heard", &inputs.heard, &mut criteria.heard),
         ("known", &inputs.known, &mut criteria.known),
     ] {
-        let text = tidy(text);
+        let text = normalize_input(text);
         if !text.is_empty() {
             *slot = share(&text);
             if slot.is_none() {
@@ -181,12 +185,12 @@ pub fn songs(inputs: &Inputs, usual: usize) -> (usize, Option<String>) {
 
 /// Parse "12" or "12 songs".
 fn amount(text: &str) -> Option<usize> {
-    let count = count(&tidy(text))?;
+    let count = count(&normalize_input(text))?;
     usize::try_from(count).ok()
 }
 
 /// Normalize dashes, spaces and case.
-fn tidy(text: &str) -> String {
+fn normalize_input(text: &str) -> String {
     let mut text = text.to_lowercase();
     for (from, to) in [
         ("’", "'"),

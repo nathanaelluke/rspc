@@ -46,6 +46,20 @@ pub struct Client<'name> {
     autocreate_partition: bool,
 }
 
+impl Client<'_> {
+    pub(crate) fn is_rspc(&self) -> bool {
+        self.supported_commands.contains("rspc_identity")
+    }
+
+    pub(crate) fn supports_gx(&self) -> bool {
+        self.supported_commands.contains("rspc_gx")
+    }
+
+    pub(crate) fn supports_artist_albums(&self) -> bool {
+        self.supported_commands.contains("rspc_artist_albums")
+    }
+}
+
 impl std::fmt::Debug for Client<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

@@ -275,8 +275,9 @@ mod tests {
             let requested = *catalog.pace.next_background.lock().await != before;
             assert_eq!(requested, expected, "{age} seconds");
             // The page is shown at once, but a visit still refreshes it.
-            let mut pages = catalog.views.artist_pages.lock().await;
-            assert!(!pages.get(&("Artist 00".into(), 0)).unwrap().is_fresh());
+            let first = ("Artist 00".into(), 0);
+            let page = catalog.views.artist_pages.get(&first).await;
+            assert!(matches!(page, Some((_, false))));
         }
     }
 
@@ -284,7 +285,7 @@ mod tests {
     async fn every_artist_is_prepared() {
         let (_dir, catalog) = library(16, 0);
         assert!(!catalog.warm().await.pending);
-        assert_eq!(catalog.views.artist_pages.lock().await.len(), 16);
+        assert_eq!(catalog.views.artist_pages.len().await, 16);
         assert_eq!(catalog.tracks.lock().await.len(), 16);
     }
 
@@ -329,10 +330,7 @@ mod tests {
         let (_dir, catalog) = library(1, 600);
         let read = first_page(ArtistAlbums("artist0".into()));
         let key = catalog.replies.key(&read, &Default::default());
-        let gate = catalog
-            .gates
-            .get(super::super::views::Gate::Reply(key))
-            .await;
+        let gate = catalog.requests.get(&key).await;
         let slots = catalog.pace.slots.acquire_many(4).await.unwrap();
         let worker = Arc::clone(&catalog);
         let refresh = tokio::spawn(run(async move {
@@ -435,7 +433,7 @@ mod tests {
         assert_eq!(catalog.warming.lock().await.pending.len(), 2);
         catalog.pace.pause(Duration::ZERO);
         assert!(!catalog.warm().await.pending);
-        assert!(catalog.views.songs.lock().await.contains(&good));
+        assert!(catalog.views.songs.get(&good).await.is_some());
     }
 
     #[tokio::test]

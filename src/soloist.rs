@@ -6,7 +6,8 @@ mod state;
 
 use crate::{
     config::{Normalization, PlayerSettings},
-    playback::{AudioEvent, AudioUpdate},
+    fields::Fields,
+    playback::{AudioEvent, AudioUpdate, Direction},
 };
 use anyhow::{Context, Result, bail, ensure};
 use connection::{Connection, Request, Socket};
@@ -27,6 +28,8 @@ use tokio::{
     process::{Child, Command},
     sync::{Notify, mpsc, oneshot},
 };
+pub const MISSING_MESSAGE: &str = "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is.";
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a pause may go unnoticed before Soloist is asked for its state.
 const PAUSE_UNCONFIRMED: Duration = Duration::from_millis(400);
@@ -279,10 +282,7 @@ impl Soloist {
         tx: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Result<Self> {
         let executable = binary();
-        ensure!(
-            executable.is_file(),
-            "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is."
-        );
+        ensure!(executable.is_file(), MISSING_MESSAGE);
         let key = api_key()?;
         let data = crate::paths::state().join("soloist");
         let cache = crate::paths::cache().join("soloist");
@@ -443,15 +443,15 @@ impl Soloist {
     }
     pub fn is_playing(&self) -> bool {
         let state = self.shared.state.lock();
-        state.active && state.status == Status::Playing
+        state.active && state.playback.status == Status::Playing
     }
     pub fn reserve(&self, uri: &str, duration: u64) -> Result<u64> {
         self.ensure_logged_in()?;
         let request = self.request.fetch_add(1, Ordering::Relaxed) + 1;
         self.shared.update(|state| {
             state.reserve(uri, request);
-            state.duration = duration;
-            state.phase = Phase::Reserved;
+            state.playback.duration = duration;
+            state.request.phase = Phase::Reserved;
         });
         Ok(request)
     }
@@ -485,7 +485,7 @@ impl Soloist {
     pub async fn load(&self, uri: &str, volume: Option<u8>) -> Result<()> {
         let (request, duration, active) = {
             let state = self.shared.state.lock();
-            (state.request, state.duration, state.active)
+            (state.request.id, state.playback.duration, state.active)
         };
         if !active {
             self.send("activate", json!({})).await?;
@@ -505,36 +505,37 @@ impl Soloist {
             }
         }
         if let Some(volume) = volume
-            && (!active || self.shared.state.lock().volume != Some(volume))
+            && (!active || self.shared.state.lock().volume.current != Some(volume))
         {
             self.volume(volume).await?;
             if !active {
-                self.shared.state.lock().start_volume =
+                self.shared.state.lock().volume.start =
                     Some((volume, Instant::now() + VOLUME_REPLACED));
             }
         }
         let (arrived, ahead, playing) = self.shared.update(|state| {
             state.reserve(uri, request);
-            let arrived = state.arrived.take();
-            state.duration = duration;
-            let arrived = arrived.as_deref() == Some(uri) && state.uri == uri;
+            let arrived = state.queue.arrived.take();
+            state.playback.duration = duration;
+            let arrived = arrived.as_deref() == Some(uri) && state.playback.uri == uri;
             (
-                arrived && state.active && state.audible,
-                state.ahead.as_ref().map(|ahead| ahead.uri.clone()),
-                state.audible,
+                arrived && state.active && state.request.audible,
+                state.queue.ahead.as_ref().map(|ahead| ahead.uri.clone()),
+                state.request.audible,
             )
         });
         if arrived && self.adopt().await {
             return Ok(());
         }
-        self.shared.state.lock().recommended.clear();
+        self.shared.state.lock().queue.recommended.clear();
         if let Some(ahead) = ahead {
             // It would still play after this song. Going on to it takes it off
             // Spotify's queue, and is also the quickest way to start it.
-            self.skip(false).await?;
+            self.skip(Direction::Next).await?;
             self.shared
                 .state
                 .lock()
+                .queue
                 .ahead
                 .take_if(|next| next.uri == ahead);
             if playing && ahead == uri {
@@ -548,7 +549,7 @@ impl Soloist {
         if self.send("get_state", json!({})).await.is_err() {
             return false;
         }
-        let confirmed = |state: &State| state.phase == Phase::Confirmed;
+        let confirmed = |state: &State| state.request.phase == Phase::Confirmed;
         if self
             .shared
             .wait_until(Duration::from_secs(1), confirmed)
@@ -561,23 +562,25 @@ impl Soloist {
     }
     /// How long songs overlap at the moment.
     pub fn set_fade(&self, ms: u64) {
-        self.shared.state.lock().fade = ms;
+        self.shared.state.lock().queue.fade = ms;
     }
     /// Whether this song can be the next one in Spotify's own queue.
     pub fn can_queue(&self, uri: &str) -> bool {
         let state = self.shared.state.lock();
-        !state.others_queued && (state.ahead.is_none() || state.is_ahead(uri))
+        !state.queue.others_queued && (state.queue.ahead.is_none() || state.is_ahead(uri))
     }
     /// Hand over the song that follows `request`, so that Spotify can fade
     /// into it.
     pub async fn queue_next(&self, request: u64, uri: &str) -> Result<()> {
         {
             let mut state = self.shared.state.lock();
-            if state.request != request || state.phase != Phase::Confirmed || state.ahead.is_some()
+            if state.request.id != request
+                || state.request.phase != Phase::Confirmed
+                || state.queue.ahead.is_some()
             {
                 return Ok(());
             }
-            state.ahead = Some(Ahead {
+            state.queue.ahead = Some(Ahead {
                 uri: uri.to_owned(),
                 listed: false,
             });
@@ -587,21 +590,22 @@ impl Soloist {
             self.shared
                 .state
                 .lock()
+                .queue
                 .ahead
                 .take_if(|ahead| !ahead.listed);
         }
         result
     }
     /// Ask once more for a song that the player dropped.
-    pub async fn ask_again(&self) -> Result<()> {
+    pub async fn request_again(&self) -> Result<()> {
         let uri = {
             let mut state = self.shared.state.lock();
-            if state.repeated || !state.dropped() {
+            if state.request.repeated || !state.dropped() {
                 return Ok(());
             }
-            state.repeated = true;
-            state.status = Status::Loading;
-            state.requested.clone()
+            state.request.repeated = true;
+            state.playback.status = Status::Loading;
+            state.request.uri.clone()
         };
         log::info!("asking Soloist for the same song again");
         self.send("play", json!({"uri":uri})).await
@@ -615,17 +619,17 @@ impl Soloist {
     async fn set_paused(&self, paused: bool) -> Result<()> {
         let (previous, request) = {
             let mut state = self.shared.state.lock();
-            let previous = state.manual_pause;
-            state.manual_pause = paused;
-            (previous, state.request)
+            let previous = state.request.manual_pause;
+            state.request.manual_pause = paused;
+            (previous, state.request.id)
         };
         let result = self
             .send(if paused { "pause" } else { "play" }, json!({}))
             .await;
         if result.is_err() {
             let mut state = self.shared.state.lock();
-            if state.request == request && state.manual_pause == paused {
-                state.manual_pause = previous;
+            if state.request.id == request && state.request.manual_pause == paused {
+                state.request.manual_pause = previous;
             }
         }
         result
@@ -680,27 +684,32 @@ impl Soloist {
         );
         self.send("seek", json!({"position_ms":position})).await
     }
-    pub async fn skip(&self, previous: bool) -> Result<()> {
-        self.send(if previous { "skip_prev" } else { "skip_next" }, json!({}))
-            .await
+    pub async fn skip(&self, direction: Direction) -> Result<()> {
+        let command = match direction {
+            Direction::Next => "skip_next",
+            Direction::Previous => "skip_prev",
+        };
+        self.send(command, json!({})).await
     }
     pub async fn volume(&self, value: u8) -> Result<()> {
-        self.shared.state.lock().start_volume = None;
+        self.shared.state.lock().volume.start = None;
         self.send("set_volume", json!({"volume":value})).await
     }
-    pub fn diagnostics(&self) -> String {
-        let s = self.shared.state.lock();
-        format!(
-            "audio_engine: soloist\nlogged_in: {}\nactive: {}\nsoloist_status: {}\nsoloist_position_ms: {}\nsoloist_duration_ms: {}\nsoloist_request: {}\nsoloist_confirmed: {}\nsoloist_ended: {}\n",
-            u8::from(s.logged_in),
-            u8::from(s.active),
-            format!("{:?}", s.status).to_lowercase(),
-            s.position(),
-            s.duration,
-            s.request,
-            u8::from(s.phase == Phase::Confirmed),
-            u8::from(matches!(s.phase, Phase::Finished | Phase::Stopped))
-        )
+    pub fn diagnostics(&self, fields: &mut Fields) {
+        let state = self.shared.state.lock();
+        let confirmed = state.request.phase == Phase::Confirmed;
+        let ended = matches!(state.request.phase, Phase::Finished | Phase::Stopped);
+        fields.add("logged_in", u8::from(state.logged_in));
+        fields.add("active", u8::from(state.active));
+        fields.add(
+            "soloist_status",
+            format!("{:?}", state.playback.status).to_lowercase(),
+        );
+        fields.add("soloist_position_ms", state.position());
+        fields.add("soloist_duration_ms", state.playback.duration);
+        fields.add("soloist_request", state.request.id);
+        fields.add("soloist_confirmed", u8::from(confirmed));
+        fields.add("soloist_ended", u8::from(ended));
     }
 }
 impl Drop for Soloist {

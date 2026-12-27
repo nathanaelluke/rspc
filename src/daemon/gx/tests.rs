@@ -79,6 +79,25 @@ impl Fixture {
     fn planned(&self) -> Vec<Planned> {
         self.engine.gx.state().saved.planned.clone()
     }
+    /// Wait for a fresh pass of the queue task to finish.
+    async fn settle_queue(&self) {
+        let mut passes = self.engine.gx.queue_passes.subscribe();
+        let target = *passes.borrow_and_update() + 2;
+        self.engine.gx.queue_wake.notify_one();
+        while *passes.borrow() < target {
+            self.engine.gx.queue_wake.notify_one();
+            passes.changed().await.unwrap();
+        }
+    }
+    /// Wait for a fresh pass of the map task to finish.
+    async fn settle_map(&self) {
+        let mut passes = self.engine.gx.map_passes.subscribe();
+        let target = *passes.borrow_and_update() + 1;
+        self.engine.gx.map_wake.notify_one();
+        while *passes.borrow() < target {
+            passes.changed().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -110,7 +129,7 @@ async fn add_queues_the_requested_number_of_songs() {
     f.send(&["rspc_gx_add"]).await;
     f.until("three more", async |f: &Fixture| f.planned().len() == 15)
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert_eq!(f.queue().await.len(), before.len() + 15);
     let songs: HashSet<_> = f.planned().into_iter().map(|song| song.pick.uri).collect();
     assert_eq!(songs.len(), 15);
@@ -182,8 +201,7 @@ async fn orders_are_partly_filled_during_a_search() {
     })
     .await;
     // The same map gives no more.
-    f.engine.gx.queue_wake.notify_one();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert_eq!(f.queue().await.len(), first);
     // The next one does.
     let galaxy = f.engine.gx.state().map.galaxy.clone().unwrap();
@@ -251,7 +269,7 @@ async fn playing_a_region_replaces_the_current_song() {
         }
         let map: serde_json::Value = serde_json::from_str(&f.engine.gx.stars()).unwrap();
         for star in map["stars"].as_array().unwrap() {
-            assert_eq!(star[3] == 1, (star[2] == 1) == heard);
+            assert_eq!(star["matches"] == true, (star["heard"] == true) == heard);
         }
     }
     f.send(&["rspc_gx_set", "heard", ""]).await;
@@ -302,7 +320,7 @@ async fn added_songs_start_playback_when_stopped() {
     for _ in 0..4 {
         f.send(&["next"]).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert!(!f.engine.playback().await.playing);
     assert_eq!(f.queue().await.len(), before + 4);
 }
@@ -350,7 +368,7 @@ async fn endless_mode_continues_after_the_queued_songs() {
         assert!(f.engine.playback().await.playing);
     }
     f.send(&["next"]).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert!(!f.engine.playback().await.playing);
     // Switched on again after the end, it plays at once.
     f.send(&["rspc_gx_endless", "1"]).await;
@@ -495,7 +513,7 @@ async fn clearing_the_queue_turns_endless_mode_off() {
     f.send(&["clear"]).await;
     f.send(&["add", "spotify:track:demo1"]).await;
     f.send(&["play", "0"]).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert_eq!(f.queue().await.len(), 1);
     assert_eq!(f.engine.gx.snapshot()["endless"], false);
 }
@@ -520,7 +538,7 @@ async fn failed_session_write_is_retried_without_another_edit() {
     assert!(gx.flush().await.is_err());
     std::fs::remove_dir(&saved).unwrap();
     gx.flush().await.unwrap();
-    assert!(read_json::<Saved>(&saved).endless);
+    assert!(read_json_or_default::<Saved>(&saved).endless);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -536,7 +554,7 @@ async fn consecutive_failures_are_limited() {
     }
     let current = f.current().await;
     f.engine.gx.song_failed(current);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_queue().await;
     assert_eq!(f.current().await, current);
 }
 
@@ -586,10 +604,10 @@ async fn history_import_rebuilds_the_map_once() {
     };
     f.send(&["rspc_gx"]).await;
     mapped(1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.settle_map().await;
     f.send(&["rspc_gx_reload"]).await;
     mapped(2).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.settle_map().await;
     let state = f.engine.gx.state();
     assert!(
         state.map.galaxy.is_some() && state.map.built == 2,
@@ -629,11 +647,11 @@ async fn plays_are_remembered_and_the_map_is_described() {
     let regions = View::ALL.map(|view| map["regions"][view.name()].as_array().unwrap().len());
     assert!(regions[0] > 8 && regions.iter().all(|count| *count > 2));
     for star in stars {
-        let star: Vec<i32> = serde_json::from_value(star.clone()).unwrap();
-        assert_eq!(star.len(), 8);
-        assert!(star[..2].iter().all(|v| (-1000..=1000).contains(v)));
-        for (region, count) in star[4..].iter().zip(regions) {
-            assert!((-1..count as i32).contains(region));
+        for axis in ["x", "y"] {
+            assert!((-1000..=1000).contains(&star[axis].as_i64().unwrap()));
+        }
+        for (region, count) in star["regions"].as_array().unwrap().iter().zip(regions) {
+            assert!(region.is_null() || region.as_u64().unwrap() < count as u64);
         }
     }
     let gx: serde_json::Value =
@@ -642,9 +660,9 @@ async fn plays_are_remembered_and_the_map_is_described() {
     // Picks point at their stars.
     for pick in gx["picks"].as_array().unwrap() {
         let star = &stars[pick["star"].as_u64().unwrap() as usize];
-        assert_eq!(star[2] == 1, pick["heard"].as_bool().unwrap());
+        assert_eq!(star["heard"], pick["heard"]);
         assert_eq!(
-            star[0],
+            star["x"],
             (pick["at"][0].as_f64().unwrap() * 1000.0).round() as i64
         );
     }
@@ -667,20 +685,14 @@ async fn plays_are_remembered_and_the_map_is_described() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_in_gx_does_not_stop_the_player() {
-    use std::sync::atomic::AtomicU32;
     let f = Fixture::new().await;
     f.engine.gx.state().search.running = true;
-    let runs = Arc::new(AtomicU32::new(0));
-    let part = keep_running(Arc::clone(&f.engine), |engine| {
-        let runs = Arc::clone(&runs);
-        async move {
-            // A lock that is held at that time must not stay closed.
-            let _state = engine.gx.state();
-            assert!(runs.fetch_add(1, Ordering::Relaxed) > 0, "expected");
-        }
-    });
-    part.await;
-    assert_eq!(runs.load(Ordering::Relaxed), 2);
+    let task = async {
+        // A lock that is held at that time must not stay closed.
+        let _state = f.engine.gx.state();
+        panic!("expected");
+    };
+    run(Arc::clone(&f.engine), task).await;
     assert!(!f.engine.gx.state().search.running);
     assert!(f.engine.gx.snapshot()["problem"].is_string());
     f.send(&["clear"]).await;
@@ -736,7 +748,7 @@ async fn empty_search_backoff_does_not_block_an_explicit_retry() {
     let fixture = Fixture::new().await;
     let galaxy = Galaxy::default();
     let criteria = Criteria::default();
-    let searched = HashMap::from([(format!("{criteria:?}"), now())]);
+    let searched = HashMap::from([(criteria.key(), now())]);
     let mapper = mapper::Mapper::new(&fixture.engine);
     let needs_search = |retry| mapper.needs_search((now(), &searched), &galaxy, &criteria, retry);
     assert!(!needs_search(false));

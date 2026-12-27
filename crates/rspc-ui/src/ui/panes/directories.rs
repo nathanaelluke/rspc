@@ -38,6 +38,12 @@ pub struct DirectoriesPane {
 const INIT: &str = "init";
 const FETCH_DATA: &str = "fetch_data";
 const LIKED_SONGS: &str = "Liked Songs";
+const PLAYLISTS: &str = "Playlists";
+const ALBUMS: &str = "Albums";
+const ARTISTS: &str = "Artists";
+const PEOPLE: &str = "People";
+const LOCAL_PLAYLISTS: &str = "Local Playlists";
+const PEOPLE_PROFILE_PREFIX: &str = "People/profile/";
 
 impl DirectoriesPane {
     pub fn new(ctx: &Ctx) -> Self {
@@ -45,7 +51,7 @@ impl DirectoriesPane {
             stack: DirStack::default(),
             browser: Browser::new(),
             initialized: false,
-            rspc: ctx.supported_commands.contains("rspc_identity"),
+            rspc: ctx.is_rspc(),
             root: None,
             target: PaneType::Directories,
         }
@@ -115,7 +121,7 @@ impl Pane for DirectoriesPane {
 
     fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
         if !self.initialized {
-            self.rspc = ctx.supported_commands.contains("rspc_identity");
+            self.rspc = ctx.is_rspc();
             self.request_library(ctx);
             self.initialized = true;
         }
@@ -203,8 +209,8 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
             return Some("library:liked".into());
         }
         match self.stack.path().as_slice() {
-            [root, playlist] if root == "Playlists" => Some(format!("playlist:{playlist}")),
-            [root, album] if root == "Albums" => Some(format!("album:{album}")),
+            [root, playlist] if root == PLAYLISTS => Some(format!("playlist:{playlist}")),
+            [root, album] if root == ALBUMS => Some(format!("album:{album}")),
             [root] if root == LIKED_SONGS => Some("library:liked".into()),
             _ => None,
         }
@@ -212,8 +218,8 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
     fn preview_sort_context(&self) -> Option<String> {
         let selected = self.stack.current().selected()?;
         match self.stack.path().as_slice() {
-            [root] if root == "Playlists" => Some(format!("playlist:{}", selected.as_path())),
-            [root] if root == "Albums" => Some(format!("album:{}", selected.as_path())),
+            [root] if root == PLAYLISTS => Some(format!("playlist:{}", selected.as_path())),
+            [root] if root == ALBUMS => Some(format!("album:{}", selected.as_path())),
             [] if selected.as_path() == LIKED_SONGS => Some("library:liked".into()),
             _ => None,
         }
@@ -238,8 +244,8 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
             && let DirOrSong::Dir { full_path, .. } = item
             && (matches!(
                 full_path.as_str(),
-                "Albums" | "Artists" | "Playlists" | "People" | "Local Playlists"
-            ) || full_path.starts_with("People/profile/"))
+                ALBUMS | ARTISTS | PLAYLISTS | PEOPLE | LOCAL_PLAYLISTS
+            ) || full_path.starts_with(PEOPLE_PROFILE_PREFIX))
         {
             return None;
         }
@@ -397,7 +403,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
 }
 
 #[cfg(test)]
-mod rspc_tests {
+mod tests {
     use super::*;
     use crate::tests::fixtures::ctx;
     use rstest::rstest;

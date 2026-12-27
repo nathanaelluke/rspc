@@ -1,31 +1,23 @@
-//! Selection summaries avoid transferring every song through the MPD socket.
-use super::{Catalog, TrackInfo, find::prefer_local_tracks, insert_named, path_label};
-use anyhow::{Context, Result, bail, ensure};
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-};
+//! Summaries of a selection, which save the interface from loading every song.
+use super::{Catalog, Folder, TrackInfo, find::prefer_local_tracks};
+use anyhow::Result;
+use std::{collections::HashSet, sync::Arc};
 
+/// Labels and values.
 type Info = Vec<(String, String)>;
-const LIBRARY_PREFIX: &str = "rspc://library/";
 
-pub(super) fn library_target(path: &str) -> Result<Option<(&str, String)>> {
-    let Some(path) = path.strip_prefix(LIBRARY_PREFIX) else {
-        return Ok(None);
-    };
-    let (kind, rest) = path.split_once('/').context("missing library kind")?;
-    ensure!(matches!(kind, "album" | "artist"), "unknown library kind");
-    let encoded = rest.split('/').next().context("missing library name")?;
-    let name = decoded(encoded).context("missing library name")?;
-    Ok(Some((kind, name)))
-}
-/// A name as one part of a path that rspc reads again.
-pub(super) fn encoded(name: &str) -> String {
-    url::form_urlencoded::byte_serialize(name.as_bytes()).collect()
-}
-pub(super) fn decoded(part: &str) -> Option<String> {
-    let (name, _) = url::form_urlencoded::parse(part.as_bytes()).next()?;
-    Some(name.into_owned())
+/// How a client names what is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "lowercase")]
+pub enum SelectionKind {
+    Artist,
+    AlbumArtist,
+    Album,
+    Playlist,
+    /// A folder or URI.
+    Path,
+    /// The URI of a song.
+    Track,
 }
 
 fn count(label: &str, kind: &str, total: usize) -> Info {
@@ -106,152 +98,71 @@ impl Catalog {
         Ok(prefer_local_tracks(tracks, local.as_ref().clone()))
     }
 
-    pub fn library_directories(kind: &str, names: Vec<String>) -> Vec<String> {
-        let mut labels = BTreeMap::new();
-        for name in names {
-            insert_named(&mut labels, path_label(&name), encoded(&name));
-        }
-        labels
-            .into_iter()
-            .map(|(label, encoded)| format!("{LIBRARY_PREFIX}{kind}/{encoded}/{label}"))
-            .collect()
+    /// The songs on every album in the library.
+    pub(super) async fn album_library(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
+        let spotify = self.songs_on(self.saved_albums().await?).await?;
+        let local = self.local.all().await.unwrap_or_default();
+        Ok(prefer_local_tracks(spotify, local.as_ref().clone()))
     }
 
-    pub async fn selection_info(self: &Arc<Self>, kind: &str, value: &str) -> Result<Info> {
+    pub async fn selection_info(
+        self: &Arc<Self>,
+        kind: SelectionKind,
+        value: &str,
+    ) -> Result<Info> {
         match kind {
-            "artist" => {
-                // Release metadata is enough for a useful artist summary. Do not fetch
-                // thousands of tracks just to open an information popup.
-                let first = self.artist_album_page(value, 0).await?;
-                let total = if let Some(total) = first.total {
-                    total
-                } else {
-                    let mut releases: HashSet<_> =
-                        first.albums.into_iter().map(|album| album.uri).collect();
-                    let mut next = first.next;
-                    while let Some(offset) = next {
-                        let page = self.artist_album_page(value, offset).await?;
-                        releases.extend(page.albums.into_iter().map(|album| album.uri));
-                        next = page.next.filter(|next| *next > offset);
-                    }
-                    releases.len()
-                };
-                let mut info = count(value, "Releases", total);
-                if let Some(cached) = self.cached_artist_tracks(value).await {
-                    let local = self.local.all().await.ok();
-                    info.extend(songs(
-                        cached
-                            .iter()
-                            .chain(local.iter().flat_map(|tracks| tracks.iter()))
-                            .filter(|track| track.artists.iter().any(|artist| artist == value)),
-                    ));
-                }
-                Ok(info)
-            }
-            "albumartist" | "album" => {
-                let tag = if kind == "album" {
-                    "Album"
-                } else {
-                    "AlbumArtist"
-                };
-                Ok(songs(&self.find_tag(tag, value).await?))
-            }
-            "playlist" => Ok(songs(&self.playlist_tracks(value).await?)),
-            "path" => self.path_info(value).await,
-            _ => bail!("unknown selection kind"),
+            SelectionKind::Artist => self.artist_info(value).await,
+            SelectionKind::AlbumArtist => Ok(songs(&self.find_tag("AlbumArtist", value).await?)),
+            SelectionKind::Album => Ok(songs(&self.find_tag("Album", value).await?)),
+            SelectionKind::Playlist => Ok(songs(&self.playlist_tracks(value).await?)),
+            SelectionKind::Path | SelectionKind::Track => self.path_info(value).await,
         }
-    }
-
-    /// Recursive folder actions use their virtual directory identity, not a prefix
-    /// match against Spotify track URIs. A visited set also bounds malformed trees.
-    pub async fn selection_tracks(self: &Arc<Self>, path: &str) -> Result<Vec<TrackInfo>> {
-        let mut pending = vec![path.to_owned()];
-        let mut visited = HashSet::new();
-        let mut tracks = Vec::new();
-        while let Some(path) = pending.pop() {
-            if !visited.insert(path.clone()) {
-                continue;
-            }
-            ensure!(visited.len() <= 100_000, "too many folders at once");
-            match path.as_str() {
-                "" | "/" => tracks.extend(self.library_tracks().await?),
-                "Albums" => {
-                    let spotify = self.songs_on(self.saved_albums().await?).await?;
-                    let local = self.local.all().await.unwrap_or_default();
-                    tracks.extend(prefer_local_tracks(spotify, local.as_ref().clone()));
-                }
-                "Artists" => pending.extend(
-                    self.tags("Artist", "")
-                        .await?
-                        .into_iter()
-                        .map(|name| format!("Artists/{name}")),
-                ),
-                "Playlists" => pending.extend(
-                    self.playlist_names()
-                        .await?
-                        .into_keys()
-                        .map(|name| format!("Playlists/{name}")),
-                ),
-                "Local Playlists" => pending.extend(
-                    self.local
-                        .playlists()
-                        .await?
-                        .into_iter()
-                        .map(|name| format!("Local Playlists/{name}")),
-                ),
-                path if path == "People" || path.starts_with("People/") => {
-                    let (dirs, songs) = self.browse_people(path).await?;
-                    pending.extend(dirs);
-                    tracks.extend(songs);
-                }
-                path if path.starts_with("rspc://catalog/") => {
-                    let (dirs, songs) = self.browse_catalog(path).await?;
-                    pending.extend(dirs);
-                    tracks.extend(songs);
-                }
-                path => tracks.extend(self.resolve(path).await?),
-            }
-            ensure!(tracks.len() <= 1_000_000, "too many songs at once");
-        }
-        Ok(tracks)
     }
 
     async fn path_info(self: &Arc<Self>, path: &str) -> Result<Info> {
-        if let Some((kind, value)) = library_target(path)? {
-            return Box::pin(self.selection_info(kind, &value)).await;
+        let Some(folder) = Folder::parse(path)? else {
+            return Ok(songs(&self.resolve(path).await?));
+        };
+        if let Folder::Artist(name) = &folder {
+            return self.artist_info(name).await;
         }
-        match path {
-            "Albums" => Ok(count(path, "Albums", self.tags("Album", "").await?.len())),
-            "Artists" => Ok(count(path, "Artists", self.tags("Artist", "").await?.len())),
-            "Playlists" => Ok(count(path, "Playlists", self.playlist_names().await?.len())),
-            "Local Playlists" => Ok(count(
-                path,
-                "Playlists",
-                self.local.playlists().await?.len(),
-            )),
-            "People" => Ok(count(
-                path,
-                "People",
-                self.browse_people(path).await?.0.len(),
-            )),
-            _ if path.starts_with("People/profile/") => Ok(count(
-                path.rsplit('/').next().unwrap_or(path),
-                "Public playlists",
-                self.browse_people(path).await?.0.len(),
-            )),
-            _ if path.starts_with("Artists/") => {
-                Box::pin(self.selection_info("artist", &path["Artists/".len()..])).await
-            }
-            _ if path.starts_with("rspc://catalog/") => {
-                let (directories, tracks) = self.browse_catalog(path).await?;
-                if directories.is_empty() {
-                    Ok(songs(&tracks))
-                } else {
-                    Ok(vec![("Releases".into(), directories.len().to_string())])
+        let Some(kind) = folder.kind_of_folders() else {
+            return Ok(songs(&self.resolve(path).await?));
+        };
+        let label = match &folder {
+            Folder::ArtistOfSong { name, .. } => name,
+            _ => path.rsplit('/').next().unwrap_or(path),
+        };
+        let total = Box::pin(self.open(&folder)).await?.directories.len();
+        Ok(count(label, kind, total))
+    }
+
+    /// This never loads the songs of an artist, which can take many requests.
+    async fn artist_info(self: &Arc<Self>, name: &str) -> Result<Info> {
+        let first = self.artist_album_page(name, 0).await?;
+        let total = match first.total {
+            Some(total) => total,
+            None => {
+                let mut releases: HashSet<_> =
+                    first.albums.into_iter().map(|album| album.uri).collect();
+                let mut next = first.next;
+                while let Some(offset) = next {
+                    let page = self.artist_album_page(name, offset).await?;
+                    releases.extend(page.albums.into_iter().map(|album| album.uri));
+                    next = page.next.filter(|next| *next > offset);
                 }
+                releases.len()
             }
-            _ => Ok(songs(&self.resolve(path).await?)),
+        };
+        let mut info = count(name, "Releases", total);
+        if let Some(artist) = self.views.artists.fresh(&name.to_owned()).await {
+            let local = self.local.all().await.unwrap_or_default();
+            let known = artist.songs.iter().chain(local.iter());
+            info.extend(songs(
+                known.filter(|track| track.artists.iter().any(|artist| artist == name)),
+            ));
         }
+        Ok(info)
     }
 }
 
@@ -259,30 +170,7 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::spotify::Account;
-
-    #[test]
-    fn library_paths_keep_names_separate_from_display_labels() {
-        let name = "A/B + C% & 'D' / 音楽";
-        let path = Catalog::library_directories("album", vec![name.into()]).remove(0);
-        assert_eq!(path.rsplit('/').next(), Some("A∕B + C% & 'D' ∕ 音楽"));
-        assert_eq!(library_target(&path).unwrap(), Some(("album", name.into())));
-        assert!(library_target("rspc://library/unknown/name/label").is_err());
-    }
-
-    #[test]
-    fn visually_identical_labels_keep_distinct_directory_keys() {
-        let paths = Catalog::library_directories("album", vec!["A/B".into(), "A∕B".into()]);
-        let names: HashSet<_> = paths
-            .iter()
-            .map(|path| path.rsplit('/').next().unwrap())
-            .collect();
-        assert_eq!(names.len(), 2);
-        let originals: HashSet<_> = paths
-            .iter()
-            .map(|path| library_target(path).unwrap().unwrap().1)
-            .collect();
-        assert_eq!(originals, HashSet::from(["A/B".into(), "A∕B".into()]));
-    }
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn summaries_cover_virtual_folders_and_curator_profiles() {
@@ -307,7 +195,7 @@ mod tests {
             ("artist", "The Example Ensemble", "Releases", "1"),
         ] {
             let info: BTreeMap<_, _> = catalog
-                .selection_info(kind, value)
+                .selection_info(kind.parse().unwrap(), value)
                 .await
                 .unwrap()
                 .into_iter()
@@ -332,7 +220,7 @@ mod tests {
             "People/profile/demo-user/Example Curator",
         ] {
             assert_eq!(
-                catalog.selection_tracks(path).await.unwrap().len(),
+                catalog.resolve_recursively(path).await.unwrap().len(),
                 3,
                 "{path}"
             );

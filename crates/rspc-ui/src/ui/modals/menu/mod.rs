@@ -521,6 +521,14 @@ fn create_delete_modal<'a>(
         .build()
 }
 
+pub(super) fn plural_songs(count: usize) -> String {
+    if count == 1 {
+        "1 song".to_owned()
+    } else {
+        format!("{count} songs")
+    }
+}
+
 pub fn delete_from_playlist_or_show_confirmation(
     playlist_name: String,
     songs: impl FnOnce(&mut Client<'_>) -> Result<HashSet<String>> + Send + 'static,
@@ -544,7 +552,7 @@ pub fn delete_from_playlist_or_show_confirmation(
                     code: ErrorCode::NoExist,
                     ..
                 })) => {
-                    status_warn!("Cannot remove song(s) from playlist, playlist does not exist");
+                    status_warn!("Cannot remove songs from playlist, playlist does not exist");
                     Ok(None)
                 }
                 Err(err) => Err(err.into()),
@@ -576,8 +584,10 @@ fn delete_songs(
         return;
     }
 
-    let confirmation_message =
-        format!("Remove {songs_to_remove} song(s) from playlist \"{playlist_name}\"?");
+    let confirmation_message = format!(
+        "Remove {} from playlist \"{playlist_name}\"?",
+        plural_songs(songs_to_remove)
+    );
 
     let delete_songs = move |ctx: &Ctx| {
         ctx.command(move |client| {
@@ -600,7 +610,10 @@ fn delete_songs(
             }
             client.send_execute_cmd_list()?;
             client.read_ok()?;
-            status_info!("Removed {songs_to_remove} song(s) from playlist \"{playlist_name}\"");
+            status_info!(
+                "Removed {} from playlist \"{playlist_name}\"",
+                plural_songs(songs_to_remove)
+            );
             Ok(())
         });
     };

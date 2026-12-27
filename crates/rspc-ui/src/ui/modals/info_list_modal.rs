@@ -41,12 +41,10 @@ pub struct InfoListModal {
     size: (u16, u16),
     row_items: Vec<usize>,
     wrapped_rows: Vec<[String; 2]>,
-    wrap_widths: Option<(u16, u16)>,
     #[debug(skip)]
     pending: Option<InfoRequest>,
     loading: bool,
     min_rows: usize,
-    layout_cache: Option<(Rect, Option<f64>, Rect)>,
 }
 
 #[derive(Debug)]
@@ -89,11 +87,9 @@ impl InfoListModal {
             size: size.unwrap_or((80, 80)),
             row_items: Vec::new(),
             wrapped_rows: Vec::new(),
-            wrap_widths: None,
             pending: None,
             loading: false,
             min_rows: 0,
-            layout_cache: None,
         }
     }
 
@@ -117,7 +113,7 @@ impl InfoListModal {
             .items
             .song_file
             .as_deref()
-            .filter(|_| ctx.supported_commands.contains("rspc_identity"))
+            .filter(|_| ctx.is_rspc())
             .and_then(|file| file.strip_prefix("spotify:track:"))
         {
             let path = if matches!(pane, crate::config::tabs::PaneType::Albums) {
@@ -165,9 +161,6 @@ impl InfoListModal {
     }
 
     fn wrap_rows(&mut self, widths: (u16, u16)) {
-        if self.wrap_widths == Some(widths) {
-            return;
-        }
         self.row_items.clear();
         self.wrapped_rows.clear();
         for (idx, item) in self.items.entries.iter().enumerate() {
@@ -185,17 +178,9 @@ impl InfoListModal {
                 self.row_items.push(idx);
             }
         }
-        self.wrap_widths = Some(widths);
     }
 
     fn popup_area(&mut self, area: Rect, columns_per_row: Option<f64>) -> Rect {
-        if self.wrap_widths.is_some()
-            && let Some((cached_area, cached_ratio, popup)) = self.layout_cache
-            && cached_area == area
-            && cached_ratio == columns_per_row
-        {
-            return popup;
-        }
         let (w, h) = self.size;
         let max_area = area.centered(constraint!(==w%), constraint!(==h%));
         let height_at = |modal: &mut Self, width| {
@@ -223,8 +208,6 @@ impl InfoListModal {
         };
         let mut width = max_area.width;
         if let Some(ratio) = columns_per_row {
-            // Width increases while wrapped height decreases. Find the widest
-            // fitting layout without oscillating between wrap widths.
             let (mut low, mut high) = (1u32, u32::from(width));
             width = width.min(1);
             while low <= high {
@@ -250,9 +233,7 @@ impl InfoListModal {
         {
             height = height.max(((f64::from(width) / ratio).ceil() as u16).min(max_area.height));
         }
-        let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
-        self.layout_cache = Some((area, columns_per_row, popup));
-        popup
+        area.centered(Constraint::Length(width), Constraint::Length(height))
     }
 }
 
@@ -379,7 +360,6 @@ impl Modal for InfoListModal {
         {
             std::mem::swap(&mut self.items, items);
             self.loading = false;
-            self.wrap_widths = None;
             self.scrolling_state = DirState::default();
             self.scrolling_state.select(Some(0), 0);
             ctx.render()?;
@@ -395,7 +375,6 @@ impl Modal for InfoListModal {
             )]
             .into();
             self.loading = false;
-            self.wrap_widths = None;
             ctx.render()?;
         }
         Ok(())
@@ -669,9 +648,7 @@ mod tests {
                 .len(),
             4
         );
-        let rows = modal.wrapped_rows.as_ptr();
         assert_eq!(modal.popup_area(screen, Some(4.0)), popup);
-        assert_eq!(modal.wrapped_rows.as_ptr(), rows);
         let narrow = modal.popup_area(screen, Some(2.0));
         assert!(narrow.width <= popup.width);
         assert!(f64::from(narrow.width) <= f64::from(narrow.height) * 2.0);
@@ -725,7 +702,10 @@ mod tests {
             terminal
                 .draw(|frame| modal.render(frame, &mut ctx).expect("render info popup"))
                 .expect("draw info popup");
-            let popup = modal.layout_cache.expect("computed layout").2;
+            let popup = modal.popup_area(
+                Rect::new(0, 0, width, height),
+                Some(terminal_columns_per_row()),
+            );
             assert!(popup.right() <= width && popup.bottom() <= height);
             if width > 1 && height > 1 {
                 assert!(
@@ -743,7 +723,7 @@ mod tests {
                     .expect("render without aspect limit");
             })
             .expect("draw without aspect limit");
-        assert_eq!(modal.layout_cache.expect("computed layout").2.width, 320);
+        assert_eq!(modal.popup_area(Rect::new(0, 0, 400, 60), None).width, 320);
     }
 
     #[rstest]
@@ -836,16 +816,8 @@ mod tests {
             _ => false,
         }));
     }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-    use crate::tests::fixtures::ctx;
-    use rstest::rstest;
-
     #[rstest]
-    fn loading_album_summary_keeps_its_position_when_data_arrives(mut ctx: Ctx) {
+    fn loading_album_summary_keeps_position(mut ctx: Ctx) {
         let mut modal = InfoListModal::loading(|_| unreachable!("fixture supplies its result"));
         modal.pending = None;
         let mut terminal =
@@ -896,11 +868,6 @@ mod selection_tests {
             .expect("draw");
         assert_eq!(modal.table_area.height, 2);
         assert_eq!(modal.row_items, [0, 1]);
-        let cached = modal.wrapped_rows.as_ptr();
-        terminal
-            .draw(|frame| modal.render(frame, &mut ctx).expect("summary"))
-            .expect("redraw");
-        assert_eq!(modal.wrapped_rows.as_ptr(), cached);
     }
 
     #[rstest]

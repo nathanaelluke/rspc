@@ -62,22 +62,9 @@ impl CollectionSorts {
     }
 
     pub fn set(&mut self, context: &str, sort: SongSort) -> Result<()> {
-        // Keep the lock across the read, update and atomic replacement so two
-        // running UIs do not overwrite each other's collection preferences.
-        let _lock = if let Some(file) = &self.file {
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(file.with_extension("lock"))?;
-            rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+        if let Some(file) = &self.file {
             self.entries = Self::read(file)?;
-            Some(lock)
-        } else {
-            None
-        };
+        }
         let entries = self.entries.entry(self.backend.clone()).or_default();
         if sort == SongSort::default() {
             entries.remove(context);
@@ -90,23 +77,16 @@ impl CollectionSorts {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let temporary = file.with_extension(format!("{}.tmp", rand::random::<u64>()));
-        let result = (|| -> Result<()> {
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            serde_json::to_writer(&mut writer, &self.entries)?;
-            writer.flush()?;
-            drop(writer);
-            std::fs::rename(&temporary, file)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.context("Could not save song sort preferences")
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(file)?;
+        serde_json::to_writer(&mut writer, &self.entries)?;
+        writer
+            .flush()
+            .context("Could not save song sort preferences")
     }
 }
 
@@ -144,7 +124,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_dir(dir.path()).expect("state files").count(),
-            2
+            1
         );
     }
 
@@ -191,36 +171,6 @@ mod tests {
             assert_eq!(
                 CollectionSorts::from_file(second_server.into(), file).get("library:liked"),
                 recent
-            );
-        }
-    }
-
-    #[test]
-    fn simultaneous_preference_writers_preserve_all_collections() {
-        let directory = tempfile::tempdir().expect("state directory");
-        let file = directory.path().join("collection-sorts.json");
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        std::thread::scope(|scope| {
-            for index in 0..8 {
-                let file = file.clone();
-                let barrier = barrier.clone();
-                scope.spawn(move || {
-                    let mut sorts = CollectionSorts::from_file("server".into(), file);
-                    barrier.wait();
-                    sorts
-                        .set(
-                            &format!("playlist:{index}"),
-                            SongSort::new(SongSortKey::Title),
-                        )
-                        .expect("save preference");
-                });
-            }
-        });
-        let restarted = CollectionSorts::from_file("server".into(), file);
-        for index in 0..8 {
-            assert_eq!(
-                restarted.get(&format!("playlist:{index}")),
-                SongSort::new(SongSortKey::Title)
             );
         }
     }

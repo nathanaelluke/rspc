@@ -25,6 +25,9 @@ pub struct CollectionCache {
     writes: Mutex<()>,
 }
 
+/// Why something cannot be added to Liked Songs.
+pub(crate) const NOT_LIKABLE: &str = "Only songs from Spotify can be liked";
+
 impl CollectionCache {
     async fn gate(&self, name: &'static str) -> CollectionSet {
         self.sets.lock().await.entry(name).or_default().clone()
@@ -46,30 +49,36 @@ pub async fn edit_tracks(
     update_items(client, uris, CollectionKind::Track, edit).await
 }
 
-pub async fn update_saved(client: &Client, uri: &str, remove: bool) -> anyhow::Result<usize> {
-    let kind = if uri.starts_with("spotify:album:") {
-        CollectionKind::Album
-    } else if uri.starts_with("spotify:artist:") {
-        CollectionKind::Artist
-    } else {
-        anyhow::bail!("Select a Spotify album or artist");
-    };
-    let edit = if remove {
-        CollectionEdit::Remove
-    } else {
-        CollectionEdit::Add
-    };
+/// Save an album or follow an artist. Returns how many entries changed.
+pub async fn update_saved(
+    client: &Client,
+    uri: &str,
+    edit: CollectionEdit,
+) -> anyhow::Result<usize> {
+    let kind = CollectionKind::of_saved(uri)?;
     let (added, removed) = update_items(client, &[uri.to_owned()], kind, edit).await?;
     Ok(added + removed)
 }
 
-enum CollectionKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollectionKind {
     Track,
     Album,
     Artist,
 }
 
 impl CollectionKind {
+    /// Whether the URI is that of an album or an artist.
+    pub(crate) fn of_saved(uri: &str) -> anyhow::Result<Self> {
+        if uri.starts_with("spotify:album:") {
+            Ok(Self::Album)
+        } else if uri.starts_with("spotify:artist:") {
+            Ok(Self::Artist)
+        } else {
+            anyhow::bail!("Select a Spotify album or artist")
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Track => "track",
@@ -91,9 +100,7 @@ fn distinct<'a>(uris: &'a [String], kind: &str) -> anyhow::Result<HashSet<&'a st
     let prefix = format!("spotify:{kind}:");
     let mut unique = HashSet::new();
     for uri in uris {
-        let id = uri
-            .strip_prefix(&prefix)
-            .ok_or_else(|| anyhow::anyhow!("Only songs from Spotify can be liked"))?;
+        let id = uri.strip_prefix(&prefix).context(NOT_LIKABLE)?;
         librespot_core::SpotifyId::from_base62(id)
             .with_context(|| format!("Invalid Spotify {kind} ID"))?;
         unique.insert(uri.as_str());
@@ -140,8 +147,7 @@ async fn update_items(
             client_update_id: uuid::Uuid::new_v4().to_string(),
             ..Default::default()
         })
-        .await
-        .map_err(request::upstream)?;
+        .await?;
     *client.collections.gate(kind.set()).await.lock().await = None;
     Ok((added, removed))
 }
@@ -171,9 +177,7 @@ async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<Col
             seen.len() < 400 && seen.insert(token.clone()),
             "Collection pagination did not terminate"
         );
-        let page = request::read(|| client.collection_page(name, &token, 300))
-            .await
-            .map_err(request::upstream)?;
+        let page = request::read(|| client.collection_page(name, &token, 300)).await?;
         for entry in page.items {
             latest.insert(entry.uri.clone(), entry);
         }

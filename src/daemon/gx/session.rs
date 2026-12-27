@@ -52,6 +52,7 @@ pub async fn keep_queue_filled(engine: Arc<Engine>) {
             log::warn!("GX: {error:#}");
             engine.gx.set_problem(&format!("{error:#}"));
         }
+        engine.gx.queue_passes.send_modify(|n| *n += 1);
         tokio::select! {
             changed = events.changed() => if changed.is_err() { return },
             () = engine.gx.queue_wake.notified() => {}
@@ -221,7 +222,7 @@ impl<'a> Session<'a> {
         let mut changed = !added.is_empty();
         if self.endless_can_continue(&galaxy) {
             let replan = std::mem::take(&mut self.gx.state().replan);
-            changed |= self.tidy_queue(replan).await;
+            changed |= self.prune_queue(replan).await;
             let endless = self.add_endless_songs(&galaxy).await;
             changed |= !endless.is_empty();
             added.extend(endless);
@@ -539,7 +540,7 @@ impl<'a> Session<'a> {
     }
 
     /// Move the user's own songs before the endless ones and remove old picks.
-    async fn tidy_queue(&self, replan: bool) -> bool {
+    async fn prune_queue(&self, replan: bool) -> bool {
         let mut player = self.engine.player.lock().await;
         let queue = &mut player.queue;
         let before: Vec<u32> = queue.entries.iter().map(|entry| entry.id).collect();

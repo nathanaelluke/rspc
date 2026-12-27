@@ -300,6 +300,22 @@ impl Map {
         self.view
     }
 
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&mut self, elapsed: Duration) {
+        if let Some(transition) = &mut self.transition {
+            transition.start -= elapsed;
+        }
+        if let Some(last_frame) = &mut self.motion.last_frame {
+            *last_frame -= elapsed;
+        }
+        if let Some(fast_since) = &mut self.motion.fast_since {
+            *fast_since -= elapsed;
+        }
+        if let Some(loading_since) = &mut self.loading_since {
+            *loading_since -= elapsed;
+        }
+    }
+
     /// The region of the star at this position in the last frame, or of the nearest
     /// one if the cell is empty. Empty if this view has no regions.
     pub fn region_at(&self, at: Position) -> Option<&str> {

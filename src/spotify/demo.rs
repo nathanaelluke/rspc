@@ -199,7 +199,8 @@ impl Demo {
         Ok(result)
     }
     /// Returns how many entries changed.
-    pub(super) fn update_saved(&self, uri: &str, remove: bool) -> Result<usize> {
+    pub(super) fn update_saved(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
+        let remove = edit == CollectionEdit::Remove;
         fn update<T>(saved: &mut Vec<T>, item: T, remove: bool) -> usize {
             // There is only one album and one artist.
             if saved.is_empty() == remove {

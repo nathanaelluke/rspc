@@ -3,9 +3,10 @@
 //! Everything entered or received here is stored on this computer only.
 use crate::{soloist, spotify};
 use anyhow::{Context, Result, ensure};
+use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use std::{
     io::{BufRead, IsTerminal, Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -19,21 +20,35 @@ fn declined() -> PathBuf {
     crate::paths::state().join("spotify-setup-declined")
 }
 
-/// Whether opening rspc should offer the sign-in first.
-pub fn needed() -> bool {
-    pending(
-        soloist::binary().is_file(),
-        spotify::login::audio_available(),
-        spotify::login::catalog_available().unwrap_or(true),
-        soloist::api_key().is_ok(),
-        declined().exists(),
-    )
+struct SetupState {
+    has_player: bool,
+    has_audio_login: bool,
+    has_catalog_login: bool,
+    has_api_key: bool,
+    declined: bool,
 }
 
-fn pending(player: bool, audio: bool, catalog: bool, key: bool, declined: bool) -> bool {
-    // A catalog login without a key is a finished `rspc login --catalog`. With
-    // a key, only the player's authorization is left, and that asks nothing.
-    player && !audio && !declined && (key || !catalog)
+impl SetupState {
+    fn needs_sign_in(&self) -> bool {
+        // A catalog login without a key is a finished `rspc login --catalog`. With
+        // a key, only the player's authorization is left, and that asks nothing.
+        self.has_player
+            && !self.has_audio_login
+            && !self.declined
+            && (self.has_api_key || !self.has_catalog_login)
+    }
+}
+
+/// Whether opening rspc should offer the sign-in first.
+pub fn needed() -> bool {
+    SetupState {
+        has_player: soloist::binary().is_file(),
+        has_audio_login: spotify::login::audio_available(),
+        has_catalog_login: spotify::login::catalog_available().unwrap_or(true),
+        has_api_key: soloist::api_key().is_ok(),
+        declined: declined().exists(),
+    }
+    .needs_sign_in()
 }
 
 /// Collect whatever is missing. Returns false if the user continues without
@@ -52,10 +67,7 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
 
 /// Phone pairing needs only the player's key, even on a new installation.
 pub fn player_key(replace_key: bool, optional: bool) -> Result<bool> {
-    ensure!(
-        soloist::binary().is_file(),
-        "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is."
-    );
+    ensure!(soloist::binary().is_file(), soloist::MISSING_MESSAGE);
     ensure!(
         !replace_key || std::env::var_os("RSPC_SOLOIST_API_KEY").is_none(),
         "RSPC_SOLOIST_API_KEY overrides the saved key; unset it to use --new-key"
@@ -139,32 +151,23 @@ fn clean(input: &str) -> Zeroizing<String> {
 }
 
 /// Turns off echo and signal keys, and always restores the terminal.
-struct HiddenInput(libc::termios);
+struct HiddenInput(Termios);
 impl HiddenInput {
     fn new() -> Result<Self> {
-        let fd = std::io::stdin().as_raw_fd();
-        // tcgetattr fills the zeroed struct or fails; no pointer escapes.
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        ensure!(
-            unsafe { libc::tcgetattr(fd, &mut saved) } == 0,
-            "Cannot read terminal settings"
-        );
-        let mut hidden = saved;
-        hidden.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
-        hidden.c_cc[libc::VMIN] = 1;
-        hidden.c_cc[libc::VTIME] = 0;
-        ensure!(
-            unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } == 0,
-            "Cannot hide terminal input"
-        );
+        let stdin = std::io::stdin();
+        let saved = termios::tcgetattr(&stdin).context("Cannot read terminal settings")?;
+        let mut hidden = saved.clone();
+        hidden.local_modes &= !(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
+        hidden.special_codes[SpecialCodeIndex::VMIN] = 1;
+        hidden.special_codes[SpecialCodeIndex::VTIME] = 0;
+        termios::tcsetattr(&stdin, OptionalActions::Flush, &hidden)
+            .context("Cannot hide terminal input")?;
         Ok(Self(saved))
     }
 }
 impl Drop for HiddenInput {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(std::io::stdin().as_raw_fd(), libc::TCSANOW, &self.0);
-        }
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
     }
 }
 
@@ -243,20 +246,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_offers_sign_in_only_while_spotify_setup_is_unfinished() {
-        // player, audio, catalog, key, declined
-        assert!(pending(true, false, false, false, false));
-        assert!(pending(true, false, false, true, false));
-        assert!(pending(true, false, true, true, false));
-        for (reason, state) in [
-            ("signed in", (true, true, true, true, false)),
-            ("paired from a phone", (true, true, false, true, false)),
-            ("catalog only", (true, false, true, false, false)),
-            ("declined", (true, false, false, false, true)),
-            ("no Spotify player", (false, false, false, false, false)),
+    fn sign_in_offered_only_when_incomplete() {
+        let state =
+            |has_player, has_audio_login, has_catalog_login, has_api_key, declined| SetupState {
+                has_player,
+                has_audio_login,
+                has_catalog_login,
+                has_api_key,
+                declined,
+            };
+        assert!(state(true, false, false, false, false).needs_sign_in());
+        assert!(state(true, false, false, true, false).needs_sign_in());
+        assert!(state(true, false, true, true, false).needs_sign_in());
+        for (reason, setup) in [
+            ("signed in", state(true, true, true, true, false)),
+            ("paired from a phone", state(true, true, false, true, false)),
+            ("catalog only", state(true, false, true, false, false)),
+            ("declined", state(true, false, false, false, true)),
+            (
+                "no Spotify player",
+                state(false, false, false, false, false),
+            ),
         ] {
-            let (player, audio, catalog, key, declined) = state;
-            assert!(!pending(player, audio, catalog, key, declined), "{reason}");
+            assert!(!setup.needs_sign_in(), "{reason}");
         }
     }
 

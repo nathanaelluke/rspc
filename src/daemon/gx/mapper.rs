@@ -5,10 +5,11 @@ use super::{
     demo, explore,
     galaxy::{Collection, Galaxy, Store},
     history::History,
-    now, picker, read_json,
+    now, picker,
 };
 use crate::{
     daemon::{catalog::Catalog, engine::Engine},
+    paths::read_json_or_default,
     spotify::discover,
 };
 use anyhow::{Context, Result, ensure};
@@ -77,11 +78,17 @@ pub async fn keep_map_current(engine: Arc<Engine>) {
             // Do not hammer a server that is out of reach.
             tokio::time::sleep(FIRST_RETRY_DELAY).await;
         }
+        gx.map_passes.send_modify(|n| *n += 1);
     }
 }
 
-/// How a search ended. `None` if the filters changed before it was over.
-type SearchResult = Option<Result<()>>;
+/// How a search ended.
+enum Outcome {
+    Finished,
+    Failed(anyhow::Error),
+    /// The filters changed before it was over.
+    Replaced,
+}
 
 pub(super) struct Mapper<'a> {
     gx: &'a Gx,
@@ -101,7 +108,7 @@ impl<'a> Mapper<'a> {
     async fn update(&self, search: u64, inputs: Inputs) -> Result<bool> {
         let imports = self.gx.state().map.imports;
         let criteria = Gx::criteria(&inputs);
-        let result = self.prepare(&criteria, search).await;
+        let result = Box::pin(self.prepare(&criteria, search)).await;
         let galaxy = self.gx.state().map.galaxy.clone();
         let no_match = galaxy.filter(|_| result.is_ok()).and_then(|galaxy| {
             busy(|| {
@@ -166,13 +173,13 @@ impl<'a> Mapper<'a> {
         } else {
             self.gx.set_working();
         }
-        let (collection, store) = self.load().await?;
+        let (collection, mut store) = self.load().await?;
         self.gx.set_working();
         // Songs that ended since then are not on this map.
         self.gx.state().map.plays -= plays;
-        let (galaxy, store) = draw(&collection, store).await?;
+        let galaxy = draw(&collection, &mut store).await;
         let last_search = (store.explored, &store.searched);
-        let (store, result) = if self.needs_search(last_search, &galaxy, criteria, retry) {
+        let result = if self.needs_search(last_search, &galaxy, criteria, retry) {
             self.gx.state().search.running = true;
             self.gx.set_working();
             let galaxy = Arc::new(galaxy);
@@ -180,12 +187,12 @@ impl<'a> Mapper<'a> {
             if current.is_none() || plays >= PLAYS_PER_REDRAW {
                 self.gx.publish(Arc::clone(&galaxy));
             }
-            self.search(&collection, store, galaxy, criteria, search)
-                .await?
+            Box::pin(self.search(&collection, &mut store, galaxy, criteria, search)).await
         } else {
             self.gx.publish(galaxy);
-            (store, Ok(()))
+            Ok(())
         };
+        // What was found before an error is worth saving.
         self.save_store(store, &collection).await?;
         result.map(|()| true)
     }
@@ -216,7 +223,7 @@ impl<'a> Mapper<'a> {
         let known = |term: &String| explore::is_known(&galaxy.about, searched, term, now);
         // Back off automatic searches for a day. An unfilled Add can retry.
         let found_nothing = searched
-            .get(&format!("{criteria:?}"))
+            .get(&criteria.key())
             .is_some_and(|at| now - at < DAY);
         (!found_nothing || retry)
             && criteria::wants(criteria.heard, false)
@@ -246,48 +253,48 @@ impl<'a> Mapper<'a> {
         Ok((Arc::new(collection), store))
     }
 
-    /// Search for new songs and show them on the map. The error, if any, is
-    /// returned next to the store, which is worth saving either way.
+    /// Search for new songs and show them on the map.
     async fn search(
         &self,
         collection: &Arc<Collection>,
-        store: Store,
+        store: &mut Store,
         galaxy: Arc<Galaxy>,
         criteria: &Criteria,
         search: u64,
-    ) -> Result<(Store, Result<()>)> {
+    ) -> Result<()> {
         let matching_before = busy(|| picker::count_matching(&galaxy, criteria));
         let found_before = store.found.len();
-        let (mut store, result) = self
-            .explore(collection, store, galaxy, criteria, search)
-            .await?;
-        match &result {
-            Some(Ok(())) => {
+        let outcome = Box::pin(self.explore(collection, store, galaxy, criteria, search)).await;
+        match &outcome {
+            Outcome::Finished => {
                 let count = store.found.len().saturating_sub(found_before);
                 log::info!("GX: found {count} new songs");
                 if now() - store.explored > EXPLORE_AFTER {
                     store.explored = now();
                 }
             }
-            Some(Err(error)) => log::warn!("GX: no new songs: {error:#}"),
+            Outcome::Failed(error) => log::warn!("GX: no new songs: {error:#}"),
             // The next search shows what this one found.
-            None if store.found.len() <= explore::MAX_FOUND => return Ok((store, Ok(()))),
-            None => {}
+            Outcome::Replaced if store.found.len() <= explore::MAX_FOUND => return Ok(()),
+            Outcome::Replaced => {}
         }
         // Known songs can play while new ones are out of reach.
-        let (mut galaxy, mut store) = draw(collection, store).await?;
-        if let Some(Ok(())) = result {
+        let mut galaxy = draw(collection, store).await;
+        if matches!(outcome, Outcome::Finished) {
             // Some may be in the queue by now, so count all songs that match.
             if busy(|| picker::count_matching(&galaxy, criteria)) <= matching_before {
-                store.searched.insert(format!("{criteria:?}"), now());
+                store.searched.insert(criteria.key(), now());
             }
             store.searched.retain(|_, at| now() - *at < explore::WEEK);
             let searched = &store.searched;
             store.about.retain(|term, _| searched.contains_key(term));
         }
-        busy(|| explore::trim(&mut galaxy, criteria, &mut store));
+        busy(|| explore::trim(&mut galaxy, criteria, store));
         self.gx.publish(galaxy);
-        Ok((store, result.unwrap_or(Ok(()))))
+        match outcome {
+            Outcome::Failed(error) => Err(error),
+            Outcome::Finished | Outcome::Replaced => Ok(()),
+        }
     }
 
     /// Run the steps of a search. The map is updated after each one, so that the
@@ -295,43 +302,36 @@ impl<'a> Mapper<'a> {
     async fn explore(
         &self,
         collection: &Arc<Collection>,
-        mut store: Store,
+        store: &mut Store,
         mut galaxy: Arc<Galaxy>,
         criteria: &Criteria,
         search: u64,
-    ) -> Result<(Store, SearchResult)> {
+    ) -> Outcome {
         let found_before = store.found.len();
-        let looked_up = tokio::select! {
-            result = explore::look_up(self.catalog, criteria, &mut store, now()) => Some(result),
-            () = self.search_replaced(search) => None,
-        };
-        let Some((playlists, lookup_error)) = looked_up else {
-            return Ok((store, None));
+        let (playlists, lookup_error) = tokio::select! {
+            result = Box::pin(explore::look_up(self.catalog, criteria, store, now())) => result,
+            () = self.search_replaced(search) => return Outcome::Replaced,
         };
         if store.about != galaxy.about || store.found.len() > found_before {
-            let (drawn, same) = draw(collection, store).await?;
-            store = same;
-            galaxy = Arc::new(drawn);
+            galaxy = Arc::new(draw(collection, store).await);
             self.gx.publish(Arc::clone(&galaxy));
         }
         let mut steps = busy(|| {
-            explore::Search::new(self.catalog, &galaxy, criteria, &playlists, &store, now())
+            explore::Search::new(self.catalog, &galaxy, criteria, &playlists, store, now())
         });
         loop {
             let step = tokio::select! {
-                step = steps.step(&mut store, now()) => Some(step),
-                () = self.search_replaced(search) => None,
+                step = Box::pin(steps.step(store, now())) => step,
+                () = self.search_replaced(search) => return Outcome::Replaced,
             };
             match step {
-                Some(Ok(true)) => {
-                    let (drawn, same) = draw(collection, store).await?;
-                    store = same;
+                Ok(true) => {
+                    let drawn = draw(collection, store).await;
                     self.gx.publish(drawn);
                 }
                 // Without an answer to the lookup, the text is still unknown.
-                Some(Ok(false)) => return Ok((store, Some(lookup_error.map_or(Ok(()), Err)))),
-                Some(Err(error)) => return Ok((store, Some(Err(error)))),
-                None => return Ok((store, None)),
+                Ok(false) => return lookup_error.map_or(Outcome::Finished, Outcome::Failed),
+                Err(error) => return Outcome::Failed(error),
             }
         }
     }
@@ -414,7 +414,10 @@ impl<'a> Mapper<'a> {
             return Ok(Store::default().current());
         };
         let path = files.store.clone();
-        Ok(tokio::task::spawn_blocking(move || read_json::<Store>(&path).current()).await?)
+        Ok(
+            tokio::task::spawn_blocking(move || read_json_or_default::<Store>(&path).current())
+                .await?,
+        )
     }
     async fn write_store(&self, store: Store) -> Result<()> {
         let Some(files) = &self.gx.files else {
@@ -430,11 +433,14 @@ impl<'a> Mapper<'a> {
 }
 
 /// Arrange all songs on a new map. The store keeps their positions.
-async fn draw(collection: &Arc<Collection>, mut store: Store) -> Result<(Galaxy, Store)> {
+async fn draw(collection: &Arc<Collection>, store: &mut Store) -> Galaxy {
     let collection = Arc::clone(collection);
-    Ok(tokio::task::spawn_blocking(move || {
-        let galaxy = Galaxy::assemble(&collection, &mut store, now());
-        (galaxy, store)
-    })
-    .await?)
+    let mut taken = std::mem::take(store);
+    let drawn = tokio::task::spawn_blocking(move || {
+        let galaxy = Galaxy::assemble(&collection, &mut taken, now());
+        (galaxy, taken)
+    });
+    let (galaxy, taken) = drawn.await.expect("the map can be drawn");
+    *store = taken;
+    galaxy
 }

@@ -2,7 +2,6 @@
 use super::{
     Catalog, background,
     replies::{Change, Key, Reply, is_outdated},
-    views::Gate,
 };
 use crate::spotify::{
     ApiError,
@@ -91,8 +90,7 @@ impl Pace {
     }
     fn note<T>(&self, result: &Result<T>) {
         if let Err(error) = result
-            && let Some(error) = error.downcast_ref::<ApiError>()
-            && error.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && let Some(ApiError::Limited) = error.downcast_ref()
         {
             self.pause(PAUSE);
         }
@@ -183,7 +181,7 @@ impl Catalog {
             }));
             return Ok(value);
         }
-        let gate = self.gates.get(Gate::Reply(key.clone())).await;
+        let gate = self.requests.get(&key).await;
         let _guard = gate.lock().await;
         if let Some(reply) = self.replies.in_memory(&key).await {
             return reply.value();
@@ -195,7 +193,7 @@ impl Catalog {
     }
     /// Request an outdated reply again, unless that already happens.
     async fn refresh<R: Read>(self: &Arc<Self>, read: &R, key: &Key) -> Option<R::Reply> {
-        let gate = self.gates.get(Gate::Reply(key.clone())).await;
+        let gate = self.requests.get(key).await;
         let _guard = gate.try_lock().ok()?;
         if let Some(reply) = self.replies.in_memory(key).await
             && !is_outdated(&reply, &read.resource())
@@ -256,11 +254,11 @@ impl Catalog {
             self.content_changed();
         }
         if resource.is_library() {
-            self.views.tags.lock().await.clear();
+            self.views.tags.clear().await;
         }
         // Whoever waits for a first reply builds its view next.
         if change != Change::New {
-            self.views.forget_replaced(&resource).await;
+            self.views.forget(&resource).await;
         }
     }
     pub(super) fn content_changed(&self) {

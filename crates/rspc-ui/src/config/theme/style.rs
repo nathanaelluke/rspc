@@ -189,6 +189,50 @@ impl From<crate::config::ConfigColor> for RColor {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+pub(super) fn assert_default_fg_styles<F, C>(
+    fields: &[(
+        fn(&mut F) -> &mut Option<StyleFile>,
+        fn(&C) -> ratatui::style::Style,
+        RColor,
+    )],
+    build: impl Fn(F) -> C,
+) where
+    F: Default,
+{
+    use ratatui::style::{Modifier, Style};
+
+    let file = |fg: Option<&str>, bg: Option<&str>, modifiers| {
+        Some(StyleFile {
+            fg: fg.map(str::to_owned),
+            bg: bg.map(str::to_owned),
+            modifiers,
+        })
+    };
+    for &(input, output, default) in fields {
+        for (style, expected) in [
+            (None, Style::new().fg(default)),
+            (file(None, None, None), Style::new().fg(default)),
+            (
+                file(Some("red"), Some("cyan"), None),
+                Style::new().fg(RColor::Red).bg(RColor::Cyan),
+            ),
+            (
+                file(None, Some("gray"), Some(Modifiers::Bold)),
+                Style::new()
+                    .fg(default)
+                    .bg(RColor::Gray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ] {
+            let mut config = F::default();
+            *input(&mut config) = style;
+            assert_eq!(output(&build(config)), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use ratatui::style::Modifier as RM;
     use test_case::test_case;

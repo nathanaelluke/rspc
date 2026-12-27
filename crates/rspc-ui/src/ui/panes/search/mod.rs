@@ -366,7 +366,7 @@ impl SearchPane {
                     );
                 }
                 CommonAction::Sort { .. } | CommonAction::ReverseSort => {
-                    status_warn!("Open a playlist or album to sort its songs");
+                    status_warn!("{}", crate::ui::browser::SORT_UNAVAILABLE_MSG);
                 }
                 CommonAction::Down => {
                     if config.wrap_navigation {
@@ -582,7 +582,7 @@ impl SearchPane {
                     );
                 }
                 CommonAction::Sort { .. } | CommonAction::ReverseSort => {
-                    status_warn!("Open a playlist or album to sort its songs");
+                    status_warn!("{}", crate::ui::browser::SORT_UNAVAILABLE_MSG);
                 }
                 CommonAction::Down => {
                     self.songs_dir
@@ -1048,7 +1048,7 @@ impl Pane for SearchPane {
 
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
-            UiEvent::Database if !ctx.supported_commands.contains("rspc_identity") => {
+            UiEvent::Database if !ctx.is_rspc() => {
                 self.pending_search = None;
                 self.songs_dir = Dir::default();
                 self.phase = Phase::Search;

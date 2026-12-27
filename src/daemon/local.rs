@@ -1,6 +1,7 @@
 //! MPD library reads and an isolated single-track player for the shared queue.
 mod library;
 mod player;
+mod playlists;
 mod wire;
 
 use crate::config::MpdSettings;
@@ -13,7 +14,7 @@ pub use player::Player;
 #[cfg(test)]
 pub use wire::tracks;
 
-pub const ROOT: &str = "Local Files";
+const ROOT: &str = "Local Files";
 pub const PLAYLISTS: &str = "Local Playlists/";
 const PARTITION: &str = "rspc";
 /// Large enough to list several hundred thousand songs.
@@ -99,7 +100,7 @@ pub fn quote(text: &str) -> Result<String> {
         text.replace('\\', "\\\\").replace('"', "\\\"")
     ))
 }
-pub fn playlist_uri(uri: &str) -> String {
+fn playlist_uri(uri: &str) -> String {
     let file = uri.strip_prefix("mpd:").unwrap_or(uri);
     // playlistadd treats bare absolute paths as database directories.
     // MPD reads the path after file:// literally, without percent-decoding.

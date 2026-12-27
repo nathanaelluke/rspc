@@ -238,7 +238,7 @@ fn commands_replace_the_mode_without_moving_the_footer(#[case] width: u16, mut c
     ctx.key_resolver = KeyResolver::new(&ctx.config);
     ctx.queue.resize_with(3, Song::default);
     let (initial, [_, before]) = render_bars(&ctx, width);
-    let mode_x = before.find("NORMAL").expect("mode label");
+    let mode_x = before.find("Normal").expect("mode label");
     let mut typed = String::new();
     for ch in "gabcdefghij".chars() {
         typed.push(ch);

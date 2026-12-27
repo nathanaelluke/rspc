@@ -40,6 +40,8 @@ use crate::{
     },
 };
 
+pub const SORT_UNAVAILABLE_MSG: &str = "Open a playlist or album to sort its songs";
+
 #[derive(Debug, Clone, Copy)]
 pub enum MoveDirection {
     Up,
@@ -76,7 +78,7 @@ where
 
     fn change_sort(&mut self, by: Option<SongSortKey>, ctx: &Ctx) -> Result<()> {
         let Some(context) = self.sort_context() else {
-            status_warn!("Open a playlist or album to sort its songs");
+            status_warn!("{SORT_UNAVAILABLE_MSG}");
             return Ok(());
         };
         if by == Some(SongSortKey::Recent)
@@ -242,7 +244,7 @@ where
         } else if let Some(items) = self.cached_info(item) {
             modal!(ctx, InfoListModal::for_selection(items));
         } else if let Some((kind, value)) = self.info_target(item)
-            && ctx.supported_commands.contains("rspc_selection_info")
+            && ctx.supports_selection_info()
         {
             modal!(
                 ctx,

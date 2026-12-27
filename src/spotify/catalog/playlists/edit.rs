@@ -188,7 +188,8 @@ async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) 
     };
     // A read started during the edit may have cached the previous revision.
     *client.playlists.root.lock().await = None;
-    result.map(|_| ()).map_err(request::upstream)
+    result?;
+    Ok(())
 }
 pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
     let _edit = client.playlists.edits.lock().await;

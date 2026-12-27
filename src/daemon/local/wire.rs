@@ -323,9 +323,6 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
                 album: get("Album").unwrap_or_default().into(),
                 genres: all("Genre"),
                 duration_ms: (duration * 1000.0) as u64,
-                id: None,
-                album_id: None,
-                artist_refs: Vec::new(),
                 is_playable: true,
                 is_local: file.starts_with("file://") || !file.contains("://"),
                 track_number: get("Track")
@@ -336,8 +333,6 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
                     .and_then(|s| s.split('/').next())
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0),
-                explicit: false,
-                image_url: None,
                 release_date: get("Date").map(str::to_owned),
                 added_at: get("Added").and_then(|date| date.parse().ok()),
                 tags: r
@@ -349,6 +344,7 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
                     })
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
+                ..TrackInfo::default()
             })
         })
         .collect()

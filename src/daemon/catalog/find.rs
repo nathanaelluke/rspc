@@ -3,10 +3,10 @@ use super::{Catalog, TrackInfo, filter};
 use crate::spotify::reads::{Search, SearchFor};
 use anyhow::Result;
 use filter::Predicate;
+use futures::FutureExt;
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
+    sync::Arc,
 };
 
 /// Spotify's reported and MPD's measured length of a song can differ this much.
@@ -16,7 +16,7 @@ pub(super) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 fn is_uri(filter: &Predicate) -> bool {
-    matches!(filter.tag.as_str(), "file" | "filename") && filter.op == "=="
+    matches!(filter.tag.as_str(), "file" | "filename") && filter.is_exact()
 }
 
 impl Catalog {
@@ -106,7 +106,7 @@ impl Catalog {
     /// of them.
     async fn library_songs(self: &Arc<Self>, filters: &[Predicate]) -> Result<Vec<TrackInfo>> {
         let exact = |tag: &str| {
-            let filter = filters.iter().find(|f| f.tag == tag && f.op == "==");
+            let filter = filters.iter().find(|f| f.tag == tag && f.is_exact());
             filter.map(|filter| filter.value.as_str())
         };
         if let Some(uri) = filters.iter().find(|filter| is_uri(filter)) {
@@ -155,23 +155,11 @@ impl Catalog {
         query: &str,
     ) -> Result<Vec<String>> {
         let key = (tag.to_owned(), query.to_owned());
-        let cached = self.views.tags.lock().await.get(&key).cloned();
-        if let Some(values) = super::views::recent(cached.as_ref()) {
-            return Ok(values);
-        }
-        let state = || {
-            let revision = self.content_revision.load(Ordering::Relaxed);
-            (self.replies.generation(), revision)
+        let values = async {
+            let values = self.collect_tags(tag, query).await?;
+            Ok(values.into_iter().collect())
         };
-        let before = state();
-        let values = self.collect_tags(tag, query).await?;
-        let values: Vec<_> = values.into_iter().collect();
-        let mut cache = self.views.tags.lock().await;
-        // The library may have changed while its values were collected.
-        if before == state() {
-            cache.insert(key, (Instant::now(), values.clone()), 1);
-        }
-        Ok(values)
+        self.views.tags.get_or_prepare(&key, values.boxed()).await
     }
     async fn collect_tags(self: &Arc<Self>, tag: &str, query: &str) -> Result<BTreeSet<String>> {
         let filters = filter::parse(query)?;
@@ -191,7 +179,7 @@ impl Catalog {
                 return Ok(artists.map(|artist| artist.name).collect());
             }
             ("album", []) => self.saved_albums().await?,
-            ("album", [by]) if by.tag == "albumartist" && by.op == "==" => {
+            ("album", [by]) if by.tag == "albumartist" && by.is_exact() => {
                 self.saved_albums_by(&by.value).await?
             }
             _ => {

@@ -86,7 +86,8 @@ pub struct Store {
     /// Monthly listeners by artist.
     pub listeners: HashMap<String, Option<u64>>,
     /// When the listener counts were requested.
-    pub met: HashMap<String, i64>,
+    #[serde(alias = "met")]
+    pub listeners_checked: HashMap<String, i64>,
     /// Related artists by artist.
     pub related: HashMap<String, Vec<String>>,
     /// Song groups from recommendation responses, newest last.

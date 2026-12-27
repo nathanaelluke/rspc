@@ -97,12 +97,12 @@ impl Account {
         }
     }
     /// Save or remove an album or artist. Returns how many entries changed.
-    pub async fn update_saved(&self, uri: &str, remove: bool) -> Result<usize> {
+    pub async fn update_saved(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
         match self {
             Self::Spotify { .. } => {
-                collection::update_saved(&*connection::current().await?, uri, remove).await
+                collection::update_saved(&*connection::current().await?, uri, edit).await
             }
-            Self::Demo(demo) => demo.update_saved(uri, remove),
+            Self::Demo(demo) => demo.update_saved(uri, edit),
         }
     }
 }

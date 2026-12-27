@@ -50,7 +50,7 @@ impl Played {
 }
 
 /// Log a library section that cannot be read and continue without it.
-fn or_nothing<T: Default>(part: &str, result: Result<T>) -> T {
+fn unwrap_or_log<T: Default>(part: &str, result: Result<T>) -> T {
     result.unwrap_or_else(|error| {
         log::debug!("GX: {part}: {error:#}");
         T::default()
@@ -71,7 +71,7 @@ impl Catalog {
                 kind: SearchFor::Playlists,
                 limit: 10,
             };
-            or_nothing("top songs", self.read(&search).await).playlists
+            unwrap_or_log("top songs", self.read(&search).await).playlists
         });
         let playlists = futures::future::join_all(searches).await.concat();
         // Titles are not unique, so check that Spotify owns the playlist.
@@ -80,7 +80,7 @@ impl Catalog {
             .filter_map(|list| Some((list.id, Played::read(&list.name, this_year)?)))
             .collect();
         let lists = found.into_iter().map(|(id, played)| async move {
-            let tracks = or_nothing("top songs", self.songs(&SongList::Playlist(id)).await);
+            let tracks = unwrap_or_log("top songs", self.songs(&SongList::Playlist(id)).await);
             let songs = tracks.iter().map(|track| (track.clone(), played));
             songs.collect::<Vec<_>>()
         });
@@ -108,16 +108,16 @@ impl Catalog {
             Ok(tracks) => library.liked = tracks,
             Err(error) => problem = Some(error),
         }
-        library.saved.extend(or_nothing("saved albums", albums));
+        library.saved.extend(unwrap_or_log("saved albums", albums));
         library.saved.extend(recent);
-        let local = or_nothing("local files", local);
+        let local = unwrap_or_log("local files", local);
         library.saved.extend(local.iter().cloned());
         let user = crate::spotify::discover::username().await.map(Some);
-        let user = or_nothing("user name", user);
-        for playlist in or_nothing("playlists", playlists) {
+        let user = unwrap_or_log("user name", user);
+        for playlist in unwrap_or_log("playlists", playlists) {
             let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
             let list = SongList::Playlist(playlist.id.clone());
-            let tracks = or_nothing("playlist", self.songs(&list).await);
+            let tracks = unwrap_or_log("playlist", self.songs(&list).await);
             if tracks.is_empty() {
                 continue;
             }

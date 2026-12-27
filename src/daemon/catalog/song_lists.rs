@@ -1,13 +1,11 @@
 //! Liked songs and the songs in playlists.
-use super::{
-    Catalog, TrackInfo, background, filter,
-    views::{Gate, MAX_LIST_SONGS, Prepared},
-};
+use super::{Catalog, TrackInfo, background, filter, views::MAX_LIST_SONGS};
 use crate::spotify::reads::{PAGE_SIZE, PageOf, SongList};
 use anyhow::Result;
+use futures::FutureExt;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 
 const MAX_MATCHES: usize = 50;
@@ -19,14 +17,8 @@ impl Catalog {
         filters: &[filter::Predicate],
     ) -> Result<Vec<TrackInfo>> {
         // Sorted, so that the results keep their order while the user types.
-        let lists: BTreeMap<_, _> = self
-            .views
-            .songs
-            .lock()
-            .await
-            .iter()
-            .map(|(list, view)| (list.clone(), Arc::clone(&view.value)))
-            .collect();
+        let lists = self.views.songs.entries().await;
+        let lists: BTreeMap<_, _> = lists.into_iter().collect();
         let filters = filters.to_vec();
         let search = move || {
             let mut seen = HashSet::new();
@@ -45,12 +37,7 @@ impl Catalog {
     /// The songs in a list. An old view is returned at once and refreshed in the
     /// background.
     pub(super) async fn songs(self: &Arc<Self>, list: &SongList) -> Result<Arc<Vec<TrackInfo>>> {
-        let cached = {
-            let mut views = self.views.songs.lock().await;
-            let view = views.get(list);
-            view.map(|view| (Arc::clone(&view.value), view.is_fresh()))
-        };
-        match cached {
+        match self.views.songs.get(list).await {
             Some((tracks, true)) => Ok(tracks),
             Some((tracks, false)) if background::is_background() => {
                 self.load_songs(list).await.or(Ok(tracks))
@@ -70,33 +57,21 @@ impl Catalog {
     }
 
     async fn load_songs(self: &Arc<Self>, list: &SongList) -> Result<Arc<Vec<TrackInfo>>> {
-        let gate = self.gates.get(Gate::Songs(list.clone())).await;
-        let _guard = gate.lock().await;
-        if let Some(view) = self.views.songs.lock().await.get(list)
-            && view.is_fresh()
-        {
-            return Ok(Arc::clone(&view.value));
-        }
-        let version = self.views.lists_version.load(Ordering::Relaxed);
-        let current = || version == self.views.lists_version.load(Ordering::Relaxed);
-        let songs = self
-            .all(list.clone())
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
-        let songs = Arc::new(self.remember(songs).await);
-        if *list == SongList::Liked && current() {
-            let dates = songs
-                .iter()
-                .filter_map(|track| Some((track.uri.clone()?, track.added_at?)));
-            self.views.set_added("spotify:track:", dates).await;
-        }
-        let mut views = self.views.songs.lock().await;
-        if current() {
-            views.insert(list.clone(), Prepared::new(Arc::clone(&songs)), songs.len());
-        }
-        Ok(songs)
+        let views = &self.views.songs;
+        let load = async {
+            let removals = views.removals();
+            let songs = self.all(list.clone()).await?.into_iter().flatten();
+            let songs = self.remember(songs.collect()).await;
+            // The list may have been edited in the meantime.
+            if *list == SongList::Liked && removals == views.removals() {
+                let dates = songs
+                    .iter()
+                    .filter_map(|track| Some((track.uri.clone()?, track.added_at?)));
+                self.views.set_added("spotify:track:", dates).await;
+            }
+            Ok(Arc::new(songs))
+        };
+        views.get_or_prepare(list, load.boxed()).await
     }
 
     /// Load the page of a list that starts at `offset`, and the whole list after

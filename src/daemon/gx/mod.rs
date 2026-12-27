@@ -18,8 +18,8 @@ mod tsne;
 mod vibe;
 mod vibe_text;
 
-use super::engine::Engine;
-use crate::{config::GxSettings, model::TrackInfo};
+use super::{Subsystem, engine::Engine};
+use crate::{config::GxSettings, model::TrackInfo, paths::read_json_or_default};
 use anyhow::{Context, Result, ensure};
 use criteria::{Criteria, Inputs};
 use futures::FutureExt;
@@ -44,11 +44,10 @@ use std::{
 use tokio::sync::{Notify, watch};
 
 /// Only clients that explicitly subscribe receive GX events.
-pub const EVENT: &str = "rspc_gx";
 const DAY: i64 = 24 * 60 * 60;
 /// Start a new search below this many matching unplayed songs.
 const MIN_UNPLAYED: usize = 40;
-/// Longest wait before a failed task or map build is tried again.
+/// Longest wait before a failed map build is tried again.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// How long clients cannot trigger another attempt after a failed one.
 const FAILURE_PAUSE: Duration = Duration::from_secs(30);
@@ -209,11 +208,15 @@ pub struct Gx {
     /// Disabled in demo mode.
     files: Option<Files>,
     state: Mutex<State>,
-    events: watch::Sender<HashMap<&'static str, u64>>,
+    events: watch::Sender<HashMap<Subsystem, u64>>,
     /// Wakes the task that fills the queue.
     queue_wake: Notify,
+    /// Counts finished queue passes.
+    queue_passes: watch::Sender<u64>,
     /// Wakes the task that builds the map.
     map_wake: Notify,
+    /// Counts finished map passes.
+    map_passes: watch::Sender<u64>,
     /// Signals that a running search may be obsolete.
     search_changed: Notify,
     dirty: AtomicBool,
@@ -231,17 +234,6 @@ fn busy<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
-    let read = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(anyhow::Error::from),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
-        Err(error) => Err(error.into()),
-    };
-    read.unwrap_or_else(|error| {
-        log::warn!("ignoring unreadable {}: {error}", path.display());
-        T::default()
-    })
-}
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -256,10 +248,10 @@ pub fn import_history(source: &Path) -> Result<usize> {
 
 impl Gx {
     /// Without files, it only exists in memory.
-    pub fn new(files: Option<Files>, events: watch::Sender<HashMap<&'static str, u64>>) -> Self {
+    pub fn new(files: Option<Files>, events: watch::Sender<HashMap<Subsystem, u64>>) -> Self {
         let saved = files
             .as_ref()
-            .map(|files| read_json::<Saved>(&files.saved))
+            .map(|files| read_json_or_default::<Saved>(&files.saved))
             .unwrap_or_default();
         Self {
             files,
@@ -269,7 +261,9 @@ impl Gx {
             }),
             events,
             queue_wake: Notify::new(),
+            queue_passes: watch::Sender::new(0),
             map_wake: Notify::new(),
+            map_passes: watch::Sender::new(0),
             search_changed: Notify::new(),
             dirty: AtomicBool::new(false),
         }
@@ -283,7 +277,7 @@ impl Gx {
     /// Tell the clients that something changed.
     fn notify(&self) {
         self.events.send_modify(|events| {
-            let count = events.entry(EVENT).or_default();
+            let count = events.entry(Subsystem::Gx).or_default();
             *count = count.wrapping_add(1);
         });
     }
@@ -494,35 +488,16 @@ impl Gx {
     }
 }
 
-/// Restart a failed GX task without interrupting playback.
-pub async fn keep_running<F: Future<Output = ()>>(
-    engine: Arc<Engine>,
-    task: impl Fn(Arc<Engine>) -> F,
-) {
-    const FIRST_DELAY: Duration = Duration::from_secs(1);
-    let mut delay = FIRST_DELAY;
-    loop {
-        let started = Instant::now();
-        let run = AssertUnwindSafe(task(Arc::clone(&engine))).catch_unwind();
-        if run.await.is_ok() {
-            return;
-        }
-        log::error!("GX stopped unexpectedly and starts again");
+/// Run a GX task. If it crashes, the music goes on without GX.
+pub async fn run(engine: Arc<Engine>, task: impl Future<Output = ()>) {
+    if AssertUnwindSafe(task).catch_unwind().await.is_err() {
         {
             let mut state = engine.gx.state();
             state.working = false;
             state.search.running = false;
-            // The same search might end the same way.
-            state.search.finished = state.search.requested;
-            state.problem = Some("Something went wrong. Please try again.".into());
+            state.problem = Some("GX crashed. Run rspc stop and open rspc again.".into());
         }
         engine.gx.notify();
-        if started.elapsed() > MAX_RETRY_DELAY {
-            delay = FIRST_DELAY;
-        }
-        tokio::time::sleep(delay).await;
-        delay = (2 * delay).min(MAX_RETRY_DELAY);
-        engine.gx.queue_wake.notify_one();
     }
 }
 

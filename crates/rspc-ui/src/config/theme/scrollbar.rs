@@ -66,7 +66,7 @@ impl ScrollbarConfigFile {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::needless_pass_by_value)]
 mod tests {
-    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::style::Color;
     #[test]
     fn malformed_symbol_lists_return_a_configuration_error() {
         for length in [0, 1, 2, 3, 5] {
@@ -78,11 +78,7 @@ mod tests {
         }
     }
 
-    use crate::config::theme::{
-        StyleFile,
-        scrollbar::{ScrollbarConfig, ScrollbarConfigFile},
-        style::Modifiers,
-    };
+    use crate::config::theme::scrollbar::{ScrollbarConfig, ScrollbarConfigFile};
 
     #[test]
     fn maps_symbols() {
@@ -110,56 +106,18 @@ mod tests {
     }
 
     #[test]
-    fn styles_keep_what_is_given_and_default_the_foreground() {
-        type Input = fn(&mut ScrollbarConfigFile) -> &mut Option<StyleFile>;
-        type Output = fn(&ScrollbarConfig) -> Style;
-        let fields: [(Input, Output, Color); 3] = [
-            (
-                |file| &mut file.thumb_style,
-                |config| config.thumb_style,
-                Color::Blue,
-            ),
-            (
-                |file| &mut file.ends_style,
-                |config| config.ends_style,
-                Color::DarkGray,
-            ),
-            (
-                |file| &mut file.track_style,
-                |config| config.track_style,
-                Color::DarkGray,
-            ),
-        ];
-        let file = |fg: Option<&str>, bg: Option<&str>, modifiers| {
-            Some(StyleFile {
-                fg: fg.map(str::to_owned),
-                bg: bg.map(str::to_owned),
-                modifiers,
-            })
-        };
-        for (input, output, default) in fields {
-            for (style, expected) in [
-                (None, Style::new().fg(default)),
-                (file(None, None, None), Style::new().fg(default)),
+    fn styles_keep_given_and_default_foreground() {
+        crate::config::theme::style::assert_default_fg_styles(
+            &[
                 (
-                    file(Some("red"), Some("cyan"), None),
-                    Style::new().fg(Color::Red).bg(Color::Cyan),
+                    |f: &mut ScrollbarConfigFile| &mut f.thumb_style,
+                    |c: &ScrollbarConfig| c.thumb_style,
+                    Color::Blue,
                 ),
-                (
-                    file(None, Some("gray"), Some(Modifiers::Bold)),
-                    Style::new()
-                        .fg(default)
-                        .bg(Color::Gray)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ] {
-                let mut config = ScrollbarConfigFile::default();
-                *input(&mut config) = style;
-                assert_eq!(
-                    output(&config.into_config(Color::DarkGray).unwrap()),
-                    expected
-                );
-            }
-        }
+                (|f| &mut f.ends_style, |c| c.ends_style, Color::DarkGray),
+                (|f| &mut f.track_style, |c| c.track_style, Color::DarkGray),
+            ],
+            |config| config.into_config(Color::DarkGray).unwrap(),
+        );
     }
 }

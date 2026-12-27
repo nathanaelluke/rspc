@@ -1,7 +1,7 @@
-use super::command_error::CommandError;
+use super::{command_error::CommandError, options::Mode};
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{ops::Range, path::Path};
 
 pub const POSITION_OUT_OF_RANGE: CommandError =
@@ -14,34 +14,56 @@ pub struct Entry {
     pub track: TrackInfo,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "QueueFile")]
 pub struct Queue {
     pub entries: Vec<Entry>,
     pub next_id: u32,
     pub version: u32,
     pub current: Option<u32>,
+    #[serde(flatten, serialize_with = "consume_flags")]
+    pub consume: Mode,
+}
+/// Version 0.2.0 reads and writes `consume` as two fields.
+#[derive(Deserialize)]
+struct QueueFile {
+    entries: Vec<Entry>,
+    next_id: u32,
+    version: u32,
+    current: Option<u32>,
     #[serde(default)]
-    pub consume: bool,
+    consume: bool,
     #[serde(default)]
-    pub consume_oneshot: bool,
+    consume_oneshot: bool,
+}
+impl From<QueueFile> for Queue {
+    fn from(file: QueueFile) -> Self {
+        Self {
+            entries: file.entries,
+            next_id: file.next_id,
+            version: file.version,
+            current: file.current,
+            consume: match (file.consume, file.consume_oneshot) {
+                (true, true) => Mode::Oneshot,
+                (consume, _) => consume.into(),
+            },
+        }
+    }
+}
+fn consume_flags<S: Serializer>(mode: &Mode, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut fields = serializer.serialize_map(Some(2))?;
+    fields.serialize_entry("consume", &(*mode != Mode::Off))?;
+    fields.serialize_entry("consume_oneshot", &(*mode == Mode::Oneshot))?;
+    fields.end()
 }
 impl Queue {
     /// Load the saved queue. Unusable contents are set aside so that one bad
     /// file cannot keep the daemon from starting. Read errors still fail: the
     /// file may be intact, and an empty queue would later overwrite it.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("read queue {}", path.display()));
-            }
+        let bytes = crate::paths::read_if_exists(path)
+            .with_context(|| format!("read queue {}", path.display()))?;
+        let Some(bytes) = bytes else {
+            return Ok(Self::default());
         };
         match Self::parse(&bytes) {
             Ok(queue) => Ok(queue),
@@ -90,7 +112,7 @@ impl Queue {
         self.current.and_then(|id| self.index(id).ok())
     }
     pub fn consume_finished(&mut self, id: Option<u32>) -> bool {
-        if !self.consume {
+        if self.consume == Mode::Off {
             return false;
         }
         let Some(id) = id else {
@@ -101,9 +123,8 @@ impl Queue {
         if self.current == Some(id) {
             self.current = None;
         }
-        if self.consume_oneshot {
-            self.consume = false;
-            self.consume_oneshot = false;
+        if self.consume == Mode::Oneshot {
+            self.consume = Mode::Off;
         }
         if old_len != self.entries.len() {
             self.changed();
@@ -279,8 +300,13 @@ mod tests {
         let path = dir.path().join("queue.json");
         let mut q = Queue::default();
         q.add(vec![track()], 0).unwrap();
-        q.save(&path).unwrap();
-        assert_eq!(Queue::load(&path).unwrap().entries[0].id, q.entries[0].id);
+        for mode in [Mode::Off, Mode::On, Mode::Oneshot] {
+            q.consume = mode;
+            q.save(&path).unwrap();
+            let loaded = Queue::load(&path).unwrap();
+            assert_eq!(loaded.entries[0].id, q.entries[0].id);
+            assert_eq!(loaded.consume, mode);
+        }
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600

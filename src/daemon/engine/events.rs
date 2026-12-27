@@ -2,9 +2,10 @@
 //! were made on another device.
 use super::{
     Engine, PlayTarget,
-    player::{Phase, Player, VolumeSource},
+    player::{Phase, Player, Source, StartTime, VolumeSource},
 };
 use crate::{
+    daemon::Subsystem,
     model::TrackInfo,
     playback::{AudioEvent, Backend},
 };
@@ -47,11 +48,10 @@ impl Engine {
 
     pub async fn audio_event(&self, backend: Backend, epoch: u64, event: AudioEvent) -> Result<()> {
         if let AudioEvent::LibraryChanged { files } = event {
-            self.changed(if files {
-                vec!["database", "stored_playlist", "update"]
-            } else {
-                vec!["stored_playlist"]
-            });
+            self.changed([Subsystem::StoredPlaylist]);
+            if files {
+                self.changed([Subsystem::Database, Subsystem::Update]);
+            }
             return Ok(());
         }
         if self.is_outdated(backend, epoch) {
@@ -59,7 +59,8 @@ impl Engine {
         }
         if matches!(event, AudioEvent::Inactive) {
             let player = self.player.lock().await;
-            if player.is_stopped() || player.is_loading() || player.backend == Some(Backend::Mpd) {
+            if player.is_stopped() || player.is_loading() || player.backend() == Some(Backend::Mpd)
+            {
                 return Ok(());
             }
         }
@@ -74,11 +75,12 @@ impl Engine {
             return Ok(());
         }
         let mut p = self.player.lock().await;
-        if backend == Backend::Mpd && (p.backend != Some(Backend::Mpd) || p.request != Some(epoch))
+        if backend == Backend::Mpd
+            && (p.backend() != Some(Backend::Mpd) || p.request() != Some(epoch))
         {
             return Ok(());
         }
-        if backend == Backend::Spotify && p.backend == Some(Backend::Mpd) {
+        if backend == Backend::Spotify && p.backend() == Some(Backend::Mpd) {
             // Spotify only takes over from MPD if it really plays.
             if !matches!(event, AudioEvent::ExternalState { playing: true, .. }) {
                 return Ok(());
@@ -94,7 +96,7 @@ impl Engine {
             p = self.player.lock().await;
         }
         match event {
-            AudioEvent::Metadata { request, track } if p.request == Some(request) => {
+            AudioEvent::Metadata { request, track } if p.request() == Some(request) => {
                 self.metadata_changed(p, track).await;
             }
             AudioEvent::ExternalState {
@@ -114,23 +116,23 @@ impl Engine {
             AudioEvent::Authenticated => {
                 p.error.clear();
                 drop(p);
-                self.changed(vec!["player"]);
+                self.changed([Subsystem::Player]);
             }
             AudioEvent::State {
                 request,
                 position,
                 playing,
-            } if p.request == Some(request) => {
+            } if p.request() == Some(request) => {
                 self.state_reported(p, backend, position, playing);
             }
             AudioEvent::Position { request, position }
-                if p.request == Some(request)
-                    || (request == 0 && p.external && !p.is_stopped()) =>
+                if p.request() == Some(request)
+                    || (request == 0 && p.is_external() && !p.is_stopped()) =>
             {
                 p.set_position(position);
             }
             AudioEvent::Ended { request }
-                if p.request == Some(request) && !p.is_stopped() && !p.is_loading() =>
+                if p.request() == Some(request) && !p.is_stopped() && !p.is_loading() =>
             {
                 drop(p);
                 if let Err(error) = self.finish_queue().await {
@@ -145,7 +147,7 @@ impl Engine {
             AudioEvent::Inactive if !p.is_loading() => {
                 p.release(Phase::Stopped);
                 drop(p);
-                self.changed(vec!["player"]);
+                self.changed([Subsystem::Player]);
             }
             AudioEvent::Volume { value, observed_at } => {
                 self.volume_reported(p, backend, value, observed_at);
@@ -168,7 +170,7 @@ impl Engine {
         drop(p);
         self.catalog.remember(vec![track]).await;
         self.mark_dirty();
-        self.changed(vec!["playlist", "player"]);
+        self.changed([Subsystem::Playlist, Subsystem::Player]);
     }
 
     /// Show a song that was started on another device, and add it to the queue if
@@ -207,12 +209,10 @@ impl Engine {
         }
         let entry = entry.clone();
         let selected = p.queue.current != Some(entry.id);
-        let first = !p.external || selected;
-        let left = if selected { p.leaving() } else { None };
+        let first = !p.is_external() || selected;
+        let left = if selected { p.leave_song() } else { None };
         p.queue.current = Some(entry.id);
-        p.request = None;
-        p.external = true;
-        p.backend = Some(Backend::Spotify);
+        p.source = Source::External;
         p.pending_ids.clear();
         p.phase = match (stopped, playing) {
             (true, _) => Phase::Stopped,
@@ -233,11 +233,10 @@ impl Engine {
         if selected || queue_changed {
             self.mark_dirty();
         }
-        let mut subs = vec!["player"];
+        self.changed([Subsystem::Player]);
         if queue_changed {
-            subs.push("playlist");
+            self.changed([Subsystem::Playlist]);
         }
-        self.changed(subs);
         Ok(())
     }
 
@@ -254,7 +253,10 @@ impl Engine {
         if let (true, Some(since)) = (playing, p.phase.loading_since()) {
             p.phase = Phase::Playing;
             if backend == Backend::Spotify {
-                p.last_spotify_start = Some((p.setup_time, since.elapsed()));
+                p.last_spotify_start = Some(StartTime {
+                    setup: p.setup_time,
+                    load: since.elapsed(),
+                });
             }
             let entry = p
                 .queue
@@ -268,7 +270,7 @@ impl Engine {
         if let Some(track) = started {
             self.record_play(track);
         }
-        self.changed(vec!["player"]);
+        self.changed([Subsystem::Player]);
     }
 
     /// MPD was restarted or its connection broke. This must not look like the end of
@@ -315,7 +317,7 @@ impl Engine {
             String::new()
         };
         drop(p);
-        self.changed(vec!["player"]);
+        self.changed([Subsystem::Player]);
     }
 
     async fn player_failed(&self, p: MutexGuard<'_, Player>, backend: Backend, error: String) {
@@ -354,7 +356,7 @@ impl Engine {
         let changed = p.volume != value;
         match p.volume_source {
             VolumeSource::Current { at, .. } if observed_at < at => return,
-            _ if p.backend == Some(backend) => p.set_volume(value, observed_at),
+            _ if p.backend() == Some(backend) => p.set_volume(value, observed_at),
             // Soloist reports its own level as soon as it connects.
             VolumeSource::Unknown | VolumeSource::Idle => {
                 p.volume = value;
@@ -364,7 +366,7 @@ impl Engine {
         }
         drop(p);
         if changed {
-            self.changed(vec!["mixer"]);
+            self.changed([Subsystem::Mixer]);
         }
     }
 }

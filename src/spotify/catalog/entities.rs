@@ -1,10 +1,15 @@
 //! Batched metadata with caches scoped to a single authenticated client.
-use super::super::{client::Client, request};
+use super::super::{
+    client::Client,
+    request::{self, ApiError},
+};
 use futures::{StreamExt, TryStreamExt, stream};
 use librespot_core::SpotifyUri;
 use librespot_metadata::{Album, Artist, Metadata, Track};
 use librespot_protocol::{
-    extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
+    extended_metadata::{
+        BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery,
+    },
     extension_kind::ExtensionKind,
 };
 use parking_lot::Mutex;
@@ -147,26 +152,34 @@ pub async fn one<T: Entity>(client: &Client, id: &str) -> anyhow::Result<Arc<T>>
         .into_iter()
         .next()
         .flatten()
-        .ok_or_else(|| {
-            request::failure(reqwest::StatusCode::NOT_FOUND, "Spotify has nothing there")
-        })
+        .ok_or_else(|| ApiError::Missing.into())
+}
+/// Ask for all of these kinds of metadata about each URI.
+pub async fn request(
+    client: &Client,
+    uris: &[String],
+    kinds: &[ExtensionKind],
+) -> anyhow::Result<BatchedExtensionResponse> {
+    let query = |kind: &ExtensionKind| ExtensionQuery {
+        extension_kind: EnumOrUnknown::new(*kind),
+        ..Default::default()
+    };
+    let entity = |uri: &String| EntityRequest {
+        entity_uri: uri.clone(),
+        query: kinds.iter().map(query).collect(),
+        ..Default::default()
+    };
+    let message = BatchedEntityRequest {
+        entity_request: uris.iter().map(entity).collect(),
+        ..Default::default()
+    };
+    Ok(request::read(|| client.extended_metadata(&message)).await?)
 }
 async fn fetch<T: Entity>(
     client: &Client,
     ids: &[String],
 ) -> anyhow::Result<HashMap<String, Arc<T>>> {
-    let mut message = BatchedEntityRequest::new();
-    for id in ids {
-        let mut query = ExtensionQuery::new();
-        query.extension_kind = EnumOrUnknown::new(T::KIND);
-        let mut entity = EntityRequest::new();
-        entity.entity_uri = id.clone();
-        entity.query.push(query);
-        message.entity_request.push(entity);
-    }
-    let reply = request::read(|| client.extended_metadata(&message))
-        .await
-        .map_err(request::upstream)?;
+    let reply = request(client, ids, &[T::KIND]).await?;
     let expected: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut result = HashMap::new();
     for group in reply.extended_metadata {

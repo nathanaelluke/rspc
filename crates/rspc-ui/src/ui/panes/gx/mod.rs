@@ -94,7 +94,7 @@ impl GxPane {
     }
 
     fn supported(ctx: &Ctx) -> bool {
-        ctx.supported_commands.contains("rspc_gx")
+        ctx.supports_gx()
     }
 
     fn refresh(&self, ctx: &Ctx) {

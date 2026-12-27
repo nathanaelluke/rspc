@@ -1,16 +1,15 @@
 //! All songs of an artist.
-use super::{
-    Catalog, TrackInfo,
-    views::{Gate, Prepared},
-};
+use super::{Catalog, TrackInfo};
 use crate::spotify::reads::ArtistAlbums;
 use anyhow::Result;
-use std::sync::{Arc, atomic::Ordering};
+use futures::FutureExt;
+use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct ArtistTracks {
     /// The artist's ID.
     pub(super) id: String,
-    tracks: Arc<Vec<TrackInfo>>,
+    pub(super) songs: Arc<Vec<TrackInfo>>,
 }
 
 impl Catalog {
@@ -25,12 +24,6 @@ impl Catalog {
         Ok(credited.and_then(|artist| artist.id.clone()))
     }
 
-    pub(super) async fn cached_artist_tracks(&self, name: &str) -> Option<Arc<Vec<TrackInfo>>> {
-        let mut views = self.views.artists.lock().await;
-        let view = views.get(&name.to_owned()).filter(|view| view.is_fresh())?;
-        Some(Arc::clone(&view.value.tracks))
-    }
-
     /// The songs on one release. Loading everything by the artist can take many
     /// more requests.
     pub(super) async fn artist_release_tracks(
@@ -38,8 +31,8 @@ impl Catalog {
         name: &str,
         album: &str,
     ) -> Result<Vec<TrackInfo>> {
-        if let Some(tracks) = self.cached_artist_tracks(name).await {
-            return Ok(tracks.as_ref().clone());
+        if let Some(artist) = self.views.artists.fresh(&name.to_owned()).await {
+            return Ok(artist.songs.as_ref().clone());
         }
         let Some(id) = self.artist_id(name).await? else {
             return Ok(Vec::new());
@@ -50,30 +43,23 @@ impl Catalog {
     }
 
     pub(super) async fn artist_tracks(self: &Arc<Self>, name: &str) -> Result<Arc<Vec<TrackInfo>>> {
-        if let Some(tracks) = self.cached_artist_tracks(name).await {
-            return Ok(tracks);
+        let name = name.to_owned();
+        if let Some(artist) = self.views.artists.fresh(&name).await {
+            return Ok(artist.songs);
         }
-        let gate = self.gates.get(Gate::ArtistTracks(name.into())).await;
-        let _guard = gate.lock().await;
-        if let Some(tracks) = self.cached_artist_tracks(name).await {
-            return Ok(tracks);
-        }
-        let version = self.views.artists_version.load(Ordering::Relaxed);
-        let Some(id) = self.artist_id(name).await? else {
-            return Ok(Arc::new(Vec::new()));
+        let Some(id) = self.artist_id(&name).await? else {
+            return Ok(Default::default());
         };
-        let releases = self.all(ArtistAlbums(id.clone())).await?;
-        let tracks = Arc::new(self.songs_on(releases).await?);
-        let mut views = self.views.artists.lock().await;
-        if version == self.views.artists_version.load(Ordering::Relaxed) {
-            let count = tracks.len();
-            let tracks = Arc::clone(&tracks);
-            views.insert(
-                name.into(),
-                Prepared::new(ArtistTracks { id, tracks }),
-                count,
-            );
-        }
-        Ok(tracks)
+        let load = async {
+            let releases = self.all(ArtistAlbums(id.clone())).await?;
+            let songs = Arc::new(self.songs_on(releases).await?);
+            Ok(ArtistTracks { id, songs })
+        };
+        let artist = self
+            .views
+            .artists
+            .get_or_prepare(&name, load.boxed())
+            .await?;
+        Ok(artist.songs)
     }
 }

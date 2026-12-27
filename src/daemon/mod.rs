@@ -9,6 +9,7 @@ mod local;
 mod options;
 mod protocol;
 mod queue;
+mod subsystem;
 
 use crate::spotify::Account;
 use anyhow::{Context, Result};
@@ -20,6 +21,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use subsystem::Subsystem;
 use tokio::{net::UnixListener, task::JoinSet};
 pub struct DaemonOptions {
     /// An explicit config also supplies the fallback top-level MPD settings.
@@ -91,26 +93,22 @@ async fn remove_stale_socket(path: &Path) -> Result<()> {
     std::fs::remove_file(path)?;
     Ok(())
 }
-struct Logger;
-impl log::Log for Logger {
-    fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Info
-    }
-    fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
-            eprintln!(
-                "{} [{}] {}: {}",
-                chrono::Utc::now().to_rfc3339(),
-                r.level(),
-                r.target(),
-                r.args()
-            );
-        }
-    }
-    fn flush(&self) {}
-}
-static LOGGER: Logger = Logger;
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+fn format_log(
+    writer: &mut dyn std::io::Write,
+    _now: &mut flexi_logger::DeferredNow,
+    record: &log::Record,
+) -> std::io::Result<()> {
+    write!(
+        writer,
+        "{} [{}] {}: {}",
+        chrono::Utc::now().to_rfc3339(),
+        record.level(),
+        record.target(),
+        record.args()
+    )
+}
 
 /// Errors that end one connection attempt or pass once resources are free.
 /// Anything else means the listener itself is broken.
@@ -242,7 +240,7 @@ async fn warm_catalog(engine: Arc<Engine>) {
         }
         let progress = engine.catalog.warm().await;
         if progress.changed {
-            engine.changed(vec!["database"]);
+            engine.changed([Subsystem::Database]);
         }
         if progress.pending {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -351,8 +349,8 @@ async fn serve_clients(
 }
 
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Info);
+    let _ = flexi_logger::Logger::try_with_str("info")
+        .map(|logger| logger.log_to_stderr().format(format_log).start());
     let (lock, listener, socket) = open_socket(&options.socket).await?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let engine = if options.demo {
@@ -370,8 +368,14 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     if !options.demo {
         start_background_work(&engine, &mut tasks);
     }
-    tasks.spawn(gx::keep_running(Arc::clone(&engine), gx::keep_queue_filled));
-    tasks.spawn(gx::keep_running(Arc::clone(&engine), gx::keep_map_current));
+    tasks.spawn(gx::run(
+        Arc::clone(&engine),
+        gx::keep_queue_filled(Arc::clone(&engine)),
+    ));
+    tasks.spawn(gx::run(
+        Arc::clone(&engine),
+        gx::keep_map_current(Arc::clone(&engine)),
+    ));
     let (stop_saving, stopped) = tokio::sync::oneshot::channel();
     let saving = tokio::spawn(save_changes(Arc::clone(&engine), stopped));
     let updates = Arc::clone(&engine);

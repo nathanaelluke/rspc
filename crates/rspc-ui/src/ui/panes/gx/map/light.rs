@@ -26,6 +26,21 @@ const PULSE_WIDTH: f64 = 0.13;
 /// terminal when things move.
 const BACKGROUND_SHADES: u8 = 12;
 const STAR_SHADES: u8 = 8;
+/// Golden-ratio stride for deterministic star subsampling.
+const SUBSAMPLE_STRIDE: f64 = 0.618;
+/// Brightness curves for background glow, halo falloff, depth shading and pulses.
+const GLOW_GAMMA: f64 = 0.7;
+const HALO_FALLOFF: f64 = 1.5;
+const SPARSE_BOOST: f64 = 0.3;
+const FAINT_BASE: f64 = 0.12;
+const FAINT_PULSE: f64 = 0.6;
+const DEPTH_BASE: f64 = 0.45;
+const DEPTH_RANGE: f64 = 0.75;
+const HEARD_BASE: f64 = 0.25;
+const UNHEARD_BASE: f64 = 0.35;
+const UNHEARD_RANGE: f64 = 0.35;
+const PULSE_BRIGHTEN: f64 = 0.8;
+const DEPTH_TIEBREAKER: f64 = 0.01;
 
 /// Round a value from 0 to 1 to the nearest shade.
 fn quantize(value: f64, shades: u8) -> f64 {
@@ -94,7 +109,7 @@ impl StarPainter<'_> {
                 let glow = if density == 0.0 {
                     0.0
                 } else {
-                    let glow = density.clamp(0.0, 1.0).powf(0.7);
+                    let glow = density.clamp(0.0, 1.0).powf(GLOW_GAMMA);
                     GLOW_STRENGTH * self.brightness * quantize(glow, BACKGROUND_SHADES)
                 };
                 let halo = self.halo(at);
@@ -117,14 +132,14 @@ impl StarPainter<'_> {
         if x >= HALO_RADIUS || y >= HALO_RADIUS {
             return 0.0;
         }
-        let light = (1.0 - x.hypot(y) / HALO_RADIUS).max(0.0).powf(1.5);
+        let light = (1.0 - x.hypot(y) / HALO_RADIUS).max(0.0).powf(HALO_FALLOFF);
         HALO_STRENGTH * quantize(light, BACKGROUND_SHADES)
     }
 
     fn dots(&self, area: Rect, background: &[Color], density: &Density) -> Dots {
         let matching = self.stars.iter().filter(|star| star.matches).count();
         // The fewer songs match, the brighter each one is.
-        let boost = 0.3 * (1.0 - matching as f64 / self.stars.len().max(1) as f64);
+        let boost = SPARSE_BOOST * (1.0 - matching as f64 / self.stars.len().max(1) as f64);
         let max_dots = MAX_FILLED * (area.width as usize * area.height as usize * 8) as f64;
         let share = |stars: usize| max_dots / stars.max(1) as f64;
         let matching_share = share(matching);
@@ -137,23 +152,29 @@ impl StarPainter<'_> {
             } else {
                 other_share
             };
-            if scatter(index, 0.618) >= share {
+            if scatter(index, SUBSAMPLE_STRIDE) >= share {
                 continue;
             }
             let Projection { at, nearness } = *projected;
             let pulse =
                 (self.pulse.as_ref()).map_or(0.0, |pulse| pulse.light_at(star.position.radius()));
             if !star.matches {
-                let color = self.faint_color(at, area, background, 0.12 + 0.6 * pulse);
-                dots.draw(index, at, color, pulse + nearness * 0.01);
+                let color =
+                    self.faint_color(at, area, background, FAINT_BASE + FAINT_PULSE * pulse);
+                dots.draw(index, at, color, pulse + nearness * DEPTH_TIEBREAKER);
                 continue;
             }
             // Stars in the distance are darker.
-            let light = density.at(at).min(1.0) * (0.45 + nearness * 0.75);
+            let light = density.at(at).min(1.0) * (DEPTH_BASE + nearness * DEPTH_RANGE);
             let color = self.star_color(star, quantize(light, STAR_SHADES), boost, pulse);
             // Known songs win over new ones in the same cell.
             let priority = if star.heard { 2.0 } else { 1.0 };
-            dots.draw(index, at, color, priority + pulse + nearness * 0.01);
+            dots.draw(
+                index,
+                at,
+                color,
+                priority + pulse + nearness * DEPTH_TIEBREAKER,
+            );
         }
         dots
     }
@@ -161,14 +182,14 @@ impl StarPainter<'_> {
     fn star_color(&self, star: &Star, light: f64, boost: f64, pulse: f64) -> Color {
         let styles = self.styles;
         let color = if star.heard {
-            let part = 0.25 + boost + light * (0.75 - boost);
+            let part = HEARD_BASE + boost + light * (1.0 - HEARD_BASE - boost);
             mix(styles.new, styles.bright, part)
         } else {
-            let part = 0.35 + boost + light * 0.35;
+            let part = UNHEARD_BASE + boost + light * UNHEARD_RANGE;
             mix(styles.other, styles.heard, part)
         };
         let color = if pulse > 0.0 {
-            mix(color, styles.bright, 0.8 * pulse)
+            mix(color, styles.bright, PULSE_BRIGHTEN * pulse)
         } else {
             color
         };

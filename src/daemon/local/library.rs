@@ -1,9 +1,10 @@
 //! Reading and searching MPD's library and playlists.
 use super::{
-    DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, PLAYLISTS, ROOT, Settings, quote,
+    DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, ROOT, Settings, quote,
     wire::{Wire, disconnected, fields, status_volume, tracks},
 };
 use crate::config::MpdSettings;
+use crate::daemon::catalog::Contents;
 use crate::model::TrackInfo;
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
 use anyhow::{Context, Result, bail, ensure};
@@ -13,10 +14,6 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc, watch};
 
-pub struct Browse {
-    pub directories: Vec<String>,
-    pub tracks: Vec<TrackInfo>,
-}
 pub struct Library {
     pub(super) settings: parking_lot::Mutex<Settings>,
     pub(super) wire: Mutex<Option<Wire>>,
@@ -195,11 +192,7 @@ impl Library {
         }
     }
 
-    pub(in crate::daemon) async fn replace_playlist(
-        &self,
-        name: &str,
-        paths: Vec<String>,
-    ) -> Result<()> {
+    pub(super) async fn replace_playlist(&self, name: &str, paths: Vec<String>) -> Result<()> {
         let partition = quote(&format!("rspc-save-{}", uuid::Uuid::new_v4().simple()))?;
         let mut wire = Wire::open(&self.settings()).await?;
         let result = async {
@@ -262,16 +255,16 @@ impl Library {
             }
         }
     }
-    pub async fn browse(&self, path: &str, recursive: bool) -> Result<Browse> {
+    pub async fn browse(&self, path: &str, recursive: bool) -> Result<Contents> {
         let command = if recursive { "listallinfo" } else { "lsinfo" };
         let reply = self.request(&format!("{command} {}", quote(path)?)).await?;
         let directories = String::from_utf8_lossy(&reply)
             .lines()
             .filter_map(|l| l.strip_prefix("directory: ").map(|p| format!("{ROOT}/{p}")))
             .collect();
-        Ok(Browse {
+        Ok(Contents {
             directories,
-            tracks: tracks(&reply),
+            songs: tracks(&reply),
         })
     }
     pub async fn resolve(&self, uri: &str) -> Result<Vec<TrackInfo>> {
@@ -341,23 +334,6 @@ impl Library {
             return Some(track);
         }
         Some(track)
-    }
-    pub async fn playlists(&self) -> Result<Vec<String>> {
-        let reply = self.request("listplaylists").await?;
-        Ok(String::from_utf8_lossy(&reply)
-            .lines()
-            .filter_map(|l| {
-                l.strip_prefix("playlist: ")
-                    .map(|name| format!("{PLAYLISTS}{name}"))
-            })
-            .collect())
-    }
-    pub async fn playlist(&self, name: &str) -> Result<Vec<TrackInfo>> {
-        Ok(tracks(
-            &self
-                .request(&format!("listplaylistinfo {}", quote(name)?))
-                .await?,
-        ))
     }
 }
 impl Drop for Library {

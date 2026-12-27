@@ -1,14 +1,16 @@
 //! What the user saved on Spotify, and changing it.
-use super::{Catalog, TrackInfo, check_id, selection, views::KnownAlbum};
+use super::{
+    Catalog, Folder, SelectionKind, TrackInfo, artist_albums, check_id, views::KnownAlbum,
+};
 use crate::{
     model::LibraryItem,
     spotify::{
-        CollectionEdit,
+        CollectionEdit, CollectionKind, NOT_LIKABLE,
         reads::{AlbumById, FollowedArtists, PAGE_SIZE, Resource, SavedAlbums, SongList, Tracks},
         records::{Album, Profile},
     },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -28,7 +30,7 @@ impl Catalog {
             .iter()
             .filter_map(|album| Some((album.uri(), album.added_at?)));
         self.views.set_added("spotify:album:", dates).await;
-        self.know_albums(albums.clone()).await;
+        self.keep_albums(albums.clone()).await;
         Ok(albums)
     }
     pub(super) async fn saved_albums_by(self: &Arc<Self>, artist: &str) -> Result<Vec<Album>> {
@@ -116,7 +118,7 @@ impl Catalog {
         ensure!(!uris.is_empty(), "No songs selected");
         ensure!(
             uris.iter().all(|uri| uri.starts_with("spotify:track:")),
-            "Only songs from Spotify can be liked"
+            NOT_LIKABLE
         );
         let result = self.account.edit_liked(uris, edit).await;
         let resource = Resource::Songs(SongList::Liked);
@@ -128,19 +130,24 @@ impl Catalog {
         Ok((added, removed))
     }
     /// Save or remove an album or artist. Returns how many entries changed.
-    pub async fn update_saved_item(self: &Arc<Self>, uri: &str, remove: bool) -> Result<usize> {
-        let resource = if uri.starts_with("spotify:album:") {
-            Resource::SavedAlbums
-        } else if uri.starts_with("spotify:artist:") {
-            Resource::FollowedArtists
-        } else {
-            bail!("Select a Spotify album or artist");
+    pub async fn update_saved_item(
+        self: &Arc<Self>,
+        uri: &str,
+        edit: CollectionEdit,
+    ) -> Result<usize> {
+        let resource = match CollectionKind::of_saved(uri)? {
+            CollectionKind::Artist => Resource::FollowedArtists,
+            _ => Resource::SavedAlbums,
         };
-        let result = self.account.update_saved(uri, remove).await;
+        let result = self.account.update_saved(uri, edit).await;
         let count = self.or_expire(&resource, result).await?;
         if count > 0 {
             let uri = [uri.to_owned()];
-            let removed = if remove { &uri[..] } else { &[] };
+            let removed = if edit == CollectionEdit::Remove {
+                &uri[..]
+            } else {
+                &[]
+            };
             self.library_edited(&resource, removed).await?;
         }
         Ok(count)
@@ -165,7 +172,7 @@ impl Catalog {
         }
         drop(dates);
         self.content_changed();
-        self.views.tags.lock().await.clear();
+        self.views.tags.clear().await;
         Ok(())
     }
 
@@ -173,44 +180,43 @@ impl Catalog {
     /// saved.
     pub async fn library_items(
         self: &Arc<Self>,
-        kind: &str,
+        kind: SelectionKind,
         value: &str,
     ) -> Result<Vec<LibraryItem>> {
         let items: BTreeMap<String, String> = match kind {
-            "track" if value.starts_with("spotify:track:") => self.credits_of(value).await?,
-            "album" => {
-                let saved = self.saved_albums().await?;
-                let known = self.views.albums.lock().await;
-                let known = known.iter().map(|(id, album)| (id, &album.name));
-                let albums = saved
-                    .iter()
-                    .map(|album| (&album.id, &album.name))
-                    .chain(known);
-                let named = albums.filter(|(_, name)| *name == value);
-                named
-                    .map(|(id, name)| (format!("spotify:album:{id}"), name.clone()))
-                    .collect()
+            SelectionKind::Track if value.starts_with("spotify:track:") => {
+                self.credits_of(value).await?
             }
-            "artist" | "albumartist" => {
+            SelectionKind::Album => self.albums_named(value).await?,
+            SelectionKind::Artist | SelectionKind::AlbumArtist => {
                 let id = self.artist_id(value).await?;
                 let uri = id.map(|id| format!("spotify:artist:{id}"));
                 uri.into_iter().map(|uri| (uri, value.to_owned())).collect()
             }
-            "path" => {
-                if let Some((kind, name)) = selection::library_target(value)? {
-                    return Box::pin(self.library_items(kind, &name)).await;
-                }
-                if let Some(name) = value.strip_prefix("Albums/") {
-                    return Box::pin(self.library_items("album", name)).await;
-                }
-                if let Some(name) = value.strip_prefix("Artists/") {
-                    return Box::pin(self.library_items("artist", name)).await;
-                }
-                self.item_at(value).await?.into_iter().collect()
+            SelectionKind::Path => {
+                let (kind, name) = match Folder::parse(value)? {
+                    Some(Folder::Album(name)) => (SelectionKind::Album, name),
+                    Some(Folder::Artist(name)) => (SelectionKind::Artist, name),
+                    _ => {
+                        let item = self.item_at(value).await?;
+                        return self.with_state(item.into_iter().collect()).await;
+                    }
+                };
+                return Box::pin(self.library_items(kind, &name)).await;
             }
-            _ => BTreeMap::new(),
+            SelectionKind::Track | SelectionKind::Playlist => BTreeMap::new(),
         };
         self.with_state(items).await
+    }
+    async fn albums_named(self: &Arc<Self>, name: &str) -> Result<BTreeMap<String, String>> {
+        let saved = self.saved_albums().await?;
+        let known = self.views.albums.lock().await;
+        let known = known.iter().map(|(id, album)| (id, &album.name));
+        let albums = saved.iter().map(|album| (&album.id, &album.name));
+        let named = albums.chain(known).filter(|(_, album)| *album == name);
+        Ok(named
+            .map(|(id, name)| (format!("spotify:album:{id}"), name.clone()))
+            .collect())
     }
     /// The album and artists of a song.
     async fn credits_of(self: &Arc<Self>, uri: &str) -> Result<BTreeMap<String, String>> {
@@ -232,11 +238,13 @@ impl Catalog {
     }
     /// The URI and name of the album or artist with this URI or path.
     async fn item_at(self: &Arc<Self>, path: &str) -> Result<Option<(String, String)>> {
-        let release = path
-            .strip_prefix("rspc://artist-album/spotify/")
-            .or_else(|| path.strip_prefix("rspc://catalog/release/"));
-        let release = release.and_then(|rest| rest.split(['/', '?']).next());
-        if let Some(id) = release.or_else(|| path.strip_prefix("spotify:album:")) {
+        let folder = Folder::parse(path)?;
+        let album = match &folder {
+            Some(Folder::Release(id)) => Some(*id),
+            Some(Folder::ArtistAlbum(uri)) => artist_albums::spotify_id(uri),
+            _ => path.strip_prefix("spotify:album:"),
+        };
+        if let Some(id) = album {
             let name = self.album_name(id).await?;
             return Ok(Some((format!("spotify:album:{id}"), name)));
         }

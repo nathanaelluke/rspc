@@ -1,9 +1,11 @@
 //! Anonymous access for public search and profile playlists. Bootstrap data is
 //! discovered from Spotify's own web player, without browser cookies or an
 //! external token service. Fail closed when its public challenge changes.
-use super::super::client::{Client, error_kind, read_body};
+use super::super::{
+    client::{Client, read_body},
+    request::ApiError,
+};
 use super::{FAILURE_DELAY, Grant, RESPONSE_LIMIT};
-use librespot_core::Error;
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf, time::Instant};
@@ -43,7 +45,7 @@ impl PublicSession {
         }
     }
 
-    pub async fn token(&self, client: &Client) -> Result<String, Error> {
+    pub async fn token(&self, client: &Client) -> Result<String, ApiError> {
         let mut state = self.state.lock().await;
         if let Some(grant) = &state.grant
             && grant.fresh()
@@ -51,7 +53,7 @@ impl PublicSession {
             return Ok(grant.token.clone());
         }
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
-            return Err(Error::unavailable(
+            return Err(ApiError::unreachable(
                 "Spotify cannot be reached; rspc tries again in a moment",
             ));
         }
@@ -71,7 +73,7 @@ impl PublicSession {
         let saved = bootstrap(client).await?;
         let grant = saved
             .usable()
-            .ok_or_else(|| Error::data_loss("Spotify issued an expired anonymous grant"))?;
+            .ok_or_else(|| ApiError::other("Spotify issued an expired anonymous grant"))?;
         // Disk persistence is an optimization; an unwritable cache must not
         // invalidate the working in-memory session.
         if let Ok(bytes) = serde_json::to_vec(&saved)
@@ -111,7 +113,7 @@ impl CachedGrant {
     }
 }
 
-async fn text(client: &Client, url: &str, limit: usize) -> Result<String, Error> {
+async fn text(client: &Client, url: &str, limit: usize) -> Result<String, ApiError> {
     let response = client
         .response(
             super::super::http()
@@ -121,37 +123,33 @@ async fn text(client: &Client, url: &str, limit: usize) -> Result<String, Error>
         .await?;
     let status = response.status();
     if !status.is_success() {
-        return Err(Error::new(
-            error_kind(status),
-            format!("Spotify public catalog HTTP {status}"),
-        ));
+        return Err(ApiError::from(status));
     }
     let bytes = read_body(response, limit).await?;
     decode_text(bytes, limit)
 }
 
-fn decode_text(bytes: Vec<u8>, limit: usize) -> Result<String, Error> {
+fn decode_text(bytes: Vec<u8>, limit: usize) -> Result<String, ApiError> {
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut decoded = Vec::new();
         flate2::read::GzDecoder::new(bytes.as_slice())
             .take((limit + 1) as u64)
             .read_to_end(&mut decoded)
-            .map_err(|_| Error::data_loss("Invalid compressed Spotify bootstrap"))?;
+            .map_err(|_| ApiError::other("Invalid compressed Spotify bootstrap"))?;
         if decoded.len() > limit {
-            return Err(Error::data_loss("Spotify bootstrap exceeds its size limit"));
+            return Err(ApiError::other("Spotify bootstrap exceeds its size limit"));
         }
         decoded
     } else {
         bytes
     };
-    String::from_utf8(bytes).map_err(|_| Error::data_loss("Spotify bootstrap is not UTF-8"))
+    String::from_utf8(bytes).map_err(|_| ApiError::other("Spotify bootstrap is not UTF-8"))
 }
 
-async fn bootstrap(client: &Client) -> Result<CachedGrant, Error> {
+async fn bootstrap(client: &Client) -> Result<CachedGrant, ApiError> {
     let page = text(client, "https://open.spotify.com/", BOOTSTRAP_LIMIT).await?;
-    let url = bundle_url(&page).ok_or_else(|| {
-        Error::failed_precondition("Spotify changed its public catalog bootstrap")
-    })?;
+    let url = bundle_url(&page)
+        .ok_or_else(|| ApiError::other("Spotify changed its public catalog bootstrap"))?;
     let script = text(client, &url, BOOTSTRAP_LIMIT).await?;
     let (secret, version) = challenge(&script)?;
     let time = text(
@@ -165,8 +163,8 @@ async fn bootstrap(client: &Client) -> Result<CachedGrant, Error> {
         #[serde(rename = "serverTime")]
         server_time: u64,
     }
-    let clock: Clock = serde_json::from_str(&time)
-        .map_err(|_| Error::data_loss("Invalid Spotify server clock"))?;
+    let clock: Clock =
+        serde_json::from_str(&time).map_err(|_| ApiError::other("Invalid Spotify server clock"))?;
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     let mut endpoint = url::Url::parse("https://open.spotify.com/api/token").unwrap();
     endpoint.query_pairs_mut().extend_pairs([
@@ -178,9 +176,9 @@ async fn bootstrap(client: &Client) -> Result<CachedGrant, Error> {
     ]);
     let response = text(client, endpoint.as_str(), RESPONSE_LIMIT).await?;
     let grant: WebGrant = serde_json::from_str(&response)
-        .map_err(|_| Error::data_loss("Invalid anonymous Spotify grant"))?;
+        .map_err(|_| ApiError::other("Invalid anonymous Spotify grant"))?;
     if !grant.is_anonymous {
-        return Err(Error::failed_precondition(
+        return Err(ApiError::other(
             "Spotify public catalog returned a non-anonymous session",
         ));
     }
@@ -195,13 +193,13 @@ fn bundle_url(page: &str) -> Option<String> {
     Some(pattern.captures(page)?.get(1)?.as_str().to_owned())
 }
 
-fn challenge(script: &str) -> Result<(Vec<u8>, u32), Error> {
+fn challenge(script: &str) -> Result<(Vec<u8>, u32), ApiError> {
     let pattern =
         regex::Regex::new(r#"\{secret:("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'),version:(\d+)\}"#)
             .unwrap();
-    let found = pattern.captures(script).ok_or_else(|| {
-        Error::failed_precondition("Spotify changed its public catalog challenge")
-    })?;
+    let found = pattern
+        .captures(script)
+        .ok_or_else(|| ApiError::other("Spotify changed its public catalog challenge"))?;
     let literal = found.get(1).unwrap().as_str();
     let secret = js_string(literal)?;
     let key: String = secret
@@ -211,18 +209,18 @@ fn challenge(script: &str) -> Result<(Vec<u8>, u32), Error> {
         .collect();
     let version = found[2]
         .parse::<u32>()
-        .map_err(|_| Error::data_loss("Invalid Spotify challenge version"))?;
+        .map_err(|_| ApiError::other("Invalid Spotify challenge version"))?;
     if secret.is_empty() || secret.len() > 4096 || version == 0 {
-        return Err(Error::data_loss("Invalid Spotify challenge"));
+        return Err(ApiError::other("Invalid Spotify challenge"));
     }
     Ok((key.into_bytes(), version))
 }
 
-fn js_string(literal: &str) -> Result<String, Error> {
+fn js_string(literal: &str) -> Result<String, ApiError> {
     // Convert a single-quoted JS string to JSON without evaluating JavaScript.
     if literal.starts_with('"') {
         return serde_json::from_str(literal)
-            .map_err(|_| Error::data_loss("Invalid Spotify challenge string"));
+            .map_err(|_| ApiError::other("Invalid Spotify challenge string"));
     }
     let mut json = String::from("\"");
     let mut chars = literal[1..literal.len() - 1].chars();
@@ -234,24 +232,23 @@ fn js_string(literal: &str) -> Result<String, Error> {
                     json.push('\\');
                     json.push(c);
                 }
-                None => return Err(Error::data_loss("Invalid Spotify challenge escape")),
+                None => return Err(ApiError::other("Invalid Spotify challenge escape")),
             },
             '"' => json.push_str("\\\""),
             c => json.push(c),
         }
     }
     json.push('"');
-    serde_json::from_str(&json).map_err(|_| Error::data_loss("Invalid Spotify challenge string"))
+    serde_json::from_str(&json).map_err(|_| ApiError::other("Invalid Spotify challenge string"))
 }
 
-fn totp(secret: &[u8], time: u64) -> Result<String, Error> {
-    let key = PKey::hmac(secret).map_err(Error::failed_precondition)?;
-    let mut signer =
-        Signer::new(MessageDigest::sha1(), &key).map_err(Error::failed_precondition)?;
+fn totp(secret: &[u8], time: u64) -> Result<String, ApiError> {
+    let key = PKey::hmac(secret).map_err(ApiError::other)?;
+    let mut signer = Signer::new(MessageDigest::sha1(), &key).map_err(ApiError::other)?;
     signer
         .update(&(time / 30).to_be_bytes())
-        .map_err(Error::failed_precondition)?;
-    let hash = signer.sign_to_vec().map_err(Error::failed_precondition)?;
+        .map_err(ApiError::other)?;
+    let hash = signer.sign_to_vec().map_err(ApiError::other)?;
     let offset = usize::from(hash[19] & 15);
     let value = u32::from_be_bytes(hash[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
     Ok(format!("{:06}", value % 1_000_000))

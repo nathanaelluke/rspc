@@ -2,7 +2,6 @@
 import { getImage } from "astro:assets";
 
 interface Props {
-    title: string;
     text: string;
     image: ImageMetadata;
     /** Address of a video that starts with `image`. */
@@ -10,14 +9,13 @@ interface Props {
     alt: string;
     rows: { text: string; note: string; link: string }[];
 }
-const { title, text, image, video, alt, rows } = Astro.props;
+const { text, image, video, alt, rows } = Astro.props;
 const poster = await getImage({ src: image });
 ---
 
 {/* Two panes with a line between them, like the app's tabs. */}
 <div class="front not-content">
     <div class="menu">
-        <h1 id="_top">{title}</h1>
         <p>{text}</p>
         <ul>
             {
@@ -66,12 +64,8 @@ const poster = await getImage({ src: image });
     .menu {
         padding-block: 1rem;
     }
-    h1 {
-        font-size: 1.25rem;
-        color: var(--sl-color-white);
-    }
     p {
-        margin-block: 0.5rem 1rem;
+        margin-block: 0 1rem;
     }
     ul {
         list-style: none;

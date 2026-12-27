@@ -385,8 +385,41 @@ struct Selection<'a> {
     last_artists: [usize; ARTIST_GAP - 1],
     chosen: Vec<&'a Star>,
 }
-/// Scores with the index of their candidate.
-type Best = Option<(f32, usize)>;
+/// A candidate and its score.
+#[derive(Clone, Copy)]
+struct Ranked {
+    score: f32,
+    index: usize,
+}
+/// The best candidate under each set of rules, strictest first.
+#[derive(Default)]
+struct Ranking {
+    /// Follows all rules.
+    strict: Option<Ranked>,
+    any_size: Option<Ranked>,
+    /// Ignores the share of known artists, too.
+    any_artist_share: Option<Ranked>,
+    /// Allows songs by the same artist close to each other.
+    repeated_artist: Option<Ranked>,
+    /// Ignores all shares, but not how close the songs of an artist are.
+    any_share: Option<Ranked>,
+    anything: Option<Ranked>,
+}
+impl Ranking {
+    fn note(best: &mut Option<Ranked>, fits: bool, new: Ranked) {
+        if fits && best.is_none_or(|best| new.score >= best.score) {
+            *best = Some(new);
+        }
+    }
+    /// The strictest rules that any candidate follows, without the artist size.
+    fn relaxed(&self) -> Option<Ranked> {
+        self.any_size
+            .or(self.any_artist_share)
+            .or(self.repeated_artist)
+            .or(self.any_share)
+            .or(self.anything)
+    }
+}
 
 impl<'a> Selection<'a> {
     /// Add the best remaining song. Returns false if there is none.
@@ -410,8 +443,7 @@ impl<'a> Selection<'a> {
         true
     }
 
-    /// The best candidate under each set of rules, strictest first.
-    fn rank(&mut self, want_heard: bool, want_size: Option<usize>) -> [Best; 6] {
+    fn rank(&mut self, want_heard: bool, want_size: Option<usize>) -> Ranking {
         let turn = self.chosen.len();
         let want_known = self.quotas.known_left > 0;
         // Weight the start of the batch twice and the last few songs once, so
@@ -422,7 +454,7 @@ impl<'a> Selection<'a> {
             .chain(recent.map(|star| &star.spot));
         let length = Direction::length(around.clone().map(|spot| &spot.direction));
         let around = Position::mean_axes(around);
-        let mut best = [None; 6];
+        let mut best = Ranking::default();
         for (index, c) in self.candidates.iter_mut().enumerate() {
             if c.taken {
                 continue;
@@ -441,7 +473,7 @@ impl<'a> Selection<'a> {
             // penalties are nonnegative, so even a perfect fit cannot beat it
             // below this bound. Keep ties for the usual last-wins rule.
             let upper = near + PREVIOUS_WEIGHT * c.previous + c.value;
-            if best[0].is_some_and(|(score, _)| upper < score) {
+            if best.strict.is_some_and(|best| upper < best.score) {
                 continue;
             }
             let score = near - spot.penalty_from(&around)
@@ -457,40 +489,38 @@ impl<'a> Selection<'a> {
             let fits = c.star.heard.is_some() == want_heard;
             let artist = c.star.heard.is_some() || c.star.known_artist == want_known;
             let sized = want_size.is_none() || c.size.is_none() || c.size == want_size;
-            let rules = [
-                fits && artist && other && sized,
-                fits && artist && other,
-                fits && other,
-                fits,
-                other,
-                true,
-            ];
-            for (best, met) in best.iter_mut().zip(rules) {
-                if met && best.is_none_or(|(most, _)| score >= most) {
-                    *best = Some((score, index));
-                }
-            }
+            let new = Ranked { score, index };
+            Ranking::note(&mut best.strict, fits && artist && other && sized, new);
+            Ranking::note(&mut best.any_size, fits && artist && other, new);
+            Ranking::note(&mut best.any_artist_share, fits && other, new);
+            Ranking::note(&mut best.repeated_artist, fits, new);
+            Ranking::note(&mut best.any_share, other, new);
+            Ranking::note(&mut best.anything, true, new);
         }
         best
     }
 
     /// Follow the strictest rules that do not need a much worse match.
-    fn decide(&self, best: &[Best; 6]) -> Option<usize> {
-        let relaxed = best[1..].iter().find_map(|best| *best);
-        let mut choice = best[0]
-            .filter(|(score, _)| relaxed.is_none_or(|(most, _)| most - score < SIZE_PENALTY))
-            .or(relaxed)?;
+    fn decide(&self, best: &Ranking) -> Option<usize> {
+        let relaxed = best.relaxed();
+        let good_enough =
+            |strict: &Ranked| relaxed.is_none_or(|best| best.score - strict.score < SIZE_PENALTY);
+        let mut choice = best.strict.filter(good_enough).or(relaxed)?;
         let Criteria { heard, known, .. } = self.criteria;
         // Only shares that the user typed are kept at any price.
-        for (requested, rules) in [(known, 2), (&heard.or(*known), 4)] {
-            if requested.is_none()
-                && let Some(other) = best[rules]
-                && other.0 - choice.0 > SHARE_PENALTY
+        let relaxations = [
+            (known.is_none(), best.any_artist_share),
+            (heard.is_none() && known.is_none(), best.any_share),
+        ];
+        for (allowed, other) in relaxations {
+            if allowed
+                && let Some(other) = other
+                && other.score - choice.score > SHARE_PENALTY
             {
                 choice = other;
             }
         }
-        Some(choice.1)
+        Some(choice.index)
     }
 }
 

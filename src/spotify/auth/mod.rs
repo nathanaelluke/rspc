@@ -5,10 +5,11 @@ mod store;
 
 use super::{
     SOLOIST_CLIENT_ID, TOKEN_URL,
-    client::{Client, confidential, error_kind, read_body},
+    client::{Client, confidential, read_body},
     protocol::soloist_session as proto,
+    request::ApiError,
 };
-use librespot_core::{Error, session::Session};
+use librespot_core::session::Session;
 use protobuf::{Message, MessageField};
 use serde::Deserialize;
 use std::{
@@ -127,7 +128,7 @@ impl SoloistAuth {
         &self.username
     }
 
-    pub async fn public(&self, client: &Client) -> Result<RequestAuth, Error> {
+    pub async fn public(&self, client: &Client) -> Result<RequestAuth, ApiError> {
         Ok(RequestAuth {
             access: self.public.token(client).await?,
             client: None,
@@ -140,7 +141,7 @@ impl SoloistAuth {
         &self,
         client: &Client,
         refused: &RequestAuth,
-    ) -> Result<Option<RequestAuth>, Error> {
+    ) -> Result<Option<RequestAuth>, ApiError> {
         match refused.source {
             Source::Catalog => return Ok(None),
             Source::Public => {
@@ -155,7 +156,7 @@ impl SoloistAuth {
         self.private(client).await.map(Some)
     }
 
-    pub async fn private(&self, http: &Client) -> Result<RequestAuth, Error> {
+    pub async fn private(&self, http: &Client) -> Result<RequestAuth, ApiError> {
         let mut state = self.private.lock().await;
         if let (Some(access), Some(client)) = (&state.access, &state.client)
             && access.fresh()
@@ -168,7 +169,7 @@ impl SoloistAuth {
             });
         }
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
-            return Err(Error::unavailable(
+            return Err(ApiError::unreachable(
                 "Spotify refused to renew the login; rspc tries again in a moment",
             ));
         }
@@ -185,15 +186,15 @@ impl SoloistAuth {
         http: &Client,
         state: &mut PrivateState,
         endpoint: &str,
-    ) -> Result<RequestAuth, Error> {
+    ) -> Result<RequestAuth, ApiError> {
         let data = self.data.clone();
         let stored = tokio::task::spawn_blocking(move || store::read(&data))
             .await
-            .map_err(Error::unavailable)?
-            .map_err(Error::failed_precondition)?
-            .ok_or_else(|| Error::unauthenticated("Spotify is not signed in; run rspc login"))?;
+            .map_err(ApiError::unreachable)?
+            .map_err(ApiError::other)?
+            .ok_or_else(|| ApiError::other("Spotify is not signed in; run rspc login"))?;
         if stored.username != self.username {
-            return Err(Error::unauthenticated(
+            return Err(ApiError::other(
                 "The Spotify account changed. Run rspc stop and open rspc again",
             ));
         }
@@ -212,11 +213,7 @@ impl SoloistAuth {
                 )
                 .header(
                     "DPoP",
-                    confidential(
-                        &stored
-                            .proof(endpoint, &nonce)
-                            .map_err(Error::failed_precondition)?,
-                    )?,
+                    confidential(&stored.proof(endpoint, &nonce).map_err(ApiError::other)?)?,
                 )
                 .form(&[
                     ("grant_type", "refresh_token"),
@@ -242,13 +239,10 @@ impl SoloistAuth {
                     nonce = value;
                     continue;
                 }
-                return Err(Error::new(
-                    error_kind(status),
-                    format!("Spotify login renewal HTTP {status}; run rspc doctor"),
-                ));
+                return Err(ApiError::from(status));
             }
             let grant: AccessGrant = serde_json::from_slice(&body)
-                .map_err(|_| Error::data_loss("Invalid Spotify login renewal response"))?;
+                .map_err(|_| ApiError::other("Invalid Spotify login renewal response"))?;
             if grant
                 .refresh_token
                 .as_ref()
@@ -260,8 +254,8 @@ impl SoloistAuth {
                     &self.data.with_file_name("soloist-refresh-recovery.json"),
                     &body,
                 )
-                .map_err(|_| Error::unavailable("Cannot save the renewed Spotify login"))?;
-                return Err(Error::failed_precondition(
+                .map_err(|_| ApiError::unreachable("Cannot save the renewed Spotify login"))?;
+                return Err(ApiError::other(
                     "Soloist needs a new login; run rspc login --repair",
                 ));
             }
@@ -269,7 +263,7 @@ impl SoloistAuth {
                 || !grant.token_type.eq_ignore_ascii_case("bearer")
                 || grant.expires_in <= 30
             {
-                return Err(Error::data_loss("Unsupported Spotify access grant"));
+                return Err(ApiError::other("Unsupported Spotify access grant"));
             }
             state.access = Some(Grant::new(grant.access_token.clone(), grant.expires_in));
             state.renewed = Some(Instant::now());
@@ -279,13 +273,13 @@ impl SoloistAuth {
                 source: Source::Soloist,
             });
         }
-        Err(Error::unauthenticated("Spotify refused the login nonce"))
+        Err(ApiError::other("Spotify refused the login nonce"))
     }
 
-    async fn client_token(&self, http: &Client) -> Result<Grant, Error> {
+    async fn client_token(&self, http: &Client) -> Result<Grant, ApiError> {
         let device = std::fs::read_to_string(self.data.join(".device_id"))
-            .map_err(|_| Error::failed_precondition("Cannot read Soloist device identifier"))?;
-        let key = crate::soloist::api_key().map_err(Error::failed_precondition)?;
+            .map_err(|_| ApiError::other("Cannot read Soloist device identifier"))?;
+        let key = crate::soloist::api_key().map_err(ApiError::other)?;
         let linux = proto::LinuxData {
             system_name: "Linux".into(),
             system_release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -336,23 +330,21 @@ impl SoloistAuth {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(Error::new(
-                error_kind(status),
-                format!("Spotify client-token HTTP {status}"),
-            ));
+            return Err(ApiError::from(status));
         }
         let response = proto::ClientTokenResponse::parse_from_bytes(
             &read_body(response, RESPONSE_LIMIT).await?,
         )
-        .map_err(|_| Error::data_loss("Invalid Soloist client-token response"))?;
-        let grant = response.granted_token.as_ref().ok_or_else(|| {
-            Error::failed_precondition("Spotify did not grant a Soloist client token")
-        })?;
+        .map_err(|_| ApiError::other("Invalid Soloist client-token response"))?;
+        let grant = response
+            .granted_token
+            .as_ref()
+            .ok_or_else(|| ApiError::other("Spotify did not grant a Soloist client token"))?;
         if response.response_type != 1
             || grant.token.is_empty()
             || grant.refresh_after_seconds <= 30
         {
-            return Err(Error::failed_precondition(
+            return Err(ApiError::other(
                 "Unsupported Soloist client-token challenge",
             ));
         }
@@ -496,10 +488,10 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(
-            error.kind,
-            librespot_core::error::ErrorKind::InvalidArgument
-        );
+        assert!(matches!(
+            error,
+            ApiError::Status(reqwest::StatusCode::BAD_REQUEST)
+        ));
         assert_eq!(task.await.unwrap().len(), 1);
     }
 
@@ -516,10 +508,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(
-            error.kind,
-            librespot_core::error::ErrorKind::FailedPrecondition
-        );
+        assert!(matches!(error, ApiError::Other(_)));
         task.await.unwrap();
         assert_eq!(
             std::fs::read(auth.data.join("cache/dbrts")).unwrap(),

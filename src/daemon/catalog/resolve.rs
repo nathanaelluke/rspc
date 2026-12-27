@@ -1,7 +1,7 @@
-//! Turning URIs and paths of the browser into songs.
-use super::{Catalog, TrackInfo, check_id, selection};
-use crate::{daemon::local, spotify::reads::Tracks};
-use anyhow::{Context, Result, bail};
+//! Turning URIs and folders into songs.
+use super::{Catalog, Folder, TrackInfo, check_id};
+use crate::spotify::reads::Tracks;
+use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
 
 fn is_local(uri: &str) -> bool {
@@ -11,37 +11,21 @@ fn is_local(uri: &str) -> bool {
 
 impl Catalog {
     pub async fn resolve(self: &Arc<Self>, uri: &str) -> Result<Vec<TrackInfo>> {
-        if let Some((kind, name)) = selection::library_target(uri)? {
-            return self.find_tag(kind, &name).await;
-        }
-        match uri {
-            "" | "/" | "Liked Songs" => return self.liked().await,
-            "Recently Played" => return Ok(self.recent().await),
-            local::ROOT => return Ok(self.local.all().await?.as_ref().clone()),
-            _ => {}
-        }
-        if uri.starts_with("rspc://artist-album/") {
-            return self.artist_album_tracks(uri).await;
-        }
-        if uri.starts_with("People/playlist/") {
-            return Ok(self.browse_people(uri).await?.1);
-        }
-        if let Some(path) = uri.strip_prefix("Local Files/") {
-            return Ok(self
-                .remember(self.local.browse(path, true).await?.tracks)
-                .await);
-        }
-        if uri.starts_with(local::PLAYLISTS) {
-            return self.playlist_tracks(uri).await;
-        }
-        if let Some(name) = uri.strip_prefix("Playlists/") {
-            return self.playlist_tracks(name).await;
-        }
-        if let Some(name) = uri.strip_prefix("Albums/") {
-            return self.find_tag("Album", name).await;
-        }
-        if let Some(name) = uri.strip_prefix("Artists/") {
-            return self.find_tag("Artist", name).await;
+        match Folder::parse(uri)? {
+            Some(Folder::Top) => return self.liked().await,
+            Some(Folder::LocalFiles("")) => return Ok(self.local.all().await?.as_ref().clone()),
+            Some(Folder::LocalFiles(path)) => {
+                let below = self.local.browse(path, true).await?;
+                return Ok(self.remember(below.songs).await);
+            }
+            Some(folder) => {
+                ensure!(
+                    folder.kind_of_folders().is_none(),
+                    "{uri} only contains other folders"
+                );
+                return Ok(Box::pin(self.open(&folder)).await?.songs);
+            }
+            None => {}
         }
         if let Some(id) = uri.strip_prefix("spotify:album:") {
             return self.album_tracks(id).await;
@@ -57,6 +41,23 @@ impl Catalog {
             return Ok(vec![self.song(uri).await?.context("track not found")?]);
         }
         bail!("rspc cannot open {uri}")
+    }
+
+    /// Every song in a folder and in the folders below it.
+    pub async fn resolve_recursively(self: &Arc<Self>, path: &str) -> Result<Vec<TrackInfo>> {
+        match Folder::parse(path)? {
+            Some(Folder::Top) => self.library_tracks().await,
+            // One request for all songs is much faster than one for each album.
+            Some(Folder::Albums) => self.album_library().await,
+            Some(folder) if folder.kind_of_folders().is_some() => {
+                let mut songs = Vec::new();
+                for path in Box::pin(self.open(&folder)).await?.directories {
+                    songs.extend(Box::pin(self.resolve_recursively(&path)).await?);
+                }
+                Ok(songs)
+            }
+            _ => self.resolve(path).await,
+        }
     }
 
     /// The song with this Spotify URI. Other URIs have none.

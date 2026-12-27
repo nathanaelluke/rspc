@@ -2,9 +2,10 @@
 use super::{PlayTarget, shuffle::Shuffle};
 use crate::{
     daemon::{
-        options::Options,
+        options::{Mode, Options},
         queue::{Entry, Queue},
     },
+    model::TrackInfo,
     playback::Backend,
 };
 use std::time::{Duration, Instant};
@@ -52,26 +53,48 @@ pub struct Player {
     pub queue: Queue,
     pub repeat: bool,
     pub random: bool,
-    pub single: u8,
+    pub single: Mode,
     pub phase: Phase,
     pub volume: u8,
     pub position_ms: u64,
     pub last_tick: Instant,
     pub pending_ids: Vec<u32>,
     pub error: String,
-    pub backend: Option<Backend>,
-    pub(in crate::daemon) request: Option<u64>,
-    /// Spotify plays a song that was chosen on another device.
-    pub(in crate::daemon) external: bool,
+    pub(in crate::daemon) source: Source,
     pub(super) setup_time: Duration,
-    /// Preparation and time to the first playing event for the last Spotify load.
-    pub(super) last_spotify_start: Option<(Duration, Duration)>,
+    /// How long the last song from Spotify took to start.
+    pub(super) last_spotify_start: Option<StartTime>,
     /// The song that was stopped. Its player may still report it once.
     pub(super) dismissed: Option<String>,
     pub(super) shuffle: Option<Shuffle>,
     pub(super) volume_source: VolumeSource,
     /// The user asked for the next song.
     pub(super) skipping: bool,
+}
+/// Who chose the song that plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::daemon) enum Source {
+    Nobody,
+    Rspc {
+        backend: Backend,
+        /// The number of the request. The demo makes none.
+        request: Option<u64>,
+    },
+    /// Another device. Spotify plays it.
+    External,
+}
+/// A song that the player leaves.
+pub(super) struct LeftSong {
+    pub(super) track: TrackInfo,
+    pub(super) position_ms: u64,
+    pub(super) skipped: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StartTime {
+    /// Until Soloist was asked for the song.
+    pub(super) setup: Duration,
+    /// From then until it played.
+    pub(super) load: Duration,
 }
 /// The source of `Player::volume`. Only a known volume may be sent to a player,
 /// so that a guess never makes it louder.
@@ -88,6 +111,22 @@ pub(super) enum VolumeSource {
     Current { at: Instant, mpd: bool },
 }
 impl Player {
+    pub fn backend(&self) -> Option<Backend> {
+        match self.source {
+            Source::Nobody => None,
+            Source::Rspc { backend, .. } => Some(backend),
+            Source::External => Some(Backend::Spotify),
+        }
+    }
+    pub fn request(&self) -> Option<u64> {
+        match self.source {
+            Source::Rspc { request, .. } => request,
+            _ => None,
+        }
+    }
+    pub fn is_external(&self) -> bool {
+        self.source == Source::External
+    }
     pub fn is_stopped(&self) -> bool {
         self.phase == Phase::Stopped
     }
@@ -116,13 +155,11 @@ impl Player {
     /// Forget the player in use, for example after it stopped or crashed.
     pub(super) fn release(&mut self, phase: Phase) {
         self.phase = phase;
-        self.request = None;
-        self.external = false;
-        self.backend = None;
+        self.source = Source::Nobody;
     }
 
     pub(super) fn next_target(&self, index: usize) -> Option<PlayTarget> {
-        if self.random && self.single == 0 && !self.is_stopped() {
+        if self.random && self.single == Mode::Off && !self.is_stopped() {
             self.pending_ids.first().copied().map(PlayTarget::Shuffled)
         } else if index + 1 < self.queue.entries.len() {
             Some(PlayTarget::Position(index + 1))
@@ -203,7 +240,7 @@ impl Player {
         self.volume = volume;
         self.volume_source = VolumeSource::Current {
             at,
-            mpd: self.backend == Some(Backend::Mpd),
+            mpd: self.backend() == Some(Backend::Mpd),
         };
     }
 
@@ -216,18 +253,22 @@ impl Player {
         }
     }
 
-    /// The current song and its position, if it is about to end.
-    pub(super) fn leaving(&mut self) -> Option<(crate::model::TrackInfo, u64, bool)> {
+    /// The current song, before another one replaces it.
+    pub(super) fn leave_song(&mut self) -> Option<LeftSong> {
         let skipped = std::mem::take(&mut self.skipping);
         if self.is_stopped() || self.is_loading() {
             return None;
         }
         let playback = self.playback();
-        Some((playback.entry?.track, playback.position_ms, skipped))
+        Some(LeftSong {
+            track: playback.entry?.track,
+            position_ms: playback.position_ms,
+            skipped,
+        })
     }
 
     pub(in crate::daemon) fn next_song_position(&self, index: usize) -> Option<usize> {
-        if self.single != 0 && !self.is_stopped() {
+        if self.single != Mode::Off && !self.is_stopped() {
             return self.repeat.then_some(index);
         }
         self.next_target(index)?.index(&self.queue).ok()

@@ -1,5 +1,8 @@
 use super::*;
-use crate::daemon::queue::Queue;
+use crate::{
+    daemon::{options::Mode, queue::Queue},
+    playback::Direction,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -255,7 +258,7 @@ async fn skipping_removes_the_song_queued_for_crossfade() {
     f.engine.prepare_crossfade().await;
     f.settle().await;
     f.commands();
-    f.engine.next(false).await.unwrap();
+    f.engine.skip(Direction::Next).await.unwrap();
     f.until_playing(2).await;
     assert_eq!(f.commands(), ["skip_next"]);
     f.settle().await;
@@ -293,7 +296,7 @@ async fn music_that_is_not_from_spotify_does_not_overlap() {
     let f = Fixture::new(&[A, "mpd:local.flac"], None, 6).await;
     f.go_to(LENGTH - 15_000).await;
     assert_eq!(f.engine.ending().await.unwrap().next, None);
-    f.engine.player.lock().await.single = 1;
+    f.engine.player.lock().await.single = Mode::On;
     assert_eq!(f.engine.ending().await.unwrap().next, None);
     f.engine.player.lock().await.phase = Phase::Paused;
     assert_eq!(f.engine.ending().await, None);

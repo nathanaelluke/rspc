@@ -212,25 +212,25 @@ async fn albums_and_artists_can_be_removed() {
         ])
         .await;
         assert_eq!(
-            collection::update_saved(&client, &target, false)
+            collection::update_saved(&client, &target, CollectionEdit::Add)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            collection::update_saved(&client, &target, false)
+            collection::update_saved(&client, &target, CollectionEdit::Add)
                 .await
                 .unwrap(),
             0
         );
         assert_eq!(
-            collection::update_saved(&client, &target, true)
+            collection::update_saved(&client, &target, CollectionEdit::Remove)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            collection::update_saved(&client, &target, true)
+            collection::update_saved(&client, &target, CollectionEdit::Remove)
                 .await
                 .unwrap(),
             0
@@ -267,12 +267,12 @@ async fn failed_album_and_artist_writes_are_not_retried() {
         .await;
         let target = uri(kind, 1);
         assert!(
-            collection::update_saved(&client, &target, false)
+            collection::update_saved(&client, &target, CollectionEdit::Add)
                 .await
                 .is_err()
         );
         assert_eq!(
-            collection::update_saved(&client, &target, false)
+            collection::update_saved(&client, &target, CollectionEdit::Add)
                 .await
                 .unwrap(),
             1
@@ -289,8 +289,16 @@ async fn library_writes_reject_invalid_ids_early() {
         "spotify:album:invalid",
         "spotify:artist:invalid",
     ] {
-        assert!(collection::update_saved(&client, uri, false).await.is_err());
-        assert!(collection::update_saved(&client, uri, true).await.is_err());
+        assert!(
+            collection::update_saved(&client, uri, CollectionEdit::Add)
+                .await
+                .is_err()
+        );
+        assert!(
+            collection::update_saved(&client, uri, CollectionEdit::Remove)
+                .await
+                .is_err()
+        );
     }
     for (uris, expected) in [
         (

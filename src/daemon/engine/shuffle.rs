@@ -1,5 +1,5 @@
 //! The order of the songs in random mode.
-use crate::daemon::queue::Queue;
+use crate::daemon::{options::Mode, queue::Queue};
 use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
@@ -52,8 +52,9 @@ impl Shuffle {
         }
         if repeat && self.remaining.is_empty() {
             let live: HashSet<_> = queue.entries.iter().map(|entry| entry.id).collect();
-            let eligible =
-                |id: &u32| live.contains(id) && (!queue.consume || Some(*id) != queue.current);
+            let eligible = |id: &u32| {
+                live.contains(id) && (queue.consume == Mode::Off || Some(*id) != queue.current)
+            };
             self.next_cycle.retain(eligible);
             let scheduled: HashSet<_> = self.next_cycle.iter().copied().collect();
             let mut added: Vec<_> = queue

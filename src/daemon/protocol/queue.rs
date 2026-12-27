@@ -1,18 +1,54 @@
-//! The queue.
-use super::{Command, arg, queue_index, queue_range, range, reply::push_song};
-use crate::daemon::{command_error::CommandError, engine::Engine, queue::Entry};
+//! Commands that show and change the queue.
+use super::{Command, arg, range, reply::push_song};
+use crate::daemon::{
+    command_error::CommandError,
+    engine::Engine,
+    queue::{Entry, Queue},
+};
 use anyhow::{Context, Result, ensure};
 use rand::seq::SliceRandom;
-use std::fmt::Write as _;
+use std::{collections::HashSet, fmt::Write as _};
 
+/// How a command names a song in the queue.
+#[derive(Clone, Copy)]
+pub enum By {
+    Position,
+    Id,
+}
+impl By {
+    fn index(self, queue: &Queue, text: &str) -> Result<usize> {
+        match self {
+            Self::Position => Ok(text.parse()?),
+            Self::Id => queue.index(text.parse()?),
+        }
+    }
+    fn range(self, queue: &Queue, text: &str) -> Result<(usize, usize)> {
+        match self {
+            Self::Position => range(text, queue.entries.len()),
+            Self::Id => {
+                let index = self.index(queue, text)?;
+                Ok((index, index + 1))
+            }
+        }
+    }
+}
+
+/// What MPD says about its library. rspc counts the songs in the queue, because
+/// Spotify has no end.
 pub async fn stats(engine: &Engine) -> String {
     let player = engine.player.lock().await;
-    let entries = &player.queue.entries;
-    let seconds = entries.iter().map(|entry| entry.track.duration_ms / 1000);
+    let tracks = || player.queue.entries.iter().map(|entry| &entry.track);
+    let artists: HashSet<_> = tracks().flat_map(|track| &track.artists).collect();
+    let albums: HashSet<_> = tracks()
+        .map(|track| (&track.album, track.album_artists()))
+        .collect();
+    let seconds: u64 = tracks().map(|track| track.duration_ms / 1000).sum();
     format!(
-        "artists: 0\nalbums: 0\nsongs: {}\nuptime: 0\ndb_playtime: {}\ndb_update: 0\nplaytime: 0\n",
-        entries.len(),
-        seconds.sum::<u64>()
+        "artists: {}\nalbums: {}\nsongs: {}\nuptime: {}\ndb_playtime: {seconds}\n",
+        artists.len(),
+        albums.len(),
+        tracks().count(),
+        engine.started.elapsed().as_secs(),
     )
 }
 
@@ -29,7 +65,11 @@ pub async fn songs(engine: &Engine, command: Command, args: &[String]) -> Result
         return Ok(all_songs(engine).await);
     };
     let queue = &engine.player.lock().await.queue;
-    let (start, end) = queue_range(queue, text, command == Command::PlaylistId)?;
+    let by = match command {
+        Command::PlaylistId => By::Id,
+        _ => By::Position,
+    };
+    let (start, end) = by.range(queue, text)?;
     Ok(list(&queue.entries, start, end))
 }
 /// Also the reply to what changed since some version: every song is reported.
@@ -59,27 +99,27 @@ pub async fn add_id(engine: &Engine, args: &[String]) -> Result<String> {
     let id = ids.first().context("no playable tracks")?;
     Ok(format!("Id: {id}\n"))
 }
-pub async fn delete(engine: &Engine, args: &[String], by_id: bool) -> Result<()> {
+pub async fn delete(engine: &Engine, args: &[String], by: By) -> Result<()> {
     engine
         .edit_queue(|queue| {
-            let (start, end) = queue_range(queue, arg(args, 1)?, by_id)?;
+            let (start, end) = by.range(queue, arg(args, 1)?)?;
             queue.delete(start, end)
         })
         .await
 }
-pub async fn move_songs(engine: &Engine, args: &[String], by_id: bool) -> Result<()> {
+pub async fn move_songs(engine: &Engine, args: &[String], by: By) -> Result<()> {
     engine
         .edit_queue(|queue| {
-            let (start, end) = queue_range(queue, arg(args, 1)?, by_id)?;
+            let (start, end) = by.range(queue, arg(args, 1)?)?;
             queue.move_range(start, end, arg(args, 2)?)
         })
         .await
 }
-pub async fn swap(engine: &Engine, args: &[String], by_id: bool) -> Result<()> {
+pub async fn swap(engine: &Engine, args: &[String], by: By) -> Result<()> {
     engine
         .edit_queue(|queue| {
-            let first = queue_index(queue, arg(args, 1)?, by_id)?;
-            let second = queue_index(queue, arg(args, 2)?, by_id)?;
+            let first = by.index(queue, arg(args, 1)?)?;
+            let second = by.index(queue, arg(args, 2)?)?;
             ensure!(
                 first.max(second) < queue.entries.len(),
                 CommandError::argument("queue index out of range")

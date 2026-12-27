@@ -462,8 +462,7 @@ impl MpdClient for Client<'_> {
         operation: impl FnOnce(&mut Self) -> MpdResult<T>,
     ) -> MpdResult<T> {
         let timeout = self
-            .supported_commands
-            .contains("rspc_artist_albums")
+            .supports_artist_albums()
             .then_some(std::time::Duration::from_secs(300));
         self.with_read_timeout(timeout, operation)
     }
@@ -519,7 +518,7 @@ impl MpdClient for Client<'_> {
     }
 
     fn enter_idle(&mut self, subsystem: Option<IdleEvent>) -> MpdResult<()> {
-        if subsystem.is_none() && self.supported_commands.contains("rspc_gx") {
+        if subsystem.is_none() && self.supports_gx() {
             // rspc only tells about its own events by name.
             return self.execute(&format!(
                 "idle player mixer playlist options database update stored_playlist output \
@@ -671,10 +670,7 @@ impl MpdClient for Client<'_> {
     /// case sensitive.
     /// `ignore_diacritics` is ignored if not supported by MPD
     fn search(&mut self, filter: &[Filter<'_>], ignore_diacritics: bool) -> MpdResult<Vec<Song>> {
-        let timeout = self
-            .supported_commands
-            .contains("rspc_identity")
-            .then_some(std::time::Duration::from_secs(20));
+        let timeout = self.is_rspc().then_some(std::time::Duration::from_secs(20));
         self.with_read_timeout(timeout, |client| {
             if ignore_diacritics && client.supported_commands.contains("stringnormalization") {
                 const RESET: &str = "stringnormalization disable strip_diacritics";
@@ -758,7 +754,7 @@ impl MpdClient for Client<'_> {
     }
 
     fn list_all(&mut self, path: Option<&str>) -> MpdResult<ListAll> {
-        if self.supported_commands.contains("rspc_identity") {
+        if self.is_rspc() {
             return self.with_catalog_timeout(|client| {
                 client
                     .send_list_all(path)
@@ -850,10 +846,7 @@ impl MpdClient for Client<'_> {
             AlbumArtOrder::FileOnly => &[false],
         };
         // The daemon answers after 12 seconds at the latest, if only with an error.
-        let timeout = self
-            .supported_commands
-            .contains("rspc_identity")
-            .then_some(std::time::Duration::from_secs(20));
+        let timeout = self.is_rspc().then_some(std::time::Duration::from_secs(20));
         for &embedded in embedded {
             let result = self.with_read_timeout(timeout, |client| {
                 if embedded {

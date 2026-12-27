@@ -29,45 +29,31 @@
         ),
         (
             name: "GX",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(GX)),
-            ]),
+            pane: Pane(GX),
         ),
         (
             name: "Artists",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(Artists)),
-            ]),
+            pane: Pane(Artists),
         ),
         (
             name: "Liked Songs",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(LikedSongs)),
-            ]),
+            pane: Pane(LikedSongs),
         ),
         (
             name: "Albums",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(Albums)),
-            ]),
+            pane: Pane(Albums),
         ),
         (
             name: "Playlists",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(Playlists)),
-            ]),
+            pane: Pane(Playlists),
         ),
         (
             name: "Directories",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(Directories)),
-            ]),
+            pane: Pane(Directories),
         ),
         (
             name: "Search",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(Search)),
-            ]),
+            pane: Pane(Search),
         ),
     ],
 )

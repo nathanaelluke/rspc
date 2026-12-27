@@ -124,10 +124,83 @@ mod tests {
     }
 
     #[test]
-    fn the_config_of_the_previous_version_is_updated() {
+    fn v0_2_0_default_config_is_updated() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.ron");
-        let old = CONFIG.replace("exclude_folders: []", "exclude_folders: [\"archive\"]");
+        let old = r##"#![enable(implicit_some)]
+#![enable(unwrap_newtypes)]
+#![enable(unwrap_variant_newtypes)]
+(
+    theme: Some("default"),
+    volume_step: 5,
+    song_info_max_aspect_ratio: Some(2.0),
+    modal_max_aspect_ratio: Some(2.0),
+    album_art: (method: Auto, vertical_align: Top),
+    enable_lyrics_index: false,
+    enable_lyrics_hot_reload: false,
+    spotify: (
+        exclude_folders: ["archive"],
+        exclude_playlists: [],
+    ),
+    tabs: [
+        (
+            name: "Queue",
+            pane: Split(direction: Horizontal, panes: [
+                (size: "32%", pane: Component("now_playing")),
+                (size: "68%", pane: Split(direction: Horizontal, panes: [
+                    (size: "3", pane: Component("content_divider")),
+                    (size: "100%", pane: Split(direction: Vertical, panes: [
+                        (size: "1", pane: Pane(QueueHeader())),
+                        (size: "100%", pane: Pane(Queue)),
+                    ])),
+                ])),
+            ]),
+        ),
+        (
+            name: "GX",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(GX)),
+            ]),
+        ),
+        (
+            name: "Artists",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(Artists)),
+            ]),
+        ),
+        (
+            name: "Liked Songs",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(LikedSongs)),
+            ]),
+        ),
+        (
+            name: "Albums",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(Albums)),
+            ]),
+        ),
+        (
+            name: "Playlists",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(Playlists)),
+            ]),
+        ),
+        (
+            name: "Directories",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(Directories)),
+            ]),
+        ),
+        (
+            name: "Search",
+            pane: Split(direction: Vertical, panes: [
+                (size: "100%", pane: Pane(Search)),
+            ]),
+        ),
+    ],
+)
+"##;
         fs::write(&path, old).unwrap();
         update(&path, "new", &directory.path().join(INSTALLED)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");

@@ -1,28 +1,26 @@
-//! Song and artist metadata for GX, and recommendations.
+//! Requests for GX: song and artist metadata, and recommendations. Each is one
+//! round trip, except for `banned`.
 use super::super::{
-    client::Client,
+    connection,
     protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
-use super::collection;
+use super::{collection, entities};
 use crate::model::TrackInfo;
 use librespot_core::SpotifyUri;
 use librespot_metadata::{Album, Artist, Metadata, Track};
-use librespot_protocol::{
-    extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
-    extension_kind::ExtensionKind,
-};
-use protobuf::{EnumOrUnknown, Message};
+use librespot_protocol::extension_kind::ExtensionKind;
+use protobuf::Message;
 use std::collections::HashMap;
 
 /// The most songs or artists for one request.
 pub const BATCH: usize = 100;
-const TRACK: i32 = ExtensionKind::TRACK_V4 as i32;
-const ALBUM: i32 = ExtensionKind::ALBUM_V4 as i32;
-const ARTIST: i32 = ExtensionKind::ARTIST_V4 as i32;
-const DESCRIPTORS: i32 = ExtensionKind::TRACK_DESCRIPTOR as i32;
-const RELATED: i32 = ExtensionKind::RELATED_CREATORS_SECTION as i32;
-const REPUTATION: i32 = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT as i32;
+const TRACK: ExtensionKind = ExtensionKind::TRACK_V4;
+const ALBUM: ExtensionKind = ExtensionKind::ALBUM_V4;
+const ARTIST: ExtensionKind = ExtensionKind::ARTIST_V4;
+const DESCRIPTORS: ExtensionKind = ExtensionKind::TRACK_DESCRIPTOR;
+const RELATED: ExtensionKind = ExtensionKind::RELATED_CREATORS_SECTION;
+const REPUTATION: ExtensionKind = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT;
 
 /// A song with its genres and popularity.
 pub struct Facts {
@@ -44,32 +42,19 @@ pub struct Neighbors {
 
 /// One reply per URI and requested kind.
 async fn extensions(
-    client: &Client,
     uris: &[String],
-    kinds: &[i32],
-) -> anyhow::Result<Vec<(i32, String, Vec<u8>)>> {
-    let mut message = BatchedEntityRequest::new();
-    for uri in uris {
-        let mut entity = EntityRequest::new();
-        entity.entity_uri.clone_from(uri);
-        for kind in kinds {
-            let mut query = ExtensionQuery::new();
-            query.extension_kind = EnumOrUnknown::from_i32(*kind);
-            entity.query.push(query);
-        }
-        message.entity_request.push(entity);
-    }
-    let reply = request::read(|| client.extended_metadata(&message))
-        .await
-        .map_err(request::upstream)?;
+    kinds: &[ExtensionKind],
+) -> anyhow::Result<Vec<(ExtensionKind, String, Vec<u8>)>> {
+    let client = connection::current().await?;
+    let reply = entities::request(&client, uris, kinds).await?;
     Ok(reply
         .extended_metadata
         .into_iter()
         .flat_map(|group| {
-            let kind = group.extension_kind.value();
+            let kind = group.extension_kind.enum_value();
             group.extension_data.into_iter().filter_map(move |entry| {
                 let data = entry.extension_data.into_option()?;
-                Some((kind, entry.entity_uri, data.value))
+                Some((kind.ok()?, entry.entity_uri, data.value))
             })
         })
         .collect())
@@ -85,11 +70,11 @@ fn count(value: i64) -> Option<u64> {
 }
 
 /// Songs that no longer exist are missing from the result.
-pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
+pub async fn facts(uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
     let mut songs = HashMap::new();
     let mut tags = HashMap::new();
     let mut plays = HashMap::new();
-    for (kind, uri, data) in extensions(client, uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
+    for (kind, uri, data) in extensions(uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
         match kind {
             TRACK => {
                 if let Some(track) = entity::<Track>(&uri, &data) {
@@ -134,12 +119,9 @@ fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
     found
 }
 
-pub async fn neighbors(
-    client: &Client,
-    artists: &[String],
-) -> anyhow::Result<HashMap<String, Neighbors>> {
+pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Neighbors>> {
     let mut found: HashMap<String, Neighbors> = HashMap::new();
-    for (kind, uri, data) in extensions(client, artists, &[ARTIST, RELATED]).await? {
+    for (kind, uri, data) in extensions(artists, &[ARTIST, RELATED]).await? {
         let entry = found.entry(uri.clone()).or_default();
         match kind {
             ARTIST => {
@@ -162,20 +144,21 @@ pub async fn neighbors(
     Ok(found)
 }
 
-/// Monthly listeners, if known, and related artists.
-pub type Circle = (Option<u64>, Vec<String>);
+/// What is known about the size and the surroundings of an artist.
+#[derive(Default)]
+pub struct Audience {
+    pub monthly_listeners: Option<u64>,
+    pub related: Vec<String>,
+}
 
-pub async fn circles(
-    client: &Client,
-    artists: &[String],
-) -> anyhow::Result<HashMap<String, Circle>> {
-    let mut found: HashMap<String, Circle> = HashMap::new();
-    for (kind, uri, data) in extensions(client, artists, &[RELATED, REPUTATION]).await? {
+pub async fn audiences(artists: &[String]) -> anyhow::Result<HashMap<String, Audience>> {
+    let mut found: HashMap<String, Audience> = HashMap::new();
+    for (kind, uri, data) in extensions(artists, &[RELATED, REPUTATION]).await? {
         let entry = found.entry(uri).or_default();
         if kind == RELATED {
-            entry.1 = related(&data);
+            entry.related = related(&data);
         } else {
-            entry.0 = monthly_listeners(&data);
+            entry.monthly_listeners = monthly_listeners(&data);
         }
     }
     Ok(found)
@@ -196,11 +179,8 @@ fn monthly_listeners(data: &[u8]) -> Option<u64> {
 }
 
 /// The songs on each album.
-pub async fn album_songs(
-    client: &Client,
-    albums: &[String],
-) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    Ok(extensions(client, albums, &[ALBUM])
+pub async fn album_songs(albums: &[String]) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    Ok(extensions(albums, &[ALBUM])
         .await?
         .into_iter()
         .filter_map(|(_, uri, data)| {
@@ -213,14 +193,13 @@ pub async fn album_songs(
 
 /// Recommended songs for this group, best first. Also works for little-known
 /// songs.
-pub async fn more_like(client: &Client, songs: &[String]) -> anyhow::Result<Vec<String>> {
+pub async fn more_like(songs: &[String]) -> anyhow::Result<Vec<String>> {
     let ids: Vec<_> = songs
         .iter()
         .filter_map(|uri| uri.strip_prefix("spotify:track:"))
         .collect();
-    let reply = request::read(|| client.more_like(&ids, BATCH))
-        .await
-        .map_err(request::upstream)?;
+    let client = connection::current().await?;
+    let reply = request::read(|| client.more_like(&ids, BATCH)).await?;
     Ok(reply["recommendedTracks"]
         .as_array()
         .into_iter()
@@ -230,10 +209,16 @@ pub async fn more_like(client: &Client, songs: &[String]) -> anyhow::Result<Vec<
 }
 
 /// Songs and artists that the user hid on Spotify.
-pub async fn banned(client: &Client) -> anyhow::Result<Vec<String>> {
+pub async fn banned() -> anyhow::Result<Vec<String>> {
+    let client = connection::current().await?;
     let (songs, artists) = tokio::try_join!(
-        collection::members(client, "ban"),
-        collection::members(client, "artistban")
+        collection::members(&client, "ban"),
+        collection::members(&client, "artistban")
     )?;
     Ok(songs.into_iter().chain(artists).collect())
+}
+
+/// The user name of the account.
+pub async fn username() -> anyhow::Result<String> {
+    Ok(connection::current().await?.username())
 }

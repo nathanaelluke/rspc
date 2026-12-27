@@ -5,7 +5,10 @@
 //! The length belongs to the Spotify account. rspc writes it only if the user
 //! chose one here. It then also turns the overlap off for a song that nothing
 //! from Spotify follows, as Spotify would fade into a suggestion of its own.
-use super::engine::{Engine, Phase};
+use super::{
+    Subsystem,
+    engine::{Engine, Phase},
+};
 use crate::{config::MAX_CROSSFADE, playback::Backend, soloist::Soloist};
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -50,7 +53,7 @@ impl Crossfade {
         retry_at.is_some_and(|at| Instant::now() < at)
     }
     /// Read the account's setting, and write it if the user chose another one.
-    async fn agree(&self, wanted: Option<u8>) -> Result<u8> {
+    async fn apply(&self, wanted: Option<u8>) -> Result<u8> {
         let known = self.account();
         let mut current = match known {
             Some(seconds) => seconds,
@@ -79,12 +82,12 @@ impl Engine {
     pub fn set_crossfade(&self, seconds: u8) {
         // A command overrides the in-memory value until the next successful reload.
         self.catalog.settings.lock().crossfade = Some(seconds.min(MAX_CROSSFADE));
-        self.changed(vec!["options"]);
+        self.changed([Subsystem::Options]);
     }
 
     async fn ending(&self) -> Option<Ending> {
         let p = self.player.lock().await;
-        if p.phase != Phase::Playing || p.external || p.backend != Some(Backend::Spotify) {
+        if p.phase != Phase::Playing || p.is_external() || p.backend() != Some(Backend::Spotify) {
             return None;
         }
         let state = p.playback();
@@ -95,7 +98,7 @@ impl Engine {
         let next = p.next_song_position(p.queue.cursor()?);
         let next = next.and_then(|index| p.queue.entries[index].track.uri.clone());
         Some(Ending {
-            request: p.request?,
+            request: p.request()?,
             left: Duration::from_millis(duration.saturating_sub(state.position_ms)),
             next: next.filter(|uri| uri.starts_with("spotify:track:")),
         })
@@ -137,7 +140,7 @@ impl Engine {
     ) -> Result<()> {
         let next = ending.next.filter(|uri| soloist.can_queue(uri));
         let wanted = wanted.map(|seconds| if next.is_some() { seconds } else { 0 });
-        let seconds = self.crossfade.agree(wanted).await?;
+        let seconds = self.crossfade.apply(wanted).await?;
         soloist.set_fade(u64::from(seconds) * 1000);
         let Some(next) = next.filter(|_| seconds > 0) else {
             // Without a crossfade, queueing early only makes the gap longer.

@@ -1,5 +1,5 @@
 //! The local listening history, which decides which songs count as new.
-use crate::model::TrackInfo;
+use crate::{model::TrackInfo, paths::read_if_exists};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -129,14 +129,12 @@ impl History {
         let Some(path) = &history.path else {
             return history;
         };
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                for play in parse(&bytes) {
-                    history.songs.entry(play.key()).or_default().add(play);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => log::warn!("could not read the listening history: {error}"),
+        let bytes = read_if_exists(path).unwrap_or_else(|error| {
+            log::warn!("could not read the listening history: {error}");
+            None
+        });
+        for play in parse(&bytes.unwrap_or_default()) {
+            history.songs.entry(play.key()).or_default().add(play);
         }
         history
     }
@@ -330,13 +328,11 @@ pub fn import(source: &Path, history: &Path) -> Result<usize> {
         "no streaming history found in {}",
         source.display()
     );
-    let mut known: HashSet<(i64, String)> = HashSet::new();
-    match std::fs::read(history) {
-        // The yearly download rounds to minutes.
-        Ok(bytes) => known.extend(parse(&bytes).map(|play| (play.at / 60, play.key()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("read the listening history"),
-    }
+    let old = read_if_exists(history).context("read the listening history")?;
+    let old = old.unwrap_or_default();
+    // The yearly download rounds to minutes.
+    let mut known: HashSet<(i64, String)> =
+        parse(&old).map(|play| (play.at / 60, play.key())).collect();
     let mut plays = Vec::new();
     for file in files {
         let entries: Vec<serde_json::Value> =

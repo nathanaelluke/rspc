@@ -1,10 +1,22 @@
 use super::{connection::*, reply::push_field, *};
-use crate::{daemon::queue::Entry, spotify::CollectionEdit};
+use crate::{
+    daemon::{Subsystem, catalog::SelectionKind, options::Mode, queue::Entry},
+    fields::on_one_line,
+    spotify::CollectionEdit,
+};
 use std::sync::Arc;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
+
+async fn try_run(engine: &Engine, command: &str) -> Result<Vec<u8>> {
+    execute(engine, &words(command).unwrap()).await
+}
+
+async fn run(engine: &Engine, command: &str) -> Vec<u8> {
+    try_run(engine, command).await.unwrap()
+}
 
 #[test]
 fn an_oversized_position_returns_an_error_instead_of_wrapping() {
@@ -374,17 +386,8 @@ async fn invalid_binary_limits_change_nothing() {
             .unwrap();
         assert_eq!(client.binary_limit, limit);
     }
-    assert!(
-        execute(&engine, &words("binarylimit 1024").unwrap())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        execute(&engine, &words("binarylimit 63").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(run(&engine, "binarylimit 1024").await.is_empty());
+    assert!(try_run(&engine, "binarylimit 63").await.is_err());
 }
 
 #[tokio::test]
@@ -394,8 +397,8 @@ async fn close_ends_a_command_list() {
         ("command_list_ok_begin", b"list_OK\n".as_slice()),
     ] {
         let (_dir, engine) = fixture().await;
-        execute(&engine, &words("repeat 1").unwrap()).await.unwrap();
-        execute(&engine, &words("random 1").unwrap()).await.unwrap();
+        run(&engine, "repeat 1").await;
+        run(&engine, "random 1").await;
         let (mut read, mut write, task) = framing_client(Arc::clone(&engine)).await;
         write
             .write_all(format!("{begin}\nrepeat 0\nclose\nrandom 0\ncommand_list_end\n").as_bytes())
@@ -475,33 +478,27 @@ async fn invalid_arguments_have_their_own_error() {
         ("playlistid 99", 50),
         ("partition other", 52),
     ] {
-        let error = execute(&engine, &words(command).unwrap())
-            .await
-            .unwrap_err();
+        let error = try_run(&engine, command).await.unwrap_err();
         let reply = failure("command", 0, &error);
         assert!(
             reply.starts_with(&format!("ACK [{code}@0]")),
             "{command}: {reply}"
         );
     }
-    let song = execute(&engine, &words("playlistid 2").unwrap())
-        .await
-        .unwrap();
+    let song = run(&engine, "playlistid 2").await;
     assert!(
         String::from_utf8(song)
             .unwrap()
             .ends_with("Pos: 1\nId: 2\n")
     );
-    let songs = execute(&engine, &words("playlistinfo 1:9").unwrap())
-        .await
-        .unwrap();
+    let songs = run(&engine, "playlistinfo 1:9").await;
     assert_eq!(String::from_utf8(songs).unwrap().matches("Id: ").count(), 2);
 }
 
 #[tokio::test]
 async fn liking_a_song_does_not_disturb_playback() {
     let (_dir, engine) = fixture().await;
-    execute(&engine, &words("playid 1").unwrap()).await.unwrap();
+    run(&engine, "playid 1").await;
     let song = ["spotify:track:demo2".to_owned()];
     let unlike = engine.catalog.edit_liked(&song, CollectionEdit::Remove);
     assert_eq!(unlike.await.unwrap(), (0, 1));
@@ -521,7 +518,11 @@ async fn liking_a_song_does_not_disturb_playback() {
         events.has_changed().unwrap(),
         "the UI must be notified immediately"
     );
-    assert!(events.borrow_and_update().contains_key("database"));
+    assert!(
+        events
+            .borrow_and_update()
+            .contains_key(&Subsystem::Database)
+    );
     execute(
         &engine,
         &words("rspc_library_add spotify:track:demo2").unwrap(),
@@ -532,9 +533,7 @@ async fn liking_a_song_does_not_disturb_playback() {
         !events.has_changed().unwrap(),
         "unchanged likes must not reload the library"
     );
-    let liked = execute(&engine, &words("listallinfo \"Liked Songs\"").unwrap())
-        .await
-        .unwrap();
+    let liked = run(&engine, "listallinfo \"Liked Songs\"").await;
     assert!(
         String::from_utf8(liked)
             .unwrap()
@@ -544,7 +543,7 @@ async fn liking_a_song_does_not_disturb_playback() {
     assert!(state.playing);
     assert_eq!(state.entry.unwrap().id, 1);
     assert!(
-        execute(&engine, &words("rspc_library_add mpd:file.flac").unwrap())
+        try_run(&engine, "rspc_library_add mpd:file.flac")
             .await
             .is_err()
     );
@@ -553,13 +552,9 @@ async fn liking_a_song_does_not_disturb_playback() {
 #[tokio::test]
 async fn saving_albums_and_following_artists_refresh_the_library_only() {
     let (_dir, engine) = fixture().await;
-    execute(&engine, &words("playid 1").unwrap()).await.unwrap();
-    let queue = execute(&engine, &words("playlistinfo").unwrap())
-        .await
-        .unwrap();
-    let playlist = execute(&engine, &words("listplaylistinfo \"Demo Mix\"").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "playid 1").await;
+    let queue = run(&engine, "playlistinfo").await;
+    let playlist = run(&engine, "listplaylistinfo \"Demo Mix\"").await;
     let mut events = engine.events.subscribe();
     for uri in ["spotify:album:demoalbum", "spotify:artist:demoartist"] {
         for action in ["remove", "save"] {
@@ -569,10 +564,14 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
                 execute(&engine, &command).await.unwrap(),
                 b"library_updated: 1\n"
             );
-            assert!(events.borrow_and_update().contains_key("database"));
+            assert!(
+                events
+                    .borrow_and_update()
+                    .contains_key(&Subsystem::Database)
+            );
             let items = engine
                 .catalog
-                .library_items("track", "spotify:track:demo1")
+                .library_items(SelectionKind::Track, "spotify:track:demo1")
                 .await
                 .unwrap();
             assert_eq!(
@@ -602,16 +601,9 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
         .await
         .is_err()
     );
+    assert_eq!(run(&engine, "playlistinfo").await, queue);
     assert_eq!(
-        execute(&engine, &words("playlistinfo").unwrap())
-            .await
-            .unwrap(),
-        queue
-    );
-    assert_eq!(
-        execute(&engine, &words("listplaylistinfo \"Demo Mix\"").unwrap())
-            .await
-            .unwrap(),
+        run(&engine, "listplaylistinfo \"Demo Mix\"").await,
         playlist
     );
     assert_eq!(engine.catalog.liked().await.unwrap().len(), 3);
@@ -623,13 +615,9 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
 #[tokio::test]
 async fn unliking_a_song_keeps_queue_and_playlists() {
     let (_dir, engine) = fixture().await;
-    execute(&engine, &words("playid 1").unwrap()).await.unwrap();
-    let queue = execute(&engine, &words("playlistinfo").unwrap())
-        .await
-        .unwrap();
-    let playlist = execute(&engine, &words("listplaylistinfo \"Demo Mix\"").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "playid 1").await;
+    let queue = run(&engine, "playlistinfo").await;
+    let playlist = run(&engine, "listplaylistinfo \"Demo Mix\"").await;
     let mut events = engine.events.subscribe();
     assert!(Command::NAMES.contains(&"rspc_library_remove"));
     assert!(
@@ -654,7 +642,11 @@ async fn unliking_a_song_keeps_queue_and_playlists() {
         b"library_removed: 1\n"
     );
     assert!(events.has_changed().unwrap());
-    assert!(events.borrow_and_update().contains_key("database"));
+    assert!(
+        events
+            .borrow_and_update()
+            .contains_key(&Subsystem::Database)
+    );
     assert_eq!(
         execute(
             &engine,
@@ -665,24 +657,15 @@ async fn unliking_a_song_keeps_queue_and_playlists() {
         b"library_removed: 0\n"
     );
     assert!(!events.has_changed().unwrap());
-    let liked = execute(&engine, &words("listallinfo \"Liked Songs\"").unwrap())
-        .await
-        .unwrap();
+    let liked = run(&engine, "listallinfo \"Liked Songs\"").await;
     assert!(
         !String::from_utf8(liked)
             .unwrap()
             .contains("spotify:track:demo1")
     );
+    assert_eq!(run(&engine, "playlistinfo").await, queue);
     assert_eq!(
-        execute(&engine, &words("playlistinfo").unwrap())
-            .await
-            .unwrap(),
-        queue
-    );
-    assert_eq!(
-        execute(&engine, &words("listplaylistinfo \"Demo Mix\"").unwrap())
-            .await
-            .unwrap(),
+        run(&engine, "listplaylistinfo \"Demo Mix\"").await,
         playlist
     );
     let playback = engine.playback().await;
@@ -693,10 +676,10 @@ async fn unliking_a_song_keeps_queue_and_playlists() {
 #[tokio::test]
 async fn rejected_seek_does_not_change_the_track_or_start_playback() {
     let (_dir, engine) = fixture().await;
-    execute(&engine, &words("playid 1").unwrap()).await.unwrap();
-    execute(&engine, &words("pause 1").unwrap()).await.unwrap();
+    run(&engine, "playid 1").await;
+    run(&engine, "pause 1").await;
     for command in ["seekid 2 NaN", "seekid 2 invalid", "seek 1 inf"] {
-        assert!(execute(&engine, &words(command).unwrap()).await.is_err());
+        assert!(try_run(&engine, command).await.is_err());
         let state = engine.playback().await;
         assert_eq!(state.entry.unwrap().id, 1, "{command}");
         assert!(!state.playing, "{command}");
@@ -707,7 +690,7 @@ async fn rejected_seek_does_not_change_the_track_or_start_playback() {
 async fn seeking_a_stopped_track_starts_playback() {
     let (_dir, engine) = fixture().await;
     for command in ["playid 1", "stop", "seekid 1 3"] {
-        execute(&engine, &words(command).unwrap()).await.unwrap();
+        run(&engine, command).await;
     }
     let state = engine.playback().await;
     assert!(state.playing && !state.stopped);
@@ -719,30 +702,30 @@ async fn seeking_a_stopped_track_starts_playback() {
 async fn boolean_modes_reject_oneshot() {
     let (_dir, engine) = fixture().await;
     for command in ["repeat oneshot", "random oneshot"] {
-        assert!(execute(&engine, &words(command).unwrap()).await.is_err());
+        assert!(try_run(&engine, command).await.is_err());
         let player = engine.player.lock().await;
         assert!(!player.repeat && !player.random);
     }
     for command in ["single oneshot", "consume oneshot"] {
-        execute(&engine, &words(command).unwrap()).await.unwrap();
+        run(&engine, command).await;
     }
     let player = engine.player.lock().await;
-    assert_eq!(player.single, 2);
-    assert!(player.queue.consume && player.queue.consume_oneshot);
+    assert_eq!(player.single, Mode::Oneshot);
+    assert_eq!(player.queue.consume, Mode::Oneshot);
 }
 
 #[tokio::test]
 async fn deleting_the_paused_song_keeps_its_replacement_paused() {
     let (_dir, engine) = fixture().await;
     for command in ["playid 1", "pause 1", "deleteid 1"] {
-        execute(&engine, &words(command).unwrap()).await.unwrap();
+        run(&engine, command).await;
     }
     let state = engine.playback().await;
     assert_eq!(state.entry.unwrap().id, 2);
     assert!(!state.playing && !state.stopped);
     assert_eq!(engine.player.lock().await.queue.entries.len(), 2);
     for command in ["seekcur 12", "pause 0"] {
-        execute(&engine, &words(command).unwrap()).await.unwrap();
+        run(&engine, command).await;
     }
     let resumed = engine.playback().await;
     assert_eq!(resumed.entry.unwrap().id, 2);
@@ -753,13 +736,9 @@ async fn deleting_the_paused_song_keeps_its_replacement_paused() {
 async fn queue_edits_are_saved_even_when_the_replacement_cannot_play() {
     let (_dir, engine) = fixture().await;
     engine.player.lock().await.queue.entries[1].track.uri = Some("unavailable:source".into());
-    execute(&engine, &words("playid 1").unwrap()).await.unwrap();
+    run(&engine, "playid 1").await;
     engine.flush().await.unwrap();
-    assert!(
-        execute(&engine, &words("deleteid 1").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(try_run(&engine, "deleteid 1").await.is_err());
     engine.flush().await.unwrap();
     let saved = super::super::queue::Queue::load(&engine.saved.queue_path).unwrap();
     assert_eq!(
@@ -807,7 +786,7 @@ async fn idle_cancellation_race(fragmented: bool) {
             // Let the server read part of the cancellation before the event wins.
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        engine.changed(vec!["player"]);
+        engine.changed(vec![Subsystem::Player]);
         for expected in ["changed: player\n", "OK\n"] {
             line.clear();
             tokio::time::timeout(std::time::Duration::from_secs(1), read.read_line(&mut line))
@@ -880,22 +859,16 @@ async fn queue_commands_preserve_ids_and_playback_state() {
     )
     .await
     .unwrap();
-    execute(&engine, &words("play 0").unwrap()).await.unwrap();
+    run(&engine, "play 0").await;
     let current = engine.player.lock().await.queue.current;
-    execute(&engine, &words("move 0 2").unwrap()).await.unwrap();
+    run(&engine, "move 0 2").await;
     assert_eq!(engine.player.lock().await.queue.current, current);
     assert!(engine.playback().await.playing);
-    execute(&engine, &words("pause 1").unwrap()).await.unwrap();
+    run(&engine, "pause 1").await;
     assert!(!engine.playback().await.playing);
-    execute(&engine, &words("setvol 42").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "setvol 42").await;
     assert_eq!(engine.playback().await.volume, 42);
-    assert!(
-        execute(&engine, &words("playid 99999").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(try_run(&engine, "playid 99999").await.is_err());
 }
 #[tokio::test]
 async fn unknown_commands_have_their_own_error() {
@@ -963,10 +936,8 @@ async fn playlist_load_honors_ranges() {
         ("4:99", vec![]),
         ("1:1", vec![]),
     ] {
-        execute(&engine, &words("clear").unwrap()).await.unwrap();
-        execute(&engine, &words("add spotify:track:demo3").unwrap())
-            .await
-            .unwrap();
+        run(&engine, "clear").await;
+        run(&engine, "add spotify:track:demo3").await;
         execute(
             &engine,
             &words(&format!("load \"Demo Mix\" {selection}")).unwrap(),
@@ -984,9 +955,7 @@ async fn playlist_load_honors_ranges() {
             .collect();
         assert_eq!(actual, expected, "load range {selection}");
     }
-    let before = execute(&engine, &words("playlistinfo").unwrap())
-        .await
-        .unwrap();
+    let before = run(&engine, "playlistinfo").await;
     for selection in ["2:1", "invalid", "0:invalid", "-1:"] {
         assert!(
             execute(
@@ -997,21 +966,14 @@ async fn playlist_load_honors_ranges() {
             .is_err(),
             "{selection}"
         );
-        assert_eq!(
-            execute(&engine, &words("playlistinfo").unwrap())
-                .await
-                .unwrap(),
-            before
-        );
+        assert_eq!(run(&engine, "playlistinfo").await, before);
     }
 }
 
 #[tokio::test]
 async fn playlist_save_supports_create_replace_and_append_modes() {
     let (_dir, engine) = fixture().await;
-    execute(&engine, &words("save Copy").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "save Copy").await;
     let songs = |name: &'static str| {
         let catalog = &engine.catalog;
         async move {
@@ -1021,48 +983,27 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
         }
     };
     let second = "spotify:track:demo2";
-    assert!(
-        execute(&engine, &words("save Copy").unwrap())
-            .await
-            .is_err()
-    );
-    assert!(
-        execute(&engine, &words("save Copy create").unwrap())
-            .await
-            .is_err()
-    );
-    execute(&engine, &words("clear").unwrap()).await.unwrap();
-    execute(&engine, &words("add spotify:track:demo2").unwrap())
-        .await
-        .unwrap();
-    let queue = execute(&engine, &words("playlistinfo").unwrap())
-        .await
-        .unwrap();
+    assert!(try_run(&engine, "save Copy").await.is_err());
+    assert!(try_run(&engine, "save Copy create").await.is_err());
+    run(&engine, "clear").await;
+    run(&engine, "add spotify:track:demo2").await;
+    let queue = run(&engine, "playlistinfo").await;
     let mut events = engine.events.subscribe();
     events.borrow_and_update();
-    execute(&engine, &words("save Copy replace").unwrap())
-        .await
-        .unwrap();
-    assert!(events.borrow_and_update().contains_key("stored_playlist"));
-    assert_eq!(songs("Copy").await, [second]);
-    execute(&engine, &words("save Copy append").unwrap())
-        .await
-        .unwrap();
-    assert_eq!(songs("Copy").await, [second; 2]);
-    assert_eq!(
-        execute(&engine, &words("playlistinfo").unwrap())
-            .await
-            .unwrap(),
-        queue
+    run(&engine, "save Copy replace").await;
+    assert!(
+        events
+            .borrow_and_update()
+            .contains_key(&Subsystem::StoredPlaylist)
     );
-    execute(&engine, &words("save Explicit create").unwrap())
-        .await
-        .unwrap();
+    assert_eq!(songs("Copy").await, [second]);
+    run(&engine, "save Copy append").await;
+    assert_eq!(songs("Copy").await, [second; 2]);
+    assert_eq!(run(&engine, "playlistinfo").await, queue);
+    run(&engine, "save Explicit create").await;
     assert_eq!(songs("Explicit").await, [second]);
-    execute(&engine, &words("clear").unwrap()).await.unwrap();
-    execute(&engine, &words("save Copy replace").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "clear").await;
+    run(&engine, "save Copy replace").await;
     assert!(
         engine
             .catalog
@@ -1071,9 +1012,7 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
             .unwrap()
             .is_empty()
     );
-    execute(&engine, &words("save Copy append").unwrap())
-        .await
-        .unwrap();
+    run(&engine, "save Copy append").await;
     assert!(
         engine
             .catalog
@@ -1088,9 +1027,7 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
 async fn playlist_save_rejects_invalid_modes() {
     let (_dir, engine) = fixture().await;
     let original = engine.catalog.playlist_tracks("Demo Mix").await.unwrap();
-    let queue = execute(&engine, &words("playlistinfo").unwrap())
-        .await
-        .unwrap();
+    let queue = run(&engine, "playlistinfo").await;
     let mut events = engine.events.subscribe();
     events.borrow_and_update();
     for command in [
@@ -1100,9 +1037,7 @@ async fn playlist_save_rejects_invalid_modes() {
         "save Missing append",
         "save \"Local Playlists/Missing\" invalid",
     ] {
-        let error = execute(&engine, &words(command).unwrap())
-            .await
-            .unwrap_err();
+        let error = try_run(&engine, command).await.unwrap_err();
         if command.ends_with("invalid") {
             assert!(error.to_string().contains("save mode"), "{error:#}");
             assert!(failure("save", 0, &error).starts_with("ACK [2@0] {save}"));
@@ -1112,12 +1047,7 @@ async fn playlist_save_rejects_invalid_modes() {
             original
         );
         assert!(engine.catalog.playlist_tracks("Missing").await.is_err());
-        assert_eq!(
-            execute(&engine, &words("playlistinfo").unwrap())
-                .await
-                .unwrap(),
-            queue
-        );
+        assert_eq!(run(&engine, "playlistinfo").await, queue);
         assert!(!events.has_changed().unwrap());
     }
 }

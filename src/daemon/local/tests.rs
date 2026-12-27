@@ -66,6 +66,47 @@ pub(in crate::daemon) fn unreachable_player(directory: &Path) -> Arc<Player> {
     Arc::new(expired_player(Settings::none(), lease, false))
 }
 
+struct FakeMpd {
+    dir: tempfile::TempDir,
+    address: PathBuf,
+    listener: Option<tokio::net::UnixListener>,
+}
+
+impl FakeMpd {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let address = dir.path().join("mpd.sock");
+        let listener = tokio::net::UnixListener::bind(&address).unwrap();
+        Self {
+            dir,
+            address,
+            listener: Some(listener),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            address: self.address.to_string_lossy().into_owned(),
+            ..Settings::default()
+        }
+    }
+
+    fn library(&self) -> Library {
+        Library::with_settings(self.settings())
+    }
+
+    fn expired_player(&self, active: bool) -> Player {
+        expired_player(self.settings(), self.dir.path().join("lease.json"), active)
+    }
+
+    fn serve(
+        &mut self,
+        commands: Vec<(&'static str, &'static str)>,
+    ) -> tokio::task::JoinHandle<()> {
+        scripted_peer(self.listener.take().unwrap(), commands)
+    }
+}
+
 fn scripted_peer(
     listener: tokio::net::UnixListener,
     commands: Vec<(&'static str, &'static str)>,
@@ -106,35 +147,23 @@ async fn spotify_plays_when_mpd_is_gone() {
 
 #[tokio::test]
 async fn handoff_reconnects_and_restores_output() {
-    let directory = tempfile::tempdir().unwrap();
-    let address = directory.path().join("mpd.sock");
-    let listener = tokio::net::UnixListener::bind(&address).unwrap();
-    let server = scripted_peer(
-        listener,
-        vec![
-            (
-                "listpartitions",
-                "partition: default\npartition: rspc\nOK\n",
-            ),
-            ("partition \"rspc\"", "OK\n"),
-            ("stop", "OK\n"),
-            ("partition \"default\"", "OK\n"),
-            ("moveoutput \"fixture\"", "OK\n"),
-            (
-                "outputs",
-                "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
-            ),
-            ("partition \"rspc\"", "OK\n"),
-        ],
-    );
-    let player = expired_player(
-        Settings {
-            address: address.to_string_lossy().into_owned(),
-            ..Settings::default()
-        },
-        directory.path().join("lease.json"),
-        true,
-    );
+    let mut mpd = FakeMpd::new();
+    let server = mpd.serve(vec![
+        (
+            "listpartitions",
+            "partition: default\npartition: rspc\nOK\n",
+        ),
+        ("partition \"rspc\"", "OK\n"),
+        ("stop", "OK\n"),
+        ("partition \"default\"", "OK\n"),
+        ("moveoutput \"fixture\"", "OK\n"),
+        (
+            "outputs",
+            "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
+        ),
+        ("partition \"rspc\"", "OK\n"),
+    ]);
+    let player = mpd.expired_player(true);
     tokio::time::timeout(Duration::from_secs(3), player.stop())
         .await
         .unwrap()
@@ -146,27 +175,15 @@ async fn handoff_reconnects_and_restores_output() {
 
 #[tokio::test]
 async fn controls_reconnect_in_the_owned_partition() {
-    let directory = tempfile::tempdir().unwrap();
-    let address = directory.path().join("mpd.sock");
-    let listener = tokio::net::UnixListener::bind(&address).unwrap();
-    let server = scripted_peer(
-        listener,
-        vec![
-            ("partition \"rspc\"", "OK\n"),
-            ("pause 1", "OK\n"),
-            ("ping", "OK\n"),
-            ("status", "state: pause\nvolume: 40\nelapsed: 2.000\nOK\n"),
-            ("currentsong", "file: fixture.flac\nOK\n"),
-        ],
-    );
-    let player = expired_player(
-        Settings {
-            address: address.to_string_lossy().into_owned(),
-            ..Settings::default()
-        },
-        directory.path().join("lease.json"),
-        true,
-    );
+    let mut mpd = FakeMpd::new();
+    let server = mpd.serve(vec![
+        ("partition \"rspc\"", "OK\n"),
+        ("pause 1", "OK\n"),
+        ("ping", "OK\n"),
+        ("status", "state: pause\nvolume: 40\nelapsed: 2.000\nOK\n"),
+        ("currentsong", "file: fixture.flac\nOK\n"),
+    ]);
+    let player = mpd.expired_player(true);
     tokio::time::timeout(Duration::from_secs(3), player.pause(true))
         .await
         .unwrap()
@@ -240,24 +257,16 @@ async fn reads_reconnect_but_writes_are_not_replayed() {
 
 #[tokio::test]
 async fn a_refused_library_request_keeps_the_connection() {
-    let directory = tempfile::tempdir().unwrap();
-    let address = directory.path().join("mpd.sock");
-    let listener = tokio::net::UnixListener::bind(&address).unwrap();
-    let library = Library::with_settings(Settings {
-        address: address.to_string_lossy().into_owned(),
-        ..Settings::default()
-    });
+    let mut mpd = FakeMpd::new();
+    let library = mpd.library();
     // The peer accepts only one connection.
-    let server = scripted_peer(
-        listener,
-        vec![
-            (
-                "albumart \"plain.flac\" 0",
-                "ACK [50@0] {albumart} No file exists\n",
-            ),
-            ("status", "volume: 40\nOK\n"),
-        ],
-    );
+    let server = mpd.serve(vec![
+        (
+            "albumart \"plain.flac\" 0",
+            "ACK [50@0] {albumart} No file exists\n",
+        ),
+        ("status", "volume: 40\nOK\n"),
+    ]);
     let artwork = library.artwork("albumart", "plain.flac", 0, DEFAULT_BINARY_LIMIT);
     assert!(artwork.await.unwrap_err().is::<CommandFailure>());
     assert!(library.wire.lock().await.is_some());
@@ -273,16 +282,11 @@ async fn library_listing_is_dropped_only_after_changes() {
         ("changed: stored_playlist\nOK\n", false),
         ("changed: stored_playlist\nchanged: database\nOK\n", true),
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        let address = directory.path().join("mpd.sock");
-        let listener = tokio::net::UnixListener::bind(&address).unwrap();
-        let library = Arc::new(Library::with_settings(Settings {
-            address: address.to_string_lossy().into_owned(),
-            ..Settings::default()
-        }));
+        let mut mpd = FakeMpd::new();
+        let library = Arc::new(mpd.library());
         *library.cached.lock().await = Some((Instant::now(), Arc::default()));
         let idle = "idle database stored_playlist update";
-        let server = scripted_peer(listener, vec![(idle, reply)]);
+        let server = mpd.serve(vec![(idle, reply)]);
         let (tx, mut updates) = mpsc::unbounded_channel();
         library.watch(tx);
         let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())

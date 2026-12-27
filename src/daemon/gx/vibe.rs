@@ -5,6 +5,7 @@ use super::{
     space::Position,
     vibe_text::{same_stem, without_fillers},
 };
+use crate::text::without_accents;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -211,32 +212,14 @@ pub fn plain(name: &str) -> String {
 /// Split into lowercase words without accents.
 pub fn words(text: &str) -> Vec<String> {
     let mut words = vec![String::new()];
-    for c in text.chars().flat_map(char::to_lowercase) {
+    for c in without_accents(&text.to_lowercase()).chars() {
         let word = words.last_mut().expect("there is always one");
         match c {
-            'à'..='å' | 'ā' | 'ă' | 'ą' => word.push('a'),
-            'æ' => word.push_str("ae"),
-            'ç' | 'ć' | 'č' => word.push('c'),
-            'ď' | 'đ' | 'ð' => word.push('d'),
-            'è'..='ë' | 'ē' | 'ę' | 'ě' => word.push('e'),
-            'ğ' => word.push('g'),
-            'ì'..='ï' | 'ī' | 'ı' => word.push('i'),
-            'ł' => word.push('l'),
-            'ñ' | 'ń' | 'ň' => word.push('n'),
-            'ò'..='ö' | 'ø' | 'ō' | 'ő' => word.push('o'),
-            'œ' => word.push_str("oe"),
-            'ř' => word.push('r'),
-            'ß' => word.push_str("ss"),
             // "A$AP Rocky"
-            'ś' | 'š' | 'ş' | 'ș' | '$' => word.push('s'),
-            'ť' | 'ț' => word.push('t'),
-            'ù'..='ü' | 'ū' | 'ů' | 'ű' => word.push('u'),
-            'ý' | 'ÿ' => word.push('y'),
-            'ź' | 'ż' | 'ž' => word.push('z'),
+            '$' => word.push('s'),
             '&' | '+' => words.extend(["and".to_owned(), String::new()]),
-            // Drop apostrophes and combining accents: "Guns N' Roses", "Destiny's
-            // Child".
-            '\'' | '’' | '‘' | '\u{300}'..='\u{36f}' => {}
+            // "Guns N' Roses", "Destiny's Child"
+            '\'' | '’' | '‘' => {}
             c if c.is_alphanumeric() => word.push(c),
             _ => words.push(String::new()),
         }
@@ -248,24 +231,12 @@ pub fn words(text: &str) -> Vec<String> {
 /// Whether the names differ by at most two typing errors.
 pub fn is_misspelling(a: &str, b: &str) -> bool {
     let (a, b) = (plain(a), plain(b));
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let slips = match a.len().max(b.len()) {
+    let slips = match a.chars().count().max(b.chars().count()) {
         0..4 => 0,
         4..9 => 1,
         _ => 2,
     };
-    if a.len().abs_diff(b.len()) > slips {
-        return false;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, from) in a.iter().enumerate() {
-        let mut corner = std::mem::replace(&mut row[0], i + 1);
-        for (j, to) in b.iter().enumerate() {
-            let cost = (corner + usize::from(from != to)).min(row[j].min(row[j + 1]) + 1);
-            corner = std::mem::replace(&mut row[j + 1], cost);
-        }
-    }
-    row[b.len()] <= slips
+    strsim::levenshtein(&a, &b) <= slips
 }
 
 /// Match whole words: "folk" matches "indie folk", but "rap" does not match
@@ -304,6 +275,10 @@ mod tests {
             ("A$AP Rocky", "asap rocky"),
             ("Guns N' Roses", "guns n roses"),
             ("Sigur Rós", "sigur ros"),
+            ("Ķīlis, Ģirts & Ľuboš Ŕ", "kilis girts and lubos r"),
+            ("Mötley Crüe", "motley crue"),
+            ("Røyksopp", "royksopp"),
+            ("Æon Łódź", "aeon lodz"),
         ] {
             assert_eq!(plain(a), plain(b));
         }

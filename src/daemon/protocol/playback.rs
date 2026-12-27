@@ -1,7 +1,8 @@
 //! Playback and its modes.
-use super::{Command, on_one_line, song};
+use super::{Command, song};
 use crate::{
-    daemon::{command_error::CommandError, engine::Engine},
+    daemon::{command_error::CommandError, engine::Engine, options::Mode},
+    fields::Fields,
     playback::Backend,
 };
 use anyhow::{Result, bail};
@@ -26,79 +27,68 @@ pub async fn pause(engine: &Engine, args: &[String]) -> Result<()> {
 
 pub async fn set_mode(engine: &Engine, command: Command, value: &str) -> Result<()> {
     let mode = match value {
-        "0" => 0,
-        "1" => 1,
-        "oneshot" if matches!(command, Command::Single | Command::Consume) => 2,
+        "0" => Mode::Off,
+        "1" => Mode::On,
+        "oneshot" if matches!(command, Command::Single | Command::Consume) => Mode::Oneshot,
         _ => bail!(CommandError::argument("invalid playback mode")),
     };
     let mut player = engine.player.lock().await;
     match command {
-        Command::Repeat => player.repeat = mode != 0,
-        Command::Random => player.random = mode != 0,
+        Command::Repeat => player.repeat = mode == Mode::On,
+        Command::Random => player.random = mode == Mode::On,
         Command::Single => player.single = mode,
-        _ => {
-            player.queue.consume = mode != 0;
-            player.queue.consume_oneshot = mode == 2;
-        }
+        _ => player.queue.consume = mode,
     }
     drop(player);
     engine.sync_pending().await;
-    engine.mark_dirty();
-    engine.changed(vec!["options"]);
+    engine.modes_changed();
     Ok(())
 }
 
 pub async fn status(engine: &Engine) -> String {
     let format = engine.local_format();
-    let p = engine.player.lock().await;
-    let state = p.playback();
-    let mode = if state.stopped {
-        "stop"
-    } else if state.playing {
-        "play"
-    } else {
-        "pause"
+    let player = engine.player.lock().await;
+    let queue = &player.queue;
+    let playback = player.playback();
+    let state = match (playback.stopped, playback.playing) {
+        (true, _) => "stop",
+        (false, true) => "play",
+        (false, false) => "pause",
     };
-    let single = if p.single == 2 {
-        "oneshot".into()
-    } else {
-        p.single.to_string()
-    };
-    let mut s = format!(
-        "partition: default\nvolume: {}\nrepeat: {}\nrandom: {}\nsingle: {}\nconsume: {}\nplaylist: {}\nplaylistlength: {}\nstate: {mode}\nelapsed: {:.3}\nduration: {:.3}\n",
-        state.volume,
-        u8::from(p.repeat),
-        u8::from(p.random),
-        single,
-        if p.queue.consume_oneshot {
-            "oneshot".to_owned()
-        } else {
-            u8::from(p.queue.consume).to_string()
-        },
-        p.queue.version,
-        p.queue.entries.len(),
-        state.position_ms as f64 / 1000.0,
-        state.entry.as_ref().map_or(0, |e| e.track.duration_ms) as f64 / 1000.0
-    );
-    if let Some(seconds) = engine.crossfade().filter(|seconds| *seconds > 0) {
-        s.push_str(&format!("xfade: {seconds}\n"));
+    let seconds = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
+    let song = playback.entry.as_ref().map(|entry| &entry.track);
+
+    let mut reply = Fields::default();
+    reply.add("partition", "default");
+    reply.add("volume", playback.volume);
+    reply.add("repeat", u8::from(player.repeat));
+    reply.add("random", u8::from(player.random));
+    reply.add("single", player.single);
+    reply.add("consume", queue.consume);
+    reply.add("playlist", queue.version);
+    reply.add("playlistlength", queue.entries.len());
+    reply.add("state", state);
+    reply.add("elapsed", seconds(playback.position_ms));
+    reply.add("duration", seconds(song.map_or(0, |song| song.duration_ms)));
+    if let Some(overlap) = engine.crossfade().filter(|seconds| *seconds > 0) {
+        reply.add("xfade", overlap);
     }
-    if let Some(i) = p.queue.cursor() {
-        s.push_str(&format!("song: {i}\nsongid: {}\n", p.queue.entries[i].id));
-        if let Some(index) = p.next_song_position(i)
-            && let Some(next) = p.queue.entries.get(index)
+    if let Some(index) = queue.cursor() {
+        reply.add("song", index);
+        reply.add("songid", queue.entries[index].id);
+        let next = player.next_song_position(index);
+        if let Some((index, next)) = next.and_then(|index| Some((index, queue.entries.get(index)?)))
         {
-            s.push_str(&format!("nextsong: {index}\nnextsongid: {}\n", next.id));
+            reply.add("nextsong", index);
+            reply.add("nextsongid", next.id);
         }
     }
-    if !state.stopped && matches!(p.backend, Some(Backend::Mpd)) {
-        s.push_str(&format);
+    if !playback.stopped && player.backend() == Some(Backend::Mpd) {
+        reply.extend(&format);
     }
-    let error = Some(state.error)
-        .filter(|error| !error.is_empty())
-        .or_else(|| engine.catalog.notice());
-    if let Some(error) = error {
-        s.push_str(&format!("error: {}\n", on_one_line(&error)));
+    let error = Some(playback.error).filter(|error| !error.is_empty());
+    if let Some(error) = error.or_else(|| engine.catalog.notice()) {
+        reply.add("error", error);
     }
-    s
+    reply.into_text()
 }

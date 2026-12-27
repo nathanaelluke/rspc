@@ -3,11 +3,6 @@ use crate::daemon::queue::Entry;
 use anyhow::Result;
 use std::fmt::Write as _;
 
-/// A value of a reply ends with its line.
-pub fn on_one_line(value: &str) -> String {
-    value.replace(['\n', '\r', '\0'], " ")
-}
-
 pub fn push_field(reply: &mut String, prefix: &str, value: &str) {
     reply.push_str(prefix);
     let mut start = 0;

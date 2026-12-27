@@ -202,6 +202,8 @@ fn spawn(mut command: Command, terminal: File) -> Result<Process> {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // Test runners launched under nohup or headless harnesses may ignore SIGHUP.
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
             Ok(())
         });
     }

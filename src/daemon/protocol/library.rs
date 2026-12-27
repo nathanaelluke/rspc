@@ -1,18 +1,21 @@
 //! Browsing, searching and artwork.
 use super::{
-    Command, arg, on_one_line,
+    Command, arg,
     reply::{fields, push_song},
 };
 use crate::{
     daemon::{
-        catalog::{CATALOG_PREFIX, Catalog},
+        Subsystem,
+        catalog::{Contents, Folder},
         command_error::CommandError,
         engine::Engine,
         filter,
         local::MAX_ARTWORK_CHUNK,
         queue::Entry,
     },
+    fields::on_one_line,
     model::TrackInfo,
+    spotify::connection::is_signed_out,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -37,7 +40,7 @@ pub async fn update(engine: &Engine, command: &str) -> String {
     if let Err(error) = engine.catalog.local.request(command).await {
         log::info!("MPD does not look for new files: {error:#}");
     }
-    engine.changed(vec!["database", "update"]);
+    engine.changed([Subsystem::Database, Subsystem::Update]);
     "updating_db: 1\n".into()
 }
 
@@ -90,68 +93,37 @@ pub async fn browse(engine: &Engine, command: Command, args: &[String]) -> Resul
     let catalog = &engine.catalog;
     let path = args.get(1).map_or("", String::as_str);
     if command == Command::ListAllInfo {
-        return Ok(list_songs(engine, catalog.selection_tracks(path).await?).await);
+        return Ok(list_songs(engine, catalog.resolve_recursively(path).await?).await);
     }
-    let text = match path {
-        "" | "/" if command == Command::ListAll => {
+    let contents = match Folder::parse(path)? {
+        Some(Folder::Top) if command == Command::ListAll => {
             let tracks = catalog.library_tracks().await?;
             let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
-            fields("file: ", uris)
+            return Ok(fields("file: ", uris));
         }
-        "" | "/" => fields(
-            "directory: ",
-            [
-                "Liked Songs",
-                "Recently Played",
-                "Playlists",
-                "Albums",
-                "Artists",
-                "People",
-                "Local Files",
-                "Local Playlists",
-            ],
-        ),
-        "Playlists" => fields(
-            "directory: Playlists/",
-            catalog.playlist_names().await?.keys(),
-        ),
-        "Local Playlists" => fields("playlist: ", catalog.local.playlists().await?),
-        "Albums" => {
-            let names = catalog.tags("Album", "").await?;
-            fields("directory: ", Catalog::library_directories("album", names))
+        Some(Folder::LocalPlaylists) => {
+            return Ok(fields("playlist: ", catalog.local.playlists().await?));
         }
-        "Artists" => {
-            let names = catalog.tags("Artist", "").await?;
-            fields("directory: ", Catalog::library_directories("artist", names))
+        Some(Folder::LocalFiles(path)) => {
+            let recursive = command == Command::ListAll;
+            catalog.local.browse(path, recursive).await?
         }
-        "Liked Songs" if command == Command::LsInfo => {
-            // The interface loads this folder on launch. Without a login it is
-            // empty, which is no error for people who use local music.
-            let tracks = match catalog.liked().await {
-                Err(error) if crate::spotify::connection::is_signed_out(&error) => vec![],
-                tracks => tracks?,
-            };
-            return Ok(list_songs(engine, tracks).await);
+        Some(folder) => {
+            let is_first = folder == Folder::Liked && command == Command::LsInfo;
+            match Box::pin(catalog.open(&folder)).await {
+                // The interface loads this folder on launch. Without a login it is
+                // empty, which is no error for people who use local music.
+                Err(error) if is_first && is_signed_out(&error) => Contents::default(),
+                contents => contents?,
+            }
         }
-        _ => {
-            let (directories, tracks) = if path == "People" || path.starts_with("People/") {
-                catalog.browse_people(path).await?
-            } else if path.starts_with(CATALOG_PREFIX) {
-                catalog.browse_catalog(path).await?
-            } else if path == "Local Files" || path.starts_with("Local Files/") {
-                let folder = path.strip_prefix("Local Files/").unwrap_or("");
-                let found = catalog
-                    .local
-                    .browse(folder, command == Command::ListAll)
-                    .await?;
-                (found.directories, found.tracks)
-            } else {
-                (Vec::new(), catalog.resolve(path).await?)
-            };
-            fields("directory: ", directories) + &list_songs(engine, tracks).await
-        }
+        None => Contents {
+            directories: Vec::new(),
+            songs: catalog.resolve(path).await?,
+        },
     };
-    Ok(text)
+    let songs = list_songs(engine, contents.songs).await;
+    Ok(fields("directory: ", contents.directories) + &songs)
 }
 
 pub async fn artwork(engine: &Engine, args: &[String], limit: usize) -> Result<Vec<u8>> {

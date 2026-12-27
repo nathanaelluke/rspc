@@ -56,8 +56,7 @@ const FETCH_ALBUM: &str = "fetch_album";
 
 impl TagBrowserPane {
     pub fn new(root_tag: Tag, target_pane: PaneType, separator: Option<String>, ctx: &Ctx) -> Self {
-        let paged_artists =
-            root_tag == Tag::Artist && ctx.supported_commands.contains("rspc_artist_albums");
+        let paged_artists = root_tag == Tag::Artist && ctx.supports_artist_albums();
         Self {
             paged_artists,
             artist_pages: HashMap::new(),
@@ -254,8 +253,7 @@ impl Pane for TagBrowserPane {
                 self.request_root(ctx);
             }
             UiEvent::Reconnected => {
-                self.paged_artists = self.root_tag == Tag::Artist
-                    && ctx.supported_commands.contains("rspc_artist_albums");
+                self.paged_artists = self.root_tag == Tag::Artist && ctx.supports_artist_albums();
                 self.initialized = true;
                 self.request_root(ctx);
             }

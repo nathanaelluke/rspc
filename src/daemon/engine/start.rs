@@ -1,8 +1,11 @@
 //! Starting a song.
-use super::{Engine, PlayTarget, player::Phase, player::VolumeSource};
+use super::{
+    Engine, PlayTarget,
+    player::{Phase, Source, VolumeSource},
+};
 use crate::{
     daemon::{
-        local,
+        Subsystem, local,
         queue::{Entry, POSITION_OUT_OF_RANGE},
     },
     playback::Backend,
@@ -73,7 +76,7 @@ impl Engine {
         self.gx.playback_taken_over();
         let left = {
             let mut p = self.player.lock().await;
-            if p.is_stopped() || p.external {
+            if p.is_stopped() || p.is_external() {
                 p.shuffle = None;
             } else if matches!(target, PlayTarget::Shuffled(_))
                 && let Some(shuffle) = &mut p.shuffle
@@ -82,7 +85,7 @@ impl Engine {
             }
             // Resuming at a position continues the same play.
             let resumed = position_ms > 0 && p.queue.current == Some(entry.id);
-            let left = if resumed { None } else { p.leaving() };
+            let left = if resumed { None } else { p.leave_song() };
             p.queue.current = Some(entry.id);
             p.phase = match output {
                 Output::Silent => Phase::Playing,
@@ -91,9 +94,10 @@ impl Engine {
             p.set_position(position_ms);
             p.setup_time = started.elapsed();
             p.error.clear();
-            p.external = false;
-            p.backend = Some(backend);
-            p.request = output.request();
+            p.source = Source::Rspc {
+                backend,
+                request: output.request(),
+            };
             if let Some(volume) = volume {
                 p.set_volume(volume, Instant::now());
             }
@@ -109,7 +113,7 @@ impl Engine {
             return Err(error);
         }
         self.sync_pending().await;
-        self.changed(vec!["player"]);
+        self.changed([Subsystem::Player]);
         Ok(())
     }
 
@@ -124,7 +128,7 @@ impl Engine {
         let request = soloist.reserve(uri, entry.track.duration_ms)?;
         let local = self.local.player.read().await.clone();
         if let Some(local) = local {
-            if self.player.lock().await.backend == Some(Backend::Mpd)
+            if self.player.lock().await.backend() == Some(Backend::Mpd)
                 && let Some(latest) = local.mixer_volume().await
             {
                 *volume = Some(latest);

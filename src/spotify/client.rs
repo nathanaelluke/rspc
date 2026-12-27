@@ -6,7 +6,9 @@ use super::protocol::playback_settings::{
     Field, FieldValue, GetSettingsRequest, GetSettingsResponse, WriteUserSettingValueRequest,
     field_value,
 };
-use librespot_core::{Error, SpotifyId, error::ErrorKind, session::Session};
+use super::request::ApiError;
+use crate::fields::Fields;
+use librespot_core::{SpotifyId, session::Session};
 use librespot_protocol::playlist4_external::{ListChanges, SelectedListContent};
 use protobuf::Message;
 use reqwest::{Method, StatusCode};
@@ -22,12 +24,9 @@ pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-pub fn diagnostics() -> String {
-    format!(
-        "spotify_requests: {}\nspotify_requests_refused: {}\n",
-        REQUESTS.load(Ordering::Relaxed),
-        REFUSED.load(Ordering::Relaxed)
-    )
+pub fn diagnostics(fields: &mut Fields) {
+    fields.add("spotify_requests", REQUESTS.load(Ordering::Relaxed));
+    fields.add("spotify_requests_refused", REFUSED.load(Ordering::Relaxed));
 }
 
 /// Which servers get the requests.
@@ -43,6 +42,26 @@ impl Servers {
             search: "https://api-partner.spotify.com/pathfinder/v2/query".into(),
         }
     }
+}
+
+/// Which login a request needs. This only matters if Soloist's is used, which
+/// cannot read everything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Account,
+    /// The one that `rspc login --catalog` saves.
+    Library,
+    /// None. The web player's works for everyone.
+    Public,
+    Search,
+}
+
+struct Call<'a> {
+    method: Method,
+    url: String,
+    content_type: &'a str,
+    body: bytes::Bytes,
+    login: Login,
 }
 
 pub struct Client {
@@ -112,14 +131,14 @@ impl Client {
             Authentication::Soloist(auth) => auth.username().to_owned(),
         }
     }
-    async fn base_url(&self) -> Result<String, Error> {
+    async fn base_url(&self) -> Result<String, ApiError> {
         match (&self.servers.catalog, &self.auth) {
             (Some(server), _) => Ok(server.clone()),
-            (None, Authentication::Catalog(session)) => session.spclient().base_url().await,
-            (None, _) => Err(Error::unavailable("Spotify's server is not known")),
+            (None, Authentication::Catalog(session)) => Ok(session.spclient().base_url().await?),
+            (None, _) => Err(ApiError::unreachable("Spotify's server is not known")),
         }
     }
-    pub async fn prepare(&self) -> Result<(), Error> {
+    pub async fn prepare(&self) -> Result<(), ApiError> {
         if let Authentication::Soloist(auth) = &self.auth {
             let (private, public) = tokio::join!(auth.private(self), auth.public(self));
             private?;
@@ -128,22 +147,27 @@ impl Client {
         Ok(())
     }
 
-    pub async fn get(&self, path: &str, content_type: &str) -> Result<Vec<u8>, Error> {
+    pub async fn get(
+        &self,
+        path: &str,
+        content_type: &str,
+        login: Login,
+    ) -> Result<Vec<u8>, ApiError> {
         let base = self.base_url().await?;
-        self.send(
-            Method::GET,
-            &format!("{base}{path}"),
+        self.send(Call {
+            method: Method::GET,
+            url: format!("{base}{path}"),
             content_type,
-            Vec::new(),
-            false,
-        )
+            body: bytes::Bytes::new(),
+            login,
+        })
         .await
     }
 
     pub async fn extended_metadata(
         &self,
         request: &librespot_protocol::extended_metadata::BatchedEntityRequest,
-    ) -> Result<librespot_protocol::extended_metadata::BatchedExtensionResponse, Error> {
+    ) -> Result<librespot_protocol::extended_metadata::BatchedExtensionResponse, ApiError> {
         let bytes = self
             .post(
                 "/extended-metadata/v0/extended-metadata",
@@ -163,7 +187,7 @@ impl Client {
         set: &str,
         token: &str,
         limit: i32,
-    ) -> Result<PageResponse, Error> {
+    ) -> Result<PageResponse, ApiError> {
         let request = PageRequest {
             username: self.username(),
             set: set.to_owned(),
@@ -181,7 +205,7 @@ impl Client {
         Ok(PageResponse::parse_from_bytes(&bytes)?)
     }
 
-    pub async fn collection_write(&self, request: &WriteRequest) -> Result<(), Error> {
+    pub async fn collection_write(&self, request: &WriteRequest) -> Result<(), ApiError> {
         self.post(
             "/collection/v2/write",
             COLLECTION_TYPE,
@@ -195,7 +219,7 @@ impl Client {
         &self,
         id: &SpotifyId,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Result<SelectedListContent, ApiError> {
         self.list_changes(
             &format!("/playlist/v2/playlist/{}/changes", id.to_base62()?),
             changes,
@@ -206,7 +230,7 @@ impl Client {
     pub async fn rootlist_changes(
         &self,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Result<SelectedListContent, ApiError> {
         let path = format!("{}/changes", self.rootlist_path());
         self.list_changes(&path, changes).await
     }
@@ -220,7 +244,7 @@ impl Client {
         &self,
         path: &str,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Result<SelectedListContent, ApiError> {
         // Playlist-v2 uses this content type even though its body is protobuf.
         // No transport retry: an ambiguous response can otherwise duplicate edits.
         // Only an explicit authorization refusal may use the optional login.
@@ -235,7 +259,7 @@ impl Client {
     }
 
     /// How many seconds songs overlap on this Spotify account.
-    pub async fn crossfade(&self) -> Result<u8, Error> {
+    pub async fn crossfade(&self) -> Result<u8, ApiError> {
         let bytes = self
             .post(
                 "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/GetSettings",
@@ -248,13 +272,13 @@ impl Client {
             )
             .await?;
         crossfade_seconds(&GetSettingsResponse::parse_from_bytes(&bytes)?)
-            .ok_or_else(|| Error::unavailable("Spotify did not report its crossfade setting"))
+            .ok_or_else(|| ApiError::unreachable("Spotify did not report its crossfade setting"))
     }
 
     /// Set how long songs overlap, for every player of this Spotify account
     /// that follows its playback settings. Zero turns the overlap off and keeps
     /// the length that is stored.
-    pub async fn set_crossfade(&self, seconds: u8) -> Result<(), Error> {
+    pub async fn set_crossfade(&self, seconds: u8) -> Result<(), ApiError> {
         self.post(
             "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/WriteUserSettingValue",
             "application/x-protobuf",
@@ -265,7 +289,7 @@ impl Client {
     }
 
     /// Songs that Spotify would add to a playlist with these ones.
-    pub async fn more_like(&self, songs: &[&str], count: usize) -> Result<Value, Error> {
+    pub async fn more_like(&self, songs: &[&str], count: usize) -> Result<Value, ApiError> {
         let body = json!({"trackIDs": songs, "trackSkipIDs": songs, "numResults": count});
         let bytes = self
             .post(
@@ -277,15 +301,20 @@ impl Client {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    async fn post(&self, path: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn post(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, ApiError> {
         let base = self.base_url().await?;
-        self.send(
-            Method::POST,
-            &format!("{base}{path}"),
+        self.send(Call {
+            method: Method::POST,
+            url: format!("{base}{path}"),
             content_type,
-            body,
-            false,
-        )
+            body: body.into(),
+            login: Login::Account,
+        })
         .await
     }
 
@@ -294,103 +323,79 @@ impl Client {
         name: &str,
         hash: &str,
         variables: Value,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, ApiError> {
         let body = serde_json::to_vec(&json!({
             "operationName": name, "variables": variables,
             "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}},
         }))?;
         let bytes = self
-            .send(
-                Method::POST,
-                &self.servers.search,
-                "application/json;charset=UTF-8",
-                body,
-                true,
-            )
+            .send(Call {
+                method: Method::POST,
+                url: self.servers.search.clone(),
+                content_type: "application/json;charset=UTF-8",
+                body: body.into(),
+                login: Login::Search,
+            })
             .await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    async fn send(
-        &self,
-        method: Method,
-        url: &str,
-        content_type: &str,
-        body: Vec<u8>,
-        search: bool,
-    ) -> Result<Vec<u8>, Error> {
+    async fn send(&self, call: Call<'_>) -> Result<Vec<u8>, ApiError> {
         self.check_cooldown().await?;
-        let body = bytes::Bytes::from(body);
-        let credentials = match &self.auth {
-            #[cfg(test)]
-            Authentication::Fixture => RequestAuth {
-                access: "fixture-access".into(),
-                client: None,
-                source: Source::Catalog,
-            },
-            Authentication::Catalog(session) => Self::catalog_auth(session).await?,
-            Authentication::Soloist(auth) if search || public_profile(url) => {
-                match auth.public(self).await {
-                    Ok(credentials) => credentials,
-                    Err(error) if error.kind != ErrorKind::ResourceExhausted => {
-                        match self.fallback().await? {
-                            Some(session) => Self::catalog_auth(&session).await?,
-                            None => return Err(error),
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Authentication::Soloist(_) if following_list(url) => {
-                let session = self.fallback().await?.ok_or_else(|| {
-                    Error::permission_denied("Run rspc login --catalog to see who you follow")
-                })?;
-                Self::catalog_auth(&session).await?
-            }
-            Authentication::Soloist(auth) => auth.private(self).await?,
-        };
-        let mut result = self
-            .send_authenticated(
-                method.clone(),
-                url,
-                content_type,
-                body.clone(),
-                search,
-                &credentials,
-            )
-            .await;
+        let credentials = self.credentials(call.login).await?;
+        let mut result = self.send_as(&call, &credentials).await;
         // A 401 refuses the login before anything happens, so writes are safe too.
-        if matches!(&result, Err(error) if error.kind == ErrorKind::Unauthenticated)
+        if matches!(result, Err(ApiError::Status(StatusCode::UNAUTHORIZED)))
             && let Authentication::Soloist(auth) = &self.auth
             && let Some(refreshed) = auth.replace(self, &credentials).await?
         {
-            result = self
-                .send_authenticated(
-                    method.clone(),
-                    url,
-                    content_type,
-                    body.clone(),
-                    search,
-                    &refreshed,
-                )
-                .await;
+            result = self.send_as(&call, &refreshed).await;
         }
         // A 403 is a definite authorization refusal. Never repeat an ambiguous
         // write (timeouts, disconnects or server failures) with another grant.
-        if matches!(&result, Err(error) if error.kind == ErrorKind::PermissionDenied)
+        if matches!(result, Err(ApiError::Status(StatusCode::FORBIDDEN)))
             && self.is_paired()
-            && !following_list(url)
+            && call.login != Login::Library
             && let Some(session) = self.fallback().await?
         {
             let credentials = Self::catalog_auth(&session).await?;
-            return self
-                .send_authenticated(method, url, content_type, body, search, &credentials)
-                .await;
+            return self.send_as(&call, &credentials).await;
         }
         result
     }
 
-    async fn catalog_auth(session: &Session) -> Result<RequestAuth, Error> {
+    async fn credentials(&self, login: Login) -> Result<RequestAuth, ApiError> {
+        let auth = match &self.auth {
+            #[cfg(test)]
+            Authentication::Fixture => {
+                return Ok(RequestAuth {
+                    access: "fixture-access".into(),
+                    client: None,
+                    source: Source::Catalog,
+                });
+            }
+            Authentication::Catalog(session) => return Self::catalog_auth(session).await,
+            Authentication::Soloist(auth) => auth,
+        };
+        match login {
+            Login::Account => auth.private(self).await,
+            Login::Library => {
+                let session = self.fallback().await?.ok_or_else(|| {
+                    ApiError::other("Run rspc login --catalog to see who you follow")
+                })?;
+                Self::catalog_auth(&session).await
+            }
+            Login::Public | Login::Search => match auth.public(self).await {
+                Err(error) if !matches!(error, ApiError::Limited) => match self.fallback().await? {
+                    Some(session) => Self::catalog_auth(&session).await,
+                    None => Err(error),
+                },
+                result => result,
+            },
+        }
+    }
+
+    async fn catalog_auth(session: &Session) -> Result<RequestAuth, ApiError> {
         Ok(RequestAuth {
             access: session.login5().auth_token().await?.access_token,
             client: session
@@ -403,7 +408,7 @@ impl Client {
         })
     }
 
-    async fn fallback(&self) -> Result<Option<Session>, Error> {
+    async fn fallback(&self) -> Result<Option<Session>, ApiError> {
         let mut cache = self.fallback.lock().await;
         if let Some(session) = &cache.session
             && !session.is_invalid()
@@ -416,56 +421,42 @@ impl Client {
         cache.retry_at = Some(Instant::now() + Duration::from_secs(30));
         cache.session = super::connection::catalog_fallback(&self.username())
             .await
-            .map_err(|_| Error::unavailable("The login for the library could not connect"))?;
+            .map_err(|_| ApiError::unreachable("The login for the library could not connect"))?;
         Ok(cache.session.clone())
     }
 
-    async fn send_authenticated(
-        &self,
-        method: Method,
-        url: &str,
-        content_type: &str,
-        body: bytes::Bytes,
-        search: bool,
-        auth: &RequestAuth,
-    ) -> Result<Vec<u8>, Error> {
+    async fn send_as(&self, call: &Call<'_>, auth: &RequestAuth) -> Result<Vec<u8>, ApiError> {
         let mut request = super::http()
-            .request(method, url)
+            .request(call.method.clone(), &call.url)
             .bearer_auth(&auth.access)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .header(reqwest::header::ACCEPT, content_type)
-            .body(body);
+            .header(reqwest::header::CONTENT_TYPE, call.content_type)
+            .header(reqwest::header::ACCEPT, call.content_type)
+            .body(call.body.clone());
         if let Some(token) = &auth.client {
             request = request.header("client-token", confidential(token)?);
         }
-        if search {
+        if call.login == Login::Search {
+            // The search server only answers apps that it knows.
+            let app = match auth.source {
+                Source::Public => "WebPlayer",
+                _ => "Win32_x86_64",
+            };
+            let version = librespot_core::version::spotify_semantic_version();
             request = request
-                .header(
-                    "app-platform",
-                    if auth.source == Source::Public {
-                        "WebPlayer"
-                    } else {
-                        "Win32_x86_64"
-                    },
-                )
-                .header(
-                    "spotify-app-version",
-                    librespot_core::version::spotify_semantic_version(),
-                );
+                .header("app-platform", app)
+                .header("spotify-app-version", version);
         }
         self.execute(request).await
     }
 
-    async fn check_cooldown(&self) -> Result<(), Error> {
+    async fn check_cooldown(&self) -> Result<(), ApiError> {
         if self
             .cooldown
             .lock()
             .await
             .is_some_and(|until| Instant::now() < until)
         {
-            return Err(Error::resource_exhausted(
-                "Spotify is limiting requests; try again in a moment",
-            ));
+            return Err(ApiError::Limited);
         }
         Ok(())
     }
@@ -473,13 +464,13 @@ impl Client {
     pub(super) async fn response(
         &self,
         request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<reqwest::Response, ApiError> {
         self.check_cooldown().await?;
         REQUESTS.fetch_add(1, Ordering::Relaxed);
         let response = request
             .send()
             .await
-            .map_err(|error| Error::unavailable(error.without_url()))?;
+            .map_err(|error| ApiError::unreachable(error.without_url()))?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -500,15 +491,12 @@ impl Client {
         Ok(response)
     }
 
-    async fn execute(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
+    async fn execute(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, ApiError> {
         let response = self.response(request).await?;
         let status = response.status();
         if !status.is_success() {
             // Never include upstream response bodies: login errors can contain credentials.
-            return Err(Error::new(
-                error_kind(status),
-                format!("Spotify HTTP {status}"),
-            ));
+            return Err(ApiError::from(status));
         }
         read_body(response, MAX_RESPONSE_BYTES).await
     }
@@ -558,9 +546,9 @@ fn crossfade_request(seconds: u8) -> WriteUserSettingValueRequest {
     }
 }
 
-pub(super) fn confidential(value: &str) -> Result<reqwest::header::HeaderValue, Error> {
+pub(super) fn confidential(value: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
     let mut header = reqwest::header::HeaderValue::from_str(value)
-        .map_err(|_| Error::invalid_argument("Invalid Spotify authentication header"))?;
+        .map_err(|_| ApiError::other("Invalid Spotify authentication header"))?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -568,34 +556,25 @@ pub(super) fn confidential(value: &str) -> Result<reqwest::header::HeaderValue, 
 pub(super) async fn read_body(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Vec<u8>, ApiError> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(Error::data_loss("Spotify response exceeds its size limit"));
+        return Err(ApiError::other("Spotify response exceeds its size limit"));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| Error::unavailable(error.without_url()))?
+        .map_err(|error| ApiError::unreachable(error.without_url()))?
     {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(Error::data_loss("Spotify response exceeds its size limit"));
+            return Err(ApiError::other("Spotify response exceeds its size limit"));
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-
-fn public_profile(url: &str) -> bool {
-    url.contains("/user-profile-view/") && !following_list(url)
-}
-fn following_list(url: &str) -> bool {
-    url.split('?')
-        .next()
-        .is_some_and(|path| path.ends_with("/following") || path.ends_with("/followers"))
 }
 
 pub(super) fn retry_after(header: &str) -> Option<Duration> {
@@ -606,18 +585,6 @@ pub(super) fn retry_after(header: &str) -> Option<Duration> {
     (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
         .to_std()
         .ok()
-}
-
-pub(super) fn error_kind(status: StatusCode) -> ErrorKind {
-    match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Unauthenticated,
-        StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
-        StatusCode::NOT_FOUND => ErrorKind::NotFound,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceExhausted,
-        StatusCode::PRECONDITION_FAILED => ErrorKind::FailedPrecondition,
-        status if status.is_client_error() => ErrorKind::InvalidArgument,
-        _ => ErrorKind::Unavailable,
-    }
 }
 
 #[cfg(test)]
@@ -666,7 +633,7 @@ mod tests {
             .execute(super::super::http().post(url))
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+        assert!(matches!(error, ApiError::Limited));
         server.await.unwrap();
         // This address is deliberately unusable. A request during the cooldown
         // must return the rate-limit error before touching the network.
@@ -674,7 +641,7 @@ mod tests {
             .execute(super::super::http().get("http://127.0.0.1:1/other"))
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+        assert!(matches!(error, ApiError::Limited));
         assert!(
             client
                 .cooldown
@@ -695,7 +662,10 @@ mod tests {
             .await
             .unwrap_err();
         server.await.unwrap();
-        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(matches!(
+            error,
+            ApiError::Status(StatusCode::SERVICE_UNAVAILABLE)
+        ));
         assert!(error.to_string().contains("503"));
         assert!(!error.to_string().contains("private-account-details"));
     }
@@ -711,7 +681,7 @@ mod tests {
             .await
             .unwrap_err();
         server.await.unwrap();
-        assert_eq!(error.kind, ErrorKind::DataLoss);
+        assert!(matches!(error, ApiError::Other(_)));
     }
 
     #[tokio::test]
@@ -723,7 +693,7 @@ mod tests {
         let reply = super::super::http().get(url).send().await.unwrap();
         let error = read_body(reply, 4).await.unwrap_err();
         server.await.unwrap();
-        assert_eq!(error.kind, ErrorKind::DataLoss);
+        assert!(matches!(error, ApiError::Other(_)));
     }
 
     #[test]

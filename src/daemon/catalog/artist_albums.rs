@@ -1,8 +1,5 @@
 //! The releases of an artist, page by page and without their songs.
-use super::{
-    Catalog, TrackInfo,
-    views::{Gate, KnownAlbum, Prepared},
-};
+use super::{Catalog, TrackInfo, folder::ARTIST_ALBUM, views::KnownAlbum};
 use crate::{
     model::{ArtistAlbum, ArtistAlbumPage},
     spotify::{
@@ -11,9 +8,10 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures::FutureExt;
 use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 
 const MAX_ALBUMS: usize = 100_000;
@@ -30,54 +28,38 @@ pub(super) struct ArtistPage {
 }
 
 impl Catalog {
-    async fn prepared_artist_page(&self, key: &(String, usize)) -> Option<ArtistPage> {
-        let mut pages = self.views.artist_pages.lock().await;
-        let page = pages.get(key).filter(|page| page.is_fresh())?;
-        Some(page.value.clone())
-    }
-
     pub(super) async fn spotify_artist_page(
         self: &Arc<Self>,
         name: &str,
         offset: usize,
     ) -> Result<ArtistPage> {
         let key = (name.to_owned(), offset);
-        if let Some(page) = self.prepared_artist_page(&key).await {
+        if let Some(page) = self.views.artist_pages.fresh(&key).await {
             return Ok(page);
         }
         let Some(id) = self.artist_id(name).await? else {
             return Ok(ArtistPage::default());
         };
-        let version = self.views.artists_version.load(Ordering::Relaxed);
-        let list = ArtistAlbums(id.clone());
-        let reply = self.read(&PageOf { list, offset }).await?;
-        // This starts after the request, so that a cached page never waits for a
-        // refresh in the background.
-        let gate = self.gates.get(Gate::ArtistPage(name.into(), offset)).await;
-        let _guard = gate.lock().await;
-        if let Some(page) = self.prepared_artist_page(&key).await {
-            return Ok(page);
-        }
-        let next = offset + PAGE_SIZE;
-        let page = ArtistPage {
-            id,
-            albums: reply
-                .items
-                .iter()
-                .map(|album| summary(name, album))
-                .collect(),
-            album_ids: reply.items.iter().map(|album| album.id.clone()).collect(),
-            next: (next < reply.total).then_some(next),
-            total: reply.total,
+        let load = async {
+            let list = ArtistAlbums(id.clone());
+            let reply = self.read(&PageOf { list, offset }).await?;
+            let next = offset + PAGE_SIZE;
+            let albums = reply.items.iter();
+            let page = ArtistPage {
+                id,
+                albums: albums.clone().map(|album| summary(name, album)).collect(),
+                album_ids: albums.map(|album| album.id.clone()).collect(),
+                next: (next < reply.total).then_some(next),
+                total: reply.total,
+            };
+            self.keep_albums(reply.items).await;
+            Ok(page)
         };
-        self.know_albums(reply.items).await;
-        let mut pages = self.views.artist_pages.lock().await;
-        if version == self.views.artists_version.load(Ordering::Relaxed) {
-            pages.insert(key, Prepared::new(page.clone()), 1);
-        }
-        Ok(page)
+        // This does not wait for a refresh in the background, because an old
+        // reply is there at once.
+        self.views.artist_pages.prepare(&key, load.boxed()).await
     }
-    pub(super) async fn know_albums(&self, albums: Vec<Album>) {
+    pub(super) async fn keep_albums(&self, albums: Vec<Album>) {
         let mut known = self.views.albums.lock().await;
         known.extend(albums.into_iter().map(|album| {
             let songs = KnownAlbum {
@@ -136,7 +118,7 @@ impl Catalog {
             let Entry::Vacant(album) = albums.entry(key) else {
                 continue;
             };
-            let mut uri = url::Url::parse("rspc://artist-album/local")?;
+            let mut uri = url::Url::parse(&format!("{ARTIST_ALBUM}local"))?;
             uri.query_pairs_mut()
                 .append_pair("artist", name)
                 .append_pair("album", &track.album)
@@ -179,12 +161,18 @@ impl Catalog {
     }
 }
 
+/// The ID of the album at this URI, if Spotify has it.
+pub(super) fn spotify_id(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix(ARTIST_ALBUM)?.strip_prefix("spotify/")?;
+    id.split(['/', '?']).next()
+}
+
 fn original_date(track: &TrackInfo) -> &str {
     track.tag("OriginalDate").next().unwrap_or_default()
 }
 
 fn summary(artist: &str, album: &Album) -> ArtistAlbum {
-    let mut uri = url::Url::parse("rspc://artist-album/").expect("static album URI");
+    let mut uri = url::Url::parse(ARTIST_ALBUM).expect("static album URI");
     uri.set_path(&format!("/spotify/{}", album.id));
     uri.query_pairs_mut().append_pair("artist", artist);
     ArtistAlbum {

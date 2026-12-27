@@ -19,8 +19,6 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [mpd git];
   cargoBuildFlags = ["-p" "rspc" "-p" "rspc-ui"];
   cargoTestFlags = ["--workspace"];
-  # These read the website, which is not part of the package.
-  checkFlags = ["--skip=website_"];
   preCheck = ''
     export RUST_TEST_THREADS=1
     export RSPC_TEST_BINARY="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/rspc"

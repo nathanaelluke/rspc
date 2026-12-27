@@ -3,12 +3,52 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Whether playback stops after a song, or removes it from the queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "u8", into = "u8")]
+pub enum Mode {
+    #[default]
+    Off,
+    On,
+    /// Only for one song.
+    Oneshot,
+}
+impl From<u8> for Mode {
+    fn from(number: u8) -> Self {
+        match number {
+            0 => Self::Off,
+            1 => Self::On,
+            _ => Self::Oneshot,
+        }
+    }
+}
+impl From<Mode> for u8 {
+    fn from(mode: Mode) -> Self {
+        mode as Self
+    }
+}
+impl From<bool> for Mode {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+/// As in MPD's protocol.
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "0",
+            Self::On => "1",
+            Self::Oneshot => "oneshot",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub repeat: bool,
     pub random: bool,
-    pub single: u8,
+    pub single: Mode,
     /// Unset until a player reports a volume or the user sets one.
     pub volume: Option<u8>,
     /// The volume was last used with MPD, which may have been turned down since.
@@ -20,30 +60,11 @@ pub fn path(queue: &Path) -> PathBuf {
 }
 
 impl Options {
-    /// An unreadable settings file is replaced by the defaults.
     pub fn load(path: &Path) -> Self {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) {
-                    log::warn!("could not read playback settings: {error}");
-                }
-                return Self::default();
-            }
-        };
-        match serde_json::from_slice::<Self>(&bytes) {
-            Ok(options) => Self {
-                single: options.single.min(2),
-                volume: options.volume.map(|volume| volume.min(100)),
-                ..options
-            },
-            Err(error) => {
-                log::warn!("ignoring unreadable playback settings: {error}");
-                Self::default()
-            }
+        let options: Self = crate::paths::read_json_or_default(path);
+        Self {
+            volume: options.volume.map(|volume| volume.min(100)),
+            ..options
         }
     }
 
@@ -65,7 +86,7 @@ mod tests {
         let options = Options {
             repeat: true,
             random: true,
-            single: 2,
+            single: Mode::Oneshot,
             volume: Some(30),
             mpd_volume: true,
         };
@@ -73,7 +94,7 @@ mod tests {
         assert_eq!(Options::load(&file), options);
         std::fs::write(&file, "{\"repeat\":true,\"volume\":250,\"single\":9}").unwrap();
         assert_eq!(Options::load(&file).volume, Some(100));
-        assert_eq!(Options::load(&file).single, 2);
+        assert_eq!(Options::load(&file).single, Mode::Oneshot);
         std::fs::write(&file, "{\"repeat\":tr").unwrap();
         assert_eq!(Options::load(&file), Options::default());
     }

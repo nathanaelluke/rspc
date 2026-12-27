@@ -161,6 +161,32 @@ impl Ctx {
         self.liked_song_uris.borrow_mut().take();
     }
 
+    pub(crate) fn is_rspc(&self) -> bool {
+        self.supported_commands.contains("rspc_identity")
+    }
+
+    pub(crate) fn supports_gx(&self) -> bool {
+        self.supported_commands.contains("rspc_gx")
+    }
+
+    pub(crate) fn supports_artist_albums(&self) -> bool {
+        self.supported_commands.contains("rspc_artist_albums")
+    }
+
+    pub(crate) fn supports_selection_info(&self) -> bool {
+        self.supported_commands.contains("rspc_selection_info")
+    }
+
+    pub(crate) fn supports_liked_songs(&self) -> bool {
+        self.supported_commands.contains("rspc_library_add")
+            || self.supported_commands.contains("rspc_library_remove")
+    }
+
+    pub(crate) fn supports_saved_library(&self) -> bool {
+        self.supported_commands.contains("rspc_library_items")
+            && self.supported_commands.contains("rspc_library_update")
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "crossbeam returns the unsent event"

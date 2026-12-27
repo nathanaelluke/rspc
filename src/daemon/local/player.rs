@@ -7,10 +7,12 @@ use super::{
         status_volume, tracks,
     },
 };
+use crate::fields::Fields;
+use crate::paths::read_json_or_default;
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -23,16 +25,6 @@ pub(super) struct Lease {
     pub(super) origin: String,
     pub(super) enabled: bool,
     pub(super) volume: Option<u8>,
-}
-pub(super) async fn read_lease(path: &Path) -> Option<Lease> {
-    let result = match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(anyhow::Error::from),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => Err(error.into()),
-    };
-    result
-        .inspect_err(|error| log::warn!("cannot tell which MPD output rspc borrowed: {error:#}"))
-        .ok()
 }
 pub(super) struct PlayerState {
     pub(super) wire: Wire,
@@ -65,7 +57,7 @@ impl Player {
         wire.enter(PARTITION).await?;
         let mut monitor = Wire::open_player(&settings).await?;
         let lease_path = crate::paths::state().join("mpd-output-lease.json");
-        let lease = read_lease(&lease_path).await;
+        let lease = read_json_or_default(&lease_path);
         let (done, _) = watch::channel(false);
         let player = Arc::new(Self {
             settings,
@@ -506,11 +498,9 @@ impl Player {
         }
         self.done.send_replace(true);
     }
-    pub fn diagnostics(&self) -> String {
-        format!(
-            "mpd_connected: {}\nmpd_partition: {PARTITION}\n",
-            u8::from(!self.invalid())
-        )
+    pub fn diagnostics(&self, fields: &mut Fields) {
+        fields.add("mpd_connected", u8::from(!self.invalid()));
+        fields.add("mpd_partition", PARTITION);
     }
 }
 impl Drop for Player {

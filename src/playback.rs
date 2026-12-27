@@ -19,6 +19,11 @@ impl Backend {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Next,
+    Previous,
+}
 #[derive(Debug)]
 pub struct AudioUpdate {
     pub backend: Backend,

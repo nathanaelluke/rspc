@@ -1,9 +1,13 @@
 //! A client's connection: reading commands, lists of them, and waiting for
 //! changes.
-use super::{ClientState, Command, on_one_line, reply::fields, words};
-use crate::daemon::{
-    command_error::{Code, code},
-    engine::Engine,
+use super::{ClientState, Command, reply::fields, words};
+use crate::{
+    daemon::{
+        Subsystem,
+        command_error::{Code, code},
+        engine::Engine,
+    },
+    fields::on_one_line,
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Arc};
@@ -76,7 +80,7 @@ pub(super) async fn idle(
         let changed = events.news(subsystems);
         if !changed.is_empty() {
             write
-                .write_all(fields("changed: ", changed).as_bytes())
+                .write_all(fields("changed: ", changed.into_iter().map(Subsystem::name)).as_bytes())
                 .await?;
             write.write_all(b"OK\n").await?;
             return Ok(true);
@@ -107,8 +111,8 @@ pub(super) async fn idle(
 
 /// How often each subsystem has changed, and what the client knows of it.
 pub(super) struct Events {
-    latest: watch::Receiver<HashMap<&'static str, u64>>,
-    seen: HashMap<&'static str, u64>,
+    latest: watch::Receiver<HashMap<Subsystem, u64>>,
+    seen: HashMap<Subsystem, u64>,
 }
 impl Events {
     fn new(engine: &Engine) -> Self {
@@ -116,19 +120,18 @@ impl Events {
         let seen = latest.borrow_and_update().clone();
         Self { latest, seen }
     }
-    /// The changes since the last call. Without names, all but rspc's own, as
-    /// other clients may not accept unknown ones.
-    fn news(&mut self, names: &[String]) -> Vec<&'static str> {
+    /// The changes since the last call. Without names, all that MPD has as well.
+    fn news(&mut self, names: &[String]) -> Vec<Subsystem> {
         let latest = self.latest.borrow_and_update();
         let mut changed = Vec::new();
-        for (name, count) in latest.iter() {
+        for (&subsystem, &count) in latest.iter() {
             let wanted = if names.is_empty() {
-                !name.starts_with("rspc_")
+                subsystem.is_mpds()
             } else {
-                names.iter().any(|wanted| wanted == name)
+                names.iter().any(|wanted| wanted == subsystem.name())
             };
-            if wanted && self.seen.insert(name, *count).unwrap_or(0) != *count {
-                changed.push(*name);
+            if wanted && self.seen.insert(subsystem, count).unwrap_or(0) != count {
+                changed.push(subsystem);
             }
         }
         changed

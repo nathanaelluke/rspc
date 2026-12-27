@@ -1,7 +1,7 @@
 //! Playlist reads, folder filtering and account-scoped rootlist caching.
 mod edit;
 use super::super::{
-    client::Client,
+    client::{Client, Login},
     records::{Page, Playlist},
     request::{self, Window},
 };
@@ -52,9 +52,8 @@ async fn fetch(
         window.offset,
         window.limit
     );
-    let body = request::read(|| client.get(&path, "application/x-protobuf"))
-        .await
-        .map_err(request::upstream)?;
+    let body =
+        request::read(|| client.get(&path, "application/x-protobuf", Login::Account)).await?;
     Ok(SelectedListContent::parse_from_bytes(&body)?)
 }
 async fn complete(client: &Client, target: Target<'_>) -> anyhow::Result<SelectedListContent> {
@@ -116,27 +115,6 @@ async fn root(client: &Client, fresh: bool) -> anyhow::Result<Arc<SelectedListCo
     *cached = Some((Instant::now(), Arc::clone(&value)));
     Ok(value)
 }
-/// Folder names are form-encoded: a space is a "+".
-fn decoded(text: &str) -> String {
-    let input = text.replace('+', " ");
-    let bytes = input.as_bytes();
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let hex = |byte: u8| (byte as char).to_digit(16).map(|n| n as u8);
-        if bytes[pos] == b'%'
-            && pos + 2 < bytes.len()
-            && let (Some(a), Some(b)) = (hex(bytes[pos + 1]), hex(bytes[pos + 2]))
-        {
-            result.push(a * 16 + b);
-            pos += 3;
-            continue;
-        }
-        result.push(bytes[pos]);
-        pos += 1;
-    }
-    String::from_utf8_lossy(&result).into_owned()
-}
 fn visible(list: &SelectedListContent, rules: &PlaylistExclusions) -> Vec<usize> {
     let mut stack: Vec<(String, bool)> = Vec::new();
     let mut output = Vec::new();
@@ -144,7 +122,7 @@ fn visible(list: &SelectedListContent, rules: &PlaylistExclusions) -> Vec<usize>
         match row.uri().strip_prefix("spotify:start-group:") {
             Some(folder) => {
                 let (id, label) = folder.split_once(':').unwrap_or((folder, ""));
-                let label = decoded(label);
+                let label = crate::text::form_decoded(label).unwrap_or_default();
                 let path = stack
                     .last()
                     .map_or_else(|| label.clone(), |(parent, _)| format!("{parent}/{label}"));

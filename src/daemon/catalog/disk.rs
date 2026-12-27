@@ -12,20 +12,9 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Catalog {
-    /// Drop prepared views that are too old to be shown again, and return the
-    /// memory that preparing the library needed for a moment.
+    /// Drop prepared views that are too old to be shown again.
     pub async fn trim_memory(&self) {
-        self.views
-            .artists
-            .lock()
-            .await
-            .retain(|view| view.is_fresh());
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let _ = tokio::task::spawn_blocking(|| {
-            // SAFETY: malloc_trim is thread-safe and takes only a padding size.
-            unsafe { libc::malloc_trim(0) }
-        })
-        .await;
+        self.views.artists.drop_outdated().await;
     }
 
     /// Remove pages nobody has needed for a month, and caches of accounts that

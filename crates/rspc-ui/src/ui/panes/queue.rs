@@ -878,7 +878,7 @@ impl Pane for QueuePane {
                     );
                 }
                 CommonAction::Sort { .. } | CommonAction::ReverseSort => {
-                    status_warn!("Open a playlist or album to sort its songs");
+                    status_warn!("{}", crate::ui::browser::SORT_UNAVAILABLE_MSG);
                 }
                 CommonAction::Rate {
                     kind: RateKind::Value(value),

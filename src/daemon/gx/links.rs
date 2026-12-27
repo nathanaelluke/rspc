@@ -2,6 +2,7 @@
 //! recommendations. Songs with many common links point the same way, even
 //! without a direct link.
 use rand::{Rng, SeedableRng, rngs::SmallRng};
+use std::hash::Hasher;
 
 /// More dimensions did not improve the results.
 pub const DIMENSIONS: usize = 128;
@@ -127,12 +128,11 @@ pub fn rarity(songs: usize, members: usize) -> f32 {
     (1.0 + songs as f32 / members.max(1) as f32).ln()
 }
 
-/// A random row derived from the name (FNV-1a).
+/// A random row that is always the same for a name.
 fn random(name: &str) -> Row {
-    let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut hasher = fnv::FnvHasher::default();
+    hasher.write(name.as_bytes());
+    let mut rng = SmallRng::seed_from_u64(hasher.finish());
     let size = (DIMENSIONS as f32).sqrt().recip();
     std::array::from_fn(|_| if rng.random::<bool>() { size } else { -size })
 }

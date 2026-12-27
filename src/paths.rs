@@ -1,7 +1,8 @@
 //! Shared XDG paths and private-file persistence for the launcher and daemon.
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use std::{
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -25,14 +26,36 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)?;
     let metadata = path.symlink_metadata()?;
-    // geteuid has no preconditions and does not retain pointers into Rust memory.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     anyhow::ensure!(
         metadata.is_dir() && metadata.uid() == uid,
         "rspc's folders must belong to you and not be links"
     );
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+/// The contents of a file, or `None` if there is no such file.
+pub fn read_if_exists(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+/// What a JSON file contains. An unreadable file counts as missing.
+pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let read = || {
+        let Some(bytes) = read_if_exists(path)? else {
+            return Ok(T::default());
+        };
+        Ok::<_, anyhow::Error>(serde_json::from_slice(&bytes)?)
+    };
+    read().unwrap_or_else(|error| {
+        log::warn!("ignoring unreadable {}: {error}", path.display());
+        T::default()
+    })
 }
 pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     replace_private_file(path, |file| file.write_all(bytes))
@@ -70,7 +93,7 @@ fn replace_private_file(
 pub fn limit_log(path: &Path, max_bytes: u64) -> Result<()> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_file() || metadata.len() <= max_bytes {

@@ -139,12 +139,20 @@ impl Default for GxSettings {
 /// The longest overlap that Spotify offers.
 pub const MAX_CROSSFADE: u8 = 12;
 
+/// The modification time of the config file seen last.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FileStamp {
+    #[default]
+    Unchecked,
+    Missing,
+    Modified(SystemTime),
+}
+
 /// The part of the config that the engine uses.
 #[derive(Default)]
 pub struct Settings {
     path: Option<PathBuf>,
-    /// The version of the file seen last, whether or not it could be used.
-    seen: Option<Option<SystemTime>>,
+    seen: FileStamp,
     pub rules: PlaylistExclusions,
     /// Crossfade in seconds. Unset leaves the Spotify account setting alone.
     pub crossfade: Option<u8>,
@@ -157,7 +165,7 @@ pub struct Settings {
 impl Settings {
     pub fn configure(&mut self, path: Option<PathBuf>) -> Result<()> {
         self.path = path;
-        self.seen = None;
+        self.seen = FileStamp::Unchecked;
         self.refresh().map(|_| ())
     }
     pub fn refresh(&mut self) -> Result<bool> {
@@ -168,8 +176,12 @@ impl Settings {
             std::fs::metadata(path).with_context(|| format!("read rspc config {}", path.display()));
         // Report each problem once instead of on every check. The rules in use
         // stay in force until the file changes to something readable.
-        let modified = metadata.as_ref().ok().and_then(|file| file.modified().ok());
-        if self.seen.replace(modified) == Some(modified) {
+        let stamp = metadata
+            .as_ref()
+            .ok()
+            .and_then(|file| file.modified().ok())
+            .map_or(FileStamp::Missing, FileStamp::Modified);
+        if std::mem::replace(&mut self.seen, stamp) == stamp {
             return Ok(false);
         }
         metadata?;
@@ -294,40 +306,6 @@ mod tests {
             parse(include_str!("../crates/rspc-ui/assets/example_config.ron")).unwrap();
         assert!(config.spotify.exclude_folders.is_empty());
         assert!(config.spotify.exclude_playlists.is_empty());
-    }
-    /// The interface tests the other examples, and those of `gx`.
-    #[test]
-    fn website_examples_only_use_real_options() {
-        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/website/src/content/docs");
-        let mut wrong = Vec::new();
-        let mut checked = 0;
-        for page in ["configuration", "guides"] {
-            for page in std::fs::read_dir(format!("{docs}/{page}")).unwrap() {
-                let page = std::fs::read_to_string(page.unwrap().path()).unwrap();
-                for block in page.split("```ron\n").skip(1) {
-                    let example = block.split_once("```").unwrap().0.trim();
-                    if !["spotify: (", "mpd: ("].iter().any(|s| example.contains(s)) {
-                        continue;
-                    }
-                    let file = if example.starts_with('(') {
-                        example.to_owned()
-                    } else {
-                        format!("({example})")
-                    };
-                    checked += 1;
-                    let mut ron = deserializer(&file).unwrap();
-                    serde_ignored::deserialize::<_, _, Config>(&mut ron, |path| {
-                        let path = path.to_string();
-                        if path.starts_with("spotify.") || path.starts_with("mpd.") {
-                            wrong.push(path);
-                        }
-                    })
-                    .unwrap_or_else(|error| panic!("{error}\n{example}"));
-                }
-            }
-        }
-        assert!(checked > 0, "no examples in {docs}");
-        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

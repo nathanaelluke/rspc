@@ -64,7 +64,7 @@ impl OutputsModal {
             }
         };
         if !supported {
-            if ctx.supported_commands.contains("rspc_identity") {
+            if ctx.is_rspc() {
                 status_info!("Output controls are unavailable in shared mode. Use rspc --local.");
             } else {
                 status_info!("Output controls are unavailable on this MPD connection.");
@@ -139,7 +139,7 @@ impl Modal for OutputsModal {
             .border_style(ctx.config.as_border_style())
             .title_alignment(ratatui::prelude::Alignment::Center)
             .title("Outputs");
-        let block = if ctx.supported_commands.contains("rspc_identity") {
+        let block = if ctx.is_rspc() {
             block.title_bottom(" Read only · use rspc --local to change MPD outputs ")
         } else {
             block

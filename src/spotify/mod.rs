@@ -18,7 +18,10 @@ mod request;
 
 pub use account::Account;
 use anyhow::Result;
-pub(crate) use catalog::collection::CollectionEdit;
+pub(crate) use catalog::{
+    collection::{CollectionEdit, CollectionKind, NOT_LIKABLE},
+    discovery as discover,
+};
 pub(crate) use request::ApiError;
 use std::sync::OnceLock;
 
@@ -63,40 +66,4 @@ pub fn http() -> &'static reqwest::Client {
             .build()
             .unwrap()
     })
-}
-/// Requests for GX. Each is one round trip, except for `banned`.
-pub mod discover {
-    use super::{catalog::discovery, connection};
-    use anyhow::Result;
-    pub use discovery::{BATCH, Circle, Facts, Neighbors};
-    use std::collections::HashMap;
-
-    pub async fn facts(uris: &[String]) -> Result<HashMap<String, Facts>> {
-        let session = connection::current().await?;
-        discovery::facts(&session, uris).await
-    }
-    pub async fn neighbors(artists: &[String]) -> Result<HashMap<String, Neighbors>> {
-        let session = connection::current().await?;
-        discovery::neighbors(&session, artists).await
-    }
-    pub async fn circles(artists: &[String]) -> Result<HashMap<String, Circle>> {
-        let session = connection::current().await?;
-        discovery::circles(&session, artists).await
-    }
-    pub async fn album_songs(albums: &[String]) -> Result<HashMap<String, Vec<String>>> {
-        let session = connection::current().await?;
-        discovery::album_songs(&session, albums).await
-    }
-    pub async fn username() -> Result<String> {
-        let session = connection::current().await?;
-        Ok(session.username())
-    }
-    pub async fn more_like(songs: &[String]) -> Result<Vec<String>> {
-        let session = connection::current().await?;
-        discovery::more_like(&session, songs).await
-    }
-    pub async fn banned() -> Result<Vec<String>> {
-        let session = connection::current().await?;
-        discovery::banned(&session).await
-    }
 }

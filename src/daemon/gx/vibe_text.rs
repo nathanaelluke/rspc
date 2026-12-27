@@ -5,6 +5,8 @@ use super::{
     tags::{is_genre_word, is_mood},
     vibe::{is_misspelling, words},
 };
+use rust_stemmers::{Algorithm, Stemmer};
+use std::sync::LazyLock;
 
 /// The parts of a Vibe text.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -156,24 +158,9 @@ pub fn without_fillers(term: &str) -> String {
 
 /// Whether two words share a stem: "driving" and "drive", "rainy" and "rain".
 pub fn same_stem(a: &str, b: &str) -> bool {
-    fn stem(mut word: &str) -> &str {
-        let ends = ["ing", "ies", "es", "ed", "er", "e", "s", "y"];
-        while let Some(stem) = (ends.iter())
-            .filter_map(|end| word.strip_suffix(end))
-            .find(|stem| stem.chars().count() > 2)
-        {
-            word = stem;
-            // "running" and "run"
-            let mut letters = stem.char_indices().rev();
-            if let (Some((at, last)), Some((_, before))) = (letters.next(), letters.next())
-                && last == before
-                && at > 2
-            {
-                word = &stem[..at];
-            }
-        }
-        word
-    }
+    static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
+    // The stem of "rainy" is "raini".
+    let stem = |word| STEMMER.stem(word).trim_end_matches('i').to_owned();
     a == b || stem(a) == stem(b)
 }
 

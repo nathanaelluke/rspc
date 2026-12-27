@@ -6,7 +6,7 @@ use super::{
     picker,
     regions::{self, View},
 };
-use crate::daemon::protocol::on_one_line;
+use crate::fields::Fields;
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc};
@@ -101,41 +101,37 @@ impl Gx {
     }
 
     /// Omit song titles and the typed vibe, which may name a person.
-    pub fn diagnostics(&self) -> String {
-        let (galaxy, inputs, mut lines) = {
+    pub fn diagnostics(&self, fields: &mut Fields) {
+        let (galaxy, inputs) = {
             let state = self.state();
             let saved = &state.saved;
             let waiting: usize = state.orders.iter().map(|order| order.count).sum();
-            let lines = format!(
-                "gx_endless: {}\ngx_working: {}\ngx_searching: {}\ngx_waiting: {waiting}\ngx_planned: {}\ngx_vibe: {}\ngx_vibe_unknown: {}\ngx_problem: {}\n",
-                u8::from(saved.endless),
-                u8::from(state.working),
-                u8::from(state.search.running),
-                saved.planned.len(),
-                u8::from(!saved.inputs.sound.is_empty()),
-                u8::from(state.search.no_match.is_some()),
-                on_one_line(state.problem.as_deref().unwrap_or_default()),
-            );
-            (state.map.galaxy.clone(), saved.inputs.clone(), lines)
+            fields.add("gx_endless", u8::from(saved.endless));
+            fields.add("gx_working", u8::from(state.working));
+            fields.add("gx_searching", u8::from(state.search.running));
+            fields.add("gx_waiting", waiting);
+            fields.add("gx_planned", saved.planned.len());
+            fields.add("gx_vibe", u8::from(!saved.inputs.sound.is_empty()));
+            fields.add("gx_vibe_unknown", u8::from(state.search.no_match.is_some()));
+            fields.add("gx_problem", state.problem.as_deref().unwrap_or_default());
+            (state.map.galaxy.clone(), saved.inputs.clone())
         };
-        for (name, text) in [
-            ("released", &inputs.released),
-            ("plays", &inputs.plays),
-            ("listeners", &inputs.listeners),
-            ("heard", &inputs.heard),
-            ("known", &inputs.known),
-            ("songs", &inputs.songs),
-        ] {
-            lines += &format!("gx_{name}: {}\n", on_one_line(text));
-        }
+        fields.add("gx_released", &inputs.released);
+        fields.add("gx_plays", &inputs.plays);
+        fields.add("gx_listeners", &inputs.listeners);
+        fields.add("gx_heard", &inputs.heard);
+        fields.add("gx_known", &inputs.known);
+        fields.add("gx_songs", &inputs.songs);
         let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
             let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
             (galaxy.stars.len(), galaxy.unheard(), fit)
         });
-        format!("{lines}gx_map: {songs}\ngx_map_new: {new}\ngx_new_that_fit: {fit}\n")
+        fields.add("gx_map", songs);
+        fields.add("gx_map_new", new);
+        fields.add("gx_new_that_fit", fit);
     }
 
-    /// Each star encodes x, y, heard, matches, then one region index per view.
+    /// The map as JSON.
     pub fn stars(&self) -> Arc<str> {
         let (galaxy, inputs, version) = {
             let state = self.state();
@@ -167,40 +163,41 @@ impl Gx {
     }
     fn map_json(galaxy: &Galaxy, inputs: &Inputs, version: u64) -> String {
         #[derive(Serialize)]
-        struct Stars<'a> {
+        struct Map<'a> {
             version: u64,
             regions: HashMap<&'a str, &'a [regions::Region]>,
-            stars: Vec<[i32; 8]>,
+            stars: Vec<ShownStar>,
+        }
+        #[derive(Serialize)]
+        struct ShownStar {
+            /// From -1000 to 1000, like `y`.
+            x: i32,
+            y: i32,
+            heard: bool,
+            /// The song fits the text boxes.
+            matches: bool,
+            /// The index of its region in each of `View::ALL`.
+            regions: [Option<usize>; View::ALL.len()],
         }
         let criteria = Self::criteria(inputs);
         let filter = picker::Filter::new(galaxy, &criteria);
         let views = View::ALL.map(|view| galaxy.division(view));
         let small = |v: f32| (v * 1000.0).round() as i32;
-        let stars: Vec<_> = galaxy
-            .stars
-            .iter()
-            .enumerate()
-            .map(|(i, star)| {
-                let region = |view: usize| views[view].1[i].map_or(-1, |region| region as i32);
-                [
-                    small(star.at[0]),
-                    small(star.at[1]),
-                    i32::from(star.heard.is_some()),
-                    i32::from(filter.allows(star) && picker::wanted(&criteria, star)),
-                    region(0),
-                    region(1),
-                    region(2),
-                    region(3),
-                ]
-            })
-            .collect();
+        let stars = galaxy.stars.iter().enumerate();
+        let stars = stars.map(|(index, star)| ShownStar {
+            x: small(star.at[0]),
+            y: small(star.at[1]),
+            heard: star.heard.is_some(),
+            matches: filter.allows(star) && picker::wanted(&criteria, star),
+            regions: std::array::from_fn(|view| views[view].1[index]),
+        });
         let regions = views.iter().map(|(regions, _)| regions.as_slice());
         let names = View::ALL.map(View::name);
-        let shown = Stars {
+        let map = Map {
             version,
             regions: names.into_iter().zip(regions).collect(),
-            stars,
+            stars: stars.collect(),
         };
-        serde_json::to_string(&shown).expect("numbers and names are valid JSON")
+        serde_json::to_string(&map).expect("numbers and names are valid JSON")
     }
 }

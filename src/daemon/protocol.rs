@@ -9,13 +9,18 @@ mod queue;
 mod reply;
 mod server;
 
-use super::{command_error::CommandError, engine::Engine, gx, queue::Queue};
-use crate::spotify::CollectionEdit;
+use super::{
+    command_error::CommandError,
+    engine::{Change, Engine},
+    gx,
+};
+use crate::{playback::Direction, spotify::CollectionEdit};
 use anyhow::{Context, Result, ensure};
 use commands::Command;
 pub use connection::serve;
+use queue::By;
 use reply::fields;
-pub use reply::{on_one_line, song};
+pub use reply::song;
 
 const MIN_BINARY_LIMIT: usize = 64;
 const MAX_BINARY_LIMIT: usize = 8_400_896;
@@ -88,8 +93,8 @@ impl ClientState {
             Command::PlayId => engine.play_id(arg(args, 1)?.parse()?).await?,
             Command::Pause => playback::pause(engine, args).await?,
             Command::Stop => engine.stop().await,
-            Command::Next => engine.next(false).await?,
-            Command::Previous => engine.next(true).await?,
+            Command::Next => engine.skip(Direction::Next).await?,
+            Command::Previous => engine.skip(Direction::Previous).await?,
             Command::Seek => {
                 let position = arg(args, 1)?.parse()?;
                 let seconds = arg(args, 2)?.parse()?;
@@ -102,11 +107,15 @@ impl ClientState {
             }
             Command::SeekCur => {
                 let time = arg(args, 1)?;
+                let seconds = time.parse()?;
                 let relative = time.starts_with(['+', '-']);
-                engine.seek(time.parse()?, relative).await?;
+                let to = if relative { Change::By } else { Change::To };
+                engine.seek(to(seconds)).await?;
             }
-            Command::SetVol => engine.volume(arg(args, 1)?.parse()?, false).await,
-            Command::Volume => engine.volume(arg(args, 1)?.parse()?, true).await,
+            Command::SetVol => {
+                engine.volume(Change::To(arg(args, 1)?.parse()?)).await;
+            }
+            Command::Volume => engine.volume(Change::By(arg(args, 1)?.parse()?)).await,
             Command::Repeat | Command::Random | Command::Single | Command::Consume => {
                 playback::set_mode(engine, command, arg(args, 1)?).await?;
             }
@@ -126,12 +135,12 @@ impl ClientState {
             }
             Command::AddId => return queue::add_id(engine, args).await,
             Command::Clear => engine.clear_queue().await,
-            Command::Delete => queue::delete(engine, args, false).await?,
-            Command::DeleteId => queue::delete(engine, args, true).await?,
-            Command::Move => queue::move_songs(engine, args, false).await?,
-            Command::MoveId => queue::move_songs(engine, args, true).await?,
-            Command::Swap => queue::swap(engine, args, false).await?,
-            Command::SwapId => queue::swap(engine, args, true).await?,
+            Command::Delete => queue::delete(engine, args, By::Position).await?,
+            Command::DeleteId => queue::delete(engine, args, By::Id).await?,
+            Command::Move => queue::move_songs(engine, args, By::Position).await?,
+            Command::MoveId => queue::move_songs(engine, args, By::Id).await?,
+            Command::Swap => queue::swap(engine, args, By::Position).await?,
+            Command::SwapId => queue::swap(engine, args, By::Id).await?,
             Command::Shuffle => queue::shuffle(engine, args).await?,
 
             Command::List => return library::tags(engine, args).await,
@@ -150,11 +159,11 @@ impl ClientState {
             }
             Command::ListPlaylistInfo => return playlists::songs(engine, args).await,
             Command::Load => playlists::load(engine, args).await?,
+            Command::Save => playlists::save(engine, args).await?,
             Command::PlaylistAdd
             | Command::PlaylistDelete
             | Command::PlaylistMove
             | Command::PlaylistClear
-            | Command::Save
             | Command::Rename
             | Command::Rm => playlists::edit(engine, command, args).await?,
 
@@ -301,23 +310,6 @@ fn range(text: &str, len: usize) -> Result<(usize, usize)> {
             .checked_add(1)
             .context(CommandError::argument("queue position is too large"))?;
         Ok((start, end))
-    }
-}
-
-fn queue_index(queue: &Queue, text: &str, by_id: bool) -> Result<usize> {
-    if by_id {
-        queue.index(text.parse()?)
-    } else {
-        Ok(text.parse()?)
-    }
-}
-
-fn queue_range(queue: &Queue, text: &str, by_id: bool) -> Result<(usize, usize)> {
-    if by_id {
-        let index = queue.index(text.parse()?)?;
-        Ok((index, index + 1))
-    } else {
-        range(text, queue.entries.len())
     }
 }
 

@@ -3,7 +3,6 @@
 use super::{
     find::prefer_local_tracks,
     replies::{Reply, VERSIONS},
-    views::Gate,
     *,
 };
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
         records::{Album, Page, Playlist, Profile},
     },
 };
-use std::time::{Duration, Instant};
+use std::{sync::atomic::Ordering, time::Duration};
 
 pub(super) const DAY: u64 = 24 * 60 * 60;
 
@@ -28,6 +27,10 @@ pub(super) fn offline() -> (tempfile::TempDir, Arc<Catalog>) {
     let account = Account::spotify(None);
     let catalog = Catalog::new(account, Some(dir.path().join("cache/account")));
     (dir, Arc::new(catalog))
+}
+async fn open(catalog: &Arc<Catalog>, path: &str) -> Contents {
+    let folder = Folder::parse(path).unwrap().unwrap();
+    catalog.open(&folder).await.unwrap()
 }
 fn demo_catalog() -> Arc<Catalog> {
     Arc::new(Catalog::new(Account::demo(), None))
@@ -148,7 +151,7 @@ async fn search_falls_back_to_loaded_songs() {
 async fn followed_people_are_shown_without_the_saved_playlists() {
     let (_dir, catalog) = offline();
     catalog.seed(&FollowedPeople, &vec![profile("alice", "Alice")]);
-    let (people, _) = catalog.browse_people("People").await.unwrap();
+    let people = open(&catalog, "People").await.directories;
     assert_eq!(people, ["People/profile/alice/Alice"]);
 }
 
@@ -322,7 +325,10 @@ async fn albums_and_artists_of_a_song_need_an_id() {
         ..track.clone()
     };
     catalog.remember(vec![track, local]).await;
-    let items = catalog.library_items("track", uri).await.unwrap();
+    let items = catalog
+        .library_items(SelectionKind::Track, uri)
+        .await
+        .unwrap();
     let items: Vec<_> = items.iter().map(|item| (&*item.uri, item.saved)).collect();
     assert_eq!(
         items,
@@ -331,7 +337,9 @@ async fn albums_and_artists_of_a_song_need_an_id() {
             ("spotify:artist:newartist", false)
         ]
     );
-    let local = catalog.library_items("track", "mpd:local.flac").await;
+    let local = catalog
+        .library_items(SelectionKind::Track, "mpd:local.flac")
+        .await;
     assert!(local.unwrap().is_empty());
 }
 
@@ -342,8 +350,18 @@ async fn items_only_load_the_collection_they_can_be_in() {
     let (_dir, artists) = offline();
     artists.seed_list(FollowedArtists, &[profile("artist1", "Some Artist")]);
     for (catalog, kind, name, uri) in [
-        (albums, "album", "Some Album", "spotify:album:album1"),
-        (artists, "artist", "Some Artist", "spotify:artist:artist1"),
+        (
+            albums,
+            SelectionKind::Album,
+            "Some Album",
+            "spotify:album:album1",
+        ),
+        (
+            artists,
+            SelectionKind::Artist,
+            "Some Artist",
+            "spotify:artist:artist1",
+        ),
     ] {
         let items = catalog.library_items(kind, name).await.unwrap();
         assert_eq!(items.len(), 1);
@@ -372,7 +390,7 @@ fn entries_with_the_same_name_all_get_a_label() {
 async fn an_old_reply_is_not_saved_after_clearing_the_cache() {
     let (_dir, catalog) = offline();
     catalog.remember(vec![song(0)]).await;
-    catalog.know_albums(vec![album_of(&[&song(0)])]).await;
+    catalog.keep_albums(vec![album_of(&[&song(0)])]).await;
     let read = Tracks(vec!["song0".into()]);
     let key = catalog.replies.key(&read, &Default::default());
     let writing = catalog.replies.writing.lock().await;
@@ -410,7 +428,7 @@ async fn profiles_list_public_playlists() {
     catalog.seed(&PublicPlaylists("bob".into()), &Vec::new());
     catalog.seed_songs(playlist_songs("public1"), &[song(0)]);
 
-    let (people, _) = catalog.browse_people("People").await.unwrap();
+    let people = open(&catalog, "People").await.directories;
     assert_eq!(
         people,
         [
@@ -418,17 +436,10 @@ async fn profiles_list_public_playlists() {
             "People/profile/bob/Curator of Workout"
         ]
     );
-    let (playlists, _) = catalog.browse_people(&people[0]).await.unwrap();
+    let playlists = open(&catalog, &people[0]).await.directories;
     assert_eq!(playlists, ["People/playlist/public1/Public Mix"]);
-    assert!(
-        catalog
-            .browse_people(&people[1])
-            .await
-            .unwrap()
-            .0
-            .is_empty()
-    );
-    let (_, songs) = catalog.browse_people(&playlists[0]).await.unwrap();
+    assert!(open(&catalog, &people[1]).await.directories.is_empty());
+    let songs = open(&catalog, &playlists[0]).await.songs;
     assert_eq!(songs.len(), 1);
 }
 
@@ -463,13 +474,14 @@ async fn excluded_playlists_are_part_of_the_cache_key() {
         )
     };
     let before = keys();
-    catalog.views.keep_playlists(0, &BTreeMap::new()).await;
+    catalog.seed_list(Playlists, &[]);
+    catalog.playlist_names().await.unwrap();
     write("(spotify:(exclude_playlists:[\"Old Mix\"]),)", 10);
     assert!(catalog.reload_settings().await.unwrap());
     let after = keys();
     assert_ne!(after.0, before.0);
     assert_eq!(after.1, before.1);
-    assert!(catalog.views.playlists().await.is_none());
+    assert!(catalog.views.playlists.fresh(&()).await.is_none());
 }
 
 #[tokio::test]
@@ -482,21 +494,16 @@ async fn album_and_artist_of_a_song_can_be_listed() {
     catalog.seed_list(ArtistAlbums("artist1".into()), std::slice::from_ref(&album));
     catalog.seed(&AlbumById("album1".into()), &album);
     catalog.remember(songs.into()).await;
-    let (_, tracks) = catalog
-        .browse_catalog("rspc://catalog/album/song0")
-        .await
-        .unwrap();
+    let tracks = open(&catalog, "rspc://catalog/album/song0").await.songs;
     assert_eq!(tracks.len(), 2);
-    let (directories, tracks) = catalog
-        .browse_catalog("rspc://catalog/artist/song0/Some%20Artist")
+    let directories = open(&catalog, "rspc://catalog/artist/song0/Some%20Artist")
         .await
-        .unwrap();
-    assert!(tracks.is_empty());
+        .directories;
     assert_eq!(
         directories,
         ["rspc://catalog/release/album1/2000 Some Album [album]"]
     );
-    let (_, tracks) = catalog.browse_catalog(&directories[0]).await.unwrap();
+    let tracks = open(&catalog, &directories[0]).await.songs;
     assert_eq!(tracks.len(), 2);
     for tag in ["Album", "AlbumArtist", "Artist"] {
         let tags = catalog.spotify_tags(tag, "").await.unwrap();
@@ -659,7 +666,9 @@ async fn artists_are_sorted_and_only_the_followed_ones() {
     assert_eq!(ids, ["a", "b", "c", "d"]);
     let tags = catalog.spotify_tags("Artist", "").await.unwrap();
     assert_eq!(tags, ["First", "Second", "Twin"]);
-    let items = catalog.library_items("path", "spotify:artist:c").await;
+    let items = catalog
+        .library_items(SelectionKind::Path, "spotify:artist:c")
+        .await;
     assert!(items.unwrap()[0].saved);
 }
 
@@ -702,15 +711,20 @@ async fn a_failed_edit_requests_the_playlist_again() {
     catalog.seed_songs(list.clone(), &[song(0)]);
     assert_eq!(catalog.playlist_tracks("Mix").await.unwrap().len(), 1);
     // This fails, because nobody is signed in.
-    assert!(catalog.playlist_remove("Mix", 0, 1).await.is_err());
+    assert!(
+        catalog
+            .edit_playlist("Mix", PlaylistEdit::Remove(0..1))
+            .await
+            .is_err()
+    );
     let page = PageOf {
         list: list.clone(),
         offset: 0,
     };
     let key = catalog.replies.key(&page, &Default::default());
     assert_eq!(catalog.replies.in_memory(&key).await.unwrap().fetched, 0);
-    assert!(!catalog.views.songs.lock().await.contains(&list));
-    assert!(catalog.views.playlists().await.is_none());
+    assert_eq!(catalog.views.songs.len().await, 0);
+    assert!(catalog.views.playlists.fresh(&()).await.is_none());
     assert_eq!(catalog.playlist_tracks("Mix").await.unwrap().len(), 1);
 }
 
@@ -723,7 +737,7 @@ async fn read_during_an_edit<L: List, T: Send + 'static>(
     let resource = list.resource();
     let read = PageOf { list, offset: 0 };
     let key = catalog.replies.key(&read, &Default::default());
-    let gate = catalog.gates.get(Gate::Reply(key.clone())).await;
+    let gate = catalog.requests.get(&key).await;
     let request = gate.lock().await;
     let reader = tokio::spawn(task);
     while Arc::strong_count(&gate) < 2 {
@@ -750,45 +764,74 @@ async fn lists_requested_before_an_edit_are_not_kept_after_it() {
     let read = async move { reader.playlist_names().await };
     let names = read_during_an_edit(&catalog, list, read).await;
     assert_eq!(names["Old"], "old");
-    assert!(catalog.views.playlists().await.is_none());
+    assert!(catalog.views.playlists.fresh(&()).await.is_none());
 
     let reader = Arc::clone(&catalog);
     let list = (FollowedArtists, vec![profile("old", "Old")]);
     let read = async move { reader.spotify_tags("Artist", "").await };
     let names = read_during_an_edit(&catalog, list, read).await;
     assert_eq!(names, ["Old"]);
-    assert_eq!(catalog.views.tags.lock().await.len(), 0);
+    assert_eq!(catalog.views.tags.len().await, 0);
 }
 
 #[tokio::test]
 async fn playlists_can_have_a_song_twice() {
     let catalog = demo_catalog();
+    let add = |uri: &str, position| PlaylistEdit::Add {
+        uri: uri.to_owned(),
+        position,
+    };
     let copy = |mode| catalog.playlist_save("Copy", demo::tracks(), mode);
     let before = chrono::Utc::now();
     copy(SaveMode::Create).await.unwrap();
     let uri = "spotify:track:demo1";
-    catalog.playlist_add("Copy", uri, Some(1)).await.unwrap();
+    catalog
+        .edit_playlist("Copy", add(uri, Some(1)))
+        .await
+        .unwrap();
     let added = catalog.playlist_tracks("Copy").await.unwrap();
     assert_eq!(uris(&added)[..2], [uri, uri]);
     assert!(added[1].added_at.is_some_and(|date| date >= before));
-    catalog.playlist_remove("Copy", 0, 1).await.unwrap();
-    catalog.playlist_move("Copy", 0, 1, 2).await.unwrap();
+    catalog
+        .edit_playlist("Copy", PlaylistEdit::Remove(0..1))
+        .await
+        .unwrap();
+    catalog
+        .edit_playlist("Copy", PlaylistEdit::Move { songs: 0..1, to: 2 })
+        .await
+        .unwrap();
     let tracks = catalog.playlist_tracks("Copy").await.unwrap();
     let names: Vec<_> = tracks.iter().map(|track| &*track.name).collect();
     assert_eq!(names, ["Second Window", "After Hours", "Morning Light"]);
     assert_eq!(catalog.playlist_tracks("Demo Mix").await.unwrap().len(), 3);
-    let file = catalog.playlist_add("Copy", "mpd:file.flac", None).await;
+    let file = catalog
+        .edit_playlist("Copy", add("mpd:file.flac", None))
+        .await;
     assert!(file.is_err());
-    assert!(catalog.playlist_remove("Copy", 3, 4).await.is_err());
+    assert!(
+        catalog
+            .edit_playlist("Copy", PlaylistEdit::Remove(3..4))
+            .await
+            .is_err()
+    );
     assert!(copy(SaveMode::Create).await.is_err());
     copy(SaveMode::Append).await.unwrap();
     assert_eq!(catalog.playlist_tracks("Copy").await.unwrap().len(), 6);
     copy(SaveMode::Replace).await.unwrap();
     assert_eq!(catalog.playlist_tracks("Copy").await.unwrap().len(), 3);
-    catalog.playlist_rename("Copy", "Renamed").await.unwrap();
-    catalog.playlist_clear("Renamed").await.unwrap();
+    catalog
+        .edit_playlist("Copy", PlaylistEdit::Rename("Renamed".into()))
+        .await
+        .unwrap();
+    catalog
+        .edit_playlist("Renamed", PlaylistEdit::Clear)
+        .await
+        .unwrap();
     assert!(catalog.playlist_tracks("Renamed").await.unwrap().is_empty());
-    catalog.playlist_delete("Renamed").await.unwrap();
+    catalog
+        .edit_playlist("Renamed", PlaylistEdit::Delete)
+        .await
+        .unwrap();
     assert!(catalog.playlist_tracks("Renamed").await.is_err());
 }
 
@@ -802,8 +845,9 @@ async fn long_playlists_with_gaps_reach_mpd_clients() {
     let tracks = catalog.playlist_tracks("Regression Mix").await.unwrap();
     assert_eq!(tracks.len(), 102);
     assert_eq!(tracks[101], tracks[0]);
-    let positions = catalog.playlist_positions("Regression Mix").await.unwrap();
-    assert_eq!(positions[101], (102, "spotify:track:song0".into()));
+    let rows = catalog.rows("mix").await.unwrap();
+    let last = (rows[101].position, rows[101].uri.as_str());
+    assert_eq!(last, (102, "spotify:track:song0"));
 
     let (tx, _) = tokio::sync::mpsc::unbounded_channel();
     let mut engine = Engine::demo(dir.path().join("queue.json"), tx)
@@ -872,7 +916,10 @@ async fn a_page_of_releases_does_not_load_their_songs() {
     let page = catalog.artist_album_page("Composer", 0).await.unwrap();
     assert_eq!(page.albums.len(), 100);
     assert_eq!((page.next, page.total), (Some(100), Some(700)));
-    let info = catalog.selection_info("artist", "Composer").await.unwrap();
+    let info = catalog
+        .selection_info(SelectionKind::Artist, "Composer")
+        .await
+        .unwrap();
     assert!(info.contains(&("Releases".into(), "700".into())));
     assert_eq!(catalog.tracks.lock().await.len(), 0);
     assert_eq!(catalog.views.albums.lock().await.len(), 100);
@@ -881,8 +928,8 @@ async fn a_page_of_releases_does_not_load_their_songs() {
     assert_eq!(again.albums.len(), 100);
     assert!(catalog.artist_album_page("Composer", 1).await.is_err());
     let releases = Resource::ArtistAlbums("composer".into());
-    catalog.views.forget_replaced(&releases).await;
-    assert_eq!(catalog.views.artist_pages.lock().await.len(), 0);
+    catalog.views.forget(&releases).await;
+    assert_eq!(catalog.views.artist_pages.len().await, 0);
 }
 
 #[tokio::test]
@@ -890,7 +937,7 @@ async fn compilations_only_show_the_songs_of_the_artist() {
     let (_dir, catalog) = offline();
     let own = by(song(0), "composer", "Composer");
     let other = song(1);
-    catalog.know_albums(vec![album_of(&[&own, &other])]).await;
+    catalog.keep_albums(vec![album_of(&[&own, &other])]).await;
     catalog.remember(vec![own, other]).await;
     let uri = "rspc://artist-album/spotify/album1?artist=Composer";
     let tracks = catalog.resolve(uri).await.unwrap();
@@ -1088,10 +1135,7 @@ async fn outdated_view_is_served_while_refreshing() {
     let first = catalog.songs(&list).await.unwrap();
     catalog.forget_files().await;
     assert_eq!(catalog.playlist_tracks("Mix").await.unwrap(), *first);
-    let mut views = catalog.views.songs.lock().await;
-    let old = Instant::now().checked_sub(views::FRESH_FOR + Duration::from_secs(1));
-    views.get(&list).unwrap().at = old.unwrap();
-    drop(views);
+    catalog.views.songs.outdate(&list).await;
     let shown = catalog.songs(&list).await.unwrap();
     assert!(Arc::ptr_eq(&first, &shown));
 }

@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use anyhow::Result;
 
-use super::{ListSection, list_section::MenuItem, open_save_modal};
+use super::{ListSection, list_section::MenuItem, open_save_modal, plural_songs};
 use crate::{
     config::keys::actions::DuplicateStrategy,
     ctx::Ctx,
@@ -131,9 +131,7 @@ fn request(section: &mut ListSection) -> &mut LibraryRequest {
 }
 
 pub fn add_saved_library_actions(section: &mut ListSection, ctx: &Ctx, kind: &str, value: String) {
-    if ctx.supported_commands.contains("rspc_library_items")
-        && ctx.supported_commands.contains("rspc_library_update")
-    {
+    if ctx.supports_saved_library() {
         request(section).targets.push((kind.to_owned(), value));
     }
 }
@@ -148,9 +146,7 @@ pub fn add_song_collection_actions(
         open_save_modal(playlist_songs, None, DuplicateStrategy::Ask, ctx);
         Ok(())
     });
-    if ctx.supported_commands.contains("rspc_library_add")
-        || ctx.supported_commands.contains("rspc_library_remove")
-    {
+    if ctx.supports_liked_songs() {
         request(section).songs = Some(Arc::new(move |client| songs.clone()(client)));
     }
 }
@@ -197,10 +193,8 @@ pub(super) fn start_loading(section: &mut ListSection, ctx: &Ctx, modal: Id, ind
         }],
     );
     let cached = ctx.liked_song_uris.borrow().clone();
-    let liked_supported = ctx.supported_commands.contains("rspc_library_add")
-        || ctx.supported_commands.contains("rspc_library_remove");
-    let saved_supported = ctx.supported_commands.contains("rspc_library_items")
-        && ctx.supported_commands.contains("rspc_library_update");
+    let liked_supported = ctx.supports_liked_songs();
+    let saved_supported = ctx.supports_saved_library();
     ctx.query().id(QUERY_ID).query(move |client| {
         let data = LibraryData {
             modal,
@@ -221,13 +215,6 @@ pub(super) fn start_loading(section: &mut ListSection, ctx: &Ctx, modal: Id, ind
         )?)))
     });
     true
-}
-
-pub(super) fn is_loading(section: &ListSection) -> bool {
-    section
-        .library
-        .as_ref()
-        .is_some_and(|request| !matches!(request.state, LoadState::Ready))
 }
 
 pub(super) fn apply(section: &mut ListSection, data: &mut LibraryData, ctx: &Ctx) -> bool {
@@ -358,14 +345,13 @@ pub fn remove_from_liked_songs(ctx: &Ctx, paths: Vec<String>) -> Result<()> {
         status_warn!("No songs selected");
         return Ok(());
     }
-    let suffix = if paths.len() == 1 { "" } else { "s" };
     modal!(
         ctx,
         ConfirmModal::builder()
             .ctx(ctx)
             .message(vec![format!(
-                "Remove {} song{suffix} from Spotify Liked Songs?",
-                paths.len()
+                "Remove {} from Spotify Liked Songs?",
+                plural_songs(paths.len())
             )])
             .action(Action::Single {
                 confirm_label: Some("Remove"),
@@ -404,12 +390,10 @@ fn update_liked_songs(
             (0, 0) if matches!(edit, LikedSongsEdit::Remove) => status_info!("Not in Liked Songs"),
             (0, 0) => status_info!("Already in Liked Songs"),
             (count, 0) => {
-                let suffix = if count == 1 { "" } else { "s" };
-                status_info!("Added {count} song{suffix} to Liked Songs");
+                status_info!("Added {} to Liked Songs", plural_songs(count));
             }
             (0, count) => {
-                let suffix = if count == 1 { "" } else { "s" };
-                status_info!("Removed {count} song{suffix} from Liked Songs");
+                status_info!("Removed {} from Liked Songs", plural_songs(count));
             }
             _ => status_info!("Liked {added} and unliked {removed} in Liked Songs"),
         }
@@ -418,7 +402,7 @@ fn update_liked_songs(
 }
 
 #[cfg(test)]
-mod save_action_tests {
+mod tests {
     use super::*;
     use crate::tests::fixtures::ctx;
     use itertools::Itertools;
@@ -443,7 +427,7 @@ mod save_action_tests {
     }
 
     #[rstest]
-    fn menus_render_and_close_without_waiting_for_library_requests(mut ctx: Ctx) {
+    fn menus_render_and_close_while_loading_library(mut ctx: Ctx) {
         use crate::{
             shared::{events::ClientRequest, keys::ActionEvent},
             ui::{
@@ -487,8 +471,8 @@ mod save_action_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(!text.contains("Loading library"));
-        assert!(!text.contains("Add to playlist"));
+        assert!(text.contains("Loading library"));
+        assert!(text.contains("Add to playlist"));
         for kind in [
             crate::shared::mouse_event::MouseEventKind::LeftClick,
             crate::shared::mouse_event::MouseEventKind::DoubleClick,

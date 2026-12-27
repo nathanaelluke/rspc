@@ -1,28 +1,68 @@
 //! Parser for the tag predicates emitted by the library browsers and search pane.
 use crate::model::TrackInfo;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+/// How a tag is compared to the value.
+#[derive(Debug, Clone)]
+enum Op {
+    Is,
+    IsNot,
+    Contains,
+    StartsWith,
+    Matches(CaseRegex),
+    MatchesNot(CaseRegex),
+}
+/// A regular expression for filters that respect case and for those that do not.
+#[derive(Debug, Clone)]
+struct CaseRegex {
+    sensitive: regex::Regex,
+    insensitive: regex::Regex,
+}
+impl CaseRegex {
+    fn new(text: &str) -> Result<Self> {
+        Ok(Self {
+            sensitive: regex::Regex::new(text)?,
+            insensitive: regex::RegexBuilder::new(text)
+                .case_insensitive(true)
+                .build()?,
+        })
+    }
+}
+impl Op {
+    fn new(name: &str, value: &str) -> Result<Self> {
+        Ok(match name {
+            "==" => Self::Is,
+            "!=" => Self::IsNot,
+            "contains" => Self::Contains,
+            "starts_with" => Self::StartsWith,
+            "=~" => Self::Matches(CaseRegex::new(value)?),
+            "!~" => Self::MatchesNot(CaseRegex::new(value)?),
+            _ => bail!("unsupported filter operation: {name}"),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Predicate {
     pub tag: String,
-    pub op: String,
+    op: Op,
     pub value: String,
-    regex: Option<(regex::Regex, regex::Regex)>,
     /// Find `Björk` with `bjork`. Like in MPD, not for regular expressions and
     /// only in searches that ignore case.
     pub ignore_diacritics: bool,
 }
 
 impl Predicate {
+    /// Whether the tag has to be exactly this value.
+    pub fn is_exact(&self) -> bool {
+        matches!(self.op, Op::Is)
+    }
     fn folded(&self, value: &str) -> String {
         let value = value.to_lowercase();
-        if !self.ignore_diacritics || value.is_ascii() {
-            return value;
+        if self.ignore_diacritics {
+            crate::text::without_accents(&value)
+        } else {
+            value
         }
-        icu_normalizer::DecomposingNormalizer::new_nfd()
-            .normalize(&value)
-            .chars()
-            .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-            .collect()
     }
 }
 
@@ -32,14 +72,13 @@ pub fn parse_pairs(args: &[String], search: bool) -> Result<Vec<Predicate>> {
         !pairs.is_empty() && remainder.is_empty(),
         "expected filter tag and value pairs"
     );
-    let op = if search { "contains" } else { "==" };
+    let op = if search { Op::Contains } else { Op::Is };
     Ok(pairs
         .iter()
         .map(|[tag, value]| Predicate {
             tag: tag.to_ascii_lowercase(),
-            op: op.to_owned(),
+            op: op.clone(),
             value: value.clone(),
-            regex: None,
             ignore_diacritics: false,
         })
         .collect())
@@ -66,7 +105,7 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
         }
         ensure!(
             tag != "OR" && tag != "NOT",
-            "OR/NOT query groups are not supported by the Spotify adapter"
+            "rspc cannot search with OR or NOT"
         );
         while c.next_if(|c| c.is_whitespace()).is_some() {}
         let mut op = String::new();
@@ -92,25 +131,10 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
             }
         }
         ensure!(closed, "unterminated filter value");
-        ensure!(
-            ["==", "!=", "contains", "starts_with", "=~", "!~"].contains(&op.as_str()),
-            "unsupported filter operation: {op}"
-        );
-        let regex = if op == "=~" || op == "!~" {
-            Some((
-                regex::Regex::new(&value)?,
-                regex::RegexBuilder::new(&value)
-                    .case_insensitive(true)
-                    .build()?,
-            ))
-        } else {
-            None
-        };
         result.push(Predicate {
             tag: tag.to_lowercase(),
-            op,
+            op: Op::new(&op, &value)?,
             value,
-            regex,
             ignore_diacritics: false,
         });
     }
@@ -164,7 +188,7 @@ pub fn values(track: &TrackInfo, tag: &str) -> Vec<String> {
 pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> bool {
     use std::borrow::Cow;
     for p in filters {
-        let fold = insensitive && !matches!(p.op.as_str(), "=~" | "!~");
+        let fold = insensitive && !matches!(p.op, Op::Matches(_) | Op::MatchesNot(_));
         let value = if fold {
             Cow::Owned(p.folded(&p.value))
         } else {
@@ -180,19 +204,21 @@ pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> b
             } else {
                 Cow::Borrowed(candidate)
             };
-            found = match p.op.as_str() {
-                "==" | "!=" => candidate == value,
-                "contains" => candidate.contains(value.as_ref()),
-                "starts_with" => candidate.starts_with(value.as_ref()),
-                "=~" | "!~" => {
-                    let (sensitive, folded) = p.regex.as_ref().expect("parsed regex predicate");
-                    let re = if insensitive { folded } else { sensitive };
-                    re.is_match(&candidate)
+            found = match &p.op {
+                Op::Is | Op::IsNot => candidate == value,
+                Op::Contains => candidate.contains(value.as_ref()),
+                Op::StartsWith => candidate.starts_with(value.as_ref()),
+                Op::Matches(regex) | Op::MatchesNot(regex) => {
+                    let regex = if insensitive {
+                        &regex.insensitive
+                    } else {
+                        &regex.sensitive
+                    };
+                    regex.is_match(&candidate)
                 }
-                _ => false,
             };
         });
-        if found == matches!(p.op.as_str(), "!=" | "!~") {
+        if found == matches!(p.op, Op::IsNot | Op::MatchesNot(_)) {
             return false;
         }
     }

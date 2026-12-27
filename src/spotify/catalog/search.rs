@@ -3,11 +3,11 @@ use super::super::{
     client::Client,
     reads::{Search, SearchFor},
     records::{Playlist, SearchResults},
-    request,
+    request::ApiError,
 };
 use super::entities;
-use librespot_core::error::ErrorKind;
 use librespot_metadata::{Album, Artist};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -86,8 +86,8 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
             .await
         {
             Ok(answer) => answer,
-            Err(error) if error.kind == ErrorKind::FailedPrecondition => continue,
-            Err(error) => return Err(request::upstream(error)),
+            Err(ApiError::Status(StatusCode::PRECONDITION_FAILED)) => continue,
+            Err(error) => return Err(error.into()),
         };
         if let Some(result) = answer
             .pointer_mut("/data/searchV2")

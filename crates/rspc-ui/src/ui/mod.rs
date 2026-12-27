@@ -984,7 +984,7 @@ impl<'ui> Ui<'ui> {
         match event {
             UiEvent::Database => {
                 ctx.liked_song_uris.borrow_mut().take();
-                let rspc = ctx.supported_commands.contains("rspc_identity");
+                let rspc = ctx.is_rspc();
                 ctx.input.retain_buffers(|id| {
                     (rspc
                         && (self.panes.search.owns_input_buffer(id)

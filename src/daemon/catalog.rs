@@ -5,8 +5,10 @@ mod artwork;
 mod background;
 mod bounded;
 mod browse;
+mod cache;
 mod disk;
 mod find;
+mod folder;
 mod gx;
 mod library;
 mod people;
@@ -21,15 +23,17 @@ mod songs;
 mod tests;
 mod views;
 
-pub use browse::PREFIX as CATALOG_PREFIX;
+pub use folder::{Contents, Folder};
 pub use gx::{GxLibrary, Played};
-pub use playlists::SaveMode;
+pub use playlists::{PlaylistEdit, SaveMode};
+pub use selection::SelectionKind;
 
 use self::{
-    replies::Replies,
+    cache::{Cache, Gates},
+    replies::{Key, Replies},
     requests::Pace,
     songs::Songs,
-    views::{Gates, Views},
+    views::Views,
 };
 use super::filter;
 use crate::{
@@ -40,10 +44,7 @@ use anyhow::{Result, ensure};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::AtomicU64},
 };
 use tokio::sync::Mutex;
 
@@ -53,11 +54,12 @@ pub struct Catalog {
     pub account: Account,
     replies: Arc<Replies>,
     pace: Pace,
-    gates: Gates,
+    /// For requests that are on their way.
+    requests: Gates<Key>,
     views: Views,
     /// Every song seen so far.
     tracks: Mutex<Songs>,
-    artwork: Mutex<artwork::Covers>,
+    covers: Cache<String, Arc<Vec<u8>>>,
     warming: Mutex<background::WarmPlan>,
     /// Counts changes that the interface has to show.
     content_revision: AtomicU64,
@@ -89,10 +91,10 @@ impl Catalog {
             account,
             replies: Arc::new(Replies::new(directory)),
             pace: Default::default(),
-            gates: Default::default(),
+            requests: Default::default(),
             views: Default::default(),
             tracks: Default::default(),
-            artwork: Mutex::new(artwork::covers()),
+            covers: artwork::memory_cache(),
             warming: Default::default(),
             content_revision: AtomicU64::new(0),
             notice: Default::default(),
@@ -128,22 +130,14 @@ impl Catalog {
     /// Load a resource again that was edited.
     async fn forget(&self, resource: &Resource) -> Result<()> {
         self.replies.outdate(resource);
-        self.forget_view(resource).await;
+        self.views.forget(resource).await;
         self.replies.drop_outdated(resource).await
     }
     /// Load a resource again after a failed edit, which Spotify may still have
     /// made. What is already loaded stays readable offline.
     async fn expire(&self, resource: &Resource) {
         self.replies.expire(resource).await;
-        self.forget_view(resource).await;
-    }
-    async fn forget_view(&self, resource: &Resource) {
-        match resource {
-            Resource::Songs(list) => self.views.forget_songs(list).await,
-            _ => {
-                self.views.lists_version.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.views.forget(resource).await;
     }
 
     pub async fn reload_settings(&self) -> Result<bool> {
@@ -161,19 +155,21 @@ impl Catalog {
     }
 }
 
-/// Add an entry, with its ID or a number behind the name if that is taken.
-fn insert_named(items: &mut BTreeMap<String, String>, name: String, id: String) {
-    let base = if items.contains_key(&name) {
-        format!("{name} [{id}]")
-    } else {
-        name
-    };
-    let mut label = base.clone();
-    let mut suffix = 2;
-    while items.contains_key(&label) {
-        label = format!("{base} ({suffix})");
-        suffix += 1;
+/// The name, with a number behind it if it is taken.
+fn free_label(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(name) {
+        return name.to_owned();
     }
+    let mut numbered = (2..).map(|number| format!("{name} ({number})"));
+    numbered.find(|label| !is_taken(label)).expect("endless")
+}
+/// Add an entry, with its ID behind the name if that is taken. Unlike a number,
+/// the ID stays the same when the order changes.
+fn insert_named(items: &mut BTreeMap<String, String>, mut name: String, id: String) {
+    if items.contains_key(&name) {
+        name = format!("{name} [{id}]");
+    }
+    let label = free_label(&name, |label| items.contains_key(label));
     items.insert(label, id);
 }
 /// A name as one part of a path that the interface shows.

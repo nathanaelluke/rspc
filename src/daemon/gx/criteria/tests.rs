@@ -91,7 +91,7 @@ fn release_years_accept_common_spellings() {
         ("to last year", (i32::MIN, 2025)),
         ("2020-2015", (2015, 2020)),
     ] {
-        let found = years(&tidy(text), 2026);
+        let found = years(&normalize_input(text), 2026);
         assert_eq!(found, Some(expected), "{text}");
     }
     for text in [
@@ -191,7 +191,7 @@ fn shares_and_counts_accept_words_and_numbers() {
         ("max 5k", (0, 5000)),
         ("~50k", (0, 50_000)),
     ] {
-        let found = counts(&tidy(text), SONG_SIZES);
+        let found = counts(&normalize_input(text), SONG_SIZES);
         assert_eq!(found, Some(expected), "{text}");
     }
     assert_eq!(counts("niche", ARTIST_SIZES), Some((0, 100_000)));

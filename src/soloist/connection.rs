@@ -157,7 +157,7 @@ impl Connection {
 
     /// Soloist does not report every end of a song.
     async fn check_the_end(&mut self) -> Result<(), Broken> {
-        let near_end = self.shared.state.lock().is_near_end();
+        let near_end = self.shared.state.lock().is_ending_soon();
         if near_end {
             self.write("get_state", json!({})).await?;
         }

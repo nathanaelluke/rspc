@@ -8,6 +8,11 @@ fn loading_since(since: Instant) -> Phase {
     }
 }
 
+fn requested(backend: Backend, request: u64) -> Source {
+    let request = Some(request);
+    Source::Rspc { backend, request }
+}
+
 impl Engine {
     async fn finished(&self) -> Result<()> {
         let _control = self.control.lock().await;
@@ -92,11 +97,11 @@ async fn deferred_seeks_leave_spotify_untouched() {
     *engine.spotify.player.write().await = Some(soloist);
     {
         let mut player = engine.player.lock().await;
-        player.backend = None;
+        player.source = Source::Nobody;
         player.phase = Phase::Paused;
         player.queue.entries[0].track.uri = Some("mpd:deferred.wav".into());
     }
-    engine.seek(3.0, false).await.unwrap();
+    engine.seek(Change::To(3.0)).await.unwrap();
     let state = engine.playback().await;
     assert!(!state.playing && !state.stopped);
     assert_eq!(state.position_ms, 3000);
@@ -131,8 +136,7 @@ async fn start_timing_uses_the_first_playing_event() {
     let (_dir, engine) = fixture().await;
     {
         let mut p = engine.player.lock().await;
-        p.request = Some(42);
-        p.backend = Some(Backend::Spotify);
+        p.source = requested(Backend::Spotify, 42);
         p.setup_time = Duration::from_millis(3);
         p.phase = loading_since(Instant::now() - Duration::from_secs(1));
     }
@@ -146,8 +150,8 @@ async fn start_timing_uses_the_first_playing_event() {
     assert!(engine.player.lock().await.last_spotify_start.is_none());
     engine.soloist_event(0, state(42, true)).await.unwrap();
     let timing = engine.player.lock().await.last_spotify_start.unwrap();
-    assert_eq!(timing.0, Duration::from_millis(3));
-    assert!(timing.1 >= Duration::from_secs(1));
+    assert_eq!(timing.setup, Duration::from_millis(3));
+    assert!(timing.load >= Duration::from_secs(1));
     engine.soloist_event(0, state(42, true)).await.unwrap();
     assert_eq!(engine.player.lock().await.last_spotify_start, Some(timing));
 }
@@ -156,7 +160,7 @@ async fn start_timing_uses_the_first_playing_event() {
 async fn delayed_end_events_do_not_advance_a_new_play_request() {
     let (_dir, engine) = fixture().await;
     engine.play(0).await.unwrap();
-    engine.player.lock().await.request = Some(7);
+    engine.player.lock().await.source = requested(Backend::Spotify, 7);
     let control = engine.control.lock().await;
     let pending_engine = Arc::clone(&engine);
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -170,13 +174,13 @@ async fn delayed_end_events_do_not_advance_a_new_play_request() {
     {
         let mut player = engine.player.lock().await;
         player.queue.current = Some(2);
-        player.request = Some(8);
+        player.source = requested(Backend::Spotify, 8);
     }
     drop(control);
     pending.await.unwrap().unwrap();
     let player = engine.player.lock().await;
     assert_eq!(player.queue.current, Some(2));
-    assert_eq!(player.request, Some(8));
+    assert_eq!(player.request(), Some(8));
     assert_eq!(player.phase, Phase::Playing);
 }
 
@@ -265,7 +269,7 @@ async fn slow_playback_controls_leave_player_state_readable() {
             if command == "pause" {
                 control.pause(Some(true)).await
             } else {
-                control.seek(1.0, false).await
+                control.seek(Change::To(1.0)).await
             }
         });
         tokio::time::timeout(Duration::from_secs(1), received)
@@ -311,8 +315,7 @@ async fn late_events_do_not_reach_the_player() {
         let mut p = engine.player.lock().await;
         p.queue.entries[0].track = track.clone();
         p.queue.current = Some(p.queue.entries[0].id);
-        p.backend = Some(Backend::Mpd);
-        p.request = Some(9);
+        p.source = requested(Backend::Mpd, 9);
         p.phase = Phase::Paused;
         p.volume = 40;
     }
@@ -362,7 +365,7 @@ async fn late_events_do_not_reach_the_player() {
         engine.playback().await.entry.unwrap().track.duration_ms,
         20000
     );
-    engine.player.lock().await.backend = Some(Backend::Spotify);
+    engine.player.lock().await.source = requested(Backend::Spotify, 9);
     let current = engine.player.lock().await.queue.current;
     engine
         .audio_event(Backend::Mpd, 9, AudioEvent::Ended { request: 9 })
@@ -377,23 +380,23 @@ async fn mixed_queue_repeat_single_and_consume_keep_stable_entry_ids() {
         let mut p = engine.player.lock().await;
         p.queue.entries[1].track.uri = Some("mpd:local.wav".into());
         p.repeat = true;
-        p.single = 1;
+        p.single = Mode::On;
     }
     engine.play(1).await.unwrap();
     let local_id = engine.player.lock().await.queue.current;
     engine.finished().await.unwrap();
     assert_eq!(engine.player.lock().await.queue.current, local_id);
-    assert_eq!(engine.player.lock().await.backend, Some(Backend::Mpd));
+    assert_eq!(engine.player.lock().await.backend(), Some(Backend::Mpd));
     {
         let mut p = engine.player.lock().await;
         p.repeat = false;
-        p.single = 2;
-        p.queue.consume = true;
+        p.single = Mode::Oneshot;
+        p.queue.consume = Mode::On;
     }
     engine.finished().await.unwrap();
     assert!(engine.playback().await.stopped);
     let p = engine.player.lock().await;
-    assert_eq!(p.single, 0);
+    assert_eq!(p.single, Mode::Off);
     assert_eq!(
         p.queue.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
         [1, 3]
@@ -413,7 +416,7 @@ async fn mixer_reports_do_not_replace_a_newer_volume() {
     let now = Instant::now();
     {
         let mut player = engine.player.lock().await;
-        player.backend = Some(Backend::Spotify);
+        player.source = requested(Backend::Spotify, 0);
         player.volume = 31;
         player.volume_source = VolumeSource::Current {
             at: now,
@@ -566,9 +569,9 @@ async fn remote_sync_keeps_a_duplicate_id() {
         .unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, id);
     assert_eq!(engine.player.lock().await.queue.entries.len(), 4);
-    assert!(engine.player.lock().await.external);
+    assert!(engine.player.lock().await.is_external());
     engine.play(1).await.unwrap();
-    assert!(!engine.player.lock().await.external);
+    assert!(!engine.player.lock().await.is_external());
     assert_eq!(engine.player.lock().await.queue.cursor(), Some(1));
 }
 #[tokio::test]
@@ -664,18 +667,33 @@ async fn playlist_event_only_when_a_track_is_consumed() {
     let mut events = engine.events.subscribe();
     let initial = events.borrow_and_update().clone();
 
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     let advanced = events.borrow_and_update().clone();
-    assert_ne!(initial.get("player"), advanced.get("player"));
-    assert_eq!(initial.get("playlist"), advanced.get("playlist"));
-    assert_eq!(initial.get("options"), advanced.get("options"));
+    assert_ne!(
+        initial.get(&Subsystem::Player),
+        advanced.get(&Subsystem::Player)
+    );
+    assert_eq!(
+        initial.get(&Subsystem::Playlist),
+        advanced.get(&Subsystem::Playlist)
+    );
+    assert_eq!(
+        initial.get(&Subsystem::Options),
+        advanced.get(&Subsystem::Options)
+    );
 
     shuffle_option(&engine, "consume", "oneshot").await;
     let consuming = events.borrow_and_update().clone();
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     let consumed = events.borrow_and_update().clone();
-    assert_ne!(consuming.get("playlist"), consumed.get("playlist"));
-    assert_ne!(consuming.get("options"), consumed.get("options"));
+    assert_ne!(
+        consuming.get(&Subsystem::Playlist),
+        consumed.get(&Subsystem::Playlist)
+    );
+    assert_ne!(
+        consuming.get(&Subsystem::Options),
+        consumed.get(&Subsystem::Options)
+    );
     assert_eq!(engine.player.lock().await.queue.entries.len(), 2);
 }
 
@@ -713,7 +731,7 @@ async fn shuffle_finishes_every_entry_before_stopping() {
         shuffle_option(&engine, "random", "1").await;
         engine.play_id(1).await.unwrap();
         engine.player.lock().await.pending_ids = vec![3, 2];
-        engine.next(false).await.unwrap();
+        engine.skip(Direction::Next).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, 3);
         for _ in 0..3 {
             engine.sync_pending().await;
@@ -722,14 +740,14 @@ async fn shuffle_finishes_every_entry_before_stopping() {
         if natural {
             engine.finished().await.unwrap();
         } else {
-            engine.next(false).await.unwrap();
+            engine.skip(Direction::Next).await.unwrap();
         }
         assert_eq!(engine.playback().await.entry.unwrap().id, 2);
         assert!(shuffle_pending(&engine).await.is_empty());
         if natural {
             engine.finished().await.unwrap();
         } else {
-            engine.next(false).await.unwrap();
+            engine.skip(Direction::Next).await.unwrap();
         }
         assert!(engine.playback().await.stopped);
         assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
@@ -851,7 +869,7 @@ async fn explicit_selections_keep_the_shuffle() {
     engine.pause(Some(true)).await.unwrap();
     engine.pause(Some(false)).await.unwrap();
     assert!(shuffle_pending(&engine).await.is_empty());
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     assert!(engine.playback().await.stopped);
 }
 
@@ -887,7 +905,7 @@ async fn shuffle_resets_when_disabled_or_stopped() {
     engine.play_id(1).await.unwrap();
     shuffle_option(&engine, "random", "0").await;
     assert_eq!(shuffle_pending(&engine).await, [2, 3]);
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 2);
     shuffle_option(&engine, "random", "1").await;
     engine.stop().await;
@@ -909,13 +927,12 @@ async fn shuffle_consume_and_oneshot_do_not_reintroduce_finished_ids() {
             shuffle_option(&engine, "consume", consume).await;
             engine.play_id(1).await.unwrap();
             engine.player.lock().await.pending_ids = vec![3, 2];
-            engine.next(false).await.unwrap();
+            engine.skip(Direction::Next).await.unwrap();
             assert_eq!(shuffle_pending(&engine).await, [2]);
             {
                 let p = engine.player.lock().await;
                 assert!(p.queue.index(1).is_err());
-                assert_eq!(p.queue.consume, consume == "1");
-                assert!(!p.queue.consume_oneshot);
+                assert_eq!(p.queue.consume, (consume == "1").into());
             }
             engine.finished().await.unwrap();
             assert_eq!(engine.playback().await.entry.unwrap().id, 2);
@@ -991,18 +1008,18 @@ async fn previous_follows_the_shuffled_play_order() {
     engine.play_id(5).await.unwrap();
     let mut order = vec![5];
     for _ in 0..6 {
-        engine.next(false).await.unwrap();
+        engine.skip(Direction::Next).await.unwrap();
         order.push(engine.playback().await.entry.unwrap().id);
     }
     for expected in order.iter().rev().skip(1) {
-        engine.next(true).await.unwrap();
+        engine.skip(Direction::Previous).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
     }
     // The first track has nothing before it, so it restarts.
-    engine.next(true).await.unwrap();
+    engine.skip(Direction::Previous).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 5);
     for expected in &order[1..] {
-        engine.next(false).await.unwrap();
+        engine.skip(Direction::Next).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
     }
     // Going back must not replay or drop anything from the rest of the cycle.
@@ -1020,18 +1037,18 @@ async fn previous_skips_deleted_songs_when_shuffled() {
         engine.play_id(id).await.unwrap();
     }
     engine.edit_queue(|queue| queue.delete(1, 2)).await.unwrap();
-    engine.next(true).await.unwrap();
+    engine.skip(Direction::Previous).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 1);
 
     shuffle_option(&engine, "repeat", "1").await;
     let mut order = vec![1];
     for _ in 0..5 {
-        engine.next(false).await.unwrap();
+        engine.skip(Direction::Next).await.unwrap();
         order.push(engine.playback().await.entry.unwrap().id);
     }
     order.dedup();
     for expected in order.iter().rev().skip(1) {
-        engine.next(true).await.unwrap();
+        engine.skip(Direction::Previous).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, *expected);
     }
 }
@@ -1098,8 +1115,7 @@ async fn a_failed_handoff_pause_stops_playback() {
     {
         let mut p = engine.player.lock().await;
         p.queue.current = Some(1);
-        p.backend = Some(Backend::Spotify);
-        p.request = Some(1);
+        p.source = requested(Backend::Spotify, 1);
         p.phase = Phase::Playing;
     }
     assert!(engine.play_id(2).await.is_err());
@@ -1170,10 +1186,10 @@ async fn pausing_while_stopped_does_nothing() {
 #[tokio::test]
 async fn next_begins_with_the_first_song_when_none_was_selected() {
     let (_dir, engine) = fixture().await;
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 1);
     engine.clear_queue().await;
-    engine.next(false).await.unwrap();
+    engine.skip(Direction::Next).await.unwrap();
     assert!(engine.playback().await.stopped);
 }
 
@@ -1224,10 +1240,10 @@ async fn playback_settings_survive_a_restart() {
     let engine = new().await.unwrap();
     {
         let p = engine.player.lock().await;
-        assert_eq!((p.repeat, p.random, p.single), (true, true, 2));
+        assert_eq!((p.repeat, p.random, p.single), (true, true, Mode::Oneshot));
         assert_eq!(p.options().volume, None);
     }
-    engine.volume(30, false).await;
+    engine.volume(Change::To(30)).await;
     engine.flush().await.unwrap();
     let engine = new().await.unwrap();
     assert_eq!(engine.playback().await.volume, 30);
@@ -1271,8 +1287,7 @@ async fn unused_volume_is_not_saved_or_sent() {
         let mut p = engine.player.lock().await;
         assert_eq!(p.volume, 30);
         assert_eq!(p.start_volume(), Some(30));
-        p.backend = Some(Backend::Mpd);
-        p.request = Some(1);
+        p.source = requested(Backend::Mpd, 1);
     }
     engine
         .audio_event(Backend::Mpd, 1, report(45))
@@ -1282,7 +1297,7 @@ async fn unused_volume_is_not_saved_or_sent() {
     assert_eq!(p.start_volume(), Some(45));
     let options = p.options();
     assert_eq!((options.volume, options.mpd_volume), (Some(45), true));
-    p.backend = Some(Backend::Spotify);
+    p.source = requested(Backend::Spotify, 0);
     p.set_volume(50, Instant::now());
     assert!(!p.options().mpd_volume);
 }

@@ -258,11 +258,6 @@ async fn local(args: &Args) -> Result<ExitCode> {
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
     args.validate_mode()?;
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if matches!(args.command, Some(Commands::Daemon)) {
-        // SAFETY: Set glibc's process-wide arena limit before Tokio starts workers.
-        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
-    }
     run(args)
 }
 

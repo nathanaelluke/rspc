@@ -16,6 +16,25 @@ const ARM_PULL: f64 = 0.7;
 const NEIGHBOR_SHARE: f64 = 0.08;
 /// Distance of the camera from the center, which is 1 from the rim.
 const CAMERA_DISTANCE: f64 = 3.0;
+/// Inner core and outer rim radii of the spiral disk.
+const CORE_RADIUS: f64 = 0.03;
+const DISK_SPAN: f64 = 0.94;
+const RADIAL_EXPONENT: f64 = 0.7;
+/// Radius where the spiral arm pull reaches full strength.
+const ARM_CORE_FALLOFF: f64 = 0.2;
+/// Disk thickness at the rim and the extra bulge at the core.
+const RIM_THICKNESS: f64 = 0.04;
+const CORE_BULGE: f64 = 0.24;
+const BULGE_FALLOFF: f64 = 0.24;
+/// Radius for region labels placed just outside the rim.
+const LABEL_RADIUS: f64 = 1.05;
+/// Perspective screen scaling and vertical framing offset.
+const SCREEN_SCALE_X: f64 = 0.96;
+const SCREEN_SCALE_Y: f64 = 1.15;
+const SCREEN_OFFSET_Y: f64 = 0.12;
+/// Camera tilt baseline and slow oscillation amplitude (radians).
+const CAMERA_TILT_BASE: f64 = 0.62;
+const CAMERA_TILT_SWAY: f64 = 0.2;
 
 #[derive(Debug)]
 pub struct Star {
@@ -114,16 +133,16 @@ impl GalaxyPosition {
             (section.index as f64 + angle) / section.count as f64
         });
         // The exponent puts more songs near the center.
-        let radius = 0.03 + 0.94 * distance.powf(0.7);
+        let radius = CORE_RADIUS + DISK_SPAN * distance.powf(RADIAL_EXPONENT);
         // Pull the stars between the arms towards them, but keep the center round.
-        let pull = ARM_PULL * (1.0 - (-(radius / 0.2).powi(2)).exp());
+        let pull = ARM_PULL * (1.0 - (-(radius / ARM_CORE_FALLOFF).powi(2)).exp());
         let mut angle = angle * TAU;
         for _ in 0..2 {
             angle -= pull * ((angle - radius * ARM_LENGTH) * ARMS).sin() / ARMS;
         }
         let (sin, cos) = angle.sin_cos();
         // Thick in the center and thin at the rim.
-        let thickness = 0.04 + 0.24 * (-(radius / 0.24).powi(2)).exp();
+        let thickness = RIM_THICKNESS + CORE_BULGE * (-(radius / BULGE_FALLOFF).powi(2)).exp();
         Self {
             on_disk: (radius * cos, radius * sin),
             height: height * thickness,
@@ -156,7 +175,7 @@ impl GalaxyPosition {
         });
         let length = x.hypot(y).max(f64::MIN_POSITIVE);
         Self {
-            on_disk: (x / length * 1.05, y / length * 1.05),
+            on_disk: (x / length * LABEL_RADIUS, y / length * LABEL_RADIUS),
             height: 0.0,
         }
     }
@@ -170,7 +189,10 @@ impl GalaxyPosition {
         let (y, depth) = (y * sin + self.height * cos, self.height * sin - y * cos);
         let scale = CAMERA_DISTANCE / (CAMERA_DISTANCE - depth);
         Projection {
-            at: (x * scale * 0.96, y * scale * 1.15 + 0.12),
+            at: (
+                x * scale * SCREEN_SCALE_X,
+                y * scale * SCREEN_SCALE_Y + SCREEN_OFFSET_Y,
+            ),
             nearness: f64::midpoint(depth, 1.0),
         }
     }
@@ -197,7 +219,7 @@ impl Camera {
             rotation: angle.sin_cos(),
             // The tilt changes slowly between a view from above and one from the
             // side, once per rotation.
-            tilt: (0.62 + 0.2 * angle.sin()).sin_cos(),
+            tilt: (CAMERA_TILT_BASE + CAMERA_TILT_SWAY * angle.sin()).sin_cos(),
         }
     }
 }

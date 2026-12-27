@@ -56,8 +56,18 @@ fn test_map() -> GxMap {
             .map(|i: i32| {
                 let side = if i % 2 == 0 { 500 } else { -500 };
                 let (x, y) = (side + i * 37 % 300 - 150, side + i * 53 % 300 - 150);
-                let heard = i32::from(i % 4 < 2);
-                GxStar::from([x, y, heard, 1, i % 2, i / 200, i % 3 / 2, i % 7 / 4])
+                GxStar {
+                    x,
+                    y,
+                    heard: i % 4 < 2,
+                    matches: true,
+                    regions: [
+                        usize::try_from(i % 2).ok(),
+                        usize::try_from(i / 200).ok(),
+                        usize::try_from(i % 3 / 2).ok(),
+                        usize::try_from(i % 7 / 4).ok(),
+                    ],
+                }
             })
             .collect(),
     }
@@ -301,7 +311,7 @@ fn clicking_a_region_name_fills_the_matching_box(mut ctx: Ctx, client_request_ch
     draw(&mut pane, (160, 40), &ctx);
     // The stars fly to their places first, and names wait for that.
     assert!(pane.map.label_at((100, 20).into()).is_none());
-    std::thread::sleep(Duration::from_millis(750));
+    pane.map.advance_clock(Duration::from_millis(750));
     for expected in ["90s", ""] {
         let rows = draw(&mut pane, (160, 40), &ctx);
         let (x, y) = (rows.iter().enumerate())
@@ -687,7 +697,7 @@ fn config_sets_view_song_count_and_rotation(mut ctx: Ctx) {
     assert!(text.contains("Map             :  Released"), "{text}");
     assert!(text.contains("Songs           :  <12>"), "{text}");
     // Once the stars have come together, nothing moves.
-    std::thread::sleep(Duration::from_millis(900));
+    pane.map.advance_clock(Duration::from_millis(900));
     draw(&mut pane, (160, 40), &ctx);
     pane.next_frame = None;
     draw(&mut pane, (160, 40), &ctx);

@@ -36,6 +36,12 @@ const ARTIST_CANDIDATES: usize = 400;
 const RELATED_PER_STEP: [usize; 2] = [90, 70];
 /// Limits the size of the map and its file.
 pub const MAX_FOUND: usize = 7000;
+// What to keep when there are too many. The similarity to a liked song is at most
+// 1, so a song that was searched for always wins.
+const KEEP_MATCH: f32 = 6.0;
+const KEEP_EARLIER_MATCH: f32 = 3.0;
+/// Largest random bonus.
+const KEEP_CHANCE: f32 = 0.2;
 
 /// Load missing metadata for these songs and their artists.
 pub async fn load_metadata(
@@ -83,8 +89,8 @@ pub async fn load_metadata(
         .values()
         .flat_map(|known| artist_uris(&known.track))
         .collect();
-    let circles = load_artists(catalog, store, artists).await;
-    problem.map_or(circles, Err)
+    let loaded = load_artists(catalog, store, artists).await;
+    problem.map_or(loaded, Err)
 }
 
 /// Load listener counts and related artists.
@@ -103,19 +109,19 @@ async fn load_artists(
         .collect();
     let mut replies = stream::iter(chunks)
         .map(|chunk| async move {
-            let circles = catalog.discover(discover::circles(&chunk)).await;
-            (chunk, circles)
+            let audiences = catalog.discover(discover::audiences(&chunk)).await;
+            (chunk, audiences)
         })
         .buffer_unordered(MAX_REQUESTS);
     let mut problem = None;
-    while let Some((chunk, circles)) = replies.next().await {
-        match circles {
-            Ok(mut circles) => {
+    while let Some((chunk, audiences)) = replies.next().await {
+        match audiences {
+            Ok(mut audiences) => {
                 for artist in chunk {
-                    let (listeners, related) = circles.remove(&artist).unwrap_or_default();
-                    store.related.insert(artist.clone(), related);
-                    store.met.insert(artist.clone(), super::now());
-                    store.listeners.insert(artist, listeners);
+                    let audience = audiences.remove(&artist).unwrap_or_default();
+                    store.related.insert(artist.clone(), audience.related);
+                    store.listeners_checked.insert(artist.clone(), super::now());
+                    store.listeners.insert(artist, audience.monthly_listeners);
                 }
             }
             Err(error) => problem = Some(error),
@@ -210,16 +216,16 @@ fn matching_seeds(
         .iter()
         .filter_map(|q| q.songs.first().cloned())
         .collect();
-    for remove in [0, 1, 2] {
+    let relax: [fn(&mut Criteria) -> bool; 3] = [
+        |criteria| criteria.plays.take().is_some(),
+        |criteria| criteria.listeners.take().is_some(),
+        |criteria| criteria.released.take().is_some(),
+    ];
+    for relax in relax {
         if questions.len() >= MIN_SEEDS {
             break;
         }
-        let changed = match remove {
-            0 => wider.plays.take().is_some(),
-            1 => wider.listeners.take().is_some(),
-            _ => wider.released.take().is_some(),
-        };
-        if !changed {
+        if !relax(&mut wider) {
             continue;
         }
         let nearby = Filter::new(galaxy, &wider);
@@ -449,7 +455,9 @@ impl<'a> Search<'a> {
             let mut artists = Store::default();
             artists.listeners.clone_from(&store.listeners);
             artists.related.clone_from(&store.related);
-            artists.met.clone_from(&store.met);
+            artists
+                .listeners_checked
+                .clone_from(&store.listeners_checked);
             let (catalog, filter) = (self.catalog, &self.filter);
             let songs = async {
                 let answers = recommend(catalog, questions, store, &mut finds).await;
@@ -461,7 +469,7 @@ impl<'a> Search<'a> {
             let ((answers, kept), trail) = tokio::join!(songs, trail);
             store.listeners.extend(artists.listeners);
             store.related.extend(artists.related);
-            store.met.extend(artists.met);
+            store.listeners_checked.extend(artists.listeners_checked);
             self.waiting.optional(trail);
             if let Err(error) = kept {
                 self.waiting.problem = Some(error);
@@ -503,18 +511,18 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
     }
     let songs = store.songs.iter().map(|(uri, known)| (known.checked, uri));
     let songs = oldest(songs, now);
-    let asked = |uri: &String| store.met.get(uri).copied().unwrap_or(0);
+    let asked = |uri: &String| store.listeners_checked.get(uri).copied().unwrap_or(0);
     let artists = oldest(store.listeners.keys().map(|uri| (asked(uri), uri)), now);
     if songs.is_empty() && artists.is_empty() {
         return Ok(false);
     }
     let facts = songs.chunks(discover::BATCH);
     let facts = facts.map(|chunk| catalog.discover(discover::facts(chunk)));
-    let circles = artists.chunks(discover::BATCH);
-    let circles = circles.map(|chunk| catalog.discover(discover::circles(chunk)));
-    let (facts, circles) = tokio::try_join!(
+    let audiences = artists.chunks(discover::BATCH);
+    let audiences = audiences.map(|chunk| catalog.discover(discover::audiences(chunk)));
+    let (facts, audiences) = tokio::try_join!(
         futures::future::try_join_all(facts),
-        futures::future::try_join_all(circles),
+        futures::future::try_join_all(audiences),
     )?;
     for (uri, facts) in facts.into_iter().flatten() {
         let Some(known) = store.songs.get_mut(&uri) else {
@@ -526,12 +534,14 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
         }
         known.track = Arc::new(facts.song);
     }
-    for (uri, (listeners, related)) in circles.into_iter().flatten() {
-        if listeners.is_some() {
-            store.listeners.insert(uri.clone(), listeners);
+    for (uri, audience) in audiences.into_iter().flatten() {
+        if audience.monthly_listeners.is_some() {
+            store
+                .listeners
+                .insert(uri.clone(), audience.monthly_listeners);
         }
-        if !related.is_empty() {
-            store.related.insert(uri, related);
+        if !audience.related.is_empty() {
+            store.related.insert(uri, audience.related);
         }
     }
     // Songs that no longer exist are retried after a week, like the others.
@@ -540,7 +550,9 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
             known.checked = now;
         }
     }
-    store.met.extend(artists.into_iter().map(|uri| (uri, now)));
+    store
+        .listeners_checked
+        .extend(artists.into_iter().map(|uri| (uri, now)));
     Ok(true)
 }
 
@@ -736,11 +748,15 @@ pub fn trim(galaxy: &mut Galaxy, criteria: &Criteria, store: &mut Store) {
                 .iter()
                 .map(|other| other.similarity(&star.spot))
                 .fold(-1.0, f32::max);
-            let wanted = f32::from(u8::from(typed && filter.allows(star)));
-            let before = f32::from(u8::from(typed_before.contains(&star.key)));
-            let chance = rand::rng().random_range(0.0..0.2);
+            let mut score = nearest + rand::rng().random_range(0.0..KEEP_CHANCE);
+            if typed && filter.allows(star) {
+                score += KEEP_MATCH;
+            }
+            if typed_before.contains(&star.key) {
+                score += KEEP_EARLIER_MATCH;
+            }
             Some((
-                6.0 * wanted + 3.0 * before + nearest + chance,
+                score,
                 star.listeners.map_or(0, artist_size),
                 star.track.uri.as_ref()?,
             ))
@@ -765,7 +781,7 @@ fn allow_new_search(left: &HashSet<&str>, criteria: &Criteria, store: &mut Store
     let Store {
         about, searched, ..
     } = store;
-    let current = format!("{criteria:?}");
+    let current = criteria.key();
     searched.retain(|asked, _| match about.get(asked) {
         Some(about) => {
             let songs = about.songs.iter();
@@ -792,7 +808,9 @@ pub fn drop_unused_metadata(store: &mut Store, collection: &Collection) {
         .values()
         .flat_map(|known| artist_uris(&known.track))
         .collect();
-    store.met.retain(|uri, _| artists.contains(uri));
+    store
+        .listeners_checked
+        .retain(|uri, _| artists.contains(uri));
     store.listeners.retain(|uri, _| artists.contains(uri));
     store.related.retain(|uri, _| artists.contains(uri));
 }
@@ -929,14 +947,14 @@ mod tests {
             store.about.insert(term.into(), about);
         }
         let (now, before) = (Criteria::default(), "other wishes");
-        let current = format!("{now:?}");
+        let current = now.key();
         for asked in ["kept", "lost", before, &current] {
             store.searched.insert(asked.into(), 1);
         }
         allow_new_search(&HashSet::from(["a", "b", "c"]), &now, &mut store);
         let mut left: Vec<_> = store.searched.keys().cloned().collect();
         left.sort_unstable();
-        assert_eq!(left, [current, "kept".into()]);
+        assert_eq!(left, ["kept".into(), current]);
     }
 
     #[test]
