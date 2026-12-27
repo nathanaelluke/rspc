@@ -1,48 +1,48 @@
-//! What is typed into the vibe box can be anything: a genre, a mood, an artist,
-//! a song, an album or what someone called a playlist.
+//! Matches songs against a Vibe text, which can be a genre, mood, artist, song,
+//! album or playlist title.
 use super::{
     galaxy::{Galaxy, Star},
-    sentence::{alike, gist},
-    space::Spot,
+    space::Position,
+    vibe_text::{same_stem, without_fillers},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Fewer songs than this do not say where a vibe is.
-const FEW: usize = 3;
-/// Songs must be at least this similar to a vibe to belong to it.
-const LEAST: f32 = 0.55;
+/// Minimum number of songs to locate a text on the map.
+const MIN_SONGS: usize = 3;
+/// Minimum similarity to the center of a text.
+const MIN_SIMILARITY: f32 = 0.55;
 
-/// What Spotify knows about a typed text.
+/// What a search found out about a Vibe text.
 #[derive(PartialEq, Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct About {
+pub struct VibeResult {
     /// The artist with this name.
     pub artist: Option<String>,
-    /// What was searched for instead, when a whole sentence was typed.
+    /// The shorter text that was searched for instead.
     pub means: Option<String>,
-    /// The songs that belong to it, by key.
+    /// Keys of the matching songs.
     pub songs: HashSet<String>,
 }
 
-/// A typed text and which songs it stands for.
-pub struct Vibe<'a> {
+/// A Vibe text prepared for matching.
+pub struct VibeMatcher<'a> {
     term: &'a str,
-    /// The genres or moods that it is made of, each with all of its names:
-    /// "sad jazz" is something sad and some kind of jazz.
+    /// One set of tags per genre or mood in the text: "sad jazz" needs a tag for "sad"
+    /// and one for "jazz".
     kinds: Vec<HashSet<&'a str>>,
     artist: Option<String>,
     songs: Option<&'a HashSet<String>>,
-    /// Where it is, and how similar other songs there are at least.
-    place: Option<(Spot, f32)>,
+    /// The center of the matching songs and the minimum similarity to it.
+    place: Option<(Position, f32)>,
 }
-impl<'a> Vibe<'a> {
+impl<'a> VibeMatcher<'a> {
     pub fn new(galaxy: &'a Galaxy, term: &'a str) -> Self {
         let about = galaxy.about.get(term);
         let term = about.and_then(|a| a.means.as_deref()).unwrap_or(term);
         let names = galaxy.words.names();
         let mut artist = None;
-        // An artist may have the name of a genre, which is meant more often.
+        // If the text is both a genre and an artist, use the genre.
         if !names.iter().any(|name| name == term) {
             let name = about.and_then(|about| about.artist.as_deref());
             let name = plain(name.unwrap_or(term));
@@ -57,17 +57,17 @@ impl<'a> Vibe<'a> {
             place: None,
         };
         if vibe.artist.is_none() {
-            vibe.kinds = kinds(galaxy, term);
+            vibe.kinds = matching_tags(galaxy, term);
         }
         if vibe.kinds.is_empty() {
             vibe.place = vibe.find(galaxy);
         }
         vibe
     }
-    /// The middle of its songs, and how far most of them are from there.
-    fn find(&self, galaxy: &Galaxy) -> Option<(Spot, f32)> {
+    /// The mean position of the songs, and the similarity that most of them reach.
+    fn find(&self, galaxy: &Galaxy) -> Option<(Position, f32)> {
         let stars = galaxy.stars.iter();
-        let spots = |wanted: &dyn Fn(&Star) -> bool| -> Vec<&'_ Spot> {
+        let spots = |wanted: &dyn Fn(&Star) -> bool| -> Vec<&'_ Position> {
             (stars.clone())
                 .filter(|star| !star.spot.direction.is_empty() && wanted(star))
                 .map(|star| &star.spot)
@@ -75,14 +75,14 @@ impl<'a> Vibe<'a> {
         };
         let own = spots(&|star| self.by_artist(star));
         let all = spots(&|star| self.belongs(star));
-        let middle = Spot::mean(if own.is_empty() { &all } else { &own }.iter().copied());
-        if all.len() < FEW {
+        let middle = Position::mean(if own.is_empty() { &all } else { &own }.iter().copied());
+        if all.len() < MIN_SONGS {
             return (!own.is_empty()).then_some((middle, f32::INFINITY));
         }
         let mut near: Vec<f32> = all.iter().map(|spot| spot.similarity(&middle)).collect();
         let half = near.len() / 2;
         let (_, least, _) = near.select_nth_unstable_by(half, f32::total_cmp);
-        let least = least.max(LEAST);
+        let least = least.max(MIN_SIMILARITY);
         Some((middle, least))
     }
     fn belongs(&self, star: &Star) -> bool {
@@ -100,16 +100,16 @@ impl<'a> Vibe<'a> {
     fn tagged(&self, tags: &[(String, f32)]) -> bool {
         (self.kinds.iter()).all(|names| tags.iter().any(|(tag, _)| names.contains(tag.as_str())))
     }
-    /// Whether a song with these genres may lead to others that fit. Only a
-    /// genre can be told without the place of the song.
-    pub fn leads_on(&self, tags: &[(String, f32)]) -> bool {
+    /// Whether songs with these tags can be used as seeds. Only genres can be checked
+    /// without a map position.
+    pub fn can_seed(&self, tags: &[(String, f32)]) -> bool {
         self.kinds.is_empty() || self.tagged(tags)
     }
-    /// The middle, unless it is a genre, which is in many places.
-    pub fn place(&self) -> Option<&Spot> {
+    /// The center. Genres have none, because they cover several places.
+    pub fn place(&self) -> Option<&Position> {
         self.place.as_ref().map(|(middle, _)| middle)
     }
-    /// How much a song is what was typed: "jazz" more than "jazz blues".
+    /// How well a song matches: "jazz" scores higher than "jazz blues".
     pub fn strength(&self, star: &Star) -> f32 {
         if self.by_artist(star) {
             return 1.0;
@@ -130,16 +130,16 @@ impl<'a> Vibe<'a> {
     }
 }
 
-fn kinds<'a>(galaxy: &'a Galaxy, term: &str) -> Vec<HashSet<&'a str>> {
+fn matching_tags<'a>(galaxy: &'a Galaxy, term: &str) -> Vec<HashSet<&'a str>> {
     let names = || galaxy.words.names().iter().map(String::as_str);
     let whole: HashSet<&str> = names().filter(|name| contains_words(name, term)).collect();
     if !whole.is_empty() {
         return vec![whole];
     }
-    let gist = gist(term);
+    let gist = without_fillers(term);
     let kinds: Vec<HashSet<&str>> = (words(&gist).iter())
         .map(|word| {
-            let has = |name: &&str| words(name).iter().any(|other| alike(word, other));
+            let has = |name: &&str| words(name).iter().any(|other| same_stem(word, other));
             names().filter(has).collect()
         })
         .collect();
@@ -151,25 +151,25 @@ fn kinds<'a>(galaxy: &'a Galaxy, term: &str) -> Vec<HashSet<&'a str>> {
         };
         kinds.iter().all(tagged)
     };
-    // What hardly any song is says nothing.
-    if kinds.is_empty() || galaxy.stars.iter().filter(has).take(FEW).count() < FEW {
+    // Ignore texts that match almost no song.
+    if kinds.is_empty() || galaxy.stars.iter().filter(has).take(MIN_SONGS).count() < MIN_SONGS {
         return Vec::new();
     }
     kinds
 }
 
-/// A genre, an artist or a word in the title that must not come.
-pub struct Unwanted<'a> {
+/// A genre, artist or title word to leave out.
+pub struct Exclusion<'a> {
     terms: Vec<&'a str>,
     name: String,
 }
-impl<'a> Unwanted<'a> {
+impl<'a> Exclusion<'a> {
     pub fn new(term: &'a str) -> Self {
         let terms = match term {
-            // "No remixes" is about every remix.
+            // "No remixes" leaves out every remix.
             "remixes" => vec!["remix"],
             "covers" => vec!["cover"],
-            // No song is called loud by its genres.
+            // Spotify has no tag for "loud", so use related genres.
             "loud" | "heavy" => vec!["metal", "hard rock", "punk", "aggressive", "pump up"],
             term => vec![term],
         };
@@ -193,8 +193,8 @@ fn by(star: &Star, name: &str) -> bool {
     star.names.iter().any(|artist| artist == name)
 }
 
-/// One spelling for a name: "Björk" is "bjork", "The Beatles" are "beatles"
-/// and "Earth, Wind & Fire" is "earth wind and fire".
+/// Normalize a name: "Björk" becomes "bjork", "The Beatles" "beatles", and
+/// "Earth, Wind & Fire" "earth wind and fire".
 pub fn plain(name: &str) -> String {
     let words = words(name);
     let words = match words.as_slice() {
@@ -202,13 +202,13 @@ pub fn plain(name: &str) -> String {
         all => all,
     };
     if words.is_empty() {
-        // Names made only of symbols still need to differ from each other.
+        // Fall back to the raw text for names without letters or digits.
         return name.trim().to_lowercase();
     }
-    // "AC/DC" and "Jay-Z" may be written as one word.
+    // Treat "AC/DC" and "Jay-Z" as single words.
     words.concat()
 }
-/// The words of a text in lowercase and without accents.
+/// Split into lowercase words without accents.
 pub fn words(text: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     for c in text.chars().flat_map(char::to_lowercase) {
@@ -234,7 +234,8 @@ pub fn words(text: &str) -> Vec<String> {
             'ý' | 'ÿ' => word.push('y'),
             'ź' | 'ż' | 'ž' => word.push('z'),
             '&' | '+' => words.extend(["and".to_owned(), String::new()]),
-            // "Guns N' Roses", "Destiny's Child" and accents on their own.
+            // Drop apostrophes and combining accents: "Guns N' Roses", "Destiny's
+            // Child".
             '\'' | '’' | '‘' | '\u{300}'..='\u{36f}' => {}
             c if c.is_alphanumeric() => word.push(c),
             _ => words.push(String::new()),
@@ -244,8 +245,8 @@ pub fn words(text: &str) -> Vec<String> {
     words
 }
 
-/// The same name with a slip or two in it.
-pub fn nearly(a: &str, b: &str) -> bool {
+/// Whether the names differ by at most two typing errors.
+pub fn is_misspelling(a: &str, b: &str) -> bool {
     let (a, b) = (plain(a), plain(b));
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let slips = match a.len().max(b.len()) {
@@ -267,8 +268,8 @@ pub fn nearly(a: &str, b: &str) -> bool {
     row[b.len()] <= slips
 }
 
-/// "folk" is part of "indie folk", but "rap" is not part of "trap". What is
-/// between the letters does not matter: "hiphop" is "hip-hop" and "hip hop".
+/// Match whole words: "folk" matches "indie folk", but "rap" does not match
+/// "trap". Separators are ignored, so "hiphop" matches "hip-hop" and "hip hop".
 pub fn contains_words(tag: &str, term: &str) -> bool {
     let mut letters = term.chars().filter(|c| c.is_alphanumeric());
     let Some(first) = letters.next() else {
@@ -310,8 +311,12 @@ mod tests {
             assert_ne!(plain(a), plain(b));
         }
         assert_eq!(plain("!!!"), "!!!");
-        assert!(nearly("Slowdive", "slodive") && nearly("Radiohead", "raidohead"));
-        assert!(!nearly("ABBA", "aba b a c") && !nearly("Jun", "Jan") && !nearly("Muse", "Mazes"));
+        assert!(is_misspelling("Slowdive", "slodive") && is_misspelling("Radiohead", "raidohead"));
+        assert!(
+            !is_misspelling("ABBA", "aba b a c")
+                && !is_misspelling("Jun", "Jan")
+                && !is_misspelling("Muse", "Mazes")
+        );
     }
 
     #[test]

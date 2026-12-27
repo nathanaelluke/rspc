@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Audit dependencies
         run: |
           curl --fail --location --retry 3 --output audit.tar.gz \
@@ -24,6 +25,13 @@ jobs:
           echo '7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428  audit.tar.gz' | sha256sum --check
           tar -xzf audit.tar.gz
           ./cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit audit --deny unsound
+      - name: Look for secrets
+        run: |
+          curl --fail --location --retry 3 --output gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --no-banner --redact --log-opts=HEAD .
 
   test:
     runs-on: ubuntu-24.04
@@ -34,7 +42,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
@@ -53,7 +60,6 @@ jobs:
       - run: cargo build --release --locked -j2 -p rspc -p rspc-ui
       - run: cargo test --locked -j2 --workspace --lib
       - run: cargo test --locked -j2 --workspace --bins --test '*' -- --test-threads=1
-      - run: cargo run --locked -j2 -p xtask -- check-release --history
 
   portability:
     strategy:

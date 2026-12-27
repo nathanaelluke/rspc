@@ -308,11 +308,7 @@ mod tests {
     #[case(505, false)]
     #[case(9999, false)]
     #[case(505, true)]
-    fn visible_rows_match_the_full_list_without_formatting_offscreen_items(
-        #[case] selected: usize,
-        #[case] filtered: bool,
-        ctx: Ctx,
-    ) {
+    fn visible_rows_match_the_full_list(#[case] selected: usize, #[case] filtered: bool, ctx: Ctx) {
         let formatted = Arc::new(AtomicUsize::new(0));
         let mut dir = Dir::new(
             (0..10_000)
@@ -362,7 +358,7 @@ mod preview_tests {
     use rstest::rstest;
 
     #[rstest]
-    fn unchanged_preview_reuses_its_widget_and_changes_invalidate_it(mut ctx: Ctx) {
+    fn unchanged_preview_reuses_its_widget(mut ctx: Ctx) {
         let area = Rect::new(0, 0, 120, 24);
         let mut buffer = Buffer::empty(area);
         let mut stack = DirStack::new(vec![DirOrSong::Song(Song {

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn package_player_precedes_legacy_install_but_not_an_explicit_override() {
+fn packaged_player_precedes_a_legacy_install() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
@@ -46,7 +46,7 @@ async fn authenticated(soloist: &Soloist) {
 }
 
 #[tokio::test]
-async fn saved_session_restoration_waits_past_the_initial_logged_out_event() {
+async fn startup_waits_for_the_restored_login() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (release, done) = oneshot::channel();
@@ -171,7 +171,7 @@ async fn stopping_an_inactive_device_does_not_send_playback_controls() {
 }
 
 #[tokio::test]
-async fn an_abandoned_play_request_does_not_hide_the_pause_before_local_music() {
+async fn an_abandoned_play_does_not_hide_the_pause() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -370,7 +370,7 @@ fn stale_track_during_load_is_not_the_new_track() {
         &json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a"}}),
     );
     assert!(e.is_empty());
-    assert!(!s.confirmed);
+    assert_ne!(s.phase, Phase::Confirmed);
 }
 #[test]
 fn external_context_change_is_not_a_natural_end() {
@@ -381,7 +381,7 @@ fn external_context_change_is_not_a_natural_end() {
     assert_eq!(s.request, 0);
 }
 #[test]
-fn partial_track_updates_preserve_duration_for_natural_end_detection() {
+fn partial_updates_keep_the_duration() {
     let mut state = playing();
     state.event(&json!({"type":"track_changed","item":{"uri":"spotify:track:a","decorations":{"identity":{"name":"Track"}}}}));
     assert_eq!(state.duration, 1000);
@@ -400,10 +400,10 @@ fn partial_track_updates_preserve_duration_for_natural_end_detection() {
     );
 }
 #[test]
-fn setup_snapshots_and_empty_buffering_items_do_not_steal_queue_control() {
+fn setup_snapshots_do_not_take_over() {
     let mut state = playing();
     state.reserve("spotify:track:a", 8);
-    state.awaiting_play = true;
+    state.phase = Phase::Reserved;
     assert!(state.event(&json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a"}})).is_empty());
     assert!(
         state
@@ -411,15 +411,15 @@ fn setup_snapshots_and_empty_buffering_items_do_not_steal_queue_control() {
             .is_empty()
     );
     assert_eq!(state.request, 8);
-    assert!(!state.confirmed);
-    state.awaiting_play = false;
+    assert!(state.phase != Phase::Confirmed);
+    state.phase = Phase::Requested;
     state.event(
         &json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a"}}),
     );
     let events =
         state.event(&json!({"type":"playback_state","status":"buffering","item":{"uri":""}}));
     assert_eq!(state.request, 8);
-    assert!(state.confirmed);
+    assert_eq!(state.phase, Phase::Confirmed);
     assert!(
         !events
             .iter()
@@ -437,7 +437,7 @@ fn external_snapshot() -> Value {
         "position":{"position_ms":5000,"speed":1.0}})
 }
 #[test]
-fn restored_and_phone_playback_emit_metadata_without_a_local_request() {
+fn phone_playback_emits_metadata() {
     let mut state = State::default();
     let events = state.event(&external_snapshot());
     assert!(
@@ -473,7 +473,7 @@ fn restored_and_phone_playback_emit_metadata_without_a_local_request() {
     );
 }
 #[test]
-fn phone_pause_seek_and_track_change_keep_following_remote_playback() {
+fn phone_controls_are_followed() {
     let mut state = State::default();
     state.event(&external_snapshot());
     let paused = state.event(&json!({"type":"playback_changed","status":"paused"}));
@@ -502,7 +502,7 @@ fn phone_pause_seek_and_track_change_keep_following_remote_playback() {
     assert!(!next.iter().any(|e| matches!(e, AudioEvent::Ended { .. })));
 }
 #[test]
-fn device_reactivation_reestablishes_the_same_track_without_a_new_command() {
+fn reactivation_restores_the_same_track() {
     for kind in ["auth_state", "device_changed", "playback_state"] {
         for status in ["playing", "paused"] {
             let mut state = playing();
@@ -531,17 +531,17 @@ fn inactive_setup_snapshots_preserve_the_pending_play_request() {
     for kind in ["auth_state", "device_changed", "playback_state"] {
         let mut state = playing();
         state.reserve("spotify:track:b", 8);
-        state.awaiting_play = true;
+        state.phase = Phase::Reserved;
         state.event(&json!({"type":kind, "logged_in":true, "is_active":false}));
         assert_eq!(state.request, 8);
         assert_eq!(state.requested, "spotify:track:b");
-        assert!(state.awaiting_play);
+        assert_eq!(state.phase, Phase::Reserved);
     }
 }
 #[test]
 fn inactive_snapshots_do_not_undo_an_explicit_stop() {
     let mut state = playing();
-    state.ended = true;
+    state.phase = Phase::Stopped;
     state.event(&json!({"type":"playback_changed", "status":"paused"}));
     state.event(&json!({"type":"device_changed", "is_active":false}));
     state.event(&json!({"type":"device_changed", "is_active":true}));
@@ -554,10 +554,10 @@ fn inactive_snapshots_do_not_undo_an_explicit_stop() {
             .iter()
             .any(|event| matches!(event, AudioEvent::ExternalState { .. }))
     );
-    assert!(state.ended);
+    assert_eq!(state.phase, Phase::Stopped);
 }
 #[test]
-fn inactive_device_does_not_report_a_different_devices_music_as_local() {
+fn an_inactive_device_reports_nothing() {
     let mut state = State::default();
     let mut snapshot = external_snapshot();
     snapshot["is_active"] = json!(false);
@@ -573,7 +573,7 @@ fn inactive_device_does_not_report_a_different_devices_music_as_local() {
 fn local_stop_is_preserved_until_spotify_resumes_playback() {
     let mut state = State::default();
     state.event(&external_snapshot());
-    state.ended = true;
+    state.phase = Phase::Stopped;
     let events = state.event(&json!({"type":"playback_changed","status":"paused"}));
     assert!(
         !events
@@ -613,12 +613,12 @@ async fn rejected_controls_restore_the_manual_pause_state() {
         .unwrap();
     let (tx, _updates) = mpsc::unbounded_channel();
     let soloist = Soloist::test_connection(socket, tx);
-    soloist.state.lock().unwrap().logged_in = true;
+    soloist.shared.state.lock().logged_in = true;
     assert!(soloist.pause().await.is_err());
-    assert!(!soloist.state.lock().unwrap().manual_pause);
-    soloist.state.lock().unwrap().manual_pause = true;
+    assert!(!soloist.shared.state.lock().manual_pause);
+    soloist.shared.state.lock().manual_pause = true;
     assert!(soloist.play().await.is_err());
-    assert!(soloist.state.lock().unwrap().manual_pause);
+    assert!(soloist.shared.state.lock().manual_pause);
     tokio::time::timeout(Duration::from_secs(1), server)
         .await
         .unwrap()
@@ -693,7 +693,7 @@ async fn websocket_controls_wait_for_ack_and_receive_state() {
 }
 
 #[test]
-fn recommendations_after_natural_end_do_not_take_over_the_rspc_queue() {
+fn recommendations_do_not_take_over_the_queue() {
     let mut state = playing();
     state.position = state.duration;
     state.at = None;
@@ -824,20 +824,20 @@ async fn a_dropped_song_is_asked_for_once_more() {
     let (tx, _updates) = mpsc::unbounded_channel();
     let soloist = Soloist::from_socket(3, socket, None, None, tx);
     let until = async |what: &dyn Fn(&State) -> bool| {
-        while !what(&soloist.state.lock().unwrap()) {
+        while !what(&soloist.shared.state.lock()) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
     until(&|state| state.logged_in).await;
     soloist.reserve("spotify:track:test", 10_000).unwrap();
     soloist.load("spotify:track:test", None).await.unwrap();
-    until(&|state| state.status == "idle").await;
+    until(&|state| state.status == Status::Idle).await;
     // Not before the player had its time.
     soloist.ask_again().await.unwrap();
-    assert!(!soloist.state.lock().unwrap().repeated);
-    soloist.state.lock().unwrap().at = Instant::now().checked_sub(DROPPED);
+    assert!(!soloist.shared.state.lock().repeated);
+    soloist.shared.state.lock().at = Instant::now().checked_sub(DROPPED);
     soloist.ask_again().await.unwrap();
-    assert!(soloist.state.lock().unwrap().repeated);
+    assert!(soloist.shared.state.lock().repeated);
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -845,7 +845,7 @@ async fn a_dropped_song_is_asked_for_once_more() {
 }
 
 #[test]
-fn finishing_queue_accepts_the_next_local_track_and_a_later_explicit_remote_resume() {
+fn a_finished_queue_accepts_the_next_song() {
     let mut state = playing();
     state.position = state.duration;
     state.at = None;
@@ -941,7 +941,7 @@ fn the_config_decides_how_the_player_starts() {
 }
 
 #[test]
-fn a_volume_that_spotify_replaces_at_the_start_is_set_again_once() {
+fn a_replaced_start_volume_is_set_again_once() {
     let changed = |volume| json!({"type":"volume_changed","volume":volume});
     let soon = Instant::now() + Duration::from_secs(1);
     let mut s = State {

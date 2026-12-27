@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_cover_reconnects_instead_of_answering_the_next_command() {
+    fn a_late_cover_does_not_answer_the_next_command() {
         let (mut client, _peer) = pair();
         client
             .set_read_timeout(Some(Duration::from_millis(10)))
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn stickers_of_unknown_songs_are_empty_but_a_timeout_is_an_error() {
+    fn missing_stickers_are_empty_but_timeouts_are_errors() {
         let (mut client, mut peer) = pair();
         peer.write_all(
             b"sticker: like=2\nlist_OK\nACK [50@1] {sticker} no such song\nsticker: rating=8\nlist_OK\nOK\n",
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn liked_songs_command_sends_the_selected_uris_and_reads_the_update_count() {
+    fn like_command_sends_the_selection() {
         let (mut client, mut peer) = pair();
         peer.write_all(b"library_added: 2\nOK\n").expect("reply");
         let uris = vec![

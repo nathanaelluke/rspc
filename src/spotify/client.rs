@@ -641,7 +641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limit_stops_other_endpoints_without_sending_another_request() {
+    async fn rate_limits_apply_to_all_endpoints() {
         let client = client();
         let (url, server) = response("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         let error = client
@@ -669,7 +669,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_mutations_are_not_retried_or_logged_with_response_bodies() {
+    async fn playlist_edits_are_not_retried_or_logged() {
         let client = client();
         let (url, server) = response("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 23\r\nConnection: close\r\n\r\nprivate-account-details").await;
         let error = client

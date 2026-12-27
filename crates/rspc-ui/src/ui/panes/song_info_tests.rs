@@ -105,7 +105,7 @@ fn assert_empty_preview_is_cached(mut pane: impl BrowserPane<DirOrSong>, ctx: &m
 }
 
 #[rstest]
-fn completed_empty_folders_do_not_refetch_on_every_render_or_info_action(mut ctx: Ctx) {
+fn empty_folders_are_not_fetched_again(mut ctx: Ctx) {
     assert_empty_preview_is_cached(DirectoriesPane::new(&ctx), &mut ctx);
     assert_empty_preview_is_cached(AlbumsPane::new(), &mut ctx);
     assert_empty_preview_is_cached(PlaylistsPane::new(), &mut ctx);

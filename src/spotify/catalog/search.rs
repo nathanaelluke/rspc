@@ -20,12 +20,11 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-// Public identifiers of Spotify's persisted searchDesktop query, newest first.
+// Spotify only accepts stored queries, named by their hash. The older version of
+// `searchDesktop` still works and is the fallback when Spotify retires the first.
 const HASHES: &[&str] = &[
     "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
     "fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c",
-    "3c9d3f60dac5dea3876b6db3f534192b1c1d90032c4233c1bbaba526db41eb31",
-    "4801118d4a100f756e833d33984436a3899cff359c532f8fd3aaf174b60b3b49",
 ];
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct Key {

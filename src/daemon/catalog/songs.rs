@@ -52,7 +52,7 @@ impl Credits {
 
 #[derive(PartialEq)]
 enum Id {
-    /// The last part of the URI, as for every Spotify song.
+    /// The ID at the end of a Spotify URI.
     InUri,
     Other(Option<Box<str>>),
 }
@@ -129,7 +129,7 @@ pub(super) struct Songs {
     credits: HashSet<Arc<Credits>>,
 }
 
-/// The shared copy of a value.
+/// Return the shared copy of a value.
 fn share<T: Eq + Hash>(known: &mut HashSet<Arc<T>>, value: T) -> Arc<T> {
     if let Some(shared) = known.get(&value) {
         return Arc::clone(shared);
@@ -191,7 +191,7 @@ impl Songs {
         }
     }
 
-    /// Everyone credited on a song, without going through all of the songs.
+    /// All credited artists, indexed so that lookups do not scan every song.
     pub(super) fn artists(&self) -> impl Iterator<Item = &ArtistRef> {
         self.credits.iter().flat_map(|credits| &credits.refs)
     }

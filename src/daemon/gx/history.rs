@@ -1,30 +1,28 @@
-//! What was played, and for how long. Kept in one file on this computer; it
-//! decides which songs count as new.
+//! The local listening history, which decides which songs count as new.
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
-/// Shorter plays do not make a song known.
+/// A song counts as known after a play of this length.
 const HEARD_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Play {
-    /// When it ended, in seconds since 1970.
+    /// When the play ended, in Unix time.
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
     pub title: String,
     pub artist: String,
     pub ms: u64,
-    /// The user moved on early, so this was not a full play. It is no judgement
-    /// about the song.
+    /// The user skipped the song. Used only to leave it out of the play count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
 }
@@ -36,7 +34,7 @@ impl Play {
             title: track.name.clone(),
             artist: track.artists.first().cloned().unwrap_or_default(),
             ms,
-            // Most of a song is as good as all of it.
+            // Skipping after 40 percent still counts as a full play.
             skipped: skipped && ms.saturating_mul(5) < track.duration_ms.saturating_mul(2),
         }
     }
@@ -45,7 +43,7 @@ impl Play {
     }
 }
 
-/// Everything known about how one song was heard.
+/// Listening statistics of one song.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listening {
     pub plays: u32,
@@ -101,14 +99,14 @@ pub fn key(title: &str, artist: &str) -> String {
     };
     format!("{}|{}", folded(plain), folded(artist))
 }
-/// Lowercase letters and digits only.
+/// Keep only lowercase letters and digits.
 pub fn folded(text: &str) -> String {
     let letters: String = text
         .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect();
-    // Titles made only of symbols still need to differ from each other.
+    // Fall back to the raw text for titles without letters or digits.
     if letters.is_empty() {
         text.trim().to_owned()
     } else {
@@ -118,7 +116,7 @@ pub fn folded(text: &str) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    /// Absent in demo mode, where nothing is stored.
+    /// Unset in demo mode, which stores nothing.
     path: Option<PathBuf>,
     songs: HashMap<String, Listening>,
 }
@@ -145,11 +143,11 @@ impl History {
     pub fn songs(&self) -> &HashMap<String, Listening> {
         &self.songs
     }
-    /// Whether this song was played for long enough to know it.
+    /// Whether the song was played long enough to count as known.
     pub fn heard(&self, key: &str) -> bool {
         self.songs.get(key).is_some_and(|song| song.plays > 0)
     }
-    /// Add a play without reading what is there.
+    /// Append a play without reading the file.
     pub fn write(path: &Path, play: &Play) -> Result<()> {
         append(path, std::slice::from_ref(play))
     }
@@ -158,13 +156,13 @@ impl History {
             Some(path) => Self::write(path, &play),
             None => Ok(()),
         };
-        // It was heard, also when the disk is full.
+        // Count the play even if it cannot be saved.
         self.songs.entry(play.key()).or_default().add(play);
         written
     }
 }
 
-/// A line cut short by a crash costs only itself.
+/// Skip damaged lines, for example after a crash.
 fn parse(bytes: &[u8]) -> impl Iterator<Item = Play> {
     bytes
         .split(|byte| *byte == b'\n')
@@ -186,7 +184,7 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
         .create(true)
         .mode(0o600)
         .open(path)?;
-    // A line that was cut short must not take the next one with it.
+    // Start a new line if the last write was interrupted.
     let mut last = *b"\n";
     if file.seek(SeekFrom::End(-1)).is_ok() {
         file.read_exact(&mut last)?;
@@ -294,12 +292,26 @@ fn export_files(source: &Path, limit: u64) -> Result<Vec<Vec<u8>>> {
         limit,
     )?;
     if bytes.starts_with(b"PK") {
-        super::zip::files(&bytes, wanted, limit)
+        zipped_files(&bytes, wanted, limit)
     } else {
         Ok(vec![bytes])
     }
 }
-fn read_limited(file: std::fs::File, limit: u64) -> Result<Vec<u8>> {
+fn zipped_files(bytes: &[u8], wanted: impl Fn(&str) -> bool, limit: u64) -> Result<Vec<Vec<u8>>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("open the archive")?;
+    let mut remaining = limit;
+    let mut files = Vec::new();
+    for index in 0..archive.len() {
+        let file = archive.by_index(index)?;
+        if file.name().is_ok_and(|name| wanted(&name)) {
+            let contents = read_limited(file, remaining)?;
+            remaining -= contents.len() as u64;
+            files.push(contents);
+        }
+    }
+    Ok(files)
+}
+fn read_limited(file: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -431,6 +443,27 @@ mod tests {
         std::os::unix::fs::symlink(first, dir.path().join("endsong_2.json")).unwrap();
         assert_eq!(export_files(dir.path(), 4).unwrap().len(), 2);
         assert!(export_files(dir.path(), 3).is_err());
+    }
+
+    #[test]
+    fn a_zipped_export_is_read_within_the_size_limit() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, contents) in [
+            ("export/endsong_0.json", "[1]"),
+            ("export/readme.pdf", "ignored"),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(contents.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.zip");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(export_files(&path, 1000).unwrap(), [b"[1]"]);
+        assert!(export_files(&path, bytes.len() as u64 - 1).is_err());
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(export_files(&path, 1000).is_err());
     }
 
     #[test]

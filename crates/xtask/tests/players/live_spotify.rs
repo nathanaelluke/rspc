@@ -71,11 +71,14 @@ fn one_login_bootstraps_and_restores_a_fresh_audio_receiver() -> Result<()> {
 fn catalog_latency_from_an_empty_cache() -> Result<()> {
     let mut h = catalog_harness()?;
     h.start()?;
-    xtask::benchmark::measure(
-        Some(h.socket.clone()),
-        std::env::var("RSPC_BENCHMARK_ARTIST").ok(),
-        10,
-    )
+    for command in ["list Artist", "list Album", "listplaylists"] {
+        for run in ["first", "second"] {
+            let start = std::time::Instant::now();
+            h.raw(command)?;
+            println!("{command}, {run}: {:?}", start.elapsed());
+        }
+    }
+    Ok(())
 }
 
 #[test]

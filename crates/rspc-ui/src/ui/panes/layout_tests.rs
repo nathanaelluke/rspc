@@ -80,7 +80,7 @@ fn load_default_theme(ctx: &mut Ctx) {
 }
 
 #[rstest]
-fn opening_search_prepares_library_tabs_and_the_hidden_queue_cover(
+fn opening_search_prepares_other_tabs(
     mut ctx: Ctx,
     client_request_channel: (
         crossbeam::channel::Sender<crate::shared::events::ClientRequest>,

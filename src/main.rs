@@ -664,7 +664,7 @@ mod tests {
         }
     }
     #[test]
-    fn demo_cannot_change_spotify_credentials_or_import_real_history() {
+    fn demo_cannot_change_credentials_or_import_history() {
         for command in [
             &["login"][..],
             &["login", "--catalog"],

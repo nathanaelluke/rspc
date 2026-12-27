@@ -12,8 +12,8 @@ impl std::fmt::Display for MissingQueueId {
 }
 impl std::error::Error for MissingQueueId {}
 
-/// A command argument that parses but makes no sense, which clients are told
-/// apart from a failure.
+/// A well-formed argument with an invalid value. Clients receive it as an
+/// argument error.
 #[derive(Debug)]
 pub struct InvalidArgument(pub &'static str);
 impl std::fmt::Display for InvalidArgument {
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(q.entries.len(), 1);
     }
     #[test]
-    fn unusable_queue_files_are_set_aside_instead_of_blocking_startup() {
+    fn unusable_queue_files_are_set_aside() {
         let entry = serde_json::to_value(Entry {
             id: 1,
             track: track(),

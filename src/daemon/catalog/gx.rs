@@ -3,33 +3,32 @@ use super::*;
 use crate::daemon::gx::song_key;
 use std::{collections::HashSet, future::Future};
 
-/// The first year with top songs.
+/// The first year Spotify published a Top Songs playlist.
 const FIRST_YEAR: i32 = 2016;
 
-/// Songs by how certain it is that the user knows them.
+/// Library songs, grouped by how sure it is that the user knows them.
 #[derive(Default)]
 pub struct GxLibrary {
     pub liked: Vec<TrackInfo>,
     /// Saved albums, own playlists, recent plays and local files.
     pub saved: Vec<TrackInfo>,
-    /// Playlists by others. Their songs may be known, so they are not new,
-    /// but they say nothing about taste.
+    /// Playlists by other people. Their songs are not offered as new, but they do not
+    /// count towards the user's taste.
     pub followed: Vec<TrackInfo>,
-    /// What the user played most, on any device.
+    /// Songs from Spotify's personal playlists, such as On Repeat.
     pub played: Vec<(TrackInfo, Played)>,
-    /// The keys of the songs in each playlist, by its ID. Songs that share a
-    /// playlist go together.
+    /// Song keys per playlist ID. Sharing a playlist makes songs more similar.
     pub playlists: Vec<(String, Vec<String>)>,
 }
 
-/// When songs were played a lot.
+/// The period that a personal playlist covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Played {
     In(i32),
     Once,
 }
 impl Played {
-    /// Spotify makes these playlists for everyone, by their title.
+    /// Recognize Spotify's personal playlists by title.
     fn read(title: &str, this_year: i32) -> Option<Self> {
         match title {
             "On Repeat" => Some(Self::In(this_year)),
@@ -42,7 +41,7 @@ impl Played {
     }
 }
 
-/// GX makes do without a part of the library that cannot be read.
+/// Log a library section that cannot be read and continue without it.
 fn or_nothing<T: Default>(part: &str, result: Result<T>) -> T {
     result.unwrap_or_else(|error| {
         log::debug!("GX: {part}: {error:#}");
@@ -51,10 +50,10 @@ fn or_nothing<T: Default>(part: &str, result: Result<T>) -> T {
 }
 
 impl Catalog {
-    /// What Spotify knows about what the user plays, on this computer or not.
+    /// Read Spotify's personal playlists, which also cover other devices.
     async fn played(self: &Arc<Self>) -> Vec<(TrackInfo, Played)> {
         let this_year = chrono::Datelike::year(&chrono::Utc::now());
-        // One search answers with the years around it as well.
+        // One search returns the playlists of the neighboring years too.
         let years = (FIRST_YEAR..=this_year).rev().step_by(2);
         let titles = years.map(|year| format!("Your Top Songs {year}"));
         let titles = titles.chain(["On Repeat".into(), "Repeat Rewind".into()]);
@@ -70,7 +69,7 @@ impl Catalog {
         let mut found: HashMap<String, Played> = HashMap::new();
         for page in futures::future::join_all(searches).await {
             for playlist in page["playlists"]["items"].as_array().into_iter().flatten() {
-                // Anyone can give a playlist this title.
+                // Titles are not unique, so check that Spotify owns the playlist.
                 if playlist["owner"]["id"] == "spotify"
                     && let Some(id) = playlist["id"].as_str()
                     && let Some(played) =
@@ -94,8 +93,8 @@ impl Catalog {
         songs
     }
 
-    /// Everything in the library that can be read now. Missing parts are
-    /// logged; only having nothing at all is an error.
+    /// Load the library. Missing sections are logged; an entirely empty result is an
+    /// error.
     pub async fn gx_library(self: &Arc<Self>) -> Result<GxLibrary> {
         let mut library = GxLibrary::default();
         let albums = async { self.album_tracks_many(&self.saved_albums().await?).await };
@@ -162,7 +161,7 @@ impl Catalog {
         }
     }
 
-    /// Run a request for GX between those of the interface.
+    /// Run a GX request when the interface has no requests waiting.
     pub async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
         let resting = || async {
             self.cooldown
@@ -173,7 +172,7 @@ impl Catalog {
         ensure!(!self.demo, "demo backend has no Spotify connection");
         ensure!(!resting().await, "Spotify is cooling down");
         let _permit = self.discovery.acquire().await?;
-        // The interface goes first.
+        // Let interactive requests go first.
         while self.foreground.load(Ordering::Relaxed) > 0 || self.limit.available_permits() < 2 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

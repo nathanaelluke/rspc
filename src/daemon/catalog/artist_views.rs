@@ -85,8 +85,8 @@ impl Catalog {
         self.album_tracks_many(&albums).await
     }
 
-    /// The songs on one release. Loading all of an artist can take a request
-    /// for each release.
+    /// The songs on one release. Loading a whole artist can need one request per
+    /// release.
     pub(super) async fn artist_release_tracks(
         self: &Arc<Self>,
         name: &str,

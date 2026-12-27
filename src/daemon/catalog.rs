@@ -2,7 +2,7 @@ mod artist_albums;
 mod artist_views;
 mod artwork;
 mod background;
-mod browse;
+pub(super) mod browse;
 mod disk;
 mod gx;
 mod library;
@@ -70,19 +70,19 @@ fn account_namespace(account: Option<&str>) -> String {
 }
 
 pub struct Catalog {
-    pub settings: std::sync::Mutex<crate::config::Settings>,
+    pub settings: parking_lot::Mutex<crate::config::Settings>,
     pub local: Arc<super::local::Library>,
     tracks: Mutex<Songs>,
     artwork: Mutex<artwork::Memory>,
     albums: Mutex<HashMap<String, Value>>,
     library_added: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
-    /// IDs by the names that MPD clients see, and when they were read.
+    /// Playlist and artist IDs by display name, with the time they were read.
     playlists: Mutex<Option<(std::time::Instant, BTreeMap<String, String>)>>,
     cache: Mutex<Pages>,
     gates: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     disk_writes: Mutex<()>,
     limit: Semaphore,
-    /// The same for the many small questions of GX.
+    /// Limits concurrent background requests from GX.
     discovery: Semaphore,
     foreground: AtomicUsize,
     content_revision: AtomicU64,
@@ -99,9 +99,9 @@ pub struct Catalog {
     people_cache: Mutex<Option<(std::time::Instant, BTreeMap<String, String>)>>,
     next_request: Mutex<std::time::Instant>,
     cooldown: Mutex<Option<std::time::Instant>>,
-    versions: std::sync::Mutex<HashMap<String, u64>>,
+    versions: parking_lot::Mutex<HashMap<String, u64>>,
     /// Why Spotify results are missing from replies that still succeeded.
-    notice: std::sync::Mutex<Option<String>>,
+    notice: parking_lot::Mutex<Option<String>>,
     demo_playlists: Mutex<BTreeMap<String, Vec<TrackInfo>>>,
     demo_liked: Mutex<Vec<TrackInfo>>,
     demo_saved_albums: Mutex<Vec<Value>>,
@@ -127,7 +127,7 @@ impl Catalog {
                 .unwrap_or_default()
         };
         Self {
-            settings: std::sync::Mutex::new(Default::default()),
+            settings: parking_lot::Mutex::new(Default::default()),
             local: Arc::new(super::local::Library::new()),
             demo,
             disk_root,
@@ -138,8 +138,8 @@ impl Catalog {
             people_cache: Mutex::new(None),
             next_request: Mutex::new(std::time::Instant::now()),
             cooldown: Mutex::new(None),
-            versions: std::sync::Mutex::new(versions),
-            notice: std::sync::Mutex::new(None),
+            versions: parking_lot::Mutex::new(versions),
+            notice: parking_lot::Mutex::new(None),
             demo_playlists: Mutex::new(BTreeMap::from([("Demo Mix".into(), demo_tracks())])),
             demo_liked: Mutex::new(demo_tracks()),
             demo_saved_albums: Mutex::new(demo_albums()),
@@ -174,14 +174,13 @@ impl Catalog {
         log::warn!("showing local music only: {error:#}");
         self.notice
             .lock()
-            .unwrap()
             .get_or_insert_with(|| format!("{error}; showing local music only"));
     }
     pub fn notice(&self) -> Option<String> {
-        self.notice.lock().unwrap().clone()
+        self.notice.lock().clone()
     }
     pub fn clear_notice(&self) {
-        *self.notice.lock().unwrap() = None;
+        *self.notice.lock() = None;
     }
     fn disk(&self, key: &str) -> std::path::PathBuf {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -220,7 +219,7 @@ impl Catalog {
 
     /// Callers hold `disk_writes`, so that older versions never replace newer ones.
     async fn save_versions(&self) -> Result<()> {
-        let bytes = serde_json::to_vec(&*self.versions.lock().unwrap())?;
+        let bytes = serde_json::to_vec(&*self.versions.lock())?;
         let file = self.disk_root.join(VERSIONS);
         tokio::task::spawn_blocking(move || crate::paths::write_private_file_atomic(&file, &bytes))
             .await?
@@ -270,7 +269,7 @@ impl Catalog {
                 .is_none_or(|until| until <= std::time::Instant::now()),
             "Spotify is cooling down; cached music remains available"
         );
-        let rules = self.settings.lock().unwrap().rules.clone();
+        let rules = self.settings.lock().rules.clone();
         let result = tokio::time::timeout(
             Duration::from_secs(12),
             crate::spotify::get(path, query, &rules),
@@ -353,13 +352,7 @@ impl Catalog {
         Ok(())
     }
     fn cache_key(&self, path: &str, query: &[(&str, String)]) -> String {
-        let version = self
-            .versions
-            .lock()
-            .unwrap()
-            .get(path)
-            .copied()
-            .unwrap_or(0);
+        let version = self.versions.lock().get(path).copied().unwrap_or(0);
         let mut key = if version == 0 {
             format!("{path}|{query:?}")
         } else {
@@ -367,7 +360,7 @@ impl Catalog {
         };
         if path == "me/playlists" {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
-            self.settings.lock().unwrap().rules.hash(&mut hash);
+            self.settings.lock().rules.hash(&mut hash);
             key.push_str(&format!("|exclusions-v1:{:016x}", hash.finish()));
         }
         key
@@ -841,8 +834,7 @@ impl Catalog {
                     if tracks.is_empty() {
                         return Err(error);
                     }
-                    *self.notice.lock().unwrap() =
-                        Some(format!("{error}; showing cached Spotify matches"));
+                    *self.notice.lock() = Some(format!("{error}; showing cached Spotify matches"));
                     return Ok(tracks);
                 }
             };

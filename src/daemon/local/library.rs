@@ -1,0 +1,355 @@
+//! Reading and searching MPD's library and playlists.
+use super::*;
+
+pub struct Browse {
+    pub directories: Vec<String>,
+    pub tracks: Vec<TrackInfo>,
+}
+pub struct Library {
+    pub(super) settings: parking_lot::Mutex<Settings>,
+    pub(super) wire: Mutex<Option<Wire>>,
+    pub(super) cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
+    pub(super) unavailable: Mutex<Option<Instant>>,
+    pub(super) done: watch::Sender<bool>,
+}
+impl Library {
+    pub fn new() -> Self {
+        Self::with_settings(Settings::unconfigured())
+    }
+    /// Use the MPD server from the config. Call this before the first request.
+    pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) {
+        *self.settings.lock() = Settings::discover(config, config_file);
+    }
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().clone()
+    }
+    #[cfg(test)]
+    pub fn set_address(&self, address: String) {
+        self.settings.lock().address = address;
+    }
+    pub(super) fn with_settings(settings: Settings) -> Self {
+        let (done, _) = watch::channel(false);
+        Self {
+            settings: parking_lot::Mutex::new(settings),
+            wire: Mutex::new(None),
+            cached: Mutex::new(None),
+            unavailable: Mutex::new(None),
+            done,
+        }
+    }
+    pub fn watch(self: &Arc<Self>, tx: mpsc::UnboundedSender<AudioUpdate>) {
+        let weak = Arc::downgrade(self);
+        let settings = self.settings();
+        let mut done = self.done.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let connection = tokio::select! {
+                    _ = done.changed() => break,
+                    connection = Wire::open(&settings) => connection,
+                };
+                if let Ok(mut wire) = connection {
+                    loop {
+                        let response = async {
+                            wire.stream
+                                .write_all(b"idle database stored_playlist update\n")
+                                .await?;
+                            wire.stream.flush().await?;
+                            wire.response().await
+                        };
+                        let response = tokio::select! {
+                            _ = done.changed() => return,
+                            response = response => response,
+                        };
+                        let Ok(response) = response else {
+                            break;
+                        };
+                        // Saving a playlist does not change the files, and
+                        // loading them again would reset what is on screen.
+                        let files = String::from_utf8_lossy(&response)
+                            .lines()
+                            .any(|line| matches!(line, "changed: database" | "changed: update"));
+                        let Some(library) = weak.upgrade() else {
+                            return;
+                        };
+                        // This may wait for a long listing, so it must not
+                        // happen where the events of the player are handled.
+                        if files {
+                            library.invalidate().await;
+                        }
+                        drop(library);
+                        if tx
+                            .send(AudioUpdate {
+                                backend: Backend::Mpd,
+                                epoch: 0,
+                                event: AudioEvent::LibraryChanged { files },
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = done.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+            }
+        });
+    }
+    pub async fn request(&self, command: &str) -> Result<Vec<u8>> {
+        self.request_inner(command, None).await
+    }
+    /// The volume MPD reports before rspc has taken over its output.
+    pub async fn volume(&self) -> Option<u8> {
+        status_volume(&fields(&self.request("status").await.ok()?))
+    }
+    pub async fn artwork(
+        &self,
+        command: &str,
+        file: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        self.request_inner(
+            &format!("{command} {} {offset}", quote(file)?),
+            Some(limit.clamp(DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK)),
+        )
+        .await
+    }
+    pub(super) async fn request_inner(
+        &self,
+        command: &str,
+        binary_limit: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let mut slot = self.wire.lock().await;
+        let read_only = matches!(
+            command.split_ascii_whitespace().next(),
+            Some(
+                "listallinfo"
+                    | "lsinfo"
+                    | "listplaylists"
+                    | "listplaylistinfo"
+                    | "readpicture"
+                    | "albumart"
+                    | "decoders"
+                    | "status"
+                    | "config"
+            )
+        );
+        if !read_only && let Some(wire) = slot.as_mut() {
+            // Check the cached connection before sending a non-idempotent
+            // edit. Reconnecting here cannot duplicate an edit not yet sent.
+            if let Err(error) = wire.command("ping").await {
+                slot.take();
+                if !disconnected(&error) {
+                    return Err(error);
+                }
+            }
+        }
+        let mut retried = false;
+        loop {
+            if slot.is_none() {
+                *slot = Some(
+                    Wire::open(&self.settings())
+                        .await
+                        .context("Local MPD unavailable; check mpd.address in the rspc config")?,
+                );
+            }
+            let wire = slot.as_mut().unwrap();
+            let result = async {
+                if let Some(limit) = binary_limit {
+                    wire.set_binary_limit(limit).await?;
+                }
+                wire.command(command).await
+            }
+            .await;
+            if let Err(error) = &result {
+                if !wire.synchronized {
+                    slot.take();
+                }
+                // Reads may be replayed after MPD expires an idle socket.
+                // Never replay a playlist edit that might already have applied.
+                if read_only && !retried && disconnected(error) {
+                    retried = true;
+                    continue;
+                }
+                if !read_only && disconnected(error) {
+                    return Err(anyhow::anyhow!(
+                        "MPD disconnected during an edit; it may have applied. Refresh before retrying: {error:#}"
+                    ));
+                }
+            }
+            return result;
+        }
+    }
+
+    pub(in crate::daemon) async fn replace_playlist(
+        &self,
+        name: &str,
+        paths: Vec<String>,
+    ) -> Result<()> {
+        let partition = quote(&format!("rspc-save-{}", uuid::Uuid::new_v4().simple()))?;
+        let mut wire = Wire::open(&self.settings()).await?;
+        let result = async {
+            wire.command(&format!("newpartition {partition}")).await?;
+            wire.command(&format!("partition {partition}")).await?;
+            for path in paths {
+                wire.command(&format!("add {path}")).await?;
+            }
+            match wire.command(&format!("save {name} replace")).await {
+                Err(error) if disconnected(&error) => Err(error.context(
+                    "MPD disconnected while saving the playlist. Refresh before retrying",
+                )),
+                result => result.map(|_| ()),
+            }
+        }
+        .await;
+        let cleanup = async {
+            if !wire.synchronized {
+                wire = Wire::open(&self.settings()).await?;
+            }
+            wire.enter("default").await?;
+            wire.command(&format!("delpartition {partition}")).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = cleanup {
+            log::warn!("Removing temporary MPD playlist partition: {error:#}");
+        }
+        result
+    }
+
+    pub async fn invalidate(&self) {
+        self.cached.lock().await.take();
+        self.unavailable.lock().await.take();
+    }
+    pub async fn all(&self) -> Result<Arc<Vec<TrackInfo>>> {
+        let mut cached = self.cached.lock().await;
+        if let Some((at, tracks)) = &*cached
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return Ok(Arc::clone(tracks));
+        }
+        if self
+            .unavailable
+            .lock()
+            .await
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            bail!("Local MPD is unavailable");
+        }
+        match self.request("listallinfo").await {
+            Ok(reply) => {
+                let tracks = Arc::new(tracks(&reply));
+                *cached = Some((Instant::now(), Arc::clone(&tracks)));
+                Ok(tracks)
+            }
+            Err(e) => {
+                *self.unavailable.lock().await = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
+    pub async fn browse(&self, path: &str, recursive: bool) -> Result<Browse> {
+        let command = if recursive { "listallinfo" } else { "lsinfo" };
+        let reply = self.request(&format!("{command} {}", quote(path)?)).await?;
+        let directories = String::from_utf8_lossy(&reply)
+            .lines()
+            .filter_map(|l| l.strip_prefix("directory: ").map(|p| format!("{ROOT}/{p}")))
+            .collect();
+        Ok(Browse {
+            directories,
+            tracks: tracks(&reply),
+        })
+    }
+    pub async fn resolve(&self, uri: &str) -> Result<Vec<TrackInfo>> {
+        let file = uri.strip_prefix("mpd:").unwrap_or(uri);
+        ensure!(!file.is_empty(), "empty local file URI");
+        if file.starts_with('/')
+            || file.starts_with("file://")
+            || file.starts_with("http://")
+            || file.starts_with("https://")
+        {
+            let path = if file.starts_with("file://") {
+                url::Url::parse(file)?
+                    .to_file_path()
+                    .map_err(|_| anyhow::anyhow!("invalid file URL"))?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                file.into()
+            };
+            // The path becomes a line of its own, even if a URL hid a line break.
+            quote(&path)?;
+            if path.starts_with('/') {
+                ensure!(
+                    tokio::fs::metadata(&path)
+                        .await
+                        .context("local file not found")?
+                        .is_file(),
+                    "expected a local audio file"
+                );
+            }
+            if path.starts_with('/')
+                && let Some(track) = self.describe(&path).await
+            {
+                return Ok(vec![track]);
+            }
+            return Ok(tracks(format!("file: {path}\n").as_bytes()));
+        }
+        let reply = self
+            .request(&format!("listallinfo {}", quote(file)?))
+            .await?;
+        let found = tracks(&reply);
+        ensure!(
+            !found.is_empty(),
+            "MPD file or directory has no indexed songs"
+        );
+        Ok(found)
+    }
+    /// What MPD knows about a file, which it only tells through a Unix socket.
+    /// A file from its library gets the name it has there.
+    pub(super) async fn describe(&self, path: &str) -> Option<TrackInfo> {
+        let reply = self
+            .request(&format!("lsinfo {}", quote(path).ok()?))
+            .await
+            .ok()?;
+        let track = tracks(&reply).into_iter().next()?;
+        let config = fields(&self.request("config").await.unwrap_or_default());
+        let known = config
+            .get("music_directory")
+            .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
+            .and_then(|file| file.to_str());
+        if let Some(file) = known
+            && let Ok(reply) = self
+                .request(&format!("listallinfo {}", quote(file).ok()?))
+                .await
+            && let Some(track) = tracks(&reply).into_iter().next()
+        {
+            return Some(track);
+        }
+        Some(track)
+    }
+    pub async fn playlists(&self) -> Result<Vec<String>> {
+        let reply = self.request("listplaylists").await?;
+        Ok(String::from_utf8_lossy(&reply)
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("playlist: ")
+                    .map(|name| format!("{PLAYLISTS}{name}"))
+            })
+            .collect())
+    }
+    pub async fn playlist(&self, name: &str) -> Result<Vec<TrackInfo>> {
+        Ok(tracks(
+            &self
+                .request(&format!("listplaylistinfo {}", quote(name)?))
+                .await?,
+        ))
+    }
+}
+impl Drop for Library {
+    fn drop(&mut self) {
+        self.done.send_replace(true);
+    }
+}

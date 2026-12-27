@@ -76,7 +76,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_cleanup_restores_unchanged_modal_cells_without_clearing_other_panes() {
+    fn image_cleanup_restores_modal_cells() {
         let mut terminal = Terminal::new(TestBackend::new(12, 5)).expect("terminal");
         let render = |frame: &mut ratatui::Frame| {
             frame.render_widget(

@@ -322,7 +322,7 @@ mod tests {
         );
     }
     #[test]
-    fn adjacent_deletions_are_merged_without_removing_other_occurrences() {
+    fn adjacent_deletions_are_merged() {
         let changes = plan(
             &rows(),
             6,
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_removes_old_rows_and_inserts_new_items_in_one_revision_checked_envelope() {
+    fn replacement_is_one_checked_revision() {
         let original = rows();
         let uris = vec![uri("track", 1), uri("episode", 2), uri("track", 1)];
         let operations = plan(
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_rejects_invalid_uris_before_producing_write_operations() {
+    fn replacement_rejects_invalid_uris() {
         let original = rows();
         for invalid in [
             "mpd:file.flac".into(),

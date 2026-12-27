@@ -4,6 +4,7 @@ mod public;
 mod store;
 
 use super::{
+    SOLOIST_CLIENT_ID, TOKEN_URL,
     client::{Client, confidential, error_kind, read_body},
     protocol::soloist_session as proto,
 };
@@ -16,11 +17,9 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const CLIENT_ID: &str = "334d00fed24f4e7b9abbe02ee28e0b5f";
-const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const FAILURE_DELAY: Duration = Duration::from_secs(30);
-/// A login that Spotify refuses again this soon is not at fault.
+/// A new token refused within this time is not the cause of the failure.
 const REPLACE_DELAY: Duration = Duration::from_secs(60);
 
 pub(super) enum Authentication {
@@ -38,7 +37,7 @@ pub(super) struct RequestAuth {
 pub(super) enum Source {
     Catalog,
     Soloist,
-    /// Without an account.
+    /// An anonymous session.
     Public,
 }
 
@@ -69,8 +68,8 @@ struct PrivateState {
 }
 
 impl PrivateState {
-    /// Give up a refused token, unless another one has replaced it already.
-    /// Returns false for a new token, whose refusal must have another reason.
+    /// Discard a refused token unless it was already replaced. Returns false for a new
+    /// token, which must have been refused for another reason.
     fn discard(&mut self, refused: &str) -> bool {
         if self.access.as_ref().is_some_and(|it| it.token == refused) {
             if self.renewed.is_some_and(|at| at.elapsed() < REPLACE_DELAY) {
@@ -133,8 +132,7 @@ impl SoloistAuth {
         })
     }
 
-    /// Another login in place of one that Spotify refused before it expired.
-    /// `None` if there is nothing else to try.
+    /// Try another login after Spotify refused one early. `None` if there is none.
     pub async fn replace(
         &self,
         client: &Client,
@@ -219,7 +217,7 @@ impl SoloistAuth {
                 )
                 .form(&[
                     ("grant_type", "refresh_token"),
-                    ("client_id", CLIENT_ID),
+                    ("client_id", SOLOIST_CLIENT_ID),
                     ("refresh_token", stored.refresh.as_str()),
                 ]);
             let response = http.response(request).await?;
@@ -317,7 +315,7 @@ impl SoloistAuth {
         let request = proto::ClientTokenRequest {
             request_type: 1,
             client_data: MessageField::some(proto::ClientData {
-                client_id: CLIENT_ID.into(),
+                client_id: SOLOIST_CLIENT_ID.into(),
                 client_version: self.version.clone(),
                 connectivity_sdk_data: MessageField::some(data),
                 ..Default::default()
@@ -503,7 +501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unexpected_rotation_preserves_recovery_without_rewriting_the_player() {
+    async fn unexpected_rotation_keeps_recovery() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let auth = fixture(temp.path().join("soloist"));

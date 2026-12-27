@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn search_during_an_outage_uses_loaded_songs_and_keeps_all_filters() {
+async fn search_uses_loaded_songs_during_an_outage() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
@@ -45,11 +45,11 @@ async fn people_keeps_followed_listeners_when_saved_playlists_fail() {
 }
 
 #[tokio::test]
-async fn random_library_pool_keeps_cached_likes_when_album_tracks_are_unavailable() {
+async fn random_pool_keeps_likes_without_albums() {
     let directory = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = directory.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     *catalog.cooldown.get_mut() = Some(std::time::Instant::now() + Duration::from_secs(30));
     let liked = playlist_track(0);
     let mut album = liked["album"].clone();
@@ -63,11 +63,11 @@ async fn random_library_pool_keeps_cached_likes_when_album_tracks_are_unavailabl
 }
 
 #[tokio::test]
-async fn random_library_pool_includes_likes_and_saved_albums_without_duplicate_uris() {
+async fn random_pool_has_no_duplicates() {
     let directory = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = directory.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     let liked = playlist_track(0);
     let album_only = playlist_track(1);
     let mut album = liked["album"].clone();
@@ -134,7 +134,7 @@ fn matching_metadata_on_different_discs_keeps_both_recordings() {
 }
 
 #[test]
-fn merged_results_prefer_playable_local_copies_without_hiding_other_recordings() {
+fn merged_results_prefer_local_copies() {
     let spotify = TrackInfo {
         uri: Some("spotify:track:fixture".into()),
         name: "Song of the Sisters".into(),
@@ -228,7 +228,7 @@ fn merged_results_prefer_playable_local_copies_without_hiding_other_recordings()
 }
 
 #[test]
-fn playlist_and_library_rows_keep_addition_dates_separate_from_release_dates() {
+fn added_and_released_dates_stay_apart() {
     for key in ["item", "track"] {
         let mut row = json!({"added_at":"2026-11-01T10:00:00-05:00"});
         row[key] = playlist_track(0);
@@ -245,7 +245,7 @@ fn playlist_and_library_rows_keep_addition_dates_separate_from_release_dates() {
 }
 
 #[tokio::test]
-async fn adding_liked_songs_updates_the_library_without_touching_playlists() {
+async fn adding_likes_does_not_touch_playlists() {
     let catalog = Arc::new(Catalog::new(true));
     let original = catalog.liked().await.unwrap();
     let mut new = original[0].clone();
@@ -272,7 +272,7 @@ async fn adding_liked_songs_updates_the_library_without_touching_playlists() {
 }
 
 #[test]
-fn persistent_pages_are_partitioned_by_account_without_storing_its_name() {
+fn cached_pages_are_separate_for_each_account() {
     let first = account_namespace(Some("first-user"));
     assert_eq!(first, account_namespace(Some("first-user")));
     assert_ne!(first, account_namespace(Some("second-user")));
@@ -390,7 +390,7 @@ async fn completed_requests_do_not_leave_unbounded_cache_gates() {
 }
 
 #[tokio::test]
-async fn invalidation_clears_derived_metadata_and_rejects_queued_cache_writes() {
+async fn invalidation_rejects_queued_cache_writes() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(true);
     catalog.disk_root = dir.path().join("catalog");
@@ -430,12 +430,12 @@ async fn invalidation_clears_derived_metadata_and_rejects_queued_cache_writes() 
     );
 }
 #[tokio::test]
-async fn people_browsing_keeps_curators_separate_and_opens_public_playlist_tracks() {
+async fn people_browsing_opens_public_playlists() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
-    catalog.settings.lock().unwrap().rules.exclude_playlists = vec!["Hidden".into()];
+    catalog.versions.get_mut().clear();
+    catalog.settings.lock().rules.exclude_playlists = vec!["Hidden".into()];
     cache_page(
         &catalog,
         "me/playlists",
@@ -501,7 +501,7 @@ async fn people_browsing_keeps_curators_separate_and_opens_public_playlist_track
     );
 }
 #[tokio::test]
-async fn changing_exclusions_invalidates_playlist_caches_without_discarding_album_cache_keys() {
+async fn exclusions_invalidate_only_playlists() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.ron");
     std::fs::write(&config, "(spotify:(exclude_folders:[\"archive\"]),)").unwrap();
@@ -513,7 +513,6 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
     catalog
         .settings
         .lock()
-        .unwrap()
         .configure(Some(config.clone()))
         .unwrap();
     let before = catalog.cache_key("me/playlists", &[]);
@@ -530,11 +529,11 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
     assert!(catalog.playlists.lock().await.is_none());
 }
 #[tokio::test]
-async fn song_info_catalog_navigation_fetches_full_releases_without_changing_library_roots() {
+async fn song_info_opens_full_releases() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_page(&catalog, "me/albums", 0, vec![], 0);
     cache_following(&catalog, None, vec![], None);
     let mut first = playlist_track(0);
@@ -599,11 +598,11 @@ async fn song_info_catalog_navigation_fetches_full_releases_without_changing_lib
     }
 }
 #[tokio::test]
-async fn library_browsers_distinguish_album_artists_and_guest_performers() {
+async fn album_artists_and_guests_are_told_apart() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     let mut track = playlist_track(0);
     track["artists"] = json!([{"id":"guest","name":"Guest Performer"}]);
     track["album"]["artists"] = json!([{"id":"various","name":"Various Artists"}]);
@@ -676,7 +675,7 @@ async fn album_and_album_artist_roots_only_use_saved_albums() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     let mut saved = playlist_track(0);
     saved["album"]["artists"] = json!([{"name":"Saved Album Artist"}]);
     let mut album = saved["album"].clone();
@@ -752,11 +751,11 @@ async fn album_and_album_artist_roots_only_use_saved_albums() {
     );
 }
 #[tokio::test]
-async fn artists_use_full_catalog_even_with_liked_tracks_without_changing_saved_album_roots() {
+async fn artists_use_the_full_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_page(&catalog, "me/albums", 0, vec![], 0);
     cache_following(
         &catalog,
@@ -825,11 +824,11 @@ async fn artists_use_full_catalog_even_with_liked_tracks_without_changing_saved_
 }
 
 #[tokio::test]
-async fn prepared_artist_reads_share_work_and_invalidation_discards_the_view() {
+async fn prepared_artist_reads_share_work() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_following(
         &catalog,
         None,
@@ -885,7 +884,7 @@ async fn artists_only_lists_saved_artists_across_cursor_pages() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_following(
         &catalog,
         None,
@@ -913,7 +912,7 @@ async fn malformed_library_entries_are_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     let odd = || [json!(null), json!("text"), json!([1]), json!(7), json!({})];
     let mut artists: Vec<_> = odd().into();
     artists.push(json!({"id":"saved","name":"Saved Artist"}));
@@ -932,7 +931,7 @@ async fn malformed_library_entries_are_skipped() {
 }
 
 #[tokio::test]
-async fn artists_with_the_same_name_are_both_kept_and_repeated_cursors_end() {
+async fn artists_with_the_same_name_are_both_kept() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
@@ -965,7 +964,7 @@ async fn artists_with_the_same_name_are_both_kept_and_repeated_cursors_end() {
 }
 
 #[tokio::test]
-async fn releases_listed_without_songs_are_completed_for_an_artists_songs() {
+async fn releases_without_songs_are_completed() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
@@ -1008,7 +1007,7 @@ async fn releases_listed_without_songs_are_completed_for_an_artists_songs() {
 }
 
 #[tokio::test]
-async fn clearing_the_cache_does_not_reset_the_versions_of_edited_pages() {
+async fn clearing_the_cache_keeps_page_versions() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
@@ -1018,13 +1017,13 @@ async fn clearing_the_cache_does_not_reset_the_versions_of_edited_pages() {
     let saved = std::fs::read(catalog.disk_root.join(VERSIONS)).unwrap();
     assert_eq!(
         serde_json::from_slice::<HashMap<String, u64>>(&saved).unwrap(),
-        *catalog.versions.lock().unwrap()
+        *catalog.versions.lock()
     );
-    assert_eq!(catalog.versions.lock().unwrap()["me/tracks"], 1);
+    assert_eq!(catalog.versions.lock()["me/tracks"], 1);
 }
 
 #[tokio::test]
-async fn a_failed_edit_has_the_playlist_requested_again_without_losing_it() {
+async fn a_failed_edit_requests_the_playlist_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
@@ -1103,7 +1102,7 @@ fn cache_following(catalog: &Catalog, after: Option<&str>, items: Vec<Value>, ne
     .unwrap();
 }
 #[tokio::test]
-async fn playlist_edits_preserve_duplicates_and_do_not_change_the_queue() {
+async fn playlist_edits_keep_duplicates() {
     let catalog = Arc::new(Catalog::new(true));
     catalog.playlist_save("Copy", demo_tracks()).await.unwrap();
     let before = chrono::Utc::now();
@@ -1303,11 +1302,11 @@ async fn disk_cache_serves_concurrent_reads_without_a_spotify_session() {
 }
 
 #[tokio::test]
-async fn artist_index_reads_one_page_without_resolving_any_track_metadata() {
+async fn artist_index_resolves_no_tracks() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_following(
         &catalog,
         None,
@@ -1360,7 +1359,7 @@ async fn artist_index_reads_one_page_without_resolving_any_track_metadata() {
 }
 
 #[tokio::test]
-async fn artist_scoped_album_excludes_other_performers_without_refetching_the_album() {
+async fn artist_albums_exclude_other_performers() {
     let catalog = Arc::new(Catalog::new(false));
     let mut a = demo_tracks().remove(0);
     a.uri = Some("spotify:track:a".into());
@@ -1413,7 +1412,7 @@ async fn album_recency_uses_library_dates_and_never_playlist_dates() {
     let directory = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = directory.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     let raw = playlist_track(0);
     let mut album = raw["album"].clone();
     album["uri"] = json!("spotify:album:album1");
@@ -1472,7 +1471,7 @@ async fn album_recency_uses_library_dates_and_never_playlist_dates() {
 }
 
 #[tokio::test]
-async fn playlist_save_modes_preserve_validation_before_replacing_tracks() {
+async fn save_modes_validate_before_replacing() {
     for demo in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(demo);
@@ -1540,11 +1539,11 @@ async fn playlist_save_modes_preserve_validation_before_replacing_tracks() {
 }
 
 #[tokio::test]
-async fn playlist_save_modes_require_existing_spotify_targets_without_a_session() {
+async fn save_modes_require_an_existing_playlist() {
     let directory = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
     catalog.disk_root = directory.path().join("catalog");
-    catalog.versions.get_mut().unwrap().clear();
+    catalog.versions.get_mut().clear();
     cache_page(
         &catalog,
         "me/playlists",
@@ -1574,7 +1573,7 @@ async fn playlist_save_modes_require_existing_spotify_targets_without_a_session(
 }
 
 #[tokio::test]
-async fn playlist_save_modes_write_local_playlists_without_touching_the_mpd_queue() {
+async fn save_modes_write_local_playlists() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 
     let directory = tempfile::tempdir().unwrap();

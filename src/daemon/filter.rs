@@ -148,7 +148,7 @@ fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) {
             track.artists.iter().for_each(|value| visit(value));
             track.genres.iter().for_each(|value| visit(value));
         }
-        // Spotify has no others.
+        // Spotify songs have no other tags.
         _ => track.tag(tag).for_each(visit),
     }
 }

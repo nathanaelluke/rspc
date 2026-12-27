@@ -7,10 +7,11 @@ use librespot_protocol::{
     extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
     extension_kind::ExtensionKind,
 };
+use parking_lot::Mutex;
 use protobuf::{EnumOrUnknown, Message};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -63,7 +64,7 @@ entity!(Show, shows, SHOW_V4);
 impl<T> Store<T> {
     fn lookup(&self, ids: &[String]) -> (Vec<Option<Arc<T>>>, Vec<String>) {
         let now = Instant::now();
-        let mut cache = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.values.lock();
         let mut missing = HashSet::new();
         let ordered = ids
             .iter()
@@ -84,7 +85,7 @@ impl<T> Store<T> {
     }
     fn insert(&self, requested: &[String], mut received: HashMap<String, Arc<T>>) {
         let now = Instant::now();
-        let mut cache = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.values.lock();
         for id in requested {
             let value = received.remove(id);
             let ttl = if value.is_some() {
@@ -205,7 +206,7 @@ async fn fetch<T: Entity>(
 mod tests {
     use super::*;
     #[test]
-    fn negative_entries_are_cached_and_duplicates_keep_their_positions() {
+    fn missing_entries_are_cached_in_place() {
         let store = Store::default();
         let requested = vec!["known".into(), "absent".into()];
         store.insert(&requested, HashMap::from([("known".into(), Arc::new(7))]));
@@ -226,7 +227,7 @@ mod tests {
             &["key".into()],
             HashMap::from([("key".into(), Arc::new(1))]),
         );
-        store.values.lock().unwrap().get_mut("key").unwrap().expires = Instant::now();
+        store.values.lock().get_mut("key").unwrap().expires = Instant::now();
         assert_eq!(store.lookup(&["key".into()]).1, ["key"]);
     }
 }

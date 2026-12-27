@@ -10,7 +10,6 @@ use std::{io::Read, path::PathBuf, time::Instant};
 use tokio::sync::Mutex;
 
 const BOOTSTRAP_LIMIT: usize = 8 * 1024 * 1024;
-const WEB_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub(super) struct PublicSession {
     state: Mutex<State>,
@@ -117,7 +116,6 @@ async fn text(client: &Client, url: &str, limit: usize) -> Result<String, Error>
         .response(
             super::super::http()
                 .get(url)
-                .header("User-Agent", WEB_AGENT)
                 .header("Accept-Encoding", "identity"),
         )
         .await?;

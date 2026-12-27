@@ -13,10 +13,10 @@ tokio::task_local! {
     static WARMING: Cell<bool>;
 }
 
-/// Seconds before a response is requested again when someone looks at it.
+/// Age in seconds at which an interactive read refreshes a cached response.
 const FRESH_FOR: u64 = 300;
-/// Warming only prepares for a first visit, which refreshes the data anyway.
-/// Requesting a whole library more often would be work nobody sees.
+/// Warming accepts older responses, because the first visit refreshes them
+/// anyway.
 const WARM_FOR: u64 = 24 * 60 * 60;
 
 /// How old a cached response may be before `get` requests it again.
@@ -29,7 +29,7 @@ pub(super) fn max_age(path: &str) -> u64 {
     }
 }
 
-/// Note that warming used a response which a visitor would have refreshed.
+/// Record that warming used a response older than an interactive read accepts.
 pub(super) fn used_response(age: u64) {
     if age > FRESH_FOR {
         let _ = WARMING.try_with(|old| old.set(true));
@@ -177,7 +177,7 @@ impl Catalog {
     pub async fn warm(self: &Arc<Self>) -> WarmProgress {
         let revision = self.content_revision.load(Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Relaxed);
-        let rules = self.settings.lock().unwrap().rules.clone();
+        let rules = self.settings.lock().rules.clone();
         let mut plan = std::mem::take(&mut *self.warming.lock().await);
         let pass = REQUESTS_LEFT.scope(Cell::new(128), async {
             if plan.pending.is_empty() {
@@ -265,7 +265,7 @@ impl Catalog {
         WARMING.scope(Cell::new(false), pass).await;
         let mut saved = self.warming.lock().await;
         if generation == self.generation.load(Ordering::Relaxed)
-            && self.settings.lock().unwrap().rules == rules
+            && self.settings.lock().rules == rules
         {
             if plan.pending.is_empty() {
                 plan.clear();
@@ -288,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(false);
         catalog.disk_root = dir.path().join("catalog");
-        catalog.versions.get_mut().unwrap().clear();
+        catalog.versions.get_mut().clear();
         for path in ["me/playlists", "me/albums", "me/tracks"] {
             cache_page(&catalog, path, 0, vec![], 0);
         }
@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warming_prepares_later_artist_pages_for_first_visit_without_network() {
+    async fn warming_prepares_later_artist_pages() {
         let (_dir, catalog) = unvisited_artists(1);
         let key = catalog.cache_key(
             "artists/artist0/albums",
@@ -587,7 +587,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(false);
         catalog.disk_root = dir.path().join("catalog");
-        catalog.versions.get_mut().unwrap().clear();
+        catalog.versions.get_mut().clear();
         cache_page(&catalog, "me/tracks", 0, vec![], 0);
         let catalog = Arc::new(catalog);
         REQUESTS_LEFT
@@ -614,7 +614,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(false);
         catalog.disk_root = dir.path().join("catalog");
-        catalog.versions.get_mut().unwrap().clear();
+        catalog.versions.get_mut().clear();
         cache_page(
             &catalog,
             "playlists/mix/tracks",
@@ -650,11 +650,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warming_prepares_albums_playlists_and_artist_indexes_from_persistent_pages() {
+    async fn warming_prepares_albums_playlists_and_artists() {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(false);
         catalog.disk_root = dir.path().join("catalog");
-        catalog.versions.get_mut().unwrap().clear();
+        catalog.versions.get_mut().clear();
         cache_page(
             &catalog,
             "me/playlists",

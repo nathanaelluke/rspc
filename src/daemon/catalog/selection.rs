@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recursive_selection_uses_virtual_paths_instead_of_track_uri_prefixes() {
+    async fn recursive_selection_uses_virtual_paths() {
         let catalog = Arc::new(Catalog::new(true));
         for path in [
             "Liked Songs",

@@ -1,3 +1,4 @@
+use super::player::{Lease, PlayerState};
 use super::*;
 
 #[tokio::test]
@@ -35,7 +36,7 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
             ended: !active,
         }),
         generation: AtomicU64::new(1),
-        format: std::sync::Mutex::default(),
+        format: parking_lot::Mutex::default(),
         closed: AtomicBool::new(false),
         tx: mpsc::unbounded_channel().0,
         done: watch::channel(false).0,
@@ -69,7 +70,7 @@ fn scripted_peer(
 }
 
 #[tokio::test]
-async fn released_local_player_does_not_block_spotify_when_mpd_is_gone() {
+async fn spotify_plays_when_mpd_is_gone() {
     let directory = tempfile::tempdir().unwrap();
     let player = expired_player(
         Settings {
@@ -88,7 +89,7 @@ async fn released_local_player_does_not_block_spotify_when_mpd_is_gone() {
 }
 
 #[tokio::test]
-async fn handoff_reconnects_and_restores_output_after_an_idle_disconnect() {
+async fn handoff_reconnects_and_restores_output() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -128,7 +129,7 @@ async fn handoff_reconnects_and_restores_output_after_an_idle_disconnect() {
 }
 
 #[tokio::test]
-async fn controls_reconnect_in_the_owned_partition_before_mutating_playback() {
+async fn controls_reconnect_in_the_owned_partition() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -158,7 +159,7 @@ async fn controls_reconnect_in_the_owned_partition_before_mutating_playback() {
 }
 
 #[tokio::test]
-async fn library_reads_reconnect_but_uncertain_writes_are_never_replayed() {
+async fn reads_reconnect_but_writes_are_not_replayed() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -294,7 +295,7 @@ async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
 }
 
 #[tokio::test]
-async fn interrupted_artwork_reads_restart_the_chunk_on_a_new_connection() {
+async fn interrupted_artwork_reads_restart_the_chunk() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -454,7 +455,7 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
 }
 
 #[tokio::test]
-async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
+async fn reconnecting_a_load_is_atomic() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -547,7 +548,7 @@ async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
 }
 
 #[tokio::test]
-async fn cancelled_commands_cannot_leave_a_late_reply_for_the_next_command() {
+async fn cancelled_commands_leave_no_late_reply() {
     let (client, server) = UnixStream::pair().unwrap();
     let (partial_tx, partial_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -801,7 +802,7 @@ async fn check_load_volume(
             ended: false,
         }),
         generation: AtomicU64::new(1),
-        format: std::sync::Mutex::default(),
+        format: parking_lot::Mutex::default(),
         closed: AtomicBool::new(false),
         tx,
         done,
@@ -832,7 +833,7 @@ async fn first_local_load_defers_volume_until_hardware_mixer_opens() {
 }
 
 #[tokio::test]
-async fn local_track_changes_preserve_desktop_volume_and_resume_offset() {
+async fn track_changes_keep_volume_and_offset() {
     check_load_volume(
         Some("volume: 73\nstate: pause\n"),
         Some(73),
@@ -849,12 +850,12 @@ async fn natural_track_end_does_not_restore_stale_engine_volume() {
 }
 
 #[tokio::test]
-async fn startup_reapplies_volume_when_the_reopened_mixer_restores_an_old_level() {
+async fn a_restored_mixer_level_is_replaced_at_start() {
     check_load_volume(None, Some(40), None, 0, true).await;
 }
 
 #[test]
-fn local_genres_survive_parsing_filtering_and_protocol_roundtrips() {
+fn local_genres_survive_the_protocol() {
     let tracks = tracks(b"file: jazz.flac\nTitle: Fixture\nGenre: Jazz\nGenre: Fusion\n");
     assert_eq!(tracks[0].genres, ["Jazz", "Fusion"]);
     let filters = crate::daemon::filter::parse("(Genre == 'Fusion')").unwrap();
@@ -956,7 +957,7 @@ fn connected_player(
 }
 
 #[tokio::test]
-async fn stopping_returns_an_output_that_mpd_0_25_lists_with_its_real_plugin() {
+async fn stopping_returns_an_mpd_0_25_output() {
     // The first listing would look like ownership if the plugin were trusted.
     let directory = tempfile::tempdir().unwrap();
     let (player, server) = connected_player(

@@ -1,6 +1,6 @@
-//! An invented library, for demo mode and tests.
+//! A generated library for demo mode and tests.
 use super::{
-    galaxy::{Collection, Galaxy, Known, Origin, Store},
+    galaxy::{Collection, Galaxy, Metadata, Origin, Store},
     history::{History, Play},
     now,
 };
@@ -8,11 +8,11 @@ use crate::{
     daemon::catalog::GxLibrary,
     model::{ArtistRef, TrackInfo},
 };
-use rand::{RngExt, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::collections::HashSet;
 
-/// Each region with the tags that its songs may have besides the first. Regions
-/// that follow each other have songs in common.
+/// Demo genres with the extra tags of their songs. Neighboring genres share
+/// songs.
 const REGIONS: &[(&str, &[&str])] = &[
     (
         "indie folk",
@@ -65,44 +65,26 @@ const REGIONS: &[(&str, &[&str])] = &[
     ),
     ("soul", &["motown", "soul funk", "soulful", "jazz blues"]),
 ];
-const FIRST: &[&str] = &[
-    "Paper", "Northern", "Slow", "Glass", "Second", "Hollow", "Golden", "Quiet", "Electric",
-    "Distant", "Velvet", "Empty", "Silver", "Broken", "Summer", "Midnight", "Wooden", "Early",
-];
-const LAST: &[&str] = &[
-    "Harbor",
-    "Lanterns",
-    "Weather",
-    "Rooms",
-    "Orchard",
-    "Signals",
-    "Avenue",
-    "Satellites",
-    "Rivers",
-    "Letters",
-    "Machines",
-    "Garden",
-    "Mirrors",
-    "Coastline",
-    "Engines",
-    "Parade",
-    "Winter",
-    "Horses",
-    "Static",
-];
-
 pub fn galaxy() -> (Galaxy, History) {
-    // Every test needs it, and drawing takes long without optimization.
+    // Building the map is slow in debug builds, so the tests share one.
     #[cfg(test)]
     {
         static ONCE: std::sync::OnceLock<(Galaxy, History)> = std::sync::OnceLock::new();
-        ONCE.get_or_init(invent).clone()
+        ONCE.get_or_init(generate).clone()
     }
     #[cfg(not(test))]
-    invent()
+    generate()
 }
 
-fn invent() -> (Galaxy, History) {
+fn title_case(genre: &str) -> String {
+    genre
+        .split(' ')
+        .map(|word| word[..1].to_uppercase() + &word[1..])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn generate() -> (Galaxy, History) {
     let mut rng = SmallRng::seed_from_u64(42);
     let mut store = Store::default();
     let mut library = GxLibrary::default();
@@ -112,7 +94,7 @@ fn invent() -> (Galaxy, History) {
     for (region, (genre, others)) in REGIONS.iter().enumerate() {
         let artists: Vec<_> = (0..16)
             .map(|i| {
-                let name = format!("{} {}", word(FIRST, &mut rng), word(LAST, &mut rng));
+                let name = format!("{} Artist {}", title_case(genre), i + 1);
                 let listeners = 10_f32.powf(rng.random_range(3.0..7.5)) as u64;
                 (format!("demo{region}x{i}"), name, listeners)
             })
@@ -143,17 +125,13 @@ fn invent() -> (Galaxy, History) {
             let track = TrackInfo {
                 uri: Some(format!("spotify:track:{id}")),
                 id: Some(id),
-                name: match rng.random_range(0..3) {
-                    0 => word(LAST, &mut rng).to_owned(),
-                    1 => format!("{} {}", word(FIRST, &mut rng), word(LAST, &mut rng)),
-                    _ => format!("{} for {}", word(LAST, &mut rng), word(LAST, &mut rng)),
-                },
+                name: format!("{} Song {}", title_case(genre), index + 1),
                 artists: vec![artist.1.clone()],
                 artist_refs: vec![ArtistRef {
                     id: Some(artist.0.clone()),
                     name: artist.1.clone(),
                 }],
-                album: format!("{} {}", word(FIRST, &mut rng), word(LAST, &mut rng)),
+                album: format!("{} Album {}", title_case(genre), index / 10 + 1),
                 release_date: Some(rng.random_range(1968..2026).to_string()),
                 duration_ms: rng.random_range(130_000..330_000),
                 added_at: chrono::DateTime::from_timestamp(
@@ -168,7 +146,7 @@ fn invent() -> (Galaxy, History) {
             let uri = track.uri.clone().unwrap_or_default();
             store.songs.insert(
                 uri.clone(),
-                Known {
+                Metadata {
                     track: track.clone().into(),
                     plays: Some((artist.2 as f32 * rng.random_range(0.2..30.0)) as u64),
                     tags: tags.into(),
@@ -185,7 +163,7 @@ fn invent() -> (Galaxy, History) {
                 } else {
                     Origin::Near {
                         steps: rng.random_range(1..3),
-                        title: format!("{} {}", word(FIRST, &mut rng), word(LAST, &mut rng)),
+                        title: format!("{} Song {}", title_case(genre), rng.random_range(1..70)),
                     }
                 };
                 store.found.insert(uri, origin);

@@ -186,7 +186,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     #[test]
-    fn every_exit_path_rolls_back_only_inserted_rules_in_reverse_order() {
+    fn only_inserted_rules_are_rolled_back() {
         for outcome in ["paired", "cancelled", "insert_failure"] {
             let inserted = RefCell::new(Vec::new());
             let deleted = RefCell::new(Vec::new());

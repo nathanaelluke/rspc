@@ -9,9 +9,9 @@ pub struct Options {
     pub repeat: bool,
     pub random: bool,
     pub single: u8,
-    /// Absent until a player in use reports a volume or the user sets one.
+    /// Unset until a player reports a volume or the user sets one.
     pub volume: Option<u8>,
-    /// The volume was last used with MPD, which may be set lower since.
+    /// The volume was last used with MPD, which may have been turned down since.
     pub mpd_volume: bool,
 }
 
@@ -20,7 +20,7 @@ pub fn path(queue: &Path) -> PathBuf {
 }
 
 impl Options {
-    /// Settings are a convenience, so an unusable file only costs the defaults.
+    /// An unreadable settings file is replaced by the defaults.
     pub fn load(path: &Path) -> Self {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,

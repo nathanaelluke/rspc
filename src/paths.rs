@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn rotating_a_log_replaces_a_backup_link_without_touching_its_target() {
+    fn log_rotation_replaces_a_linked_backup() {
         let temp = tempfile::tempdir().unwrap();
         let log = temp.path().join("daemon.log");
         let old = temp.path().join("daemon.log.old");

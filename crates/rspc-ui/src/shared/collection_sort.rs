@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn identically_named_playlists_on_different_servers_keep_their_own_preferences() {
+    fn sort_preferences_are_separate_for_each_server() {
         let dir = tempfile::tempdir().expect("state directory");
         let file = dir.path().join("collection-sorts.json");
         let title = SongSort::new(SongSortKey::Title);
@@ -170,7 +170,7 @@ mod tests {
         );
     }
     #[test]
-    fn overlapping_ui_sessions_do_not_erase_each_others_sort_choices() {
+    fn ui_sessions_keep_each_others_sort_choices() {
         for (first_server, second_server) in [("server", "server"), ("first", "second")] {
             let dir = tempfile::tempdir().expect("state directory");
             let file = dir.path().join("collection-sorts.json");

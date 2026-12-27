@@ -1,4 +1,12 @@
 use super::*;
+use crate::playback::AudioEvent;
+
+fn loading_since(since: Instant) -> Phase {
+    Phase::Loading {
+        since,
+        resumed: false,
+    }
+}
 
 impl Engine {
     async fn finished(&self) -> Result<()> {
@@ -81,11 +89,11 @@ async fn deferred_seeks_leave_spotify_untouched() {
         assert!(Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    *engine.soloist.write().await = Some(soloist);
+    *engine.spotify.player.write().await = Some(soloist);
     {
         let mut player = engine.player.lock().await;
         player.backend = None;
-        player.playing = false;
+        player.phase = Phase::Paused;
         player.queue.entries[0].track.uri = Some("mpd:deferred.wav".into());
     }
     engine.seek(3.0, false).await.unwrap();
@@ -119,14 +127,14 @@ async fn queued_play_ids_survive_an_earlier_queue_reorder() {
 }
 
 #[tokio::test]
-async fn spotify_start_timing_uses_only_the_first_matching_playing_event() {
+async fn start_timing_uses_the_first_playing_event() {
     let (_dir, engine) = fixture().await;
     {
         let mut p = engine.player.lock().await;
         p.request = Some(42);
         p.backend = Some(Backend::Spotify);
         p.setup_time = Duration::from_millis(3);
-        p.loading = Some(Instant::now() - Duration::from_secs(1));
+        p.phase = loading_since(Instant::now() - Duration::from_secs(1));
     }
     let state = |request, playing| AudioEvent::State {
         request,
@@ -169,7 +177,7 @@ async fn delayed_end_events_do_not_advance_a_new_play_request() {
     let player = engine.player.lock().await;
     assert_eq!(player.queue.current, Some(2));
     assert_eq!(player.request, Some(8));
-    assert!(player.playing);
+    assert_eq!(player.phase, Phase::Playing);
 }
 
 #[tokio::test]
@@ -251,7 +259,7 @@ async fn slow_playback_controls_leave_player_state_readable() {
             assert!(Instant::now() < deadline);
             tokio::task::yield_now().await;
         }
-        *engine.soloist.write().await = Some(soloist);
+        *engine.spotify.player.write().await = Some(soloist);
         let control = Arc::clone(&engine);
         let pending = tokio::spawn(async move {
             if command == "pause" {
@@ -281,7 +289,7 @@ async fn slow_playback_controls_leave_player_state_readable() {
     }
 }
 #[tokio::test]
-async fn failed_natural_handoff_stops_and_reports_the_error_without_skipping() {
+async fn failed_handoff_stops_without_skipping() {
     let (_dir, engine) = fixture().await;
     engine.player.lock().await.queue.entries[1].track.uri = Some("unavailable:source".into());
     engine.play(0).await.unwrap();
@@ -294,7 +302,7 @@ async fn failed_natural_handoff_stops_and_reports_the_error_without_skipping() {
     assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
 }
 #[tokio::test]
-async fn source_and_request_guards_keep_late_events_out_of_the_shared_player() {
+async fn late_events_do_not_reach_the_player() {
     let (_dir, engine) = fixture().await;
     let mut track = super::super::catalog::demo_tracks().remove(0);
     track.uri = Some("mpd:fixture.wav".into());
@@ -305,7 +313,7 @@ async fn source_and_request_guards_keep_late_events_out_of_the_shared_player() {
         p.queue.current = Some(p.queue.entries[0].id);
         p.backend = Some(Backend::Mpd);
         p.request = Some(9);
-        p.stopped = false;
+        p.phase = Phase::Paused;
         p.volume = 40;
     }
     engine
@@ -400,7 +408,7 @@ fn external(track: crate::model::TrackInfo, playing: bool) -> AudioEvent {
     }
 }
 #[tokio::test]
-async fn mixer_reports_cannot_replace_a_newer_volume_or_change_it_while_stopped() {
+async fn mixer_reports_do_not_replace_a_newer_volume() {
     let (_dir, engine) = fixture().await;
     let now = Instant::now();
     {
@@ -466,9 +474,9 @@ async fn a_late_report_does_not_bring_back_a_song_that_was_cleared() {
 }
 
 #[tokio::test]
-async fn initial_remote_snapshot_updates_real_mpd_status_and_preserves_the_queue() {
+async fn remote_snapshot_updates_status_and_keeps_the_queue() {
     let (dir, engine) = fixture().await;
-    engine.soloist_epoch.store(1, Ordering::Relaxed);
+    engine.spotify.epoch.store(1, Ordering::Relaxed);
     engine.player.lock().await.error = "old pairing error".into();
     let original = engine.player.lock().await.queue.clone();
     let mut track = super::super::catalog::demo_tracks().remove(0);
@@ -532,7 +540,7 @@ async fn initial_remote_snapshot_updates_real_mpd_status_and_preserves_the_queue
         .await
         .unwrap();
     assert!(
-        !engine.dirty.load(Ordering::Relaxed),
+        !engine.saved.queue_changed.load(Ordering::Relaxed),
         "progress alone must not rewrite the queue file"
     );
     assert_eq!(
@@ -541,7 +549,7 @@ async fn initial_remote_snapshot_updates_real_mpd_status_and_preserves_the_queue
     );
 }
 #[tokio::test]
-async fn remote_sync_keeps_current_duplicate_id_and_local_play_takes_over() {
+async fn remote_sync_keeps_a_duplicate_id() {
     let (_dir, engine) = fixture().await;
     let track = super::super::catalog::demo_tracks().remove(0);
     let id = engine
@@ -564,9 +572,9 @@ async fn remote_sync_keeps_current_duplicate_id_and_local_play_takes_over() {
     assert_eq!(engine.player.lock().await.queue.cursor(), Some(1));
 }
 #[tokio::test]
-async fn stale_player_and_pending_load_snapshots_cannot_replace_current_selection() {
+async fn stale_snapshots_do_not_replace_the_selection() {
     let (_dir, engine) = fixture().await;
-    engine.soloist_epoch.store(2, Ordering::Relaxed);
+    engine.spotify.epoch.store(2, Ordering::Relaxed);
     let track = super::super::catalog::demo_tracks().remove(0);
     engine
         .soloist_event(1, external(track.clone(), true))
@@ -574,15 +582,15 @@ async fn stale_player_and_pending_load_snapshots_cannot_replace_current_selectio
         .unwrap();
     assert!(engine.playback().await.stopped);
     assert_eq!(engine.player.lock().await.queue.current, None);
-    engine.player.lock().await.loading = Some(Instant::now());
+    engine.player.lock().await.phase = Phase::loading();
     engine
         .soloist_event(2, external(track.clone(), true))
         .await
         .unwrap();
     engine.soloist_event(2, AudioEvent::Inactive).await.unwrap();
-    assert!(engine.player.lock().await.loading.is_some());
+    assert!(engine.player.lock().await.is_loading());
     assert_eq!(engine.player.lock().await.queue.current, None);
-    engine.player.lock().await.loading = None;
+    engine.player.lock().await.phase = Phase::Stopped;
     engine
         .soloist_event(2, external(track, true))
         .await
@@ -602,7 +610,7 @@ async fn playback_failure_stops_without_skipping_or_rewriting_queue() {
         .await
         .unwrap();
     let after = engine.player.lock().await;
-    assert!(after.stopped);
+    assert!(after.is_stopped());
     assert_eq!(after.queue.current, before.current);
     assert_eq!(after.queue.entries.len(), before.entries.len());
     assert!(after.error.contains("refused audio"));
@@ -632,7 +640,7 @@ async fn unpaired_play_keeps_queue_and_publishes_login_instructions() {
     queue.save(&path).unwrap();
     let (tx, _) = mpsc::unbounded_channel();
     let engine = Engine::new(false, path, tx.clone()).await.unwrap();
-    *engine.soloist.write().await = Some(Arc::new(Soloist::test_connection(socket, tx)));
+    *engine.spotify.player.write().await = Some(Arc::new(Soloist::test_connection(socket, tx)));
     let error = engine.play(0).await.unwrap_err();
     assert!(error.to_string().contains("rspc login"));
     let state = engine.playback().await;
@@ -650,7 +658,7 @@ async fn shuffle_option(engine: &Engine, name: &str, value: &str) {
 }
 
 #[tokio::test]
-async fn advancing_notifies_playlist_listeners_only_when_a_track_is_consumed() {
+async fn playlist_event_only_when_a_track_is_consumed() {
     let (_dir, engine) = fixture().await;
     engine.play_id(1).await.unwrap();
     let mut events = engine.events.subscribe();
@@ -672,7 +680,7 @@ async fn advancing_notifies_playlist_listeners_only_when_a_track_is_consumed() {
 }
 
 #[tokio::test]
-async fn status_predicts_the_next_shuffled_song_from_the_last_queue_position() {
+async fn status_predicts_the_next_shuffled_song() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     engine.play_id(3).await.unwrap();
@@ -795,7 +803,7 @@ async fn shuffle_queue_edits_preserve_order_and_add_new_ids() {
 }
 
 #[tokio::test]
-async fn shuffle_deleting_current_preserves_unplayed_ids_when_paused_or_playing() {
+async fn deleting_the_current_song_keeps_the_shuffle() {
     for paused in [false, true] {
         let (_dir, engine) = fixture().await;
         let track = engine.player.lock().await.queue.entries[0].track.clone();
@@ -825,7 +833,7 @@ async fn shuffle_deleting_current_preserves_unplayed_ids_when_paused_or_playing(
 }
 
 #[tokio::test]
-async fn shuffle_explicit_selections_and_seeks_preserve_other_unplayed_ids() {
+async fn explicit_selections_keep_the_shuffle() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     engine.play(2).await.unwrap();
@@ -848,7 +856,7 @@ async fn shuffle_explicit_selections_and_seeks_preserve_other_unplayed_ids() {
 }
 
 #[tokio::test]
-async fn shuffle_mode_changes_reset_only_when_random_is_disabled_or_playback_stops() {
+async fn shuffle_resets_when_disabled_or_stopped() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     engine.play_id(1).await.unwrap();
@@ -960,7 +968,7 @@ async fn deleting_the_last_playing_track_stops_unless_repeat_is_on() {
 }
 
 #[tokio::test]
-async fn deleting_the_last_row_in_random_mode_continues_with_unplayed_tracks() {
+async fn deleting_the_last_row_continues_the_shuffle() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     engine.play_id(1).await.unwrap();
@@ -972,7 +980,7 @@ async fn deleting_the_last_row_in_random_mode_continues_with_unplayed_tracks() {
 }
 
 #[tokio::test]
-async fn previous_in_random_mode_follows_the_play_order_and_next_returns() {
+async fn previous_follows_the_shuffled_play_order() {
     let (_dir, engine) = fixture().await;
     let track = engine.player.lock().await.queue.entries[0].track.clone();
     engine
@@ -1005,7 +1013,7 @@ async fn previous_in_random_mode_follows_the_play_order_and_next_returns() {
 }
 
 #[tokio::test]
-async fn previous_in_random_mode_skips_deleted_tracks_and_crosses_cycles() {
+async fn previous_skips_deleted_songs_when_shuffled() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     for id in [1, 2, 3] {
@@ -1047,7 +1055,7 @@ async fn real_engine(
 }
 
 #[tokio::test]
-async fn a_player_that_cannot_be_paused_for_a_handoff_is_not_left_unwatched() {
+async fn a_failed_handoff_pause_stops_playback() {
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
@@ -1084,16 +1092,15 @@ async fn a_player_that_cannot_be_paused_for_a_handoff_is_not_left_unwatched() {
         assert!(Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    *engine.soloist.write().await = Some(soloist);
-    *engine.local_audio.write().await =
+    *engine.spotify.player.write().await = Some(soloist);
+    *engine.local.player.write().await =
         Some(super::super::local::tests::unreachable_player(dir.path()));
     {
         let mut p = engine.player.lock().await;
         p.queue.current = Some(1);
         p.backend = Some(Backend::Spotify);
         p.request = Some(1);
-        p.stopped = false;
-        p.playing = true;
+        p.phase = Phase::Playing;
     }
     assert!(engine.play_id(2).await.is_err());
     let state = engine.playback().await;
@@ -1112,8 +1119,7 @@ async fn a_player_that_is_silent_for_20_seconds_can_still_go_on() {
         {
             let mut p = engine.player.lock().await;
             p.queue.current = Some(1);
-            p.stopped = false;
-            p.loading = Some(Instant::now() - Duration::from_secs(seconds));
+            p.phase = loading_since(Instant::now() - Duration::from_secs(seconds));
         }
         engine.tick().await.unwrap();
         engine.playback().await
@@ -1128,12 +1134,15 @@ async fn a_player_that_is_silent_for_20_seconds_can_still_go_on() {
 async fn a_selection_is_saved_even_if_its_player_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _updates) = real_engine(&dir, ["mpd:one.flac", "mpd:two.flac"]).await;
-    *engine.local_audio.write().await =
+    *engine.local.player.write().await =
         Some(super::super::local::tests::unreachable_player(dir.path()));
     assert!(engine.play_id(2).await.is_err());
     assert!(engine.playback().await.stopped);
     engine.flush().await.unwrap();
-    assert_eq!(Queue::load(&engine.queue_path).unwrap().current, Some(2));
+    assert_eq!(
+        Queue::load(&engine.saved.queue_path).unwrap().current,
+        Some(2)
+    );
 }
 
 #[tokio::test]
@@ -1151,7 +1160,7 @@ async fn pausing_while_stopped_does_nothing() {
         .unwrap();
     // Nobody has logged in to Spotify, which must not matter here.
     let soloist = Soloist::test_connection(socket, engine.tx.clone());
-    *engine.soloist.write().await = Some(Arc::new(soloist));
+    *engine.spotify.player.write().await = Some(Arc::new(soloist));
     engine.pause(Some(true)).await.unwrap();
     let state = engine.playback().await;
     assert!(state.stopped && state.error.is_empty());

@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[rstest]
-    fn prefetch_encodes_while_hidden_and_first_show_needs_no_more_work(
+    fn prefetched_covers_show_at_once(
         mut ctx: Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[rstest]
-    fn an_encode_completed_while_hidden_is_cached_without_being_painted(
+    fn a_cover_encoded_while_hidden_is_not_painted(
         mut ctx: Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {
@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[rstest]
-    fn stale_encodes_are_coalesced_and_never_presented_at_the_old_size(
+    fn covers_of_an_old_size_are_never_shown(
         mut ctx: Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {
@@ -577,7 +577,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_font_resize_reencodes_even_if_the_cell_rectangle_is_unchanged(
+    fn a_font_resize_encodes_again(
         mut ctx: Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {
@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[rstest]
-    fn closing_a_popup_before_cell_art_is_ready_does_not_show_stale_art(
+    fn closing_a_popup_early_shows_no_stale_art(
         mut ctx: Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {

@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn song_info_aspect_ratio_defaults_can_be_overridden_or_disabled() {
+    fn aspect_ratio_defaults_can_be_overridden() {
         for (text, expected) in [
             ("()", Some(2.0)),
             ("(song_info_max_aspect_ratio: Some(1.5))", Some(1.5)),

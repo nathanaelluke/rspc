@@ -57,7 +57,7 @@ struct SpotifySettings {
     cache_size_mb: Option<u32>,
 }
 
-/// How loud Spotify's player makes songs, so that all sound alike.
+/// Loudness normalization used by Spotify's player.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Normalization {
     Off,
@@ -66,13 +66,13 @@ pub enum Normalization {
     Loud,
 }
 
-/// What Spotify's player is started with.
+/// Startup options for Spotify's player.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerSettings {
     pub device_name: String,
     pub audio_device: Option<String>,
     pub exclusive_output: bool,
-    /// Without it, the player keeps the last choice.
+    /// The player keeps its previous setting when unset.
     pub normalization: Option<Normalization>,
     /// Megabytes, or 0 for no limit.
     pub cache_size_mb: u32,
@@ -122,9 +122,9 @@ pub struct MpdSettings {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GxSettings {
-    /// How many songs to add while the box is empty.
+    /// Songs to add when the Songs box is empty.
     pub songs: usize,
-    /// Remember what was played, to tell new songs from known ones.
+    /// Whether to store listening history, which separates new songs from known ones.
     pub listening_history: bool,
 }
 impl Default for GxSettings {
@@ -146,7 +146,7 @@ pub struct Settings {
     /// The version of the file seen last, whether or not it could be used.
     seen: Option<Option<SystemTime>>,
     pub rules: PlaylistExclusions,
-    /// Seconds that songs overlap. Without it, Spotify's own setting stays.
+    /// Crossfade in seconds. Unset leaves the Spotify account setting alone.
     pub crossfade: Option<u8>,
     pub gx: GxSettings,
     /// Used when Spotify's player starts.
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(defaults.spotify.crossfade, None);
     }
     #[test]
-    fn a_broken_config_is_reported_once_and_keeps_the_previous_rules() {
+    fn a_broken_config_keeps_the_previous_rules() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.ron");
         let write = |text: &str, second: u64| {

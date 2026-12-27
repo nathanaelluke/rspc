@@ -16,6 +16,13 @@ use anyhow::{Result, bail};
 pub(crate) use request::ApiError;
 use serde_json::Value;
 use std::sync::OnceLock;
+
+const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+/// Spotify's desktop app, which librespot signs in as to read the catalog.
+const DESKTOP_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+/// Spotify's Soloist, whose saved login rspc renews when nothing else is signed in.
+const SOLOIST_CLIENT_ID: &str = "334d00fed24f4e7b9abbe02ee28e0b5f";
+
 #[derive(Clone, Debug)]
 pub enum PlaylistChange {
     Add {
@@ -48,7 +55,7 @@ pub async fn update_saved_item(uri: &str, remove: bool) -> Result<usize> {
     let session = connection::current().await?;
     library::update_saved(&session, uri, remove).await
 }
-/// How many seconds songs overlap on this Spotify account.
+/// The account's crossfade in seconds.
 pub async fn crossfade() -> Result<u8> {
     Ok(connection::current().await?.crossfade().await?)
 }
@@ -173,9 +180,9 @@ pub fn record(track: &crate::model::TrackInfo) {
     if cfg!(test) {
         return;
     }
-    // Quickly changing songs record at the same time.
-    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _write = WRITES.lock().unwrap_or_else(|error| error.into_inner());
+    // Parallel updates may arrive while songs change quickly.
+    static WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _write = WRITES.lock();
     let mut recent = load_recent();
     let value = serde_json::json!({"track":track,"played_at":chrono::Utc::now().to_rfc3339()});
     recent.retain(|v| v["track"]["uri"].as_str() != track.uri.as_deref());

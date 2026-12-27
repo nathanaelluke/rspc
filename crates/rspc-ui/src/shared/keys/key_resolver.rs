@@ -345,7 +345,7 @@ mod test {
     #[rstest]
     #[case('l', CommonAction::ToggleLikedSongs)]
     #[case('L', CommonAction::AddToLikedSongs { current: true })]
-    fn liked_song_shortcuts_distinguish_selection_from_current_playback(
+    fn like_shortcuts_send_selection_or_current_song(
         #[case] suffix: char,
         #[case] expected: CommonAction,
         app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),

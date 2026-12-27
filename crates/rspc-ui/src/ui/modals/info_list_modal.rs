@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn ultrawide_song_info_limits_its_actual_aspect_ratio_and_caches_layout() {
+    fn ultrawide_song_info_limits_its_aspect_ratio() {
         let mut modal = song_info_fixture();
         let screen = Rect::new(0, 0, 400, 60);
         let popup = modal.popup_area(screen, Some(4.0));

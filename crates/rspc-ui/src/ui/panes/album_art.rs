@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[rstest]
-    fn late_artwork_for_a_previous_song_does_not_replace_the_current_cover(
+    fn late_artwork_does_not_replace_the_cover(
         mut ctx: crate::ctx::Ctx,
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     ) {

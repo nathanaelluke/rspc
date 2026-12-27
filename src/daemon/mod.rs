@@ -9,6 +9,7 @@ mod options;
 mod protocol;
 mod queue;
 use anyhow::{Context, Result};
+use engine::Engine;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -128,9 +129,9 @@ fn accept_can_recover(error: &std::io::Error) -> bool {
     )
 }
 
-struct Connected(Arc<engine::Engine>);
+struct Connected(Arc<Engine>);
 impl Connected {
-    fn new(engine: Arc<engine::Engine>) -> Self {
+    fn new(engine: Arc<Engine>) -> Self {
         engine.clients.send_modify(|count| *count += 1);
         Self(engine)
     }
@@ -140,193 +141,152 @@ impl Drop for Connected {
         self.0.clients.send_modify(|count| *count -= 1);
     }
 }
-pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Info);
+/// Take the lock and listen on the socket. The lock is held as long as the file is
+/// open.
+async fn open_socket(path: &Path) -> Result<(std::fs::File, UnixListener, SocketGuard)> {
     let lock = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(lock_path(&options.socket))?;
+        .open(lock_path(path))?;
     lock.try_lock().context("rspc daemon is already running")?;
-    remove_stale_socket(&options.socket).await?;
-    let listener = UnixListener::bind(&options.socket)?;
-    let socket = SocketGuard::new(options.socket.clone())?;
-    std::fs::set_permissions(&options.socket, std::fs::Permissions::from_mode(0o600))?;
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let mut tasks = JoinSet::new();
-    let engine = engine::Engine::new(options.demo, options.queue, tx).await?;
-    let config = options
-        .config
-        .clone()
-        .unwrap_or_else(|| crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"));
-    if let Err(error) = engine
-        .catalog
-        .settings
-        .lock()
-        .unwrap()
-        .configure(Some(config))
-    {
+    remove_stale_socket(path).await?;
+    let listener = UnixListener::bind(path)?;
+    let guard = SocketGuard::new(path.to_owned())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((lock, listener, guard))
+}
+
+fn configure(engine: &Engine, explicit: Option<&Path>) {
+    let config = explicit.map_or_else(
+        || crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"),
+        Path::to_owned,
+    );
+    let mut settings = engine.catalog.settings.lock();
+    if let Err(error) = settings.configure(Some(config)) {
         // The interface explains config errors. Music must still play, and the
         // settings load as soon as the file is fixed.
         log::warn!("the config is not used until it is fixed: {error:#}");
     }
-    {
-        let settings = engine.catalog.settings.lock().unwrap();
-        engine
-            .catalog
-            .local
-            .configure(&settings.mpd, options.config.as_deref());
-        engine.gx.configure(settings.gx);
-    }
-    // Finish migration before clients or periodic saves can change the queue.
-    engine.gx_reunite().await;
-    if !options.demo {
-        engine.watch_local();
-        let mixer = Arc::clone(&engine);
-        tasks.spawn(async move {
-            mixer.seed_volume().await;
-        });
+    engine.catalog.local.configure(&settings.mpd, explicit);
+    engine.gx.configure(settings.gx);
+}
 
-        let catalog = Arc::clone(&engine.catalog);
-        let notify = Arc::clone(&engine);
-        tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            loop {
-                if !crate::credentials_available().unwrap_or(false) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-                let progress = catalog.warm().await;
-                if progress.changed {
-                    notify.changed(vec!["database"]);
-                }
-                if progress.pending {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-                catalog.trim_memory().await;
-                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
-                // The cache is prepared. Without an interface, nobody would see
-                // newer data, so wait for one instead of polling Spotify.
-                let _ = notify
-                    .clients
-                    .subscribe()
-                    .wait_for(|count| *count > 0)
-                    .await;
-            }
-        });
-        tasks.spawn(async move {
-            let mut clock = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                clock.tick().await;
-                if crate::credentials_available().unwrap_or(false)
-                    && let Err(error) = crate::spotify::connection::maintain().await
-                {
-                    log::debug!("Spotify session maintenance: {error}");
-                }
-            }
-        });
-
-        let catalog = Arc::clone(&engine.catalog);
-        tasks.spawn(async move {
-            let mut clock = tokio::time::interval(Duration::from_secs(5 * 60));
-            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                clock.tick().await;
-                catalog.trim_memory().await;
-            }
-        });
-        let catalog = Arc::clone(&engine.catalog);
-        tasks.spawn(async move {
-            let mut clock = tokio::time::interval(Duration::from_secs(60 * 60));
-            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                clock.tick().await;
-                catalog.trim_cache().await;
-                let _ = tokio::task::spawn_blocking(|| {
-                    for name in ["daemon.log", "soloist.log"] {
-                        if let Err(error) = crate::paths::limit_log(
-                            &crate::paths::state().join(name),
-                            MAX_LOG_BYTES,
-                        ) {
-                            log::debug!("trimming {name}: {error}");
-                        }
-                    }
-                })
-                .await;
-            }
-        });
-        let audio = Arc::clone(&engine);
-        tasks.spawn(async move {
-            if let Err(e) = audio.prepare_audio().await {
-                log::warn!("audio setup: {e}");
-            }
-        });
-        let fader = Arc::clone(&engine);
-        tasks.spawn(async move {
-            let mut clock = tokio::time::interval(Duration::from_secs(1));
-            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                clock.tick().await;
-                fader.prepare_crossfade().await;
-            }
-        });
-    }
-    tasks.spawn(gx::keep_running(
-        Arc::clone(&engine),
-        engine::Engine::gx_feeder,
-    ));
-    tasks.spawn(gx::keep_running(
-        Arc::clone(&engine),
-        engine::Engine::gx_mapper,
-    ));
-    let mut shutdown = engine.shutdown.subscribe();
-    let persist = Arc::clone(&engine);
-    let (persist_stop, mut persist_end) = tokio::sync::oneshot::channel::<()>();
-    let persistence = tokio::spawn(async move {
-        let mut clock = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            tokio::select! {
-                _ = &mut persist_end => break,
-                _ = clock.tick() => {
-                    if let Err(error) = persist.flush().await {
-                        log::error!("saving the session: {error:#}");
-                        // A full disk must not get a log line every 250 ms.
-                        clock.reset_after(Duration::from_secs(5));
-                    }
-                }
-            }
-        }
-    });
-    let updates = Arc::clone(&engine);
+/// Do something now and then every `period`, but never twice at the same time.
+fn repeat<F: Future<Output = ()> + Send + 'static>(
+    tasks: &mut JoinSet<()>,
+    engine: &Arc<Engine>,
+    period: Duration,
+    work: impl Fn(Arc<Engine>) -> F + Send + 'static,
+) {
+    let engine = Arc::clone(engine);
     tasks.spawn(async move {
-        while let Some(update) = events.recv().await {
-            if let Err(error) = updates
-                .audio_event(update.backend, update.epoch, update.event)
-                .await
-            {
-                log::error!("player event: {error}");
-            }
-        }
-    });
-    let maintenance = Arc::clone(&engine);
-    tasks.spawn(async move {
-        let interval = if options.demo {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(1)
-        };
-        let mut clock = tokio::time::interval(interval);
+        let mut clock = tokio::time::interval(period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             clock.tick().await;
-            if let Err(error) = maintenance.tick().await {
-                log::error!("player tick: {error}");
-            }
+            work(Arc::clone(&engine)).await;
         }
     });
+}
+
+/// The tasks that need Spotify, MPD or the user's files.
+fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
+    engine.watch_local();
+    let mixer = Arc::clone(engine);
+    tasks.spawn(async move {
+        mixer.seed_volume().await;
+    });
+    let audio = Arc::clone(engine);
+    tasks.spawn(async move {
+        if let Err(error) = audio.prepare_audio().await {
+            log::warn!("audio setup: {error}");
+        }
+    });
+    tasks.spawn(warm_catalog(Arc::clone(engine)));
+    repeat(tasks, engine, Duration::from_secs(30), async |_| {
+        if crate::credentials_available().unwrap_or(false)
+            && let Err(error) = crate::spotify::connection::maintain().await
+        {
+            log::debug!("Spotify session maintenance: {error}");
+        }
+    });
+    repeat(tasks, engine, Duration::from_secs(5 * 60), async |engine| {
+        engine.catalog.trim_memory().await;
+    });
+    repeat(
+        tasks,
+        engine,
+        Duration::from_secs(60 * 60),
+        async |engine| {
+            engine.catalog.trim_cache().await;
+            let _ = tokio::task::spawn_blocking(trim_logs).await;
+        },
+    );
+    repeat(tasks, engine, Duration::from_secs(1), async |engine| {
+        engine.prepare_crossfade().await;
+    });
+}
+
+/// Load the library ahead of time and keep it current while someone uses rspc.
+async fn warm_catalog(engine: Arc<Engine>) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    loop {
+        if !crate::credentials_available().unwrap_or(false) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let progress = engine.catalog.warm().await;
+        if progress.changed {
+            engine.changed(vec!["database"]);
+        }
+        if progress.pending {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        engine.catalog.trim_memory().await;
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        // Nothing displays new data without an interface, so wait for one
+        // instead of polling Spotify.
+        let mut clients = engine.clients.subscribe();
+        let _ = clients.wait_for(|count| *count > 0).await;
+    }
+}
+
+fn trim_logs() {
+    for name in ["daemon.log", "soloist.log"] {
+        let path = crate::paths::state().join(name);
+        if let Err(error) = crate::paths::limit_log(&path, MAX_LOG_BYTES) {
+            log::debug!("trimming {name}: {error}");
+        }
+    }
+}
+
+/// Save changes until the sender is used or dropped.
+async fn save_changes(engine: Arc<Engine>, mut stop: tokio::sync::oneshot::Receiver<()>) {
+    let mut clock = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = clock.tick() => {
+                if let Err(error) = engine.flush().await {
+                    log::error!("saving the session: {error:#}");
+                    // Report a full disk once instead of every 250 ms.
+                    clock.reset_after(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+}
+
+/// Accept clients until the daemon is told to stop or one of its tasks fails.
+async fn serve_clients(
+    listener: &UnixListener,
+    engine: &Arc<Engine>,
+    tasks: &mut JoinSet<()>,
+) -> Result<()> {
+    let mut shutdown = engine.shutdown.subscribe();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -351,7 +311,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                     Err(error) => break Err(error.into()),
                 };
                 accept_failing = false;
-                let connected = Connected::new(Arc::clone(&engine));
+                let connected = Connected::new(Arc::clone(engine));
                 clients.spawn(async move {
                     let engine = Arc::clone(&connected.0);
                     if let Err(error) = protocol::serve(connection, engine).await {
@@ -383,14 +343,49 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
             result = &mut interrupt => break result.map_err(Into::into),
         }
     };
-    clients.abort_all();
-    while clients.join_next().await.is_some() {}
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    let _ = persist_stop.send(());
-    let _ = persistence.await;
-    // An interrupted task may not have announced its change. Save before the
-    // players stop, which can outlast the patience of whoever ends the daemon.
+    clients.shutdown().await;
+    result
+}
+
+pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Info);
+    let (lock, listener, socket) = open_socket(&options.socket).await?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let engine = Engine::new(options.demo, options.queue, tx).await?;
+    configure(&engine, options.config.as_deref());
+    let mut tasks = JoinSet::new();
+    if !options.demo {
+        start_background_work(&engine, &mut tasks);
+    }
+    tasks.spawn(gx::keep_running(Arc::clone(&engine), Engine::gx_feeder));
+    tasks.spawn(gx::keep_running(Arc::clone(&engine), Engine::gx_mapper));
+    let (stop_saving, stopped) = tokio::sync::oneshot::channel();
+    let saving = tokio::spawn(save_changes(Arc::clone(&engine), stopped));
+    let updates = Arc::clone(&engine);
+    tasks.spawn(async move {
+        while let Some(update) = events.recv().await {
+            if let Err(error) = updates
+                .audio_event(update.backend, update.epoch, update.event)
+                .await
+            {
+                log::error!("player event: {error}");
+            }
+        }
+    });
+    let tick = Duration::from_millis(if options.demo { 100 } else { 1000 });
+    repeat(&mut tasks, &engine, tick, async |engine| {
+        if let Err(error) = engine.tick().await {
+            log::error!("player tick: {error}");
+        }
+    });
+    let result = serve_clients(&listener, &engine, &mut tasks).await;
+    tasks.shutdown().await;
+    let _ = stop_saving.send(());
+    let _ = saving.await;
+    // An interrupted task may have changed the queue without announcing it.
+    // Save before stopping the players, which can take longer than the caller
+    // waits.
     engine.mark_dirty();
     let saved = engine.flush().await;
     engine.stop().await;

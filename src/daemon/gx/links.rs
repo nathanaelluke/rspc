@@ -1,37 +1,36 @@
-//! Which songs belong together, turned into directions in space. Two songs are
-//! tied by a genre, by an artist or a related one, by a playlist that has both,
-//! and by an answer from Spotify that has both. Songs with many ties point the
-//! same way, also when no single tie connects them directly.
-use rand::{RngExt, SeedableRng, rngs::SmallRng};
+//! Computes song directions from shared genres, artists, playlists and Spotify
+//! recommendations. Songs with many common links point the same way, even
+//! without a direct link.
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
-/// More would hardly tell more songs apart.
+/// More dimensions did not improve the results.
 pub const DIMENSIONS: usize = 128;
-/// Ties are followed this many times: a song is also close to the companions of
-/// its companions.
-const STEPS: usize = 2;
-const LANES: usize = 8;
+/// Propagation rounds. Two rounds also bring songs together that are only
+/// linked through a third one.
+const ROUNDS: usize = 2;
+const SIMD_LANES: usize = 8;
 const MAX_THREADS: usize = 4;
-/// Fewer songs are not worth another thread.
-const LEAST_PER_THREAD: usize = 1000;
+/// Below this, starting another thread costs more than it saves.
+const MIN_SONGS_PER_THREAD: usize = 1000;
 
 type Row = [f32; DIMENSIONS];
 
-/// Where a song is, as a line of length one from the middle of all songs. Empty
-/// when nothing ties it to the others.
+/// A unit vector relative to the average of all songs. Empty for songs without
+/// links.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Direction(Option<std::sync::Arc<Row>>);
 impl Direction {
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
-    /// 1 for the same direction, 0 for unrelated ones, less for opposite ones.
+    /// Cosine similarity.
     #[inline]
     pub fn similarity(&self, other: &Self) -> f32 {
         let (Some(a), Some(b)) = (&self.0, &other.0) else {
             return 0.0;
         };
-        let (a, b) = (a.as_chunks::<LANES>().0, b.as_chunks::<LANES>().0);
-        let mut lanes = [0.0_f32; LANES];
+        let (a, b) = (a.as_chunks::<SIMD_LANES>().0, b.as_chunks::<SIMD_LANES>().0);
+        let mut lanes = [0.0_f32; SIMD_LANES];
         for (a, b) in a.iter().zip(b) {
             for ((sum, a), b) in lanes.iter_mut().zip(a).zip(b) {
                 *sum += a * b;
@@ -51,8 +50,8 @@ impl Direction {
         }
         sum
     }
-    /// How long all of these are one after the other. The similarity to their
-    /// middle is the sum of the similarities to each, divided by this.
+    /// Length of the sum of these vectors. Dividing summed similarities by it gives the
+    /// similarity to their mean.
     pub fn length<'a>(directions: impl IntoIterator<Item = &'a Self>) -> f32 {
         length(&Self::sum(directions))
     }
@@ -74,7 +73,7 @@ fn add(sum: &mut Row, row: &[f32], weight: f32) {
 fn length(row: &Row) -> f32 {
     row.iter().map(|v| v * v).sum::<f32>().sqrt()
 }
-/// False for a row without a length.
+/// Scale to unit length. Returns false for a zero vector.
 fn normalize(row: &mut Row) -> bool {
     let length = length(row);
     if length < 1e-6 {
@@ -86,15 +85,15 @@ fn normalize(row: &mut Row) -> bool {
     true
 }
 
-/// Ties of one kind.
-pub struct Ties {
-    /// How much this kind counts next to the others.
+/// All links of one type.
+pub struct LinkSet {
+    /// Weight compared to the other types.
     weight: f32,
     names: Vec<String>,
-    /// For every song: what it is tied to, and how strongly.
+    /// For every song, its links and their strengths.
     songs: Vec<Vec<(usize, f32)>>,
 }
-impl Ties {
+impl LinkSet {
     pub fn new(weight: f32, songs: usize) -> Self {
         Self {
             weight,
@@ -102,10 +101,9 @@ impl Ties {
             songs: vec![Vec::new(); songs],
         }
     }
-    /// Tie these songs together. The name must be the same every time, so that
-    /// the same library gives the same space.
-    pub fn tie(&mut self, name: String, members: &[(usize, f32)]) {
-        // One song alone is tied to nothing.
+    /// Link these songs. The name seeds the random row, so it must be stable.
+    pub fn link(&mut self, name: String, members: &[(usize, f32)]) {
+        // A single song has nothing to link to.
         if members.len() < 2 {
             return;
         }
@@ -114,8 +112,8 @@ impl Ties {
         }
         self.names.push(name);
     }
-    /// Songs with many ties do not count more than those with few.
-    fn even(&mut self) {
+    /// Normalize, so that songs with many links do not count more.
+    fn normalize_members(&mut self) {
         for ties in &mut self.songs {
             let length = ties.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
             for (_, weight) in ties {
@@ -125,12 +123,12 @@ impl Ties {
     }
 }
 
-/// A long list says less about its songs than a short one.
+/// Long lists describe their songs less precisely, so they count less.
 pub fn rarity(songs: usize, members: usize) -> f32 {
     (1.0 + songs as f32 / members.max(1) as f32).ln()
 }
 
-/// The same name always gives the same random row (FNV-1a).
+/// A random row derived from the name (FNV-1a).
 fn random(name: &str) -> Row {
     let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -140,21 +138,21 @@ fn random(name: &str) -> Row {
     std::array::from_fn(|_| if rng.random::<bool>() { size } else { -size })
 }
 
-/// Random rows for every tie, added up per song, keep songs with the same ties
-/// together (a random projection). Each step replaces the rows with the middle
-/// of the songs that they tie.
-pub fn directions(songs: usize, mut kinds: Vec<Ties>) -> Vec<Direction> {
+/// Random projection of the link matrix. Every song is the sum of the rows of
+/// its links, and every round replaces those rows with the mean of their songs.
+pub fn directions(songs: usize, mut kinds: Vec<LinkSet>) -> Vec<Direction> {
     let mut rows: Vec<Vec<Row>> = Vec::new();
     for kind in &mut kinds {
-        kind.even();
+        kind.normalize_members();
         rows.push(kind.names.iter().map(|name| random(name)).collect());
     }
     let mut total = vec![[0.0; DIMENSIONS]; songs];
-    // Songs do not depend on each other, so the result is always the same.
+    // Rows are independent, so the number of threads does not change the
+    // result.
     let part = songs
         .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS)))
-        .max(LEAST_PER_THREAD);
-    for step in 0..STEPS {
+        .max(MIN_SONGS_PER_THREAD);
+    for step in 0..ROUNDS {
         let mut places = vec![[0.0; DIMENSIONS]; songs];
         std::thread::scope(|scope| {
             for (index, places) in places.chunks_mut(part).enumerate() {
@@ -174,7 +172,7 @@ pub fn directions(songs: usize, mut kinds: Vec<Ties>) -> Vec<Direction> {
         for (total, place) in total.iter_mut().zip(&places) {
             add(total, place, 1.0);
         }
-        if step + 1 == STEPS {
+        if step + 1 == ROUNDS {
             break;
         }
         std::thread::scope(|scope| {
@@ -197,8 +195,8 @@ pub fn directions(songs: usize, mut kinds: Vec<Ties>) -> Vec<Direction> {
     total.iter().map(Direction::unit).collect()
 }
 
-/// What all songs have in common does not tell them apart.
-fn center(places: &mut [Row], kinds: &[Ties]) {
+/// Subtract the average, which carries no information about a single song.
+fn center(places: &mut [Row], kinds: &[LinkSet]) {
     let tied = |song: usize| kinds.iter().any(|kind| !kind.songs[song].is_empty());
     let mut mean = [0.0; DIMENSIONS];
     let mut count = 0.0;
@@ -226,18 +224,18 @@ mod tests {
 
     #[test]
     fn songs_with_common_ties_point_the_same_way() {
-        let mut genres = Ties::new(1.0, 41);
-        let mut lists = Ties::new(1.0, 41);
+        let mut genres = LinkSet::new(1.0, 41);
+        let mut lists = LinkSet::new(1.0, 41);
         for genre in 0..4 {
-            genres.tie(
+            genres.link(
                 format!("genre {genre}"),
                 &members((0..40).filter(|song| song % 4 == genre && *song != 8)),
             );
         }
         // Song 8 has no genre, but it is in lists with songs that have one.
-        lists.tie("list a".into(), &members([0, 4, 8]));
-        lists.tie("list b".into(), &members([8, 12, 16]));
-        lists.tie("alone".into(), &members([40]));
+        lists.link("list a".into(), &members([0, 4, 8]));
+        lists.link("list b".into(), &members([8, 12, 16]));
+        lists.link("alone".into(), &members([40]));
         let places = directions(41, vec![genres, lists]);
         let near = |a: usize, b: usize| places[a].similarity(&places[b]);
         assert!((near(3, 3) - 1.0).abs() < 1e-4);
@@ -254,9 +252,9 @@ mod tests {
 
     #[test]
     fn tiny_libraries_do_not_break() {
-        assert!(directions(0, vec![Ties::new(1.0, 0)]).is_empty());
-        let mut ties = Ties::new(1.0, 2);
-        ties.tie("both".into(), &members([0, 1]));
+        assert!(directions(0, vec![LinkSet::new(1.0, 0)]).is_empty());
+        let mut ties = LinkSet::new(1.0, 2);
+        ties.link("both".into(), &members([0, 1]));
         // Nothing tells them apart, so there are no directions.
         assert!(directions(2, vec![ties]).iter().all(Direction::is_empty));
         assert!(Direction::mean([]).is_empty());

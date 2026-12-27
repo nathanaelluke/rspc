@@ -7,7 +7,7 @@ use std::{
 };
 
 #[test]
-fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> Result<()> {
+fn expired_mpd_connections_recover() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.stop()?;
     let config = fs::read_to_string(h.path("mpd.conf"))?;
@@ -49,7 +49,7 @@ fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> 
 }
 
 #[test]
-fn files_added_by_their_path_play_from_inside_and_outside_the_library() -> Result<()> {
+fn files_added_by_path_play() -> Result<()> {
     let h = Harness::mixed()?;
     let outside = h.path("été #1 100%.wav");
     std::fs::copy(h.path("music/long.wav"), &outside)?;
@@ -115,7 +115,7 @@ fn the_config_can_choose_the_mpd_server_and_its_output() -> Result<()> {
 }
 
 #[test]
-fn an_explicit_config_supplies_the_same_mpd_address_in_both_launch_modes() -> Result<()> {
+fn both_launch_modes_use_the_same_mpd_address() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.stop()?;
     h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
@@ -136,7 +136,7 @@ fn an_explicit_config_supplies_the_same_mpd_address_in_both_launch_modes() -> Re
 }
 
 #[test]
-fn restarting_mpd_recovers_the_same_local_song_without_skipping_the_queue() -> Result<()> {
+fn restarting_mpd_recovers_the_song() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.raw("playid 4")?;
     h.raw("seekcur 2")?;
@@ -156,7 +156,7 @@ fn restarting_mpd_recovers_the_same_local_song_without_skipping_the_queue() -> R
 }
 
 #[test]
-fn restarting_mpd_keeps_paused_local_playback_paused_and_resumable() -> Result<()> {
+fn restarting_mpd_keeps_a_paused_song() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.raw("playid 4")?;
     h.raw("seekcur 2")?;
@@ -174,7 +174,7 @@ fn restarting_mpd_keeps_paused_local_playback_paused_and_resumable() -> Result<(
 }
 
 #[test]
-fn an_mpd_outage_preserves_position_and_does_not_disable_spotify() -> Result<()> {
+fn an_mpd_outage_keeps_the_position() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.raw("playid 4")?;
     h.raw("seekcur 2")?;
@@ -353,7 +353,7 @@ fn seeking_a_local_track_selects_it_and_restarts_it_after_stop() -> Result<()> {
 }
 
 #[test]
-fn connect_reactivation_restores_song_and_notifies_ui_without_controls() -> Result<()> {
+fn reactivation_restores_the_song_in_the_ui() -> Result<()> {
     let h = Harness::mixed()?;
     h.cli(&["play", "0"])?;
     wait(|| Ok(state_is(&h.status()?, "play")))?;
@@ -530,7 +530,7 @@ fn local_playback_works_without_soloist_or_spotify_credentials() -> Result<()> {
 }
 
 #[test]
-fn first_launch_offers_one_sign_in_that_local_users_can_decline_for_good() -> Result<()> {
+fn first_launch_offers_one_sign_in() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.env.remove(std::ffi::OsStr::new("RSPC_SOLOIST_API_KEY"));
     let declined = h.path("state/rspc/spotify-setup-declined");
@@ -661,7 +661,7 @@ fn a_force_killed_daemon_leaves_no_player_behind() -> Result<()> {
 }
 
 #[test]
-fn the_soloist_key_stays_off_the_command_line_when_the_player_allows_it() -> Result<()> {
+fn the_soloist_key_stays_off_the_command_line() -> Result<()> {
     let mut h = Harness::mixed()?;
     // The fixture refuses to start if the key arrives the wrong way.
     let saved = h.path("state/rspc/soloist/fixture-key");
@@ -832,7 +832,7 @@ fn playback_outlives_a_shortage_of_file_descriptors() -> Result<()> {
 }
 
 #[test]
-fn a_spotify_outage_is_explained_while_local_results_stay_available() -> Result<()> {
+fn a_spotify_outage_is_explained() -> Result<()> {
     let mut h = Harness::mixed()?;
     // Without a login there is nothing to explain.
     h.raw("find \"(Title == 'missing')\"")?;
@@ -924,7 +924,7 @@ fn local_playlist_edits_need_no_spotify_login() -> Result<()> {
 }
 
 #[test]
-fn replacing_a_local_playlist_with_a_missing_file_preserves_the_original() -> Result<()> {
+fn a_failed_replacement_keeps_the_playlist() -> Result<()> {
     let h = Harness::mixed()?;
     h.mpd("playlistadd Keep sentinel.wav", "default")?;
     h.raw("clear")?;

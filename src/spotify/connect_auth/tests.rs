@@ -53,7 +53,7 @@ fn receiver_identity_and_both_key_bindings_are_required() {
 }
 
 #[test]
-fn a_different_paired_account_is_rejected_before_requesting_a_code() {
+fn a_different_account_is_rejected_early() {
     let mut receiver = receiver(&info());
     assert!(receiver.check_account("catalog-user").is_ok());
     receiver.active_user = "catalog-user".into();
@@ -97,7 +97,7 @@ async fn server(status: u16, body: &str) -> (String, tokio::task::JoinHandle<Str
 }
 
 #[tokio::test]
-async fn the_exchange_binds_the_code_to_the_receiver_without_forwarding_the_account_grant() {
+async fn the_exchange_binds_the_code_to_the_receiver() {
     let info = info();
     let (endpoint, task) = server(
         200,
@@ -162,7 +162,7 @@ async fn refusal_does_not_echo_credentials_or_retry_the_exchange() {
 }
 
 #[tokio::test]
-async fn an_access_token_cannot_be_mistaken_for_a_connect_authorization_code() {
+async fn an_access_token_is_not_an_authorization_code() {
     let (endpoint, task) = server(200, r#"{"access_token":"unit-access","issued_token_type":"urn:ietf:params:oauth:token-type:access_token"}"#).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     assert!(

@@ -166,7 +166,7 @@ async fn the_best_songs_so_far_come_while_the_search_goes_on() {
             state.searching = true;
             (state.galaxy.clone().unwrap(), state.saved.inputs.clone())
         };
-        f.engine.gx.fresh(&galaxy, &Gx::wishes(&inputs))
+        f.engine.gx.fresh(&galaxy, &Gx::criteria(&inputs))
     };
     let first = picker::choice(fresh);
     assert!((1..19).contains(&first), "{first}");
@@ -497,70 +497,9 @@ async fn clearing_the_queue_ends_an_endless_one() {
 fn test_files(dir: &Path) -> Files {
     Files {
         saved: dir.join("queue.gx.json"),
-        queue: dir.join("queue.gx-queue.json"),
         plays: dir.join("plays.jsonl"),
         store: dir.join("gx.json"),
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_queue_that_the_first_beta_set_aside_comes_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let tx = tokio::sync::mpsc::unbounded_channel().0;
-    let mut engine = Engine::new(true, dir.path().join("queue.json"), tx)
-        .await
-        .unwrap();
-    let path = dir.path().join("queue.gx-queue.json");
-    let all = {
-        let mut player = engine.player.lock().await;
-        let entries = player.queue.entries.clone();
-        // One song of GX plays, and one was saved in both places.
-        let aside = json!({"entries": entries[..2], "current": entries[1].id, "random": true});
-        std::fs::write(&path, aside.to_string()).unwrap();
-        player.queue.entries.remove(0);
-        player.queue.current = Some(entries[2].id);
-        entries.iter().map(|entry| entry.id).collect::<Vec<_>>()
-    };
-    Arc::get_mut(&mut engine).unwrap().gx.files = Some(test_files(dir.path()));
-    engine.gx_reunite().await;
-    {
-        let player = engine.player.lock().await;
-        let mut ids: Vec<_> = player.queue.entries.iter().map(|entry| entry.id).collect();
-        assert_eq!(player.queue.current, Some(all[2]));
-        assert!(player.random);
-        ids.sort_unstable();
-        assert_eq!(ids, all);
-    }
-    assert!(!path.exists());
-    engine.gx_reunite().await;
-    assert_eq!(engine.player.lock().await.queue.entries.len(), all.len());
-
-    // An unreadable backup must survive for manual recovery.
-    std::fs::write(&path, b"{").unwrap();
-    engine.gx_reunite().await;
-    assert_eq!(std::fs::read(&path).unwrap(), b"{");
-    assert!(engine.player.lock().await.random);
-}
-
-#[tokio::test]
-async fn recovered_ids_are_unique_and_the_next_add_cannot_reuse_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let tx = tokio::sync::mpsc::unbounded_channel().0;
-    let mut engine = Engine::new(true, dir.path().join("queue.json"), tx)
-        .await
-        .unwrap();
-    let path = dir.path().join("queue.gx-queue.json");
-    Arc::get_mut(&mut engine).unwrap().gx.files = Some(test_files(dir.path()));
-    let mut entry = engine.player.lock().await.queue.entries[0].clone();
-    entry.id = 5000;
-    let aside = json!({"entries": [entry, entry], "current": 9999});
-    std::fs::write(&path, aside.to_string()).unwrap();
-    engine.gx_reunite().await;
-
-    let mut queue = crate::daemon::queue::Queue::load(&engine.queue_path).unwrap();
-    assert_eq!(queue.entries.iter().filter(|e| e.id == entry.id).count(), 1);
-    assert_eq!(queue.current, None);
-    assert_eq!(queue.add(vec![entry.track], 0).unwrap(), [5001]);
 }
 
 #[tokio::test]
@@ -787,17 +726,17 @@ async fn clearing_the_queue_wins_against_songs_that_are_being_chosen() {
 async fn empty_search_backoff_does_not_block_an_explicit_retry() {
     let fixture = Fixture::new().await;
     let galaxy = Galaxy::default();
-    let wishes = Wishes::default();
-    let searched = HashMap::from([(format!("{wishes:?}"), now())]);
+    let criteria = Criteria::default();
+    let searched = HashMap::from([(format!("{criteria:?}"), now())]);
     assert!(
         !fixture
             .engine
-            .gx_due((now(), &searched), &galaxy, &wishes, false)
+            .gx_due((now(), &searched), &galaxy, &criteria, false)
     );
     assert!(
         fixture
             .engine
-            .gx_due((now(), &searched), &galaxy, &wishes, true)
+            .gx_due((now(), &searched), &galaxy, &criteria, true)
     );
 }
 
@@ -809,7 +748,7 @@ async fn songs_of_a_genre_do_not_wait_for_the_search() {
     let songs = |galaxy: &Galaxy, text: &str| {
         let mut inputs = Inputs::default();
         inputs.set("sound", text);
-        f.engine.gx.choice(galaxy, &Gx::wishes(&inputs), 5)
+        f.engine.gx.choice(galaxy, &Gx::criteria(&inputs), 5)
     };
     let genre = &galaxy.labels[0].name;
     assert!(songs(&galaxy, genre) > 0, "{genre}");
@@ -843,14 +782,14 @@ fn measure_picking() {
             star
         })
         .collect();
-    let wishes = Wishes::default();
+    let criteria = Criteria::default();
     let history = History::default();
     let mut rng = SmallRng::seed_from_u64(42);
     for count in [5, 100, 500] {
         let mut times = Vec::new();
         for _ in 0..11 {
-            let ask = picker::Ask {
-                wishes: &wishes,
+            let ask = picker::BatchRequest {
+                criteria: &criteria,
                 count,
                 repeat: false,
                 without: &HashSet::new(),
@@ -863,7 +802,7 @@ fn measure_picking() {
                 &galaxy,
                 &ask,
                 &history,
-                &mut Memory::default(),
+                &mut PickHistory::default(),
                 now(),
                 &mut rng,
             )

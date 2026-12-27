@@ -186,7 +186,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::new(false);
         catalog.disk_root = dir.path().join("catalog");
-        catalog.versions.get_mut().unwrap().clear();
+        catalog.versions.get_mut().clear();
         cache_page(
             &catalog,
             "me/playlists",
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assembled_playlists_survive_page_eviction_and_stale_reads_stay_immediate() {
+    async fn assembled_playlists_survive_page_eviction() {
         let (_dir, catalog) = fixture();
         catalog.playlist_names().await.unwrap();
         catalog
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_edits_and_library_updates_invalidate_assembled_views() {
+    async fn edits_invalidate_assembled_views() {
         let (_dir, catalog) = fixture();
         let before = catalog.playlist_tracks("Mix").await.unwrap();
         let path = "playlists/mix/tracks";

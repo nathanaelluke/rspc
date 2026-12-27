@@ -1,62 +1,16 @@
-//! The space that songs live in. Its many dimensions are the directions that
-//! come from the ties between songs, the year of release, how known the song
-//! and its artist are, and when the user listened. Close together means
-//! similar. The map is this space drawn flat.
-use super::{DAY, links::Direction};
-use rand::{RngExt, SeedableRng, rngs::SmallRng};
+//! The similarity space. Each song has a direction from its links, plus release
+//! year, plays, listeners and last listen. The map is a projection of this
+//! space.
+use super::{DAY, links::Direction, tags::is_mood};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::collections::HashMap;
 
-/// Moods describe many genres alike, so they say less about where a song
-/// belongs, and they make poor names for regions.
-const MOODS: &[&str] = &[
-    "angst",
-    "atmospheric",
-    "calm",
-    "chill",
-    "classy",
-    "cozy",
-    "dark",
-    "emotional",
-    "energetic",
-    "epic",
-    "ethereal",
-    "fast",
-    "gentle",
-    "happy",
-    "love",
-    "melancholy",
-    "mellow",
-    "moody",
-    "motivation",
-    "nature",
-    "nostalgia",
-    "peaceful",
-    "pump up",
-    "quiet",
-    "rain",
-    "relaxing",
-    "romantic",
-    "sad",
-    "slow",
-    "smooth",
-    "soft",
-    "soothing",
-    "soulful",
-    "spiritual",
-    "spooky",
-    "tranquil",
-    "upbeat",
-];
 const MOOD_WEIGHT: f32 = 0.45;
 
-pub fn is_mood(tag: &str) -> bool {
-    MOODS.binary_search(&tag).is_ok()
-}
-
-/// Tags with their weights, ordered by tag and scaled to length one.
+/// A sparse unit vector of tag weights, sorted by tag.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Sound(Vec<(u16, f32)>);
-impl Sound {
+pub struct TagVector(Vec<(u16, f32)>);
+impl TagVector {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -80,56 +34,57 @@ impl Sound {
     }
 }
 
-/// The dimensions besides sound: when it was released, plays, listeners and
-/// when the user listened.
+/// The dimensions besides the direction: release year, plays, listeners and
+/// last listen.
 const AXES: usize = 4;
-/// How much a song moves away for being entirely different in one dimension.
-/// The direction decides first; these tell apart what belongs together.
+/// Penalty for the maximum difference in each dimension. Kept small, so that
+/// the direction decides first.
 const AXIS_WEIGHTS: [f32; AXES] = [0.08, 0.04, 0.05, 0.04];
 
-/// A point in the whole space.
+/// A song's position in the similarity space.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Spot {
+pub struct Position {
     pub direction: Direction,
-    /// Only for names; genres are part of the direction.
-    pub sound: Sound,
-    /// One unit apart is entirely different.
+    /// Used for names only. The direction already includes the genres.
+    pub sound: TagVector,
+    /// Scaled so that a difference of 1 is the maximum.
     axes: [Option<f32>; AXES],
 }
-impl Spot {
+impl Position {
     pub fn new(
         direction: Direction,
-        sound: Sound,
+        sound: TagVector,
         year: Option<i32>,
         plays: Option<u64>,
         listeners: Option<u64>,
         listened: Option<i64>,
     ) -> Self {
-        // A thousand times more listeners, 25 years or 4 years of listening.
+        // A difference of 1 is a factor of 1,000, 25 years, or 4 years since the last
+        // listen.
         let known = |count: Option<u64>| count.map(|n| (n as f32 + 1.0).log10() / 3.0);
         Self {
             direction,
             sound,
             axes: [
                 year.map(|year| year as f32 / 25.0),
-                // Spotify says 0 when it was fewer than 1,000 times.
+                // Spotify reports 0 below 1,000 plays.
                 known(plays.map(|count| count.max(500))),
                 known(listeners),
                 listened.map(|at| (at / DAY) as f32 / 1461.0),
             ],
         }
     }
-    /// 1 at the same spot. Everything unknown counts as no difference.
+    /// 1 for identical positions. Unknown values add no penalty.
     pub fn similarity(&self, other: &Self) -> f32 {
-        self.direction.similarity(&other.direction) - self.apart(other)
+        self.direction.similarity(&other.direction) - self.penalty(other)
     }
-    /// The difference in everything but the direction.
-    pub fn apart(&self, other: &Self) -> f32 {
-        self.apart_from(&other.axes)
+    /// The penalty from all dimensions except the direction.
+    pub fn penalty(&self, other: &Self) -> f32 {
+        self.penalty_from(&other.axes)
     }
 
     #[inline]
-    pub fn apart_from(&self, axes: &[Option<f32>; AXES]) -> f32 {
+    pub fn penalty_from(&self, axes: &[Option<f32>; AXES]) -> f32 {
         self.axes
             .iter()
             .zip(axes)
@@ -140,7 +95,7 @@ impl Spot {
             })
             .sum()
     }
-    /// The picker needs only these four coordinates for each successive turn.
+    /// The mean of the four scalar dimensions, without the direction.
     pub fn mean_axes<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> [Option<f32>; AXES] {
         let mut axes = [None; AXES];
         for (index, axis) in axes.iter_mut().enumerate() {
@@ -158,12 +113,12 @@ impl Spot {
         Self {
             axes: Self::mean_axes(spots.clone()),
             direction: Direction::mean(spots.clone().into_iter().map(|spot| &spot.direction)),
-            sound: Sound::mean(spots.into_iter().map(|spot| &spot.sound)),
+            sound: TagVector::mean(spots.into_iter().map(|spot| &spot.sound)),
         }
     }
 }
 
-/// The tags in use and how much each one tells songs apart.
+/// All tags in use, weighted by how rare they are.
 #[derive(Clone, Debug, Default)]
 pub struct Vocabulary {
     names: Vec<String>,
@@ -181,7 +136,7 @@ impl Vocabulary {
             }
         }
         let mut names: Vec<_> = counts.into_iter().collect();
-        // The most common first, in case there are more than fit.
+        // Keep the most common tags if there are too many.
         names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         names.truncate(usize::from(u16::MAX));
         let weights = names
@@ -202,7 +157,7 @@ impl Vocabulary {
             weights,
         }
     }
-    /// How much each tag of a song ties it to others with the same tag.
+    /// The rarity-weighted tags of a song.
     pub fn weights<'a>(
         &'a self,
         tags: &'a [(String, f32)],
@@ -215,18 +170,18 @@ impl Vocabulary {
     pub fn names(&self) -> &[String] {
         &self.names
     }
-    pub fn sound(&self, tags: &[(String, f32)]) -> Sound {
-        Sound::unit(
+    pub fn sound(&self, tags: &[(String, f32)]) -> TagVector {
+        TagVector::unit(
             self.weights(tags)
                 .map(|(tag, weight)| (tag as u16, weight))
                 .collect(),
         )
     }
-    /// The genre that says most about this sound, or else its mood.
-    pub fn name(&self, sound: &Sound) -> Option<&str> {
+    /// The most specific genre, or else the strongest mood.
+    pub fn name(&self, sound: &TagVector) -> Option<&str> {
         self.name_except(sound, &[])
     }
-    fn name_except(&self, sound: &Sound, used: &[&str]) -> Option<&str> {
+    fn name_except(&self, sound: &TagVector, used: &[&str]) -> Option<&str> {
         let strongest = |moods: bool| {
             sound
                 .0
@@ -244,13 +199,12 @@ impl Vocabulary {
 
 pub type Point = [f32; 2];
 
-/// More would not look different, but takes much longer to arrange.
+/// Songs arranged by t-SNE. More take much longer without a visible difference.
 const LANDMARKS: usize = 700;
 const NEIGHBORS: usize = 4;
 
-/// Places for all songs between -1 and 1, so that similar ones are close.
-/// Places that are already known stay as they are.
-pub fn arrange(spots: &[&Spot], known: &[Option<Point>]) -> Vec<Point> {
+/// Map positions between -1 and 1. Songs that already have a position keep it.
+pub fn arrange(spots: &[&Position], known: &[Option<Point>]) -> Vec<Point> {
     let mut rng = SmallRng::seed_from_u64(7);
     let anchored = known.iter().filter(|at| at.is_some()).count();
     let mut anchors: Vec<(usize, Point)> = if anchored * 2 >= spots.len() && anchored > 0 {
@@ -263,7 +217,7 @@ pub fn arrange(spots: &[&Spot], known: &[Option<Point>]) -> Vec<Point> {
         let mut placed: Vec<_> = (0..spots.len())
             .filter(|&i| !spots[i].direction.is_empty())
             .collect();
-        // An even selection keeps the result the same for the same songs.
+        // Sample evenly, so that the result is reproducible.
         if placed.len() > LANDMARKS {
             let step = placed.len() as f32 / LANDMARKS as f32;
             placed = (0..LANDMARKS)
@@ -297,8 +251,8 @@ pub fn arrange(spots: &[&Spot], known: &[Option<Point>]) -> Vec<Point> {
 }
 
 fn between_neighbors(
-    spot: &Spot,
-    spots: &[&Spot],
+    spot: &Position,
+    spots: &[&Position],
     anchors: &[(usize, Point)],
     rng: &mut SmallRng,
 ) -> Point {
@@ -313,13 +267,13 @@ fn between_neighbors(
     near.truncate(count);
     let best = near.iter().map(|(s, _)| *s).fold(0.0, f32::max);
     if best <= 0.0 {
-        // Nothing is known about it: somewhere at the rim.
+        // Songs without any data go to the edge.
         let angle = rng.random_range(0.0..std::f32::consts::TAU);
         return [angle.cos() * 0.98, angle.sin() * 0.98];
     }
     let (mut sum, mut at) = (0.0, [0.0, 0.0]);
     for (similarity, place) in near {
-        // Far neighbors would pull songs into the empty space between groups.
+        // Ignore distant neighbors, which would place songs between the clusters.
         let weight = (similarity / best).powi(12);
         sum += weight;
         at[0] += place[0] * weight;
@@ -332,8 +286,8 @@ fn between_neighbors(
     ]
 }
 
-/// t-SNE: neighbors in the whole space end up as neighbors on the map.
-fn embed(spots: &[&Spot], rng: &mut SmallRng) -> Vec<Point> {
+/// t-SNE, which preserves local neighborhoods.
+fn embed(spots: &[&Position], rng: &mut SmallRng) -> Vec<Point> {
     let n = spots.len();
     if n < 3 {
         return (0..n).map(|i| [i as f32, 0.0]).collect();
@@ -401,8 +355,8 @@ fn embed(spots: &[&Spot], rng: &mut SmallRng) -> Vec<Point> {
     let mut gain = vec![[1.0_f32; 2]; n];
     let mut closeness = vec![0.0_f32; n * n];
     let rate = (n as f32 / 12.0).max(50.0);
-    const STEPS: usize = 450;
-    for step in 0..STEPS {
+    const ITERATIONS: usize = 450;
+    for step in 0..ITERATIONS {
         let early = step < 120;
         let pull = if early { 10.0 } else { 1.0 };
         let momentum = if early { 0.5 } else { 0.8 };
@@ -445,7 +399,7 @@ fn embed(spots: &[&Spot], rng: &mut SmallRng) -> Vec<Point> {
     at
 }
 
-/// Fit the points into the square without letting outliers shrink the rest.
+/// Scale to the unit square, clipping outliers.
 fn spread(mut points: Vec<Point>) -> Vec<Point> {
     for axis in 0..2 {
         let mut values: Vec<_> = points.iter().map(|p| p[axis]).collect();
@@ -465,7 +419,7 @@ fn spread(mut points: Vec<Point>) -> Vec<Point> {
     points
 }
 
-/// A named region of the map.
+/// A region label.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub name: String,
@@ -473,26 +427,26 @@ pub struct Label {
 }
 
 const MAX_LABELS: usize = 18;
-/// How far the songs reach that name a region.
-const REGION: f32 = 0.09;
+/// Radius in which songs count towards a label.
+const LABEL_RADIUS: f32 = 0.09;
 
-/// Names for the regions where songs gather, the largest first.
-pub fn labels(words: &Vocabulary, songs: &[(&Sound, Point)]) -> Vec<Label> {
+/// Label the densest regions, largest first.
+pub fn labels(words: &Vocabulary, songs: &[(&TagVector, Point)]) -> Vec<Label> {
     let near =
         |a: &Point, b: &Point, x: f32, y: f32| (a[0] - b[0]).abs() < x && (a[1] - b[1]).abs() < y;
     let known: Vec<_> = songs
         .iter()
         .filter(|(sound, _)| !sound.is_empty())
         .collect();
-    // From left to right, so that only a strip needs to be looked at.
+    // Sort by x, so that only a narrow strip has to be searched.
     let mut across = known.clone();
     across.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
     let around = |center: Point| {
-        let first = across.partition_point(|(_, at)| at[0] < center[0] - REGION);
+        let first = across.partition_point(|(_, at)| at[0] < center[0] - LABEL_RADIUS);
         let strip = across[first..].iter();
         strip
-            .take_while(move |(_, at)| at[0] < center[0] + REGION)
-            .filter(move |(_, at)| near(&center, at, REGION, REGION))
+            .take_while(move |(_, at)| at[0] < center[0] + LABEL_RADIUS)
+            .filter(move |(_, at)| near(&center, at, LABEL_RADIUS, LABEL_RADIUS))
     };
     let least = (known.len() / 200).max(4);
     let mut centers: Vec<(usize, Point)> = known
@@ -518,7 +472,7 @@ pub fn labels(words: &Vocabulary, songs: &[(&Sound, Point)]) -> Vec<Label> {
         if chosen.iter().any(|other| near(&other.at, &at, 0.3, 0.16)) {
             continue;
         }
-        let here = Sound::mean(around(at).map(|(sound, _)| *sound));
+        let here = TagVector::mean(around(at).map(|(sound, _)| *sound));
         let used: Vec<_> = chosen.iter().map(|label| label.name.as_str()).collect();
         if let Some(name) = words.name_except(&here, &used) {
             let name = name.to_owned();
@@ -530,7 +484,7 @@ pub fn labels(words: &Vocabulary, songs: &[(&Sound, Point)]) -> Vec<Label> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::links::{self, Ties};
+    use super::super::links::{self, LinkSet};
     use super::*;
 
     fn tags(names: &[(&str, f32)]) -> Vec<(String, f32)> {
@@ -538,22 +492,22 @@ mod tests {
     }
 
     /// Songs that only their tags tie together.
-    fn spots(songs: &[Vec<(String, f32)>]) -> (Vocabulary, Vec<Spot>) {
+    fn spots(songs: &[Vec<(String, f32)>]) -> (Vocabulary, Vec<Position>) {
         let words = Vocabulary::new(songs.iter().map(Vec::as_slice));
-        let mut ties = Ties::new(1.0, songs.len());
+        let mut ties = LinkSet::new(1.0, songs.len());
         for (tag, name) in words.names().iter().enumerate() {
             let tied: Vec<_> = (songs.iter().enumerate())
                 .flat_map(|(song, tags)| words.weights(tags).map(move |tie| (song, tie)))
                 .filter(|(_, tie)| tie.0 == tag)
                 .map(|(song, tie)| (song, tie.1))
                 .collect();
-            ties.tie(name.clone(), &tied);
+            ties.link(name.clone(), &tied);
         }
         let spots = links::directions(songs.len(), vec![ties])
             .into_iter()
             .zip(songs)
             .map(|(direction, tags)| {
-                Spot::new(direction, words.sound(tags), None, None, None, None)
+                Position::new(direction, words.sound(tags), None, None, None, None)
             })
             .collect();
         (words, spots)
@@ -565,7 +519,7 @@ mod tests {
         let (_, spots) = spots(&songs);
         let folk = &spots[0];
         let at = |year, plays, listeners, days: i64| {
-            Spot::new(
+            Position::new(
                 folk.direction.clone(),
                 folk.sound.clone(),
                 Some(year),
@@ -587,14 +541,8 @@ mod tests {
         assert!(here.similarity(&at(2021, 2_000_000, 90_000, 19_100)) > 0.98);
         let unknown = folk.clone();
         assert!((here.similarity(&unknown) - 1.0).abs() < 1e-5);
-        let middle = Spot::mean([&at(2000, 1000, 1000, 0), &at(2020, 1000, 1000, 0), &unknown]);
+        let middle = Position::mean([&at(2000, 1000, 1000, 0), &at(2020, 1000, 1000, 0), &unknown]);
         assert!(middle.similarity(&at(2010, 1000, 1000, 0)) > 0.99);
-    }
-
-    #[test]
-    fn moods_are_sorted_for_the_search() {
-        assert!(MOODS.is_sorted());
-        assert!(is_mood("calm") && !is_mood("jazz"));
     }
 
     #[test]
@@ -615,7 +563,7 @@ mod tests {
             Some("calm")
         );
         assert_eq!(words.name(&spots[3].sound), None);
-        let mean = Spot::mean(&spots[..2]);
+        let mean = Position::mean(&spots[..2]);
         assert!(mean.similarity(&spots[0]) > 0.7 && mean.similarity(&spots[1]) > 0.7);
         assert_eq!(words.name(&mean.sound), Some("folk"));
     }
@@ -668,7 +616,7 @@ mod tests {
     fn few_or_unknown_songs_still_get_a_place() {
         let words = Vocabulary::new([]);
         assert!(words.sound(&tags(&[("folk", 1.0)])).is_empty());
-        let silent = Spot::default();
+        let silent = Position::default();
         assert!(arrange(&[], &[]).is_empty());
         for count in 1..5 {
             let spots = vec![&silent; count];

@@ -85,7 +85,7 @@ impl Fixture {
                         if !matches!(name, "get_state" | "set_volume")
                             && !name.starts_with("set_")
                         {
-                            seen.lock().unwrap().push(format!("{name} {uri}").trim().to_owned());
+                            seen.lock().push(format!("{name} {uri}").trim().to_owned());
                         }
                         if name == "get_state" {
                             replies.push(playing(&current, 300));
@@ -130,7 +130,7 @@ impl Fixture {
         while !soloist.logged_in() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        *engine.soloist.write().await = Some(Arc::clone(&soloist));
+        *engine.spotify.player.write().await = Some(Arc::clone(&soloist));
         let listener = Arc::clone(&engine);
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
@@ -139,8 +139,8 @@ impl Fixture {
                     .await;
             }
         });
-        engine.crossfade.state.lock().unwrap().account = Some((account, Instant::now()));
-        engine.catalog.settings.lock().unwrap().crossfade = chosen;
+        engine.crossfade.state.lock().account = Some((account, Instant::now()));
+        engine.catalog.settings.lock().crossfade = chosen;
         let fixture = Self {
             engine,
             soloist,
@@ -176,7 +176,7 @@ impl Fixture {
     }
     /// Commands since the last call.
     fn commands(&self) -> Vec<String> {
-        std::mem::take(&mut self.commands.lock().unwrap())
+        std::mem::take(&mut self.commands.lock())
     }
     async fn settle(&self) {
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -295,7 +295,7 @@ async fn music_that_is_not_from_spotify_does_not_overlap() {
     assert_eq!(f.engine.ending().await.unwrap().next, None);
     f.engine.player.lock().await.single = 1;
     assert_eq!(f.engine.ending().await.unwrap().next, None);
-    f.engine.player.lock().await.playing = false;
+    f.engine.player.lock().await.phase = Phase::Paused;
     assert_eq!(f.engine.ending().await, None);
 }
 

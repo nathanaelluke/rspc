@@ -145,7 +145,7 @@ mod tests {
     };
 
     #[test]
-    fn centered_rows_match_cover_alignment_for_odd_even_and_wide_text() {
+    fn centered_rows_align_with_the_cover() {
         use ratatui::widgets::Widget;
         for width in [9, 10, 23, 24] {
             let area = Rect::new(3, 2, width, 5);
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[rstest]
-    fn wrapped_properties_preserve_styles_and_center_the_complete_block(ctx: Ctx) {
+    fn wrapped_properties_keep_their_styles(ctx: Ctx) {
         let file: PaneTypeFile = ron::from_str(
             r#"#![enable(implicit_some)]
         Property(

@@ -33,20 +33,22 @@ log = "0.4"
 chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.32"
 regex = "1.12"
-rand = "0.10"
+rand = { version = "0.9", features = ["small_rng"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 icu_normalizer = { version = "2.1", default-features = false, features = ["compiled_data"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 protobuf = "3.7"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 librespot-core = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-metadata = { version = "=0.8.0", default-features = false }
 librespot-protocol = { version = "=0.8.0", default-features = false }
+parking_lot = "0.12.5"
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 openssl = "0.10"
 base64 = "0.22"
 flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 zeroize = "1"
 bytes = "1"
 

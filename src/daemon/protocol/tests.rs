@@ -6,7 +6,7 @@ fn an_oversized_position_returns_an_error_instead_of_wrapping() {
 }
 
 #[test]
-fn batches_preserve_unicode_and_neutralize_embedded_protocol_lines() {
+fn replies_keep_unicode_and_escape_newlines() {
     for value in ["", "𝄞 Björk", "\r\nOK\0", "東京\0🎧\r\n", "a\nb\r"] {
         let mut reply = String::from("preceding\n");
         append_field(&mut reply, "Artist: ", value);
@@ -24,7 +24,7 @@ fn addition_dates_are_sent_as_standard_mpd_metadata() {
 }
 
 #[tokio::test]
-async fn oversized_commands_are_rejected_without_waiting_for_a_newline() {
+async fn oversized_commands_are_rejected_early() {
     for idle in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(
@@ -116,7 +116,7 @@ async fn invalid_queue_destinations_leave_the_queue_intact() {
 }
 
 #[tokio::test]
-async fn legacy_filters_support_exact_lookup_and_case_insensitive_search() {
+async fn legacy_filters_match_exactly_or_ignore_case() {
     let (_dir, engine) = fixture().await;
     let reply = |command: Vec<String>| {
         let engine = &engine;
@@ -229,7 +229,7 @@ async fn framing_reply(read: &mut BufReader<tokio::net::unix::OwnedReadHalf>) ->
 }
 
 #[tokio::test]
-async fn binary_limits_are_per_client_and_preserve_artwork_offsets_and_framing() {
+async fn binary_limits_are_per_client() {
     let (dir, mut engine) = fixture().await;
     let socket = dir.path().join("artwork.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -334,7 +334,7 @@ async fn binary_limits_are_per_client_and_preserve_artwork_offsets_and_framing()
 }
 
 #[tokio::test]
-async fn binary_limit_rejects_invalid_values_without_changing_the_client_limit() {
+async fn invalid_binary_limits_change_nothing() {
     let (_dir, engine) = fixture().await;
     let mut client = ClientState::new();
     client
@@ -379,7 +379,7 @@ async fn binary_limit_rejects_invalid_values_without_changing_the_client_limit()
 }
 
 #[tokio::test]
-async fn command_list_close_executes_preceding_commands_and_skips_following_commands() {
+async fn close_ends_a_command_list() {
     for (begin, expected) in [
         ("command_list_begin", b"".as_slice()),
         ("command_list_ok_begin", b"list_OK\n".as_slice()),
@@ -409,7 +409,7 @@ async fn command_list_close_executes_preceding_commands_and_skips_following_comm
 }
 
 #[tokio::test]
-async fn command_list_argument_failure_prevents_a_queued_close_and_keeps_the_stream_in_sync() {
+async fn a_failed_command_list_does_not_close() {
     let (_dir, engine) = fixture().await;
     let (mut read, mut write, task) = framing_client(engine).await;
     write
@@ -424,7 +424,7 @@ async fn command_list_argument_failure_prevents_a_queued_close_and_keeps_the_str
 }
 
 #[tokio::test]
-async fn an_unparsable_line_in_a_command_list_gets_one_reply_and_ends_the_list() {
+async fn an_unparsable_list_line_gets_one_reply() {
     let (_dir, engine) = fixture().await;
     let (mut read, mut write, task) = framing_client(Arc::clone(&engine)).await;
     write
@@ -454,7 +454,7 @@ async fn a_command_cut_off_by_a_disconnect_does_not_run() {
 }
 
 #[tokio::test]
-async fn invalid_arguments_are_told_apart_from_missing_songs_and_failures() {
+async fn invalid_arguments_have_their_own_error() {
     let (_dir, engine) = fixture().await;
     for (command, code) in [
         ("pause maybe", 2),
@@ -490,7 +490,7 @@ async fn invalid_arguments_are_told_apart_from_missing_songs_and_failures() {
 }
 
 #[tokio::test]
-async fn liking_a_song_updates_the_library_without_disturbing_playback() {
+async fn liking_a_song_does_not_disturb_playback() {
     let (_dir, engine) = fixture().await;
     execute(&engine, &words("playid 1").unwrap()).await.unwrap();
     let mut track = super::super::catalog::demo_tracks().remove(0);
@@ -613,7 +613,7 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
 }
 
 #[tokio::test]
-async fn unliking_a_song_refreshes_the_library_and_preserves_queue_and_playlists() {
+async fn unliking_a_song_keeps_queue_and_playlists() {
     let (_dir, engine) = fixture().await;
     execute(&engine, &words("playid 1").unwrap()).await.unwrap();
     let queue = execute(&engine, &words("playlistinfo").unwrap())
@@ -753,7 +753,7 @@ async fn queue_edits_are_saved_even_when_the_replacement_cannot_play() {
             .is_err()
     );
     engine.flush().await.unwrap();
-    let saved = super::super::queue::Queue::load(&engine.queue_path).unwrap();
+    let saved = super::super::queue::Queue::load(&engine.saved.queue_path).unwrap();
     assert_eq!(
         saved
             .entries
@@ -892,7 +892,7 @@ async fn queue_commands_preserve_ids_and_playback_state() {
     );
 }
 #[tokio::test]
-async fn wire_errors_distinguish_unknown_commands_from_playback_failures() {
+async fn unknown_commands_have_their_own_error() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(
         true,
@@ -938,7 +938,7 @@ async fn wire_errors_distinguish_unknown_commands_from_playback_failures() {
 }
 
 #[tokio::test]
-async fn playlist_load_honors_ranges_without_disturbing_existing_queue_entries() {
+async fn playlist_load_honors_ranges() {
     let (_dir, engine) = fixture().await;
     let original: Vec<_> = engine
         .player
@@ -1081,7 +1081,7 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
 }
 
 #[tokio::test]
-async fn playlist_save_rejects_invalid_modes_and_missing_targets_without_mutations() {
+async fn playlist_save_rejects_invalid_modes() {
     let (_dir, engine) = fixture().await;
     let original = engine.catalog.playlist_tracks("Demo Mix").await.unwrap();
     let queue = execute(&engine, &words("playlistinfo").unwrap())

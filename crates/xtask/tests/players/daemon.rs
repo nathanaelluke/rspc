@@ -258,7 +258,7 @@ fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
 }
 
 #[test]
-fn liked_song_shortcuts_save_the_selection_and_current_song_independently() -> Result<()> {
+fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
     use support::TuiStep::{Key, WaitFor};
 
     let mut h = Harness::isolated(true)?;
@@ -312,7 +312,7 @@ fn liked_song_shortcuts_save_the_selection_and_current_song_independently() -> R
 }
 
 #[test]
-fn changing_liked_songs_preserves_the_search_query_and_selection() -> Result<()> {
+fn changing_likes_keeps_the_search() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
 
     let h = Harness::demo()?;
@@ -386,7 +386,7 @@ fn liked_song_toggle_inverts_each_marked_track() -> Result<()> {
 }
 
 #[test]
-fn liked_song_menus_follow_membership_and_library_changes_stay_quiet() -> Result<()> {
+fn like_menus_follow_the_library() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
     let liked_menu = h.tui_steps(
@@ -476,7 +476,7 @@ fn local_song_menus_do_not_offer_spotify_library_actions() -> Result<()> {
 }
 
 #[test]
-fn album_and_artist_menus_follow_saved_state_and_confirm_removal() -> Result<()> {
+fn album_and_artist_menus_follow_saved_state() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
 
     let h = Harness::demo()?;
@@ -581,7 +581,7 @@ fn marking_with_m_keeps_the_cursor_on_the_marked_song() -> Result<()> {
 }
 
 #[test]
-fn liked_songs_removal_supports_confirmation_marks_sorting_and_context_menus() -> Result<()> {
+fn removing_likes_supports_marks_and_menus() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
@@ -643,7 +643,7 @@ fn liked_songs_removal_supports_confirmation_marks_sorting_and_context_menus() -
 }
 
 #[test]
-fn removing_a_like_from_directories_keeps_the_liked_songs_page_open() -> Result<()> {
+fn removing_a_like_keeps_the_page_open() -> Result<()> {
     use support::TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
@@ -815,7 +815,7 @@ fn repeated_seeks_and_updates_keep_tui_connected() -> Result<()> {
 }
 
 #[test]
-fn local_mode_uses_existing_rmpc_config_without_creating_rspc_config() -> Result<()> {
+fn local_mode_uses_an_existing_rmpc_config() -> Result<()> {
     let h = Harness::demo()?;
     fs::create_dir_all(h.path("config/rmpc"))?;
     fs::write(

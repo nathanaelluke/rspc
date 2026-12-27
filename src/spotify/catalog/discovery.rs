@@ -1,4 +1,4 @@
-//! What GX needs to know about songs, and where it finds unheard ones.
+//! Song and artist metadata for GX, and recommendations.
 use super::super::{
     client::Client,
     protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
@@ -24,18 +24,17 @@ const DESCRIPTORS: i32 = ExtensionKind::TRACK_DESCRIPTOR as i32;
 const RELATED: i32 = ExtensionKind::RELATED_CREATORS_SECTION as i32;
 const REPUTATION: i32 = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT as i32;
 
-/// A song with what Spotify knows about its sound.
+/// A song with its genres and popularity.
 pub struct Facts {
     /// In the format of `track_from_json`.
     pub song: Value,
-    /// How often it was played by everyone. 0 when Spotify hides that it was
-    /// fewer than 1,000 times.
+    /// Total plays. Spotify reports 0 below 1,000.
     pub plays: Option<u64>,
     /// Genres and moods with their weights, strongest first.
     pub tags: Vec<(String, f32)>,
 }
 
-/// Artists worth trying for someone who likes this one.
+/// Related artists.
 #[derive(Default)]
 pub struct Neighbors {
     pub top_tracks: Vec<String>,
@@ -167,7 +166,7 @@ pub async fn neighbors(
 /// Monthly listeners, if known, and related artists.
 pub type Circle = (Option<u64>, Vec<String>);
 
-/// Where artists are among the others.
+/// The path to the artist list in the response.
 pub async fn circles(
     client: &Client,
     artists: &[String],
@@ -214,8 +213,8 @@ pub async fn album_songs(
         .collect())
 }
 
-/// Songs that go with all of these, the best first. Works for songs that few
-/// people know as well.
+/// Recommended songs for this group, best first. Also works for little-known
+/// songs.
 pub async fn more_like(client: &Client, songs: &[String]) -> anyhow::Result<Vec<String>> {
     let ids: Vec<_> = songs
         .iter()
@@ -232,7 +231,7 @@ pub async fn more_like(client: &Client, songs: &[String]) -> anyhow::Result<Vec<
         .collect())
 }
 
-/// Songs and artists that the user asked Spotify not to play.
+/// Songs and artists that the user hid on Spotify.
 pub async fn banned(client: &Client) -> anyhow::Result<Vec<String>> {
     let (songs, artists) = tokio::try_join!(
         collection::members(client, "ban"),

@@ -8,7 +8,6 @@ use oauth2::{
 use std::{path::PathBuf, time::Duration};
 
 type OAuth = BasicClient<EndpointNotSet, EndpointSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
-const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 
 pub fn cache_path() -> PathBuf {
     crate::paths::cache().join("streaming_cache")
@@ -98,14 +97,12 @@ impl DeviceLogin {
     }
 }
 pub async fn begin_login() -> Result<DeviceLogin> {
-    let oauth = BasicClient::new(ClientId::new(CLIENT_ID.into()))
+    let oauth = BasicClient::new(ClientId::new(super::DESKTOP_CLIENT_ID.into()))
         .set_auth_type(AuthType::RequestBody)
         .set_device_authorization_url(DeviceAuthorizationUrl::new(
             "https://accounts.spotify.com/oauth2/device/authorize".into(),
         )?)
-        .set_token_uri(TokenUrl::new(
-            "https://accounts.spotify.com/api/token".into(),
-        )?);
+        .set_token_uri(TokenUrl::new(super::TOKEN_URL.into())?);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())

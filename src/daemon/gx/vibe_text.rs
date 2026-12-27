@@ -1,42 +1,37 @@
-//! Reads what is typed into the vibe box the way one would say it: "sad but
-//! not country", "obscure 80s jazz" or "songs like Slowdive".
+//! Parses the Vibe box, for example "sad but not country", "obscure 80s jazz"
+//! or "songs like Slowdive".
 use super::{
-    vibe::{nearly, words},
-    wishes::decade,
+    criteria::decade,
+    tags::{is_genre_word, is_mood},
+    vibe::{is_misspelling, words},
 };
 
-/// What a text asks for.
+/// The parts of a Vibe text.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Said {
+pub struct VibeText {
     pub vibes: Vec<String>,
     pub without: Vec<String>,
     pub released: Option<(i32, i32)>,
-    /// Only by artists that few people know.
+    /// Only artists with few listeners.
     pub obscure: bool,
-    /// Only songs that the user knows, or only others.
+    /// Only known songs, or only new ones.
     pub heard: Option<bool>,
 }
 
-/// Artists whose names have commas. Others need quotes.
-const WITH_COMMAS: &[&str] = &[
-    "tyler, the creator",
-    "earth, wind & fire",
-    "earth, wind and fire",
-    "crosby, stills, nash & young",
-    "crosby, stills, nash and young",
-    "crosby, stills & nash",
+/// Artists with a comma in their name. Other such names need quotes.
+const NAMES_WITH_COMMAS: &[&str] = &[
+    "black country, new road",
+    "blood, sweat and tears",
     "crosby, stills and nash",
-    "emerson, lake & palmer",
+    "crosby, stills, nash and young",
+    "earth, wind and fire",
     "emerson, lake and palmer",
     "peter, paul and mary",
-    "peter, paul & mary",
-    "blood, sweat & tears",
-    "blood, sweat and tears",
-    "black country, new road",
+    "tyler, the creator",
 ];
 
-/// After these, what is not wanted follows.
-const CERTAIN: &[&str] = &[
+/// Words that start an exclusion anywhere in the text.
+const EXCLUSIONS: &[&str] = &[
     " but not ",
     " but no ",
     " but without ",
@@ -44,25 +39,11 @@ const CERTAIN: &[&str] = &[
     " except ",
     " minus ",
 ];
-/// The same if a kind of music follows. "No Doubt" and "Me Without You" are
-/// names.
-const LIKELY: &[&str] = &["without ", "nothing ", "not ", "no "];
-/// Words of genres, moods and versions.
-const KINDS: &str = "acapella acid acoustic afrobeat aggressive ambient americana angry angst \
-    anime atmospheric ballad ballads banda bass beats bebop bluegrass blues bolero bossa calm ccm \
-    cabaret chanson children's chill chillwave christian christmas classical classy club comedy \
-    core country covers cozy crunk cumbia dance dark devotional disco downtempo drill drum dub \
-    dubstep edm electro electronic electronica electropop emo emotional energetic epic ethereal \
-    fast folk funk funny fusion gangster garage gentle gospel goth grime grindcore grunge happy \
-    hardcore hardstyle heavy hip hiphop house hyperpop indie industrial instrumental instrumentals jazz \
-    kpop latin live lofi loud lounge love lullaby mainstream mellow melancholy metal metalcore moody \
-    motown musical musicals nature nostalgia opera orchestral peaceful phonk pop punk quiet r&b \
-    rap reggae reggaeton relaxing remix remixes rnb rock rockabilly romantic sad salsa samba \
-    screamo sensual shoegaze singer-songwriter ska sleep slow smooth soft soothing soul soulful \
-    soundtrack soundtracks spiritual spooky swing symphony synth synthpop synthwave techno trance \
-    tranquil trap trip upbeat vaporwave worship";
-/// "Jazz without vocals" is instrumental jazz.
-const VOICES: &[&str] = &["vocals", "vocal", "lyrics", "words", "singing", "singers"];
+/// Words that start an exclusion only before a known genre or mood, because of
+/// names such as "No Doubt" and "Me Without You".
+const GENRE_EXCLUSIONS: &[&str] = &["without ", "nothing ", "not ", "no "];
+/// "without vocals" is read as "instrumental".
+const VOCAL_WORDS: &[&str] = &["vocals", "vocal", "lyrics", "words", "singing", "singers"];
 const OBSCURE: &[&str] = &[
     "obscure",
     "niche",
@@ -94,7 +75,7 @@ const FAMILIAR: &[&str] = &[
     "i like",
     "from my library",
 ];
-/// Says nothing about how music sounds.
+/// Words that carry no musical meaning.
 const FILLERS: &[&str] = &[
     "a",
     "about",
@@ -165,16 +146,16 @@ const FILLERS: &[&str] = &[
     "you",
 ];
 
-/// Without the words that only make it a sentence.
-pub fn gist(term: &str) -> String {
+/// Remove filler words.
+pub fn without_fillers(term: &str) -> String {
     let gist: Vec<&str> = (term.split_whitespace())
         .filter(|word| !FILLERS.contains(&word.trim_matches(['.', '!', '?'])))
         .collect();
     gist.join(" ")
 }
 
-/// Whether two words say the same: "driving" and "drive", "rainy" and "rain".
-pub fn alike(a: &str, b: &str) -> bool {
+/// Whether two words share a stem: "driving" and "drive", "rainy" and "rain".
+pub fn same_stem(a: &str, b: &str) -> bool {
     fn stem(mut word: &str) -> &str {
         let ends = ["ing", "ies", "es", "ed", "er", "e", "s", "y"];
         while let Some(stem) = (ends.iter())
@@ -196,11 +177,13 @@ pub fn alike(a: &str, b: &str) -> bool {
     a == b || stem(a) == stem(b)
 }
 
-fn is_kind(text: &str) -> bool {
-    text.split_whitespace()
-        .any(|word| KINDS.split(' ').any(|kind| kind == word) || VOICES.contains(&word))
+fn is_genre_or_mood(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        // "No Rain" is a song.
+        is_genre_word(word) || is_mood(word) && word != "rain" || VOCAL_WORDS.contains(&word)
+    })
 }
-/// Take these words out of a text. True if it had them.
+/// Remove these phrases from the text. Returns whether any was found.
 fn take(text: &mut String, phrases: &[&str]) -> bool {
     let padded = format!(" {text} ");
     let found = (phrases.iter()).find(|phrase| padded.contains(&format!(" {phrase} ")));
@@ -212,18 +195,28 @@ fn take(text: &mut String, phrases: &[&str]) -> bool {
     true
 }
 
-/// The parts between commas, and whether each is to be taken literally.
+/// The length of the name with a comma that the text starts with.
+fn name_with_commas(text: &str) -> Option<usize> {
+    NAMES_WITH_COMMAS
+        .iter()
+        .flat_map(|name| [(*name).to_owned(), name.replace(" and ", " & ")])
+        .find(|name| text.starts_with(name.as_str()))
+        .map(|name| name.len())
+}
+
+/// Split at commas. The flag marks quoted parts, which are taken literally.
 fn split(text: &str) -> Vec<(String, bool)> {
     let mut items = vec![(String::new(), false)];
     let mut quoted = false;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let item = items.last_mut().expect("there is always one");
-        let name = WITH_COMMAS.iter().find(|name| rest.starts_with(**name));
-        if let Some(name) = name.filter(|_| item.0.trim().is_empty()) {
-            item.0.push_str(name);
+        if item.0.trim().is_empty()
+            && let Some(length) = name_with_commas(rest)
+        {
+            item.0.push_str(&rest[..length]);
             item.1 = true;
-            rest = &rest[name.len()..];
+            rest = &rest[length..];
             continue;
         }
         match c {
@@ -246,53 +239,53 @@ fn split(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-impl Said {
+impl VibeText {
     pub fn read(text: &str) -> Self {
-        let mut said = Self::default();
+        let mut parsed = Self::default();
         let mut instrumental = false;
         for (mut item, literal) in split(&text.to_lowercase().replace('’', "'")) {
             if literal {
-                said.vibes.push(item);
+                parsed.vibes.push(item);
                 continue;
             }
             for unwanted in Self::unwanted(&mut item) {
-                if VOICES.contains(&unwanted.as_str()) {
+                if VOCAL_WORDS.contains(&unwanted.as_str()) {
                     instrumental = true;
                 } else {
-                    said.without.push(spelled(unwanted));
+                    parsed.without.push(spelled(unwanted));
                 }
             }
-            // "I Know" on its own is a song.
+            // Keep a text such as "I Know", which is also a song title.
             let title = UNHEARD.iter().chain(FAMILIAR).any(|phrase| *phrase == item);
             if !title || item == "new to me" {
                 if take(&mut item, UNHEARD) {
-                    said.heard = Some(false);
+                    parsed.heard = Some(false);
                 } else if take(&mut item, FAMILIAR) {
-                    said.heard = Some(true);
+                    parsed.heard = Some(true);
                 }
             }
-            said.obscure |= take(&mut item, OBSCURE);
-            said.take_years(&mut item);
+            parsed.obscure |= take(&mut item, OBSCURE);
+            parsed.take_years(&mut item);
             let item = by_name(&item);
-            // Nothing is left of "songs from the 80s" but words that say
-            // nothing. "Something" alone is a song.
-            let changed = said.heard.is_some() || said.obscure || said.released.is_some();
-            let changed = changed || !said.without.is_empty() || instrumental;
-            if !item.is_empty() && !(changed && gist(&item).is_empty()) {
-                said.vibes.push(spelled(item));
+            // Drop a text that has only filler words left, unless it was typed that
+            // way.
+            let changed = parsed.heard.is_some() || parsed.obscure || parsed.released.is_some();
+            let changed = changed || !parsed.without.is_empty() || instrumental;
+            if !item.is_empty() && !(changed && without_fillers(&item).is_empty()) {
+                parsed.vibes.push(spelled(item));
             }
         }
         if instrumental {
-            for vibe in &mut said.vibes {
+            for vibe in &mut parsed.vibes {
                 vibe.push_str(" instrumental");
             }
-            if said.vibes.is_empty() {
-                said.vibes.push("instrumental".into());
+            if parsed.vibes.is_empty() {
+                parsed.vibes.push("instrumental".into());
             }
         }
-        said
+        parsed
     }
-    /// Cut what is not wanted from the end of a text.
+    /// Split off the exclusions at the end of the text.
     fn unwanted(item: &mut String) -> Vec<String> {
         let mut cut = None;
         if let Some(rest) = item.strip_prefix('-')
@@ -302,16 +295,16 @@ impl Said {
         }
         let padded = format!(" {item}");
         cut = cut.or_else(|| {
-            CERTAIN.iter().find_map(|word| {
+            EXCLUSIONS.iter().find_map(|word| {
                 let at = padded.find(word)?;
                 Some((at, padded[at + word.len()..].to_owned()))
             })
         });
         cut = cut.or_else(|| {
-            LIKELY.iter().find_map(|word| {
+            GENRE_EXCLUSIONS.iter().find_map(|word| {
                 let at = padded.find(&format!(" {word}"))?;
                 let rest = &padded[at + 1 + word.len()..];
-                is_kind(rest).then(|| (at, rest.to_owned()))
+                is_genre_or_mood(rest).then(|| (at, rest.to_owned()))
             })
         });
         let Some((at, rest)) = cut else {
@@ -320,16 +313,18 @@ impl Said {
         *item = item[..at.saturating_sub(1).min(item.len())]
             .trim()
             .to_owned();
-        // "with no" leaves its first word behind.
+        // "with no" leaves "with" behind.
         for end in [" with", " and", " but"] {
             if let Some(start) = item.strip_suffix(end) {
                 *item = start.to_owned();
             }
         }
         let parts = rest.split(" or ").flat_map(|part| {
-            // "Drum and bass" is one kind, "rap and metal" are two.
+            // Split "rap and metal", but keep "drum and bass".
             let sides: Vec<&str> = part.split(" and ").collect();
-            if part != "drum and bass" && sides.len() > 1 && sides.iter().all(|side| is_kind(side))
+            if part != "drum and bass"
+                && sides.len() > 1
+                && sides.iter().all(|side| is_genre_or_mood(side))
             {
                 sides
             } else {
@@ -351,7 +346,7 @@ impl Said {
             .filter(|part| !part.is_empty())
             .collect()
     }
-    /// "80s" is when it was released and not how it sounds.
+    /// Read "80s" as a release period.
     fn take_years(&mut self, item: &mut String) {
         let mut words: Vec<&str> = item.split_whitespace().collect();
         while let Some((at, count, years)) = (0..words.len()).find_map(|at| {
@@ -379,7 +374,7 @@ fn spelled(item: String) -> String {
     }
 }
 
-/// "Songs like Slowdive" and "music by Slowdive" are about Slowdive.
+/// Strip phrases such as "songs like" and "music by".
 fn by_name(item: &str) -> String {
     let mut rest = item;
     for word in ["play ", "give me ", "some ", "more "] {
@@ -395,12 +390,12 @@ fn by_name(item: &str) -> String {
     name.unwrap_or(item).trim().to_owned()
 }
 
-/// How many of the wanted words a text has, as a share.
+/// The share of the wanted words that a text contains.
 pub fn overlap(wanted: &str, text: &[String]) -> f32 {
     let wanted = words(wanted);
     let found = wanted.iter().filter(|word| {
         text.iter()
-            .any(|other| alike(word, other) || nearly(word, other))
+            .any(|other| same_stem(word, other) || is_misspelling(word, other))
     });
     found.count() as f32 / wanted.len().max(1) as f32
 }
@@ -410,7 +405,7 @@ mod tests {
     use super::*;
 
     fn vibes(text: &str) -> Vec<String> {
-        Said::read(text).vibes
+        VibeText::read(text).vibes
     }
 
     #[test]
@@ -452,9 +447,9 @@ mod tests {
                 &["loud"],
             ),
         ] {
-            let said = Said::read(text);
-            assert_eq!(said.vibes, wanted, "{text}");
-            assert_eq!(said.without, without, "{text}");
+            let parsed = VibeText::read(text);
+            assert_eq!(parsed.vibes, wanted, "{text}");
+            assert_eq!(parsed.without, without, "{text}");
         }
         for name in [
             "no doubt",
@@ -467,18 +462,18 @@ mod tests {
             "ain't no sunshine",
             "-",
         ] {
-            let said = Said::read(name);
-            assert_eq!((said.vibes, said.without), (vec![name.into()], vec![]));
+            let parsed = VibeText::read(name);
+            assert_eq!((parsed.vibes, parsed.without), (vec![name.into()], vec![]));
         }
         assert_eq!(vibes("\"no country\""), ["no country"]);
     }
 
     #[test]
     fn a_sentence_may_say_what_other_boxes_ask() {
-        let said = Said::read("obscure 80s jazz I've never heard");
-        assert_eq!(said.vibes, ["jazz"]);
-        assert_eq!(said.released, Some((1980, 1989)));
-        assert_eq!((said.obscure, said.heard), (true, Some(false)));
+        let parsed = VibeText::read("obscure 80s jazz I've never heard");
+        assert_eq!(parsed.vibes, ["jazz"]);
+        assert_eq!(parsed.released, Some((1980, 1989)));
+        assert_eq!((parsed.obscure, parsed.heard), (true, Some(false)));
         for (text, wanted, years) in [
             ("songs from the 90s", &[][..], Some((1990, 1999))),
             ("late 90's rap", &["rap"], Some((1996, 1999))),
@@ -489,9 +484,9 @@ mod tests {
             ("something", &["something"], None),
             ("i know", &["i know"], None),
         ] {
-            let said = Said::read(text);
+            let parsed = VibeText::read(text);
             assert_eq!(
-                (said.vibes.as_slice(), said.released),
+                (parsed.vibes.as_slice(), parsed.released),
                 (
                     &wanted.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()[..],
                     years
@@ -499,7 +494,7 @@ mod tests {
                 "{text}"
             );
         }
-        assert_eq!(Said::read("rap songs i know").heard, Some(true));
+        assert_eq!(VibeText::read("rap songs i know").heard, Some(true));
         assert_eq!(vibes("Play some songs like Slowdive"), ["slowdive"]);
         assert_eq!(vibes("music by the cure"), ["the cure"]);
         assert_eq!(vibes("like a prayer"), ["like a prayer"]);
@@ -507,8 +502,11 @@ mod tests {
 
     #[test]
     fn the_gist_of_a_sentence_is_compared_by_meaning() {
-        assert_eq!(gist("something for driving in the rain"), "driving rain");
-        assert_eq!(gist("play some music please"), "");
+        assert_eq!(
+            without_fillers("something for driving in the rain"),
+            "driving rain"
+        );
+        assert_eq!(without_fillers("play some music please"), "");
         for (a, b) in [
             ("driving", "drive"),
             ("rainy", "rain"),
@@ -516,9 +514,11 @@ mod tests {
             ("running", "run"),
             ("beats", "beat"),
         ] {
-            assert!(alike(a, b), "{a} {b}");
+            assert!(same_stem(a, b), "{a} {b}");
         }
-        assert!(!alike("rain", "train") && !alike("sad", "say") && !alike("king", "kind"));
+        assert!(
+            !same_stem("rain", "train") && !same_stem("sad", "say") && !same_stem("king", "kind")
+        );
         let title = words("Rainy night drives");
         assert!((overlap("driving rain", &title) - 1.0).abs() < 0.01);
         assert!((overlap("driving snow", &title) - 0.5).abs() < 0.01);

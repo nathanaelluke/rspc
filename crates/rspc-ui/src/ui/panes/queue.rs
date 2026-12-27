@@ -1128,7 +1128,7 @@ mod selection_info_tests {
     #[case(false, 3)]
     #[case(true, 3)]
     #[case(true, 5)]
-    fn album_separators_use_album_artists_and_the_next_offscreen_song(
+    fn album_separators_use_album_artists(
         mut ctx: Ctx,
         #[case] enabled: bool,
         #[case] height: u16,

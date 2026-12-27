@@ -87,7 +87,7 @@ impl CollectionKind {
     }
 }
 
-/// The different items among `uris`, which must all be of this kind.
+/// Unique URIs, which must all be of this type.
 fn distinct<'a>(uris: &'a [String], kind: &str) -> anyhow::Result<HashSet<&'a str>> {
     let prefix = format!("spotify:{kind}:");
     let mut unique = HashSet::new();

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -19,6 +19,12 @@ impl Install {
             fs::write(&file, format!("#!/bin/sh\nprintf '{name} test\\n'\n"))?;
             fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
         }
+        fs::write(
+            temp.path()
+                .join("build with spaces")
+                .join(release::LICENSES),
+            "third-party licenses",
+        )?;
         Ok(Self { temp })
     }
     fn prefix(&self) -> std::path::PathBuf {
@@ -72,12 +78,13 @@ fn install_copies_both_binaries_and_preserves_config() -> Result<()> {
     );
     assert!(!install.prefix().join("bin/soloist").exists());
     assert_eq!(
-        fs::read(
+        fs::read_to_string(
             install
                 .prefix()
-                .join("share/licenses/rspc/LICENSE-THIRD-PARTY")
+                .join("share/licenses/rspc")
+                .join(release::LICENSES)
         )?,
-        fs::read(xtask::root().join(xtask::licenses::BUNDLE))?
+        "third-party licenses"
     );
     Ok(())
 }
@@ -137,7 +144,7 @@ fn checkout_private_files_are_not_packaged() -> Result<()> {
         "LICENSE-MIT",
         "LICENSE-BSD-3-Clause",
         "LICENSE-librespot",
-        "packaging/LICENSE-THIRD-PARTY",
+        "packaging/LICENSE-GPL-3.0",
         "scripts/install.sh",
         "config/config.ron",
         "config/themes/default.ron",
@@ -190,115 +197,56 @@ fn release_archive_contains_only_player_executables() -> Result<()> {
     assert!(!listing.lines().any(|line| line.ends_with("/soloist")));
     assert!(listing.contains("/share/doc/rspc/NOTICE"));
     assert!(listing.contains("/share/licenses/rspc/LICENSE-THIRD-PARTY"));
+    assert!(listing.contains("/share/licenses/rspc/LICENSE-GPL-3.0"));
     Ok(())
 }
 
 fn artifacts(path: &Path, version: &str) -> Result<()> {
     fs::create_dir_all(path)?;
-    for target in release::TARGETS.into_iter().chain(["source"]) {
+    for target in release::TARGETS {
         fs::write(path.join(format!("rspc-{version}-{target}.tar.gz")), target)?;
     }
     Ok(())
 }
 
+fn cask(version: &str, assets: &Path) -> Result<String> {
+    let output = assets.join("casks");
+    release::cask(&xtask::root(), version, assets, &output)?;
+    let name = release::cask_name(version);
+    Ok(fs::read_to_string(output.join(format!("{name}.rb")))?)
+}
+
 #[test]
-fn recipes_have_real_checksums_and_existing_player_dependencies() -> Result<()> {
-    let version = "0.2.0";
+fn the_cask_has_the_checksum_of_every_archive() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let assets = tmp.path().join("artifacts");
-    artifacts(&assets, version)?;
-    let output = tmp.path().join("recipes");
-    release::recipes(&xtask::root(), version, &assets, &output)?;
-    let cask = fs::read_to_string(output.join("homebrew/Casks/rspc.rb"))?;
-    let dependencies = cask
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("depends_on "))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        dependencies,
-        [
-            "depends_on arch: :arm64",
-            "depends_on formula: \"openssl@3\"",
-            "depends_on macos: :ventura",
-            "depends_on cask: \"spotify-soloist\"",
-        ]
-    );
-    assert!(!cask.contains("no_check"));
+    artifacts(tmp.path(), "0.2.0")?;
+    let cask = cask("0.2.0", tmp.path())?;
+    assert!(cask.starts_with("cask \"rspc\" do\n  version \"0.2.0\"\n"));
+    assert!(!cask.contains("conflicts_with"));
+    assert!(!cask.contains("@x86_64") && !cask.contains("@aarch64"));
     for target in release::TARGETS {
-        assert!(cask.contains(&release::digest(
-            &assets.join(format!("rspc-{version}-{target}.tar.gz"))
-        )?));
+        let archive = tmp.path().join(format!("rspc-0.2.0-{target}.tar.gz"));
+        assert!(cask.contains(&release::digest(&archive)?));
     }
-    let aur = output.join("aur/rspc/PKGBUILD");
-    xtask::run(Command::new("bash").arg("-n").arg(&aur))?;
-    let fields = xtask::capture(
-        Command::new("bash")
-            .arg("-c")
-            .arg(
-                r#"source "$1"
-printf '%s\n' "$pkgname" "$pkgver" "${depends[@]}" "${sha256sums[@]}"
-"#,
-            )
-            .arg("packaging-test")
-            .arg(&aur),
-        64 * 1024,
-    )?;
-    let fields = String::from_utf8(fields)?;
-    assert!(fields.lines().any(|line| line == "spotify-soloist-bin"));
-    assert!(fields.lines().any(|line| line == version));
-    assert!(fields.contains(&release::digest(
-        &assets.join(format!("rspc-{version}-source.tar.gz"))
-    )?));
-    assert!(!fields.contains("SKIP"));
-    assert!(!fs::read_to_string(aur)?.contains("pkgver()"));
     Ok(())
 }
 
 #[test]
-fn a_beta_leaves_the_stable_packages_alone() -> Result<()> {
+fn a_beta_gets_its_own_cask() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let assets = tmp.path().join("artifacts");
-    artifacts(&assets, "0.2.0-beta.1")?;
-    let output = tmp.path().join("recipes");
-    release::recipes(&xtask::root(), "0.2.0-beta.1", &assets, &output)?;
-    let name = release::cask_name("0.2.0-beta.1");
-    let cask = fs::read_to_string(output.join(format!("homebrew/Casks/{name}.rb")))?;
+    artifacts(tmp.path(), "0.2.0-beta.1")?;
+    let cask = cask("0.2.0-beta.1", tmp.path())?;
     assert!(cask.starts_with("cask \"rspc@beta\" do\n  version \"0.2.0-beta.1\"\n"));
     assert!(cask.contains("  conflicts_with cask: \"rspc\"\n"));
-    assert!(!output.join("homebrew/Casks/rspc.rb").exists());
-    assert!(!output.join("aur").exists());
     Ok(())
 }
 
 #[test]
-fn recipes_refuse_missing_platform_instead_of_inventing_a_hash() -> Result<()> {
-    let version = release::VERSION;
+fn the_cask_needs_every_platform() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let assets = tmp.path().join("artifacts");
-    artifacts(&assets, version)?;
-    fs::remove_file(assets.join(format!("rspc-{version}-aarch64-apple-darwin.tar.gz")))?;
-    let output = tmp.path().join("recipes");
-    assert!(release::recipes(&xtask::root(), version, &assets, &output).is_err());
-    assert!(!output.exists());
-    Ok(())
-}
-
-#[test]
-fn checksum_manifest_covers_all_archives() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    artifacts(tmp.path(), release::VERSION)?;
-    fs::write(tmp.path().join("package-recipes.tar.gz"), "recipes")?;
-    release::checksums(tmp.path())?;
-    let manifest = fs::read_to_string(tmp.path().join("SHA256SUMS"))?;
-    assert_eq!(manifest.lines().count(), 5);
-    for line in manifest.lines() {
-        let (hash, name) = line.split_once("  ").unwrap();
-        ensure!(
-            hash == release::digest(&tmp.path().join(name))?,
-            "Checksum mismatch"
-        );
-    }
+    artifacts(tmp.path(), "0.2.0")?;
+    fs::remove_file(tmp.path().join("rspc-0.2.0-aarch64-apple-darwin.tar.gz"))?;
+    assert!(cask("0.2.0", tmp.path()).is_err());
     Ok(())
 }
 

@@ -13,7 +13,7 @@ enum SaveMode {
 
 impl Catalog {
     pub async fn reload_settings(&self) -> Result<bool> {
-        let changed = self.settings.lock().unwrap().refresh()?;
+        let changed = self.settings.lock().refresh()?;
         if changed {
             self.warming.lock().await.clear();
             self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
@@ -24,7 +24,7 @@ impl Catalog {
     }
     pub async fn playlist_names(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
         if self.demo {
-            let rules = self.settings.lock().unwrap().rules.clone();
+            let rules = self.settings.lock().rules.clone();
             return Ok(self
                 .demo_playlists
                 .lock()
@@ -87,7 +87,7 @@ impl Catalog {
             return Ok(());
         }
         {
-            let mut versions = self.versions.lock().unwrap();
+            let mut versions = self.versions.lock();
             let value = versions.entry(path.to_owned()).or_default();
             *value = value.wrapping_add(1).max(1);
         }
@@ -96,13 +96,13 @@ impl Catalog {
         let _writes = self.disk_writes.lock().await;
         self.save_versions().await
     }
-    /// After an edit that failed: it may have arrived all the same, or the rows
-    /// that it was based on were too old. They stay visible without a connection.
+    /// Refresh a playlist after a failed edit. Spotify may have applied it anyway, or
+    /// the edit used an old revision. The cached rows stay readable offline.
     pub(super) async fn expire_resource(&self, path: &str) {
         self.cache.lock().await.expire(path);
         self.invalidate_playlist_view(path).await;
     }
-    /// Take in the result of an edit that Spotify was asked for.
+    /// Update the caches after a successful edit.
     async fn playlist_edited(&self, id: Option<&str>, result: Result<()>) -> Result<()> {
         let tracks = id.map(|id| format!("playlists/{id}/tracks"));
         let paths = tracks.iter().map(String::as_str).chain(["me/playlists"]);
@@ -476,7 +476,8 @@ impl Catalog {
         };
         let result = self.edit_playlist(&id, change).await;
         if result.is_err() {
-            // Long lists go out in parts, and some may have arrived.
+            // Long lists are sent in several requests, some of which may have
+            // succeeded.
             let path = format!("playlists/{id}/tracks");
             if let Err(error) = self.invalidate_resource(&path).await {
                 log::warn!("forgetting the old playlist: {error:#}");

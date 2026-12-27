@@ -1,6 +1,7 @@
 //! GX adds known and new songs to the queue.
 //! It builds a similarity map locally from the library and listening history.
 //! It queries Spotify for search terms, recommendations and metadata.
+mod criteria;
 mod demo;
 mod explore;
 mod galaxy;
@@ -8,21 +9,22 @@ mod history;
 mod links;
 mod picker;
 mod regions;
-mod sentence;
 mod session;
 mod space;
+mod tags;
 mod vibe;
-mod wishes;
-mod zip;
+mod vibe_text;
 
 use super::{catalog::Catalog, engine::Engine, protocol::clean};
 use crate::{config::GxSettings, model::TrackInfo};
 use anyhow::{Context, Result, ensure};
+use criteria::{Criteria, Inputs};
 use futures::FutureExt;
 use galaxy::{Collection, Galaxy, Store};
 pub(super) use history::key as song_key;
 use history::{History, Play};
-use picker::{Memory, Pick};
+use parking_lot::{Mutex, MutexGuard};
+use picker::{Pick, PickHistory};
 use regions::View;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,31 +33,30 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use wishes::{Inputs, Wishes};
 
 /// Only clients that explicitly subscribe receive GX events.
 pub const EVENT: &str = "rspc_gx";
 const DAY: i64 = 24 * 60 * 60;
 const EXPLORE_AFTER: i64 = 20 * 60 * 60;
 /// How often to check whether the map is out of date for an endless queue.
-const CHECK: Duration = Duration::from_secs(10 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Redraw the map after this many plays.
-const NEW_PLAYS: u32 = 8;
+const PLAYS_PER_REDRAW: u32 = 8;
 /// Start a new search below this many matching unplayed songs.
-const THIN: usize = 40;
+const MIN_UNPLAYED: usize = 40;
 /// Coalesce successive edits before rebuilding the map.
-const TOGETHER: Duration = Duration::from_millis(50);
+const DEBOUNCE: Duration = Duration::from_millis(50);
 /// Minimum and maximum backoff after a failed initial map build.
-const RETRY: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
+const RETRY_DELAYS: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// A song that GX put into the queue.
+/// A song that GX added to the queue.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Planned {
     id: u32,
@@ -86,13 +87,13 @@ struct Saved {
     endless: bool,
     batch: u32,
     planned: Vec<Planned>,
-    memory: Memory,
+    memory: PickHistory,
 }
 
 /// A pending request to queue similar songs.
 struct Order {
     count: usize,
-    /// Freeze the filters when the user places the order.
+    /// The criteria at the time of the order.
     inputs: Inputs,
     asked: u64,
     added: HashSet<String>,
@@ -117,13 +118,13 @@ struct State {
     looked: Option<(i64, HashMap<String, i64>)>,
     /// Cached wire representation, keyed by map version.
     shown: Option<(u64, Arc<str>)>,
-    /// A history import invalidates any map still being drawn.
+    /// Incremented by a history import, which makes a running map build obsolete.
     reloads: u64,
     /// Discard in-flight picks if the user clears the queue.
     cleared: u64,
-    /// Songs that were played since the map was drawn.
+    /// Songs played since the map was built.
     plays: u32,
-    /// Changes whenever clients need to load the map again.
+    /// Incremented when clients need to fetch the map again.
     version: u64,
     maps: u64,
     working: bool,
@@ -155,7 +156,7 @@ impl State {
         )
     }
     fn songs(&self, inputs: &Inputs) -> usize {
-        wishes::songs(inputs, self.config.songs).0
+        criteria::songs(inputs, self.config.songs).0
     }
     fn has_planned(&self, id: u32) -> bool {
         self.saved.planned.iter().any(|song| song.id == id)
@@ -168,8 +169,6 @@ impl State {
 
 struct Files {
     saved: PathBuf,
-    /// Where the first beta kept the queue while GX played.
-    queue: PathBuf,
     plays: PathBuf,
     store: PathBuf,
 }
@@ -185,7 +184,7 @@ pub struct Gx {
     dirty: AtomicBool,
 }
 
-/// Work that takes a while must not keep the player waiting.
+/// Start background work without blocking the player.
 fn busy<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     let shared = Handle::try_current()
@@ -225,15 +224,13 @@ impl Gx {
         // Tests with a real catalog must not write to the user's files.
         let files = (!demo && !cfg!(test)).then(|| Files {
             saved: queue.with_extension("gx.json"),
-            queue: queue.with_extension("gx-queue.json"),
             plays: plays_file(),
             store: crate::paths::cache().join("gx.json"),
         });
-        let mut saved = files
+        let saved = files
             .as_ref()
             .map(|files| read_json::<Saved>(&files.saved))
             .unwrap_or_default();
-        saved.inputs.join_ends(chrono::Utc::now());
         Self {
             files,
             state: Mutex::new(State {
@@ -250,7 +247,7 @@ impl Gx {
         self.state().config = config;
     }
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock()
     }
     /// Mark the session for the next queue flush.
     fn save(&self) {
@@ -275,11 +272,11 @@ impl Gx {
         }
         written.context("saving GX")
     }
-    fn fresh(&self, galaxy: &Galaxy, wishes: &Wishes) -> usize {
-        self.fresh_from(galaxy, wishes, 0.0)
+    fn fresh(&self, galaxy: &Galaxy, criteria: &Criteria) -> usize {
+        self.count_new_from(galaxy, criteria, 0.0)
     }
-    fn fresh_from(&self, galaxy: &Galaxy, wishes: &Wishes, least: f32) -> usize {
-        // The player needs the state as well.
+    fn count_new_from(&self, galaxy: &Galaxy, criteria: &Criteria, least: f32) -> usize {
+        // Release the session lock before calling the player.
         let (history, memory) = {
             let state = self.state();
             (
@@ -287,18 +284,22 @@ impl Gx {
                 state.saved.memory.clone(),
             )
         };
-        busy(|| picker::fresh(galaxy, wishes, &history, &memory, least))
+        busy(|| picker::fresh(galaxy, criteria, &history, &memory, least))
     }
-    /// Number of picks we can make before the search completes.
-    fn choice(&self, galaxy: &Galaxy, wishes: &Wishes, count: usize) -> usize {
+    /// Songs that can be picked before the search completes.
+    fn choice(&self, galaxy: &Galaxy, criteria: &Criteria, count: usize) -> usize {
         let known = |term: &String| galaxy.about.contains_key(term);
-        // Something else may be meant by what is typed, unless it is a genre.
+        // Unless the text is a genre, its meaning is still unknown.
         let genre = |term: &String| galaxy.words.names().contains(term);
-        let clear = wishes.vibes.iter().all(|term| known(term) || genre(term));
-        // The search brings better ones than those that have a little of it.
-        let searched = wishes.vibes.iter().all(known);
-        let fresh = self.fresh_from(galaxy, wishes, if searched { 0.0 } else { picker::SURE });
-        if picker::stocked(fresh, count) {
+        let clear = criteria.vibes.iter().all(|term| known(term) || genre(term));
+        // Partial matches are worse than what the search will find.
+        let searched = criteria.vibes.iter().all(known);
+        let fresh = self.count_new_from(
+            galaxy,
+            criteria,
+            if searched { 0.0 } else { picker::CLEAR_GENRE },
+        );
+        if picker::has_enough(fresh, count) {
             count
         } else if clear {
             picker::choice(fresh).min(count)
@@ -306,8 +307,8 @@ impl Gx {
             0
         }
     }
-    fn wishes(inputs: &Inputs) -> Wishes {
-        wishes::read(inputs, chrono::Utc::now()).0
+    fn criteria(inputs: &Inputs) -> Criteria {
+        criteria::read(inputs, chrono::Utc::now()).0
     }
 
     pub fn listened(&self, track: &TrackInfo, ms: u64, skipped: bool) {
@@ -376,9 +377,9 @@ impl Gx {
             picks: Vec::new(),
         };
         drop(state);
-        session.problems = wishes::read(&session.inputs, chrono::Utc::now()).1;
+        session.problems = criteria::read(&session.inputs, chrono::Utc::now()).1;
         session.problems.extend(
-            wishes::songs(&session.inputs, usual)
+            criteria::songs(&session.inputs, usual)
                 .1
                 .map(|text| ("songs", text)),
         );
@@ -432,7 +433,7 @@ impl Gx {
             lines += &format!("gx_{name}: {}\n", clean(text));
         }
         let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
-            let fit = self.fresh(&galaxy, &Self::wishes(&inputs));
+            let fit = self.fresh(&galaxy, &Self::criteria(&inputs));
             (galaxy.stars.len(), galaxy.unheard(), fit)
         });
         format!("{lines}gx_map: {songs}\ngx_map_new: {new}\ngx_new_that_fit: {fit}\n")
@@ -472,8 +473,8 @@ impl Gx {
             regions: HashMap<&'a str, &'a [regions::Region]>,
             stars: Vec<[i32; 8]>,
         }
-        let wishes = Self::wishes(inputs);
-        let filter = picker::Filter::new(galaxy, &wishes);
+        let criteria = Self::criteria(inputs);
+        let filter = picker::Filter::new(galaxy, &criteria);
         let views = View::ALL.map(|view| galaxy.division(view));
         let small = |v: f32| (v * 1000.0).round() as i32;
         let stars: Vec<_> = galaxy
@@ -486,7 +487,7 @@ impl Gx {
                     small(star.at[0]),
                     small(star.at[1]),
                     i32::from(star.heard.is_some()),
-                    i32::from(filter.allows(star) && picker::wanted(&wishes, star)),
+                    i32::from(filter.allows(star) && picker::wanted(&criteria, star)),
                     region(0),
                     region(1),
                     region(2),
@@ -527,11 +528,11 @@ pub async fn keep_running<F: Future<Output = ()>>(
             state.problem = Some("Something went wrong. Please try again.".into());
         }
         engine.gx_changed();
-        if started.elapsed() > RETRY.1 {
+        if started.elapsed() > RETRY_DELAYS.1 {
             wait = Duration::from_secs(1);
         }
         tokio::time::sleep(wait).await;
-        wait = (2 * wait).min(RETRY.1);
+        wait = (2 * wait).min(RETRY_DELAYS.1);
         engine.gx.feed.notify_one();
     }
 }
@@ -562,7 +563,7 @@ impl Engine {
             if state.saved.inputs == before {
                 return Ok(());
             }
-            if Gx::wishes(&before) != Gx::wishes(&state.saved.inputs) {
+            if Gx::criteria(&before) != Gx::criteria(&state.saved.inputs) {
                 state.version += 1;
                 state.asked += 1;
                 state.replan |= state.saved.endless;
@@ -609,7 +610,7 @@ impl Engine {
             self.gx.prepare.notify_one();
         }
         let mut refreshed: Option<Instant> = None;
-        let mut retry = RETRY.0;
+        let mut retry = RETRY_DELAYS.0;
         loop {
             let (endless, missing) = {
                 let state = self.gx.state();
@@ -620,25 +621,25 @@ impl Engine {
             let missing = missing && *self.clients.borrow() > 0;
             tokio::select! {
                 () = self.gx.prepare.notified() => {}
-                () = tokio::time::sleep(CHECK), if endless => {}
+                () = tokio::time::sleep(CHECK_INTERVAL), if endless => {}
                 () = tokio::time::sleep(retry), if missing => {
-                    retry = (2 * retry).min(RETRY.1);
+                    retry = (2 * retry).min(RETRY_DELAYS.1);
                 }
             }
-            tokio::time::sleep(TOGETHER).await;
+            tokio::time::sleep(DEBOUNCE).await;
             let (asked, inputs, reloads) = {
                 let state = self.gx.state();
                 let (asked, inputs) = state.question();
                 (asked, inputs, state.reloads)
             };
-            let wishes = Gx::wishes(&inputs);
-            let result = Box::pin(self.gx_prepare(wishes.clone(), asked)).await;
+            let criteria = Gx::criteria(&inputs);
+            let result = Box::pin(self.gx_prepare(criteria.clone(), asked)).await;
             let failed = result.is_err();
             let worked = !matches!(result, Ok(false));
             let galaxy = self.gx.state().galaxy.clone();
             let unknown = galaxy.filter(|_| !failed).and_then(|galaxy| {
                 busy(|| {
-                    let filter = picker::Filter::new(&galaxy, &wishes);
+                    let filter = picker::Filter::new(&galaxy, &criteria);
                     filter.unknown(&galaxy).map(str::to_owned)
                 })
             });
@@ -685,7 +686,7 @@ impl Engine {
                 self.catalog.trim_memory().await;
             }
             if !failed {
-                retry = RETRY.0;
+                retry = RETRY_DELAYS.0;
             } else if !missing {
                 // Do not hammer a server that is out of reach.
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -709,7 +710,7 @@ impl Engine {
         &self,
         (explored, searched): (i64, &HashMap<String, i64>),
         galaxy: &Galaxy,
-        wishes: &Wishes,
+        criteria: &Criteria,
         retry: bool,
     ) -> bool {
         let now = now();
@@ -719,11 +720,11 @@ impl Engine {
         let known = |term: &String| explore::is_known(&galaxy.about, searched, term, now);
         // Back off automatic searches for a day. An unfilled Add can retry.
         let barren = searched
-            .get(&format!("{wishes:?}"))
+            .get(&format!("{criteria:?}"))
             .is_some_and(|at| now - at < DAY);
         (!barren || retry)
-            && wishes::wants(wishes.heard, false)
-            && (!wishes.vibes.iter().all(known) || self.gx.fresh(galaxy, wishes) < THIN)
+            && criteria::wants(criteria.heard, false)
+            && (!criteria.vibes.iter().all(known) || self.gx.fresh(galaxy, criteria) < MIN_UNPLAYED)
     }
 
     fn gx_working(&self) {
@@ -781,7 +782,7 @@ impl Engine {
     }
 
     /// Return whether map preparation ran for this search revision.
-    async fn gx_prepare(&self, wishes: Wishes, asked: u64) -> Result<bool> {
+    async fn gx_prepare(&self, criteria: Criteria, asked: u64) -> Result<bool> {
         let current = self.gx.state().galaxy.clone();
         let catalog: &Arc<Catalog> = &self.catalog;
         if self.catalog.demo {
@@ -804,9 +805,9 @@ impl Engine {
         };
         if let Some(galaxy) = &current {
             let due = looked.is_none_or(|(explored, searched)| {
-                self.gx_due((explored, &searched), galaxy, &wishes, retry)
+                self.gx_due((explored, &searched), galaxy, &criteria, retry)
             });
-            if plays < NEW_PLAYS && !due {
+            if plays < PLAYS_PER_REDRAW && !due {
                 return Ok(false);
             }
         } else {
@@ -825,7 +826,7 @@ impl Engine {
         );
         let songs = collection.heard.values();
         let uris = songs.filter_map(|(track, _)| track.uri.clone());
-        let learned = explore::learn(catalog, &mut store, uris).await;
+        let learned = explore::load_metadata(catalog, &mut store, uris).await;
         if let Err(error) = &learned {
             log::warn!("GX: some songs are missing details: {error:#}");
         }
@@ -846,22 +847,22 @@ impl Engine {
             })
         };
         let (galaxy, mut store) = draw(store).await?;
-        let explore = self.gx_due((store.explored, &store.searched), &galaxy, &wishes, retry);
+        let explore = self.gx_due((store.explored, &store.searched), &galaxy, &criteria, retry);
         if explore {
             self.gx.state().searching = true;
             self.gx_working();
             // The songs that are known already can be seen until then.
             let galaxy = Arc::new(galaxy);
-            if current.is_none() || plays >= NEW_PLAYS {
+            if current.is_none() || plays >= PLAYS_PER_REDRAW {
                 self.gx_publish(Arc::clone(&galaxy));
             }
-            let before = busy(|| picker::fitting(&galaxy, &wishes));
+            let before = busy(|| picker::count_matching(&galaxy, &criteria));
             let known = store.found.len();
             // Nothing if the user wants something else before it is over.
             let mut found = None;
             'search: {
                 let (playlists, unanswered) = tokio::select! {
-                    typed = explore::look_up(catalog, &wishes, &mut store, now()) => typed,
+                    typed = explore::look_up(catalog, &criteria, &mut store, now()) => typed,
                     () = self.gx_moved_on(asked) => break 'search,
                 };
                 // The first songs can play while the search goes on.
@@ -873,7 +874,7 @@ impl Engine {
                     self.gx_publish(Arc::clone(&galaxy));
                 }
                 let mut search = busy(|| {
-                    explore::Search::new(catalog, &galaxy, &wishes, &playlists, &store, now())
+                    explore::Search::new(catalog, &galaxy, &criteria, &playlists, &store, now())
                 });
                 found = loop {
                     let step = tokio::select! {
@@ -912,14 +913,14 @@ impl Engine {
             let (mut galaxy, mut store) = draw(store).await?;
             if let Some(Ok(())) = found {
                 // Some may be in the queue by now, so what is left says nothing.
-                if busy(|| picker::fitting(&galaxy, &wishes)) <= before {
-                    store.searched.insert(format!("{wishes:?}"), now());
+                if busy(|| picker::count_matching(&galaxy, &criteria)) <= before {
+                    store.searched.insert(format!("{criteria:?}"), now());
                 }
                 store.searched.retain(|_, at| now() - *at < explore::WEEK);
                 let searched = &store.searched;
                 store.about.retain(|term, _| searched.contains_key(term));
             }
-            busy(|| explore::trim(&mut galaxy, &wishes, &mut store));
+            busy(|| explore::trim(&mut galaxy, &criteria, &mut store));
             self.gx_publish(galaxy);
             self.gx_put_away(store_file, store, &collection).await?;
             return found.unwrap_or(Ok(())).map(|()| true);
@@ -951,7 +952,7 @@ impl Engine {
         mut store: Store,
         collection: &Collection,
     ) -> Result<()> {
-        busy(|| explore::forget(&mut store, collection));
+        busy(|| explore::drop_unused_metadata(&mut store, collection));
         self.gx.state().looked = Some((store.explored, store.searched.clone()));
         Self::gx_write(path, store).await
     }

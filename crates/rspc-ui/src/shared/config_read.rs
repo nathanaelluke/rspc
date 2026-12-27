@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_from_the_command_line_wins_even_without_one_in_the_config() {
+    fn theme_from_the_command_line_wins() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.ron");
         let theme_path = dir.path().join("cli.ron");

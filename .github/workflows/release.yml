@@ -14,10 +14,16 @@ jobs:
         include:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            about: 7a1a1bfb3ae3b6feabe9e1d6147a6b34b85bd0339bfd8b0ec11b312dee10d99a
+            about-target: x86_64-unknown-linux-musl
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            about: 46b202700ea136066cdaca38180da9ab4e7d7534b3418546de858ae0aee4a1cb
+            about-target: aarch64-unknown-linux-musl
           - runner: macos-15
             target: aarch64-apple-darwin
+            about: 4e1cfc5d58b733f6def1741fc888b435cdb2996da5c2c4547ed36cba191667f6
+            about-target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -75,7 +81,15 @@ jobs:
       - name: Package
         env:
           RELEASE_TARGET: ${{ matrix.target }}
+          ABOUT: cargo-about-0.9.0-${{ matrix.about-target }}
+          ABOUT_SHA256: ${{ matrix.about }}
         run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/about.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/$ABOUT.tar.gz"
+          echo "$ABOUT_SHA256  $RUNNER_TEMP/about.tar.gz" | shasum -a 256 --check
+          tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$ABOUT/cargo-about" generate --locked --workspace --fail \
+            --config packaging/licenses.toml --output-file target/release/LICENSE-THIRD-PARTY packaging/licenses.hbs
           target/debug/xtask archive --target "$RELEASE_TARGET" --output dist
       - name: Verify packaged executables and licenses
         run: |
@@ -96,67 +110,31 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  assemble:
+  homebrew:
     needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rspc-*
           path: dist
           merge-multiple: true
-      - name: Prepare Rust release tooling
+      - name: Write the cask and checksums
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
           rustup toolchain install stable --profile minimal
           rustup default stable
-          cargo build --locked -j2 -p xtask
-      - name: Check publication contents and prepare package recipes
-        run: |
-          target/debug/xtask check-release --history
-          target/debug/xtask source-archive --output dist
-          target/debug/xtask recipes --artifacts dist --output package-recipes
-          tar -czf dist/package-recipes.tar.gz -C package-recipes .
-          target/debug/xtask checksums --artifacts dist
-      - name: Verify offline source archive
-        run: |
-          version=$(target/debug/xtask version)
-          unpacked=$(mktemp -d)
-          tar -xzf "dist/rspc-$version-source.tar.gz" -C "$unpacked"
-          cd "$unpacked/rspc-$version"
-          source_cargo_home=$(mktemp -d)
-          export CARGO_HOME="$source_cargo_home"
-          cargo metadata --locked --offline --format-version 1 > "$RUNNER_TEMP/source-metadata.json"
-          cargo build --locked --offline --release -j2 -p rspc -p rspc-ui
-          ./target/release/rspc --version
-          ./target/release/rspc-ui version
-          test -s packaging/LICENSE-THIRD-PARTY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release
-          path: dist/*
-
-  homebrew:
-    needs: assemble
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-          path: dist
+          OPENSSL_DIR=$(brew --prefix openssl@3) cargo run --locked -p xtask -- cask --artifacts dist --output casks
+          (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS)
+          cp casks/*.rb dist/
       - name: Test generated cask on Apple Silicon
         run: |
-          tar -xzf dist/package-recipes.tar.gz
           tap="$RUNNER_TEMP/rspc-tap"
           mkdir -p "$tap/Casks"
-          cp homebrew/Casks/*.rb "$tap/Casks/"
+          cp casks/*.rb "$tap/Casks/"
           # rspc, or rspc@beta for versions such as 0.2.0-beta.1.
           cask="$(basename "$tap"/Casks/*.rb .rb)"
           git -C "$tap" init -b main
@@ -183,6 +161,10 @@ jobs:
           rspc-ui version
           soloist --version
           brew uninstall --cask "nathanaelluke/rspc-release-test/$cask"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/*
 
   draft:
     needs: homebrew

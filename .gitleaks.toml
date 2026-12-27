@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "home-directory"
+description = "Path in somebody's home directory"
+regex = '''/(?:home|Users)/([^\s/"'<>$]+)'''
+secretGroup = 1
+[[rules.allowlists]]
+regexTarget = "secret"
+regexes = ['''^(some_user|u123|example)$''']
+
+[[rules]]
+id = "soloist-or-login-file"
+description = "Private rspc state"
+path = '''(^|/)(credentials\.json|soloist-api-key.*|plays\.jsonl|queue(\.[a-z-]+)?\.json|\.device_id|dbrts)$'''

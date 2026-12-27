@@ -526,7 +526,7 @@ mod tests {
         }
 
         #[test]
-        fn changing_sort_preserves_marked_and_selected_occurrences_and_original_positions() {
+        fn sorting_keeps_marks_and_selection() {
             let mut dir = playlist();
             dir.select_idx(2, 0);
             dir.state.mark(0);
@@ -547,7 +547,7 @@ mod tests {
         }
 
         #[test]
-        fn columns_sort_by_their_metadata_and_restore_the_playlist_order() {
+        fn columns_sort_by_their_metadata() {
             let mut dir = playlist();
             for (by, expected) in [
                 (SongSortKey::Title, [1, 3, 2, 0]),
@@ -563,7 +563,7 @@ mod tests {
         }
 
         #[test]
-        fn refreshing_a_recently_sorted_playlist_keeps_marks_on_the_same_occurrences() {
+        fn refreshing_a_sorted_playlist_keeps_marks() {
             let mut previous = playlist();
             previous.select_idx(2, 0);
             previous.state.mark(0);

@@ -1,14 +1,13 @@
-//! Spotify's answers in memory. They stay in their JSON form, because parsed
-//! values take about eight times as much memory and are as slow to copy as the
-//! text is to read again.
+//! Cached Spotify responses. They stay serialized, because parsed values take
+//! about eight times the memory and cloning them is no faster than parsing.
 use super::*;
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::VecDeque;
 
 pub(super) const MAX_PAGES: usize = 2048;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Songs from these answers live on in `Catalog::tracks`, so nobody reads them
-/// twice. The latest ones only serve requests made at the same time.
+/// Song batches to keep. Their songs are also stored in `Catalog::tracks`, so
+/// this only has to cover requests made at the same time.
 const MAX_BATCHES: usize = 8;
 
 #[derive(Serialize, Deserialize)]
@@ -30,11 +29,11 @@ impl Cached {
     pub(super) fn value(&self) -> Result<Value> {
         Ok(serde_json::from_str(self.value.get())?)
     }
-    /// Values are always written in the same way, so equal ones have equal text.
+    /// Serialization is deterministic, so equal values have equal text.
     pub(super) fn same_value(&self, other: &Self) -> bool {
         self.value.get() == other.value.get()
     }
-    /// The same answer, but old enough to be requested again.
+    /// The same response, marked as stale.
     fn expired(&self) -> Self {
         Self {
             fetched: 0,
@@ -121,7 +120,7 @@ impl Pages {
         self.bytes = self.entries.values().map(|entry| entry.size()).sum();
     }
 
-    /// Request every page of a path again, but show the old one until then.
+    /// Mark all pages of a path as stale. They stay readable until replaced.
     pub(super) fn expire(&mut self, path: &str) {
         let prefix = format!("{path}|");
         for (key, entry) in &mut self.entries {

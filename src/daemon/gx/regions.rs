@@ -1,5 +1,5 @@
-//! Ways to divide the galaxy into regions. Each region has a name, and what to
-//! type into which box to get its songs.
+//! Divides the map into named regions. Each region also stores the filter value
+//! that selects its songs.
 use super::galaxy::{Galaxy, Star};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -12,9 +12,9 @@ pub enum View {
     Listeners,
 }
 impl View {
-    /// In the order that clients get them.
+    /// In protocol order.
     pub const ALL: [Self; 4] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
-    /// As in the protocol.
+    /// The name used in the protocol.
     pub fn name(self) -> &'static str {
         match self {
             Self::Genre => "genre",
@@ -24,16 +24,16 @@ impl View {
         }
     }
 }
-/// Older songs share one region.
+/// Earlier decades are merged into one region.
 const FIRST_DECADE: i32 = 1950;
-/// From ten to the power of these on, all songs share one region.
+/// Powers of ten above these are merged into one region.
 const MOST_PLAYS: i32 = 9;
 const MOST_LISTENERS: i32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Region {
     pub name: String,
-    /// The box, and the text for it.
+    /// The input box and its value for this region.
     pub input: &'static str,
     pub text: String,
 }
@@ -45,7 +45,7 @@ fn region(name: impl Into<String>, input: &'static str, text: impl Into<String>)
     }
 }
 
-/// The regions on the way around the galaxy, and which one each star is in.
+/// The regions in map order, and the region of every star.
 pub type Division = (Vec<Region>, Vec<Option<usize>>);
 
 pub fn divide(galaxy: &Galaxy, view: View) -> Division {
@@ -71,7 +71,7 @@ fn ranges(
     region: impl Fn(i32) -> Region,
 ) -> (Vec<Region>, Vec<Option<usize>>) {
     let places: Vec<_> = galaxy.stars.iter().map(place).collect();
-    // Only regions with songs, in their order.
+    // Leave out empty regions and keep the order.
     let order: Vec<i32> = (places.iter().flatten().copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -83,7 +83,7 @@ fn ranges(
 
 fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
     let mut labels: Vec<_> = galaxy.labels.iter().collect();
-    // Genres that sound alike are next to each other.
+    // Order genres so that similar ones are neighbors.
     let angle = |at: [f32; 2]| at[1].atan2(at[0]);
     labels.sort_by(|a, b| angle(a.at).total_cmp(&angle(b.at)));
     let far = |at: [f32; 2], to: [f32; 2]| (at[0] - to[0]).hypot(at[1] - to[1]);
@@ -93,7 +93,7 @@ fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
         let tagged = star
             .tags
             .iter()
-            .filter(|(_, weight)| *weight >= super::picker::SURE)
+            .filter(|(_, weight)| *weight >= super::picker::CLEAR_GENRE)
             .filter_map(|(tag, _)| labels.iter().position(|label| label.name == *tag));
         let closer = |a: &usize, b: &usize| far(*a).total_cmp(&far(*b));
         tagged
@@ -120,7 +120,7 @@ fn released(decade: i32) -> Region {
     region(&name, "released", &name)
 }
 
-/// Ten times as many are the next region. The numbers of digits have limits.
+/// One region per power of ten.
 fn digits(count: u64, most: i32) -> i32 {
     (count.max(1).ilog10() as i32).clamp(3, most)
 }
@@ -143,7 +143,7 @@ fn counted(input: &'static str, digits: i32, most: i32) -> Region {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::gx::{demo, picker::Filter, wishes};
+    use crate::daemon::gx::{criteria, demo, picker::Filter};
 
     #[test]
     fn the_text_of_a_region_finds_its_songs() {
@@ -154,12 +154,12 @@ mod tests {
             assert!((3..=20).contains(&regions.len()), "{view:?}: {regions:?}");
             assert_eq!(of.len(), galaxy.stars.len());
             for (index, region) in regions.iter().enumerate() {
-                let mut inputs = wishes::Inputs::default();
+                let mut inputs = criteria::Inputs::default();
                 assert!(inputs.set(region.input, &region.text));
-                let (wishes, problems) = wishes::read(&inputs, now);
+                let (criteria, problems) = criteria::read(&inputs, now);
                 assert!(problems.is_empty(), "{problems:?}");
-                assert_ne!(wishes, wishes::Wishes::default());
-                let filter = Filter::new(&galaxy, &wishes);
+                assert_ne!(criteria, criteria::Criteria::default());
+                let filter = Filter::new(&galaxy, &criteria);
                 let songs = (galaxy.stars.iter().zip(&of)).filter(|(_, of)| **of == Some(index));
                 assert!(songs.clone().count() > 0);
                 // Genres have songs of others nearby.

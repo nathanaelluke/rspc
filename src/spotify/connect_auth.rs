@@ -1,6 +1,6 @@
 //! Authorize Soloist from the catalog session through Spotify's Connect exchange.
 //! The one-use code is bound to the receiver's DPoP key and PKCE challenge.
-use super::{client::read_body, protocol::soloist_session as proto};
+use super::{TOKEN_URL, client::read_body, protocol::soloist_session as proto};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use librespot_core::session::Session;
@@ -9,7 +9,6 @@ use serde::Deserialize;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
-const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const CODE_TYPE: &str = "urn:spotify:params:oauth:authorization_code";
 const RESPONSE_LIMIT: usize = 64 * 1024;
 

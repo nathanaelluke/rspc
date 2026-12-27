@@ -1,0 +1,346 @@
+//! A connection to MPD, and what its replies contain.
+use super::*;
+
+pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+pub(super) struct Wire {
+    pub(super) stream: BufStream<Box<dyn Io>>,
+    pub(super) synchronized: bool,
+    pub(super) binary_limit: Option<usize>,
+}
+#[derive(Debug)]
+pub(super) struct CommandFailure(pub(super) String);
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "MPD: {}", self.0)
+    }
+}
+impl std::error::Error for CommandFailure {}
+pub(super) fn mixer_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailure>()
+        .and_then(|failure| failure.0.trim_end().split_once("] {setvol} "))
+        .is_some_and(|(_, message)| {
+            message == "All outputs are disabled"
+                || (message.starts_with("Failed to set mixer for ")
+                    && message.ends_with("; disconnected"))
+        })
+}
+pub(super) fn output_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailure>()
+        .is_some_and(|failure| {
+            failure.0.starts_with("ACK [50@") && failure.0.contains("] {moveoutput} ")
+        })
+}
+pub(super) fn disconnected(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::TimedOut
+                )
+            })
+    })
+}
+impl Wire {
+    pub(super) fn new(stream: Box<dyn Io>) -> Self {
+        Self {
+            stream: BufStream::new(stream),
+            synchronized: true,
+            binary_limit: Some(DEFAULT_BINARY_LIMIT),
+        }
+    }
+    pub(super) async fn open(settings: &Settings) -> Result<Self> {
+        let address = &settings.address;
+        let connect = async {
+            let stream: Box<dyn Io> = if address.starts_with('/') {
+                Box::new(UnixStream::connect(address).await?)
+            } else {
+                Box::new(TcpStream::connect(address).await?)
+            };
+            Ok::<_, std::io::Error>(stream)
+        };
+        let stream = tokio::time::timeout(Duration::from_secs(2), connect)
+            .await
+            .context("MPD connection timed out")??;
+        let mut wire = Self::new(stream);
+        let mut hello = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            (&mut wire.stream).take(1024).read_line(&mut hello),
+        )
+        .await??;
+        ensure!(
+            hello.starts_with("OK MPD ") && hello.ends_with('\n'),
+            "server is not an MPD instance"
+        );
+        if let Some(password) = &settings.password {
+            wire.command(&format!("password {}", quote(password)?))
+                .await
+                .context("MPD authentication failed")?;
+        }
+        Ok(wire)
+    }
+    /// Connect to rspc's own partition, which must exist.
+    pub(super) async fn open_player(settings: &Settings) -> Result<Self> {
+        let mut wire = Self::open(settings).await?;
+        wire.enter(PARTITION).await?;
+        Ok(wire)
+    }
+    pub(super) async fn enter(&mut self, partition: &str) -> Result<()> {
+        self.command(&format!("partition {}", quote(partition)?))
+            .await
+            .map(|_| ())
+    }
+    pub(super) async fn has_player_partition(&mut self) -> Result<bool> {
+        let partitions = self.command("listpartitions").await?;
+        Ok(String::from_utf8_lossy(&partitions)
+            .lines()
+            .any(|line| line.strip_prefix("partition: ") == Some(PARTITION)))
+    }
+    pub(super) async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
+        ensure!(!command.contains(['\n', '\r', '\0']), "invalid MPD command");
+        if !self.synchronized {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "MPD connection needs to be re-established",
+            )
+            .into());
+        }
+        self.synchronized = false;
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            self.stream.write_all(command.as_bytes()).await?;
+            self.stream.write_all(b"\n").await?;
+            self.stream.flush().await?;
+            self.response().await
+        })
+        .await
+        .context("MPD request timed out")
+        .and_then(|result| result);
+        self.synchronized = result.is_ok()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.is::<CommandFailure>());
+        result
+    }
+    pub(super) async fn set_binary_limit(&mut self, limit: usize) -> Result<()> {
+        if self.binary_limit.is_some_and(|current| current != limit) {
+            self.binary_limit = match self.command(&format!("binarylimit {limit}")).await {
+                Ok(_) => Some(limit),
+                Err(error) if error.is::<CommandFailure>() => None,
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(())
+    }
+
+    pub(super) async fn volume(&mut self, volume: u8, starting: bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.command(&format!("setvol {volume}")).await {
+                Ok(_) => return Ok(()),
+                // Hardware mixers (including PulseAudio) may not exist until
+                // the output opens asynchronously after play/seek.
+                Err(error)
+                    if starting && mixer_unavailable(&error) && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    pub(super) async fn confirm_start_volume(&mut self, requested: u8) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            let status = fields(&self.command("status").await?);
+            if let Some(actual) = status_volume(&status) {
+                if actual != requested {
+                    self.volume(requested, true).await?;
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    pub(super) async fn response(&mut self) -> Result<Vec<u8>> {
+        self.read_response(MAX_RESPONSE_BYTES).await
+    }
+
+    pub(super) async fn read_response(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            // Bound the read itself, including when the peer never sends a newline.
+            let remaining = limit - out.len();
+            (&mut self.stream)
+                .take(remaining.max(3) as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if line == b"OK\n" {
+                return Ok(out);
+            }
+            ensure!(line.len() <= remaining, "MPD response is too large");
+            if line.last() != Some(&b'\n') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "MPD disconnected",
+                )
+                .into());
+            }
+            if line.starts_with(b"ACK ") {
+                return Err(
+                    CommandFailure(String::from_utf8_lossy(&line).trim().to_owned()).into(),
+                );
+            }
+            let binary = line
+                .strip_prefix(b"binary: ")
+                .map(|n| {
+                    std::str::from_utf8(n)?
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(anyhow::Error::from)
+                })
+                .transpose()?;
+            out.extend_from_slice(&line);
+            if let Some(n) = binary {
+                ensure!(n <= MAX_ARTWORK_CHUNK, "MPD binary chunk is too large");
+                let start = out.len();
+                ensure!(n < limit - start, "MPD response is too large");
+                out.resize(start + n + 1, 0);
+                self.stream.read_exact(&mut out[start..]).await?;
+                ensure!(out.last() == Some(&b'\n'), "invalid MPD binary terminator");
+            }
+        }
+    }
+}
+pub(super) fn fields(bytes: &[u8]) -> HashMap<String, String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|l| l.split_once(": ").map(|(k, v)| (k.into(), v.into())))
+        .collect()
+}
+pub(super) fn status_volume(status: &HashMap<String, String>) -> Option<u8> {
+    status
+        .get("volume")?
+        .parse::<u8>()
+        .ok()
+        .map(|value| value.min(100))
+}
+pub(super) fn outputs(bytes: &[u8]) -> Vec<HashMap<String, String>> {
+    String::from_utf8_lossy(bytes)
+        .split("outputid: ")
+        .skip(1)
+        .map(|record| fields(format!("outputid: {record}").as_bytes()))
+        .collect()
+}
+/// The fields that have a place of their own in [`TrackInfo`], or belong to
+/// MPD's queue.
+pub(super) const KNOWN_FIELDS: [&str; 16] = [
+    "file",
+    "Title",
+    "Artist",
+    "AlbumArtist",
+    "Album",
+    "Genre",
+    "duration",
+    "Time",
+    "Track",
+    "Disc",
+    "Date",
+    "Added",
+    "Pos",
+    "Id",
+    "Prio",
+    "Range",
+];
+
+pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut records: Vec<Vec<(&str, &str)>> = Vec::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(": ") else {
+            continue;
+        };
+        if matches!(k, "file" | "directory" | "playlist") {
+            records.push(Vec::new());
+        }
+        if let Some(record) = records.last_mut() {
+            record.push((k, v));
+        }
+    }
+    records
+        .into_iter()
+        .filter_map(|r| {
+            let values = |key: &'static str| {
+                r.iter()
+                    .filter(move |(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| *v)
+            };
+            let get = |key| values(key).next();
+            let all = |key| values(key).map(str::to_owned).collect::<Vec<_>>();
+            let file = get("file")?;
+            let mut artists = all("Artist");
+            if artists.is_empty() {
+                artists.extend(get("AlbumArtist").map(str::to_owned));
+            }
+            let duration = get("duration")
+                .or_else(|| get("Time"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .unwrap_or(0.0);
+            Some(TrackInfo {
+                uri: Some(format!("mpd:{file}")),
+                name: get("Title")
+                    .unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file))
+                    .into(),
+                artists,
+                album_artists: all("AlbumArtist"),
+                album: get("Album").unwrap_or_default().into(),
+                genres: all("Genre"),
+                duration_ms: (duration * 1000.0) as u64,
+                id: None,
+                album_id: None,
+                artist_refs: Vec::new(),
+                is_playable: true,
+                is_local: file.starts_with("file://") || !file.contains("://"),
+                track_number: get("Track")
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+                disc_number: get("Disc")
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+                explicit: false,
+                image_url: None,
+                release_date: get("Date").map(str::to_owned),
+                added_at: get("Added").and_then(|date| date.parse().ok()),
+                tags: r
+                    .iter()
+                    .filter(|(k, _)| {
+                        !KNOWN_FIELDS
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(k))
+                    })
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            })
+        })
+        .collect()
+}

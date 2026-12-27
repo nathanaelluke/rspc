@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_eviction_keeps_recent_covers_instead_of_clearing_everything() {
+    fn memory_eviction_keeps_recent_covers() {
         let mut cache = Memory::default();
         cache.insert("first".into(), Arc::new(vec![1; 4]), 8);
         cache.insert("second".into(), Arc::new(vec![2; 4]), 8);
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_eviction_respects_bytes_and_file_count_and_keeps_recent_reads() {
+    fn disk_eviction_respects_bytes_and_file_count() {
         let dir = tempfile::tempdir().unwrap();
         for (name, age) in [("first", 3), ("second", 2), ("third", 1)] {
             let file = dir.path().join(format!("{name}.bin"));

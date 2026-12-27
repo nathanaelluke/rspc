@@ -647,9 +647,7 @@ mod tests {
     #[rstest]
     #[case::native(false)]
     #[case::multiplexer(true)]
-    fn hidden_covers_reuse_terminal_pixels_instead_of_uploading_again(
-        #[case] unicode_placeholders: bool,
-    ) {
+    fn hidden_covers_are_not_uploaded_again(#[case] unicode_placeholders: bool) {
         let mut backend = Kitty {
             uploaded: None,
             unicode_placeholders,
@@ -762,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn image_cells_are_clipped_without_changing_their_source_coordinates() {
+    fn image_cells_are_clipped() {
         let backend = Kitty {
             uploaded: None,
             unicode_placeholders: true,

@@ -109,7 +109,7 @@ fn listener(table: &str, sockets: &HashSet<u64>) -> Result<u16> {
 mod tests {
     use super::*;
     #[test]
-    fn macos_discovery_ignores_the_loopback_websocket_and_duplicate_descriptors() {
+    fn macos_discovery_ignores_other_sockets() {
         assert_eq!(
             macos_listener("p123\nn127.0.0.1:1234\nn*:5000\nn*:5000\n").unwrap(),
             5000

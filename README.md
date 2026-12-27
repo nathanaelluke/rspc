@@ -16,9 +16,9 @@ Linux (x86-64/AArch64) and Apple Silicon macOS 13+.
 | Nix             | `nix profile add github:nathanaelluke/rspc#rspc`        |
 
 Both include Spotify's Soloist player. [Prebuilt binaries](https://github.com/nathanaelluke/rspc/releases)
-are also available. Manual installs require OpenSSL 3 and
+are also available. Manual installs require
 [Soloist](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates)
-separately.
+separately, and OpenSSL 3 on macOS.
 
 ## spotify setup
 
@@ -48,10 +48,12 @@ rspc doctor                   # inspect player state and errors
 rspc stop                     # stop the daemon and playback
 ```
 
-Local files and streams need MPD 0.24 or newer. rspc uses a separate partition
-and reads MPD settings from `~/.config/rmpc/config.ron` or `--config`. Override
-them with `RSPC_MPD_ADDRESS`, `RSPC_MPD_PASSWORD` and `RSPC_MPD_OUTPUT`. MPD is
-optional for Spotify-only use. Switching between players has a short gap.
+The GX tab finds new songs that are similar to the ones you play.
+
+Local files and streams need MPD 0.24 or newer. rspc uses a separate partition.
+Set the server under `mpd` in rspc's config, or with `RSPC_MPD_ADDRESS`,
+`RSPC_MPD_PASSWORD` and `RSPC_MPD_OUTPUT`. Without either, rspc reads
+`~/.config/rmpc/config.ron`. MPD is optional for Spotify-only use. Switching between players has a short gap.
 
 ## configuration
 

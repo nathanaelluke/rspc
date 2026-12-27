@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_image_keeps_its_content_while_the_next_one_is_prepared() {
+    fn an_older_image_stays_until_the_next_is_ready() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let first = Data::in_dir(dir.path(), b"first", Rect::default()).expect("first image");
         let second = Data::in_dir(dir.path(), b"second", Rect::default()).expect("second image");

@@ -1,4 +1,11 @@
 //! MPD protocol server for the shared queue.
+mod extensions;
+mod library;
+mod playback;
+mod playlists;
+mod queue;
+mod server;
+
 use super::{
     engine::Engine,
     filter,
@@ -6,10 +13,11 @@ use super::{
 };
 use crate::playback::Backend;
 use anyhow::{Context, Result, bail, ensure};
-use std::{fmt::Write as _, sync::Arc};
+use std::{collections::HashMap, fmt::Write as _, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    sync::watch,
 };
 
 #[derive(Debug)]
@@ -438,728 +446,154 @@ pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
     ClientState::new().execute(engine, args).await
 }
 
+/// A reply with a single field that holds JSON.
+fn json(name: &str, value: &impl serde::Serialize) -> Result<String> {
+    Ok(format!("{name}: {}\n", serde_json::to_string(value)?))
+}
+
 async fn execute_command(
     engine: &Engine,
     args: &[String],
     client: &ClientState,
 ) -> Result<Vec<u8>> {
     let command = arg(args, 0)?;
-    let text = match command {
-        "ping" | "password" | "noidle" => String::new(),
-        "rspc_library_add" | "rspc_library_remove" => {
-            let (count, label) = if command == "rspc_library_add" {
-                (engine.catalog.add_liked(&args[1..]).await?, "added")
-            } else {
-                (engine.catalog.remove_liked(&args[1..]).await?, "removed")
-            };
-            if count > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_{label}: {count}\n")
-        }
-        "rspc_library_toggle" => {
-            let (added, removed) = engine.catalog.toggle_liked(&args[1..]).await?;
-            if added + removed > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_added: {added}\nlibrary_removed: {removed}\n")
-        }
-        "rspc_library_items" => {
-            let items = engine
-                .catalog
-                .library_items(arg(args, 1)?, arg(args, 2)?)
-                .await?;
-            format!("library_items: {}\n", serde_json::to_string(&items)?)
-        }
-        "rspc_library_update" => {
-            let remove = match arg(args, 2)? {
-                "save" => false,
-                "remove" => true,
-                _ => bail!("Expected save or remove"),
-            };
-            let count = engine
-                .catalog
-                .update_saved_item(arg(args, 1)?, remove)
-                .await?;
-            if count > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_updated: {count}\n")
-        }
-        "rspc_selection_info" => {
-            let info = engine
-                .catalog
-                .selection_info(arg(args, 1)?, arg(args, 2)?)
-                .await?;
-            format!("selection_info: {}\n", serde_json::to_string(&info)?)
-        }
-        "rspc_artist_albums" => {
-            let page = engine
-                .catalog
-                .artist_album_page(arg(args, 1)?, arg(args, 2)?.parse()?)
-                .await?;
-            format!("album_page: {}\n", serde_json::to_string(&page)?)
-        }
-        "rspc_gx" => {
-            engine.gx_wanted();
-            format!("gx: {}\n", engine.gx.session_json())
-        }
-        "rspc_gx_stars" => format!("gx_stars: {}\n", engine.gx.stars()),
-        "rspc_gx_set" => {
-            engine.gx_set(arg(args, 1)?, arg(args, 2)?)?;
-            String::new()
-        }
-        "rspc_gx_add" => {
-            let count = args.get(1).map(|count| count.parse()).transpose()?;
-            engine.gx_add(count).await?;
-            String::new()
-        }
-        "rspc_gx_endless" => {
-            engine.gx_endless(arg(args, 1)? == "1").await;
-            String::new()
-        }
-        "rspc_gx_play" => {
-            engine
-                .gx_play(arg(args, 1)?, args.get(2).map_or("", String::as_str))
-                .await?;
-            String::new()
-        }
-        "rspc_gx_reload" => {
-            engine.gx_reload();
-            String::new()
-        }
-        "rspc_diagnostics" => engine.diagnostics().await,
-        "rspc_pair" => {
-            let reply = engine.prepare_audio().await?;
-            let device = engine
-                .catalog
-                .settings
-                .lock()
-                .unwrap()
-                .player
-                .device_name
-                .clone();
-            format!("{reply}device: {}\n", clean(&device))
-        }
-        "rspc_login" => engine.login_spotify().await?,
-        "rspc_check_spotify" => {
-            ensure!(
-                !engine.catalog.demo,
-                "Spotify login is unavailable in demo mode"
-            );
-            crate::spotify::connection::check_pairing().await?;
-            format!(
-                "catalog_auth: {}\n",
-                crate::spotify::connection::description()
-            )
-        }
-        "rspc_identity" => format!(
-            "name: rspc\nengine: rspc\nfrontend: rspc-ui\ndemo: {}\n",
-            u8::from(engine.catalog.demo)
-        ),
-        "commands" => fields("command: ", COMMANDS),
-        "notcommands" | "channels" | "urlhandlers" => String::new(),
-        "tagtypes" => {
-            if args.len() == 1 {
-                fields(
-                    "tagtype: ",
-                    [
-                        "Artist",
-                        "AlbumArtist",
-                        "Album",
-                        "Title",
-                        "Track",
-                        "Disc",
-                        "Date",
-                        "OriginalDate",
-                        "Genre",
-                        "Composer",
-                    ],
-                )
-            } else {
-                String::new()
-            }
-        }
-        "config" => "music_directory: /rspc\n".into(),
-        "status" => {
-            let format = engine.local_format();
-            let p = engine.player.lock().await;
-            let state = p.playback();
-            let mode = if state.stopped {
-                "stop"
-            } else if state.playing {
-                "play"
-            } else {
-                "pause"
-            };
-            let single = if p.single == 2 {
-                "oneshot".into()
-            } else {
-                p.single.to_string()
-            };
-            let mut s = format!(
-                "partition: default\nvolume: {}\nrepeat: {}\nrandom: {}\nsingle: {}\nconsume: {}\nplaylist: {}\nplaylistlength: {}\nstate: {mode}\nelapsed: {:.3}\nduration: {:.3}\n",
-                state.volume,
-                u8::from(p.repeat),
-                u8::from(p.random),
-                single,
-                if p.queue.consume_oneshot {
-                    "oneshot".to_owned()
-                } else {
-                    u8::from(p.queue.consume).to_string()
-                },
-                p.queue.version,
-                p.queue.entries.len(),
-                state.position_ms as f64 / 1000.0,
-                state.entry.as_ref().map_or(0, |e| e.track.duration_ms) as f64 / 1000.0
-            );
-            if let Some(seconds) = engine.crossfade().filter(|seconds| *seconds > 0) {
-                s.push_str(&format!("xfade: {seconds}\n"));
-            }
-            if let Some(i) = p.queue.cursor() {
-                s.push_str(&format!("song: {i}\nsongid: {}\n", p.queue.entries[i].id));
-                if let Some(index) = p.next_song_position(i)
-                    && let Some(next) = p.queue.entries.get(index)
-                {
-                    s.push_str(&format!("nextsong: {index}\nnextsongid: {}\n", next.id));
-                }
-            }
-            if !state.stopped && matches!(p.backend, Some(Backend::Mpd)) {
-                s.push_str(&format);
-            }
-            let error = Some(state.error)
-                .filter(|error| !error.is_empty())
-                .or_else(|| engine.catalog.notice());
-            if let Some(error) = error {
-                s.push_str(&format!("error: {}\n", clean(&error)));
-            }
-            s
-        }
-        "stats" => {
-            let p = engine.player.lock().await;
-            format!(
-                "artists: 0\nalbums: 0\nsongs: {}\nuptime: 0\ndb_playtime: {}\ndb_update: 0\nplaytime: 0\n",
-                p.queue.entries.len(),
-                p.queue
-                    .entries
-                    .iter()
-                    .map(|e| e.track.duration_ms / 1000)
-                    .sum::<u64>()
-            )
-        }
-        "getvol" => format!("volume: {}\n", engine.playback().await.volume),
-        "currentsong" => {
-            let p = engine.player.lock().await;
-            p.queue
-                .cursor()
-                .map(|i| song(&p.queue.entries[i], Some(i)))
-                .unwrap_or_default()
-        }
-        "playlistinfo" | "playlistid" | "plchanges" | "plchangesposid" => {
-            let p = engine.player.lock().await;
-            let (start, end) = match args.get(1) {
-                // Every song is reported as changed, whatever version is given.
-                Some(text) if command.starts_with("playlist") => {
-                    queue_range(&p.queue, text, command == "playlistid")?
-                }
-                _ => (0, p.queue.entries.len()),
-            };
-            let entries = p
-                .queue
-                .entries
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(end.saturating_sub(start));
-            let mut reply = String::with_capacity(entries.len().min(4096) * 256);
-            for (i, entry) in entries {
-                if command == "plchangesposid" {
-                    writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
-                } else {
-                    append_song(&mut reply, entry, Some(i));
-                }
-            }
-            reply
-        }
-        "add" | "addid" => {
-            let tracks = engine.catalog.resolve(arg(args, 1)?).await?;
-            ensure!(
-                command != "addid" || !tracks.is_empty(),
-                "no playable tracks"
-            );
-            let ids = engine
-                .edit_queue(|queue| {
-                    let position = args
-                        .get(2)
-                        .map(|v| queue.position(v))
-                        .transpose()?
-                        .unwrap_or(queue.entries.len());
-                    queue.add(tracks, position)
-                })
-                .await?;
-            if command == "addid" {
-                format!("Id: {}\n", ids.first().context("no playable tracks")?)
-            } else {
-                String::new()
-            }
-        }
-        "clear" => {
-            engine.clear_queue().await;
-            String::new()
-        }
-        "delete" | "deleteid" => {
-            engine
-                .edit_queue(|queue| {
-                    let (a, b) = queue_range(queue, arg(args, 1)?, command == "deleteid")?;
-                    queue.delete(a, b)
-                })
-                .await?;
-            String::new()
-        }
-        "move" | "moveid" => {
-            engine
-                .edit_queue(|queue| {
-                    let (a, b) = queue_range(queue, arg(args, 1)?, command == "moveid")?;
-                    queue.move_range(a, b, arg(args, 2)?)
-                })
-                .await?;
-            String::new()
-        }
-        "shuffle" => {
-            engine
-                .edit_queue(|queue| {
-                    let (a, b) = args
-                        .get(1)
-                        .map(|v| range(v, queue.entries.len()))
-                        .transpose()?
-                        .unwrap_or((0, queue.entries.len()));
-                    ensure!(
-                        a <= b && b <= queue.entries.len(),
-                        InvalidArgument("invalid shuffle range")
-                    );
-                    use rand::seq::SliceRandom;
-                    queue.entries[a..b].shuffle(&mut rand::rng());
-                    queue.changed();
-                    Ok(())
-                })
-                .await?;
-            String::new()
-        }
-        "swap" | "swapid" => {
-            engine
-                .edit_queue(|queue| {
-                    let a = queue_index(queue, arg(args, 1)?, command == "swapid")?;
-                    let b = queue_index(queue, arg(args, 2)?, command == "swapid")?;
-                    ensure!(
-                        a < queue.entries.len() && b < queue.entries.len(),
-                        InvalidArgument("queue index out of range")
-                    );
-                    queue.entries.swap(a, b);
-                    queue.changed();
-                    Ok(())
-                })
-                .await?;
-            String::new()
-        }
-        "play" | "playid" => {
-            if command == "play" && args.len() == 1 {
-                engine.pause(Some(false)).await?;
-                return Ok(Vec::new());
-            }
-            if command == "playid" {
-                engine.play_id(arg(args, 1)?.parse()?).await?;
-            } else {
-                engine.play(arg(args, 1)?.parse()?).await?;
-            }
-            String::new()
-        }
-        "pause" => {
-            let paused = match args.get(1).map(String::as_str) {
-                None => None,
-                Some("0") => Some(false),
-                Some("1") => Some(true),
-                Some(_) => bail!(InvalidArgument("expected 0 or 1")),
-            };
-            engine.pause(paused).await?;
-            String::new()
-        }
-        "stop" => {
-            engine.stop().await;
-            String::new()
-        }
-        "next" | "previous" => {
-            engine.next(command == "previous").await?;
-            String::new()
-        }
-        "seekcur" => {
-            let value = arg(args, 1)?;
-            engine
-                .seek(
-                    value.parse()?,
-                    value.starts_with('+') || value.starts_with('-'),
-                )
-                .await?;
-            String::new()
-        }
-        "seek" | "seekid" => {
-            let seconds = arg(args, 2)?.parse()?;
-            if command == "seekid" {
-                engine.seek_id(arg(args, 1)?.parse()?, seconds).await?;
-            } else {
-                engine
-                    .seek_position(arg(args, 1)?.parse()?, seconds)
-                    .await?;
-            }
-            String::new()
-        }
-        "setvol" | "volume" => {
-            engine
-                .volume(arg(args, 1)?.parse()?, command == "volume")
-                .await;
-            String::new()
-        }
-        "repeat" | "random" | "single" | "consume" => {
-            let mode = match arg(args, 1)? {
-                "0" => 0,
-                "1" => 1,
-                "oneshot" if matches!(command, "single" | "consume") => 2,
-                _ => bail!(InvalidArgument("invalid playback mode")),
-            };
-            {
-                let mut p = engine.player.lock().await;
-                match command {
-                    "repeat" => p.repeat = mode != 0,
-                    "random" => p.random = mode != 0,
-                    "single" => p.single = mode,
-                    "consume" => {
-                        p.queue.consume = mode != 0;
-                        p.queue.consume_oneshot = mode == 2;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            engine.sync_pending().await;
-            engine.mark_dirty();
-            engine.changed(vec!["options"]);
-            String::new()
-        }
-        "crossfade" => {
-            let seconds: u32 = arg(args, 1)?.parse()?;
-            engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
-            String::new()
-        }
-        "list" => {
-            let tag = arg(args, 1)?;
-            let tags = engine
-                .catalog
-                .tags(tag, args.get(2).map(String::as_str).unwrap_or(""))
-                .await?;
-            fields(&format!("{}: ", clean(tag)), tags)
-        }
-        "find" | "search" | "findadd" | "searchadd" => {
-            let search = command.starts_with("search");
-            let add = command.ends_with("add");
-            let query = arg(args, 1)?;
-            let mut filter_args = &args[1..];
-            let expression = query.trim_start().starts_with('(');
-            let mut position = None;
-            if add && args.get(2).is_some_and(|key| key == "position") && expression {
-                position = Some(arg(args, 3)?);
-            } else if add
-                && let [filters @ .., key, value] = filter_args
-                && key == "position"
-                && (filters.len() == 1 || filters.len().is_multiple_of(2))
-            {
-                filter_args = filters;
-                position = Some(value.as_str());
-            }
-            let mut filters = if expression || filter_args.len() == 1 {
-                filter::parse(query)?
-            } else {
-                filter::parse_pairs(filter_args, search)?
-            };
-            for filter in &mut filters {
-                filter.ignore_diacritics = client.ignore_diacritics;
-            }
-            let tracks = engine.catalog.find_filtered(&filters, search).await?;
-            if add {
-                engine
-                    .edit_queue(|queue| {
-                        let position = position
-                            .map(|value| queue.position(value))
-                            .transpose()?
-                            .unwrap_or(queue.entries.len());
-                        queue.add(tracks, position)
-                    })
-                    .await?;
-                String::new()
-            } else {
-                return Ok(list_songs(engine, tracks).await);
-            }
-        }
-        "listplaylists" => {
-            let (spotify, local) = tokio::join!(engine.catalog.playlist_names(), async {
-                if engine.catalog.demo {
-                    Ok(Vec::new())
-                } else {
-                    engine.catalog.local.playlists().await
-                }
-            });
-            let local_available = local.is_ok();
-            let mut names = local.unwrap_or_default();
-            match spotify {
-                Ok(p) => names.extend(p.into_keys()),
-                Err(e) if !local_available => return Err(e),
-                Err(e) => engine.catalog.report_partial(&e),
-            }
-            names.sort();
-            fields("playlist: ", names)
-        }
-        "playlistadd" | "playlistdelete" | "playlistmove" | "playlistclear" | "save" | "rename"
-        | "rm" => {
-            let name = arg(args, 1)?;
-            match command {
-                "playlistadd" => {
-                    engine
-                        .catalog
-                        .playlist_add(
-                            name,
-                            arg(args, 2)?,
-                            args.get(3).map(|s| s.parse()).transpose()?,
-                        )
-                        .await?
-                }
-                "playlistdelete" => {
-                    let len = engine.catalog.playlist_tracks(name).await?.len();
-                    let (start, end) = range(arg(args, 2)?, len)?;
-                    engine.catalog.playlist_remove(name, start, end).await?;
-                }
-                "playlistmove" => {
-                    let len = engine.catalog.playlist_tracks(name).await?.len();
-                    let (start, end) = range(arg(args, 2)?, len)?;
-                    engine
-                        .catalog
-                        .playlist_move(name, start, end, arg(args, 3)?.parse()?)
-                        .await?
-                }
-                "playlistclear" => engine.catalog.playlist_clear(name).await?,
-                "rename" => engine.catalog.playlist_rename(name, arg(args, 2)?).await?,
-                "rm" => engine.catalog.playlist_delete(name).await?,
-                "save" => {
-                    let tracks = engine
-                        .player
-                        .lock()
-                        .await
-                        .queue
-                        .entries
-                        .iter()
-                        .map(|e| e.track.clone())
-                        .collect();
-                    if let Some(mode) = args.get(2) {
-                        engine
-                            .catalog
-                            .playlist_save_with_mode(name, tracks, mode)
-                            .await?;
-                    } else {
-                        engine.catalog.playlist_save(name, tracks).await?;
-                    }
-                }
-                _ => unreachable!(),
-            }
-            engine.changed(vec!["stored_playlist"]);
-            String::new()
-        }
-        "listplaylist" | "listplaylistinfo" | "load" => {
-            let mut tracks = engine.catalog.playlist_tracks(arg(args, 1)?).await?;
-            if matches!(command, "listplaylistinfo" | "load")
-                && let Some(r) = args.get(2)
-            {
-                let len = tracks.len();
-                let (a, b) = range(r, if command == "load" { usize::MAX } else { len })?;
-                ensure!(
-                    a <= b && (command == "load" || b <= len),
-                    InvalidArgument("invalid playlist range")
-                );
-                tracks = tracks[a.min(len)..b.min(len)].to_vec();
-            }
-            if command == "load" {
-                engine
-                    .edit_queue(|queue| {
-                        let position = args
-                            .get(3)
-                            .map(|value| queue.position(value))
-                            .transpose()?
-                            .unwrap_or(queue.entries.len());
-                        queue.add(tracks, position)
-                    })
-                    .await?;
-                String::new()
-            } else if command == "listplaylist" {
-                fields(
-                    "file: ",
-                    tracks.iter().map(|t| t.uri.as_deref().unwrap_or("")),
-                )
-            } else {
-                return Ok(list_songs(engine, tracks).await);
-            }
-        }
-        "lsinfo" | "listfiles" | "listall" | "listallinfo" => {
-            let path = args.get(1).map(String::as_str).unwrap_or("");
-            if command == "listallinfo" {
-                return Ok(list_songs(engine, engine.catalog.selection_tracks(path).await?).await);
-            }
-            if command == "listall" && (path.is_empty() || path == "/") {
-                let tracks = engine.catalog.library_tracks().await?;
-                return Ok(fields(
-                    "file: ",
-                    tracks.iter().filter_map(|track| track.uri.as_ref()),
-                )
-                .into_bytes());
-            }
-            if path == "People" || path.starts_with("People/") {
-                let (directories, tracks) = engine.catalog.browse_people(path).await?;
-                let mut reply = fields("directory: ", directories).into_bytes();
-                reply.extend(list_songs(engine, tracks).await);
-                return Ok(reply);
-            }
-            if path.starts_with("rspc://artist-album/") || path.starts_with("rspc://library/") {
-                return Ok(list_songs(engine, engine.catalog.resolve(path).await?).await);
-            }
-            if path.starts_with("rspc://catalog/") {
-                let (directories, tracks) = engine.catalog.browse_catalog(path).await?;
-                let mut reply = fields("directory: ", directories).into_bytes();
-                reply.extend(list_songs(engine, tracks).await);
-                return Ok(reply);
-            }
-            if path.is_empty() || path == "/" {
-                fields(
-                    "directory: ",
-                    [
-                        "Liked Songs",
-                        "Recently Played",
-                        "Playlists",
-                        "Albums",
-                        "Artists",
-                        "People",
-                        "Local Files",
-                        "Local Playlists",
-                    ],
-                )
-            } else if path == "Local Files" || path.starts_with("Local Files/") {
-                let local_path = path.strip_prefix("Local Files/").unwrap_or("");
-                let browse = engine
-                    .catalog
-                    .local
-                    .browse(local_path, command == "listall")
-                    .await?;
-                let mut reply = fields("directory: ", browse.directories).into_bytes();
-                reply.extend(list_songs(engine, browse.tracks).await);
-                return Ok(reply);
-            } else if path == "Local Playlists" {
-                fields("playlist: ", engine.catalog.local.playlists().await?)
-            } else if path == "Liked Songs" && command == "lsinfo" {
-                // The interface loads this folder on launch. Without a login it
-                // is empty, which is no error for people who use local music.
-                let tracks = match engine.catalog.liked().await {
-                    Err(error) if crate::spotify::connection::is_signed_out(&error) => vec![],
-                    tracks => tracks?,
-                };
-                return Ok(list_songs(engine, tracks).await);
-            } else if path == "Playlists" {
-                fields(
-                    "directory: Playlists/",
-                    engine.catalog.playlist_names().await?.keys(),
-                )
-            } else if path == "Albums" || path == "Artists" {
-                let (tag, kind) = if path == "Albums" {
-                    ("Album", "album")
-                } else {
-                    ("Artist", "artist")
-                };
-                fields(
-                    "directory: ",
-                    super::catalog::Catalog::library_directories(
-                        kind,
-                        engine.catalog.tags(tag, "").await?,
-                    ),
-                )
-            } else {
-                return Ok(list_songs(engine, engine.catalog.resolve(path).await?).await);
-            }
-        }
-        "albumart" | "readpicture" => {
-            let uri = arg(args, 1)?;
-            let offset: usize = arg(args, 2)?.parse()?;
-            if let Some(file) = uri.strip_prefix("mpd:") {
-                let reply = engine
-                    .catalog
-                    .local
-                    .artwork(command, file, offset, client.binary_limit)
-                    .await?;
-                return limit_binary_response(reply, client.binary_limit);
-            }
-            let tracks = engine.catalog.resolve(uri).await?;
-            let track = tracks.first().context("track not found")?;
-            let uri = track.image_url.as_deref().ok_or(MissingArtwork)?;
-            let data = engine.catalog.artwork(uri).await?;
-            ensure!(offset <= data.len(), "artwork offset out of range");
-            let end =
-                (offset + client.binary_limit.min(super::local::MAX_ARTWORK_CHUNK)).min(data.len());
-            let mut reply = format!(
-                "size: {}\ntype: image/jpeg\nbinary: {}\n",
-                data.len(),
-                end - offset
-            )
-            .into_bytes();
-            reply.extend_from_slice(&data[offset..end]);
-            reply.push(b'\n');
-            return Ok(reply);
-        }
-        "outputs" => {
-            "outputid: 0\noutputname: rspc shared queue\noutputenabled: 1\nplugin: Soloist+MPD\n"
-                .into()
-        }
-        "decoders" => {
-            let mut reply = b"plugin: Soloist\nsuffix: ogg\nsuffix: flac\nsuffix: aac\nmime_type: audio/ogg\nmime_type: audio/flac\nmime_type: audio/aac\n".to_vec();
-            if !engine.catalog.demo
-                && let Ok(local) = engine.catalog.local.request("decoders").await
-            {
-                reply.extend(local);
-            }
-            return Ok(reply);
-        }
-        "listpartitions" | "getpartitions" => "partition: default\n".into(),
-        "partition" => {
-            ensure!(arg(args, 1)? == "default", "rspc has one Spotify session");
-            String::new()
-        }
-        "clearerror" => {
-            engine.clear_error().await;
-            String::new()
-        }
-        "update" | "rescan" => {
-            engine.catalog.invalidate().await;
-            if !engine.catalog.demo
-                && let Err(error) = engine.catalog.local.request(command).await
-            {
-                log::info!("MPD does not look for new files: {error:#}");
-            }
-            engine.changed(vec!["database", "update"]);
-            "updating_db: 1\n".into()
-        }
-        "rspc_shutdown" => bail!("shutdown is not allowed in a command list"),
-        _ => return Err(UnknownCommand(command.to_owned()).into()),
-    };
-    Ok(text.into_bytes())
+    if let Some(reply) = playback::run(engine, command, args).await? {
+        return Ok(reply);
+    }
+    if let Some(reply) = queue::run(engine, command, args).await? {
+        return Ok(reply);
+    }
+    if let Some(reply) = playlists::run(engine, command, args).await? {
+        return Ok(reply);
+    }
+    if let Some(reply) = library::run(engine, command, args, client).await? {
+        return Ok(reply);
+    }
+    if let Some(reply) = extensions::run(engine, command, args).await? {
+        return Ok(reply);
+    }
+    if let Some(reply) = server::run(engine, command, args).await? {
+        return Ok(reply);
+    }
+    Err(UnknownCommand(command.to_owned()).into())
 }
+
+/// Run `idle`: wait for a change that the client asked about, or for `noidle`.
+/// Returns false at the end of the stream.
+async fn idle(
+    read: &mut (impl AsyncBufRead + Unpin),
+    write: &mut (impl AsyncWriteExt + Unpin),
+    events: &mut Events,
+    line: &mut Vec<u8>,
+    subsystems: &[String],
+) -> Result<bool> {
+    loop {
+        let changed = events.news(subsystems);
+        if !changed.is_empty() {
+            write
+                .write_all(fields("changed: ", changed).as_bytes())
+                .await?;
+            write.write_all(b"OK\n").await?;
+            return Ok(true);
+        }
+        tokio::select! {
+            result = events.latest.changed() => {
+                if result.is_err() {
+                    return Ok(false);
+                }
+            }
+            complete = read_command(read, line) => {
+                if !complete? {
+                    return Ok(false);
+                }
+                let cancel = std::str::from_utf8(line)?.trim() == "noidle";
+                line.clear();
+                let reply: &[u8] = if cancel {
+                    b"OK\n"
+                } else {
+                    b"ACK [2@0] {idle} expected noidle\n"
+                };
+                write.write_all(reply).await?;
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// How often each subsystem has changed, and what the client knows of it.
+struct Events {
+    latest: watch::Receiver<HashMap<&'static str, u64>>,
+    seen: HashMap<&'static str, u64>,
+}
+impl Events {
+    fn new(engine: &Engine) -> Self {
+        let mut latest = engine.events.subscribe();
+        let seen = latest.borrow_and_update().clone();
+        Self { latest, seen }
+    }
+    /// The changes since the last call. Without names, all but rspc's own, as
+    /// other clients may not accept unknown ones.
+    fn news(&mut self, names: &[String]) -> Vec<&'static str> {
+        let latest = self.latest.borrow_and_update();
+        let mut changed = Vec::new();
+        for (name, count) in latest.iter() {
+            let wanted = if names.is_empty() {
+                !name.starts_with("rspc_")
+            } else {
+                names.iter().any(|wanted| wanted == name)
+            };
+            if wanted && self.seen.insert(name, *count).unwrap_or(0) != *count {
+                changed.push(*name);
+            }
+        }
+        changed
+    }
+}
+
+/// Run the commands of a list until one fails. Returns false if the client closed
+/// the connection.
+async fn run_list(
+    list: CommandList,
+    client: &mut ClientState,
+    engine: &Engine,
+    write: &mut (impl AsyncWriteExt + Unpin),
+) -> Result<bool> {
+    for (index, args) in list.commands.iter().enumerate() {
+        let args = match args {
+            Ok(args) => args,
+            Err(error) => {
+                write.write_all(unparsable(index, error).as_bytes()).await?;
+                return Ok(true);
+            }
+        };
+        if args[0] == "close" {
+            return Ok(false);
+        }
+        match client.execute(engine, args).await {
+            Ok(reply) => {
+                write.write_all(&reply).await?;
+                if list.separators {
+                    write.write_all(b"list_OK\n").await?;
+                }
+            }
+            Err(error) => {
+                let reply = failure(&args[0], index, &error);
+                write.write_all(reply.as_bytes()).await?;
+                return Ok(true);
+            }
+        }
+    }
+    write.write_all(b"OK\n").await?;
+    Ok(true)
+}
+
 pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     write.write_all(b"OK MPD 0.24.0\n").await?;
     let mut pending: Option<CommandList> = None;
     let mut client = ClientState::new();
-    let mut events = engine.events.subscribe();
-    let mut seen = events.borrow_and_update().clone();
+    let mut events = Events::new(&engine);
     // Shared with the idle wait so a cancelled read keeps any partial command.
     let mut line = Vec::new();
     loop {
@@ -1204,40 +638,9 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             continue;
         }
         if cmd == "command_list_end" {
-            let CommandList {
-                separators,
-                commands,
-                ..
-            } = pending.take().context("no active command list")?;
-            let mut failed = false;
-            for (i, args) in commands.iter().enumerate() {
-                let args = match args {
-                    Ok(args) => args,
-                    Err(e) => {
-                        write.write_all(unparsable(i, e).as_bytes()).await?;
-                        failed = true;
-                        break;
-                    }
-                };
-                if args[0] == "close" {
-                    return Ok(());
-                }
-                match client.execute(&engine, args).await {
-                    Ok(reply) => {
-                        write.write_all(&reply).await?;
-                        if separators {
-                            write.write_all(b"list_OK\n").await?;
-                        }
-                    }
-                    Err(e) => {
-                        write.write_all(failure(&args[0], i, &e).as_bytes()).await?;
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            if !failed {
-                write.write_all(b"OK\n").await?;
+            let list = pending.take().context("no active command list")?;
+            if !run_list(list, &mut client, &engine, &mut write).await? {
+                return Ok(());
             }
             continue;
         }
@@ -1246,48 +649,8 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             continue;
         }
         if cmd == "idle" {
-            loop {
-                let versions = events.borrow_and_update().clone();
-                let changed: Vec<_> = versions
-                    .iter()
-                    .filter(|(key, n)| {
-                        seen.get(*key).copied().unwrap_or(0) != **n
-                            // Other MPD clients may not accept unknown names.
-                            && (args.len() == 1 && !key.starts_with("rspc_")
-                                || args.iter().skip(1).any(|s| s == *key))
-                    })
-                    .map(|(key, n)| (*key, *n))
-                    .collect();
-                if !changed.is_empty() {
-                    for (subsystem, n) in changed {
-                        seen.insert(subsystem, n);
-                        write
-                            .write_all(format!("changed: {subsystem}\n").as_bytes())
-                            .await?;
-                    }
-                    write.write_all(b"OK\n").await?;
-                    break;
-                }
-                tokio::select! {
-                    result = events.changed() => {
-                        if result.is_err() {
-                            return Ok(());
-                        }
-                    }
-                    complete = read_command(&mut read, &mut line) => {
-                        if !complete? {
-                            return Ok(());
-                        }
-                        let cancel = std::str::from_utf8(&line)?.trim() == "noidle";
-                        line.clear();
-                        if cancel {
-                            write.write_all(b"OK\n").await?;
-                        } else {
-                            write.write_all(b"ACK [2@0] {idle} expected noidle\n").await?;
-                        }
-                        break;
-                    }
-                }
+            if !idle(&mut read, &mut write, &mut events, &mut line, &args[1..]).await? {
+                return Ok(());
             }
             continue;
         }

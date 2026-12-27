@@ -58,7 +58,7 @@ async fn toggling_tracks_sends_each_membership_change_in_one_write() {
 }
 
 #[tokio::test]
-async fn liking_tracks_preserves_existing_addition_dates_and_refreshes_membership() {
+async fn liking_again_keeps_the_addition_date() {
     use crate::spotify::protocol::collection::{CollectionItem, PageResponse, WriteRequest};
     let old = uri("track", 1);
     let new = uri("track", 2);
@@ -174,7 +174,7 @@ async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
 }
 
 #[tokio::test]
-async fn albums_and_artists_use_their_own_collection_and_support_removal() {
+async fn albums_and_artists_can_be_removed() {
     use crate::spotify::protocol::collection::{
         CollectionItem, PageRequest, PageResponse, WriteRequest,
     };
@@ -276,7 +276,7 @@ async fn failed_album_and_artist_writes_are_not_retried() {
 }
 
 #[tokio::test]
-async fn library_writes_reject_local_files_and_bad_ids_before_requesting_the_library() {
+async fn library_writes_reject_invalid_ids_early() {
     let client = Client::fixture("http://127.0.0.1:1".into());
     for uri in [
         "mpd:file.flac",
@@ -310,7 +310,7 @@ async fn library_writes_reject_local_files_and_bad_ids_before_requesting_the_lib
 }
 
 #[tokio::test]
-async fn a_failed_like_is_not_retried_and_does_not_change_cached_membership() {
+async fn a_failed_like_is_not_retried() {
     use crate::spotify::protocol::collection::PageResponse;
     let (client, task) = server(vec![
         (200, PageResponse::default().write_to_bytes().unwrap()),
@@ -328,7 +328,7 @@ async fn a_failed_like_is_not_retried_and_does_not_change_cached_membership() {
 }
 
 #[tokio::test]
-async fn a_failed_unlike_is_not_retried_and_preserves_cached_membership() {
+async fn a_failed_unlike_is_not_retried() {
     use crate::spotify::protocol::collection::{CollectionItem, PageResponse};
     let track = uri("track", 1);
     let (client, task) = server(vec![
@@ -383,7 +383,7 @@ fn playlist_page(
 }
 
 #[tokio::test]
-async fn rootlist_metadata_stays_aligned_when_a_page_has_no_decorations() {
+async fn rootlist_metadata_stays_aligned() {
     use librespot_protocol::playlist4_external::{ListAttributes, MetaItem};
     let first = playlist_page(2, 1, &["spotify:playlist:first"]);
     let mut second = playlist_page(2, 1, &["spotify:playlist:second"]);
@@ -413,7 +413,7 @@ async fn rootlist_metadata_stays_aligned_when_a_page_has_no_decorations() {
 }
 
 #[tokio::test]
-async fn creating_a_playlist_lists_the_new_id_privately_and_refreshes_the_root() {
+async fn a_new_playlist_is_private_and_listed() {
     use librespot_protocol::playlist4_external::ListChanges;
     let empty = playlist_page(0, 1, &[]).write_to_bytes().unwrap();
     let (client, task) = server(vec![(200, empty); 4]).await;
@@ -646,7 +646,7 @@ async fn parallel_metadata_reads_share_a_batch_and_keep_input_order() {
     assert_eq!(decoded.entity_request.len(), 2);
 }
 #[tokio::test]
-async fn saved_albums_exclude_liked_tracks_and_reuse_the_collection_snapshot() {
+async fn saved_albums_exclude_liked_tracks() {
     use crate::spotify::protocol::collection::{CollectionItem, PageResponse};
     let album = uri("album", 2);
     let collection = PageResponse {
@@ -697,7 +697,7 @@ async fn saved_albums_exclude_liked_tracks_and_reuse_the_collection_snapshot() {
     assert_eq!(task.await.unwrap().len(), 2);
 }
 #[tokio::test]
-async fn a_repeated_collection_cursor_returns_an_error_instead_of_looping() {
+async fn a_repeated_cursor_is_an_error() {
     use crate::spotify::protocol::collection::PageResponse;
     let page = PageResponse {
         next_page_token: "same-cursor".into(),
@@ -739,7 +739,7 @@ async fn search_categories_share_one_response_and_keep_owner_identity() {
     assert_eq!(request["operationName"], "searchDesktop");
 }
 #[tokio::test]
-async fn a_failed_playlist_write_is_sent_once_and_preserves_its_revision() {
+async fn a_failed_playlist_write_is_sent_once() {
     use librespot_protocol::playlist4_external::{ListChanges, ListItems, SelectedListContent};
     let current = SelectedListContent {
         revision: Some(vec![1, 2, 3]),

@@ -1,0 +1,29 @@
+rspc third-party licenses
+
+These notices cover the Rust crates in rspc and rspc-ui on every release target.
+The Linux builds also contain OpenSSL 3, used under the Apache License 2.0
+(https://www.openssl.org/source/license.html), whose text is below. All builds
+contain the Rust standard library, used under the MIT license
+(https://github.com/rust-lang/rust/blob/main/LICENSE-MIT).
+
+These crates come without a copyright line in their license text:
+  governor: Copyright (c) 2023 Andreas Fuchs
+  zune-inflate: Copyright (c) 2022 zune-image developers
+
+rspc's own licenses are in the files next to this one. The complete source of
+every crate is on crates.io in the version listed here. rspc-ui links
+ansi_colours, which is under the LGPL-3.0. That license builds on the GPL-3.0,
+whose text is in LICENSE-GPL-3.0. To use a modified copy of it, add a
+[patch.crates-io] entry to rspc's Cargo.toml and build it again:
+https://github.com/nathanaelluke/rspc
+
+{{#each licenses}}
+==============================================================================
+{{name}}
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

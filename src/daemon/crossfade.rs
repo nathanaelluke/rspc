@@ -5,17 +5,16 @@
 //! The length belongs to the Spotify account. rspc writes it only if the user
 //! chose one here. It then also turns the overlap off for a song that nothing
 //! from Spotify follows, as Spotify would fade into a suggestion of its own.
-use super::engine::Engine;
+use super::engine::{Engine, Phase};
 use crate::{config::MAX_CROSSFADE, playback::Backend, soloist::Soloist};
 use anyhow::Result;
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 
-/// Time to change the setting and to load the next song before they overlap.
+/// Time to change the setting and load the next song before the crossfade
+/// starts.
 const LEAD: Duration = Duration::from_secs(12);
-/// The setting can also change in Spotify's apps.
+/// How often to read the setting again, since Spotify's apps can change it.
 const CHECK_AGAIN: Duration = Duration::from_secs(15 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -25,29 +24,29 @@ pub struct Crossfade {
 }
 #[derive(Default)]
 struct State {
-    /// What the account uses, and when that was last known.
+    /// The account's crossfade and when it was read.
     account: Option<(u8, Instant)>,
     retry_at: Option<Instant>,
 }
 
-/// The end of the song that is playing.
+/// When the current song ends.
 #[derive(Debug, PartialEq)]
 struct Ending {
     request: u64,
     left: Duration,
-    /// The Spotify song after it. Nothing else can overlap.
+    /// The next song, if it is from Spotify. Only Spotify songs can overlap.
     next: Option<String>,
 }
 
 impl Crossfade {
     fn account(&self) -> Option<u8> {
-        let known = self.state.lock().unwrap().account;
+        let known = self.state.lock().account;
         known
             .filter(|(_, at)| at.elapsed() < CHECK_AGAIN)
             .map(|(seconds, _)| seconds)
     }
     fn waiting(&self) -> bool {
-        let retry_at = self.state.lock().unwrap().retry_at;
+        let retry_at = self.state.lock().retry_at;
         retry_at.is_some_and(|at| Instant::now() < at)
     }
     /// Read the account's setting, and write it if the user chose another one.
@@ -57,17 +56,17 @@ impl Crossfade {
             Some(seconds) => seconds,
             None => crate::spotify::crossfade().await?,
         };
-        let mut since = known.and_then(|_| self.state.lock().unwrap().account);
+        let mut since = known.and_then(|_| self.state.lock().account);
         if let Some(wanted) = wanted.filter(|wanted| *wanted != current) {
-            // After a failure, only Spotify knows whether it was stored.
-            self.state.lock().unwrap().account = None;
+            // After a failed write the stored value is unknown.
+            self.state.lock().account = None;
             crate::spotify::set_crossfade(wanted).await?;
             log::info!("songs on Spotify now overlap by {wanted} s");
             current = wanted;
             since = None;
         }
         let since = since.map_or_else(Instant::now, |(_, at)| at);
-        self.state.lock().unwrap().account = Some((current, since));
+        self.state.lock().account = Some((current, since));
         Ok(current)
     }
 }
@@ -75,22 +74,17 @@ impl Crossfade {
 impl Engine {
     /// The overlap that the user chose in rspc, in seconds.
     pub fn crossfade(&self) -> Option<u8> {
-        self.catalog.settings.lock().unwrap().crossfade
+        self.catalog.settings.lock().crossfade
     }
     pub fn set_crossfade(&self, seconds: u8) {
         // A command overrides the in-memory value until the next successful reload.
-        self.catalog.settings.lock().unwrap().crossfade = Some(seconds.min(MAX_CROSSFADE));
+        self.catalog.settings.lock().crossfade = Some(seconds.min(MAX_CROSSFADE));
         self.changed(vec!["options"]);
     }
 
     async fn ending(&self) -> Option<Ending> {
         let p = self.player.lock().await;
-        if !p.playing
-            || p.stopped
-            || p.external
-            || p.loading.is_some()
-            || p.backend != Some(Backend::Spotify)
-        {
+        if p.phase != Phase::Playing || p.external || p.backend != Some(Backend::Spotify) {
             return None;
         }
         let state = p.playback();
@@ -107,8 +101,8 @@ impl Engine {
         })
     }
 
-    /// Get Spotify ready to fade from the song that is about to end into the
-    /// next one. Without it the songs still follow each other as usual.
+    /// Prepare a crossfade into the next song. If this fails, the songs play one after
+    /// the other.
     pub async fn prepare_crossfade(&self) {
         let wanted = self.crossfade();
         let longest = wanted
@@ -118,7 +112,7 @@ impl Engine {
         let Some(ending) = self.ending().await.filter(|ending| ending.left <= window) else {
             return;
         };
-        let soloist = self.soloist.read().await.clone();
+        let soloist = self.spotify.player.read().await.clone();
         let Some(soloist) = soloist.filter(|soloist| !soloist.invalid()) else {
             return;
         };
@@ -131,7 +125,7 @@ impl Engine {
             } else {
                 log::debug!("could not check for an overlap: {error:#}");
             }
-            self.crossfade.state.lock().unwrap().retry_at = Some(Instant::now() + RETRY);
+            self.crossfade.state.lock().retry_at = Some(Instant::now() + RETRY);
         }
     }
 
@@ -146,7 +140,7 @@ impl Engine {
         let seconds = self.crossfade.agree(wanted).await?;
         soloist.set_fade(u64::from(seconds) * 1000);
         let Some(next) = next.filter(|_| seconds > 0) else {
-            // Queueing without an overlap would only make the gap longer.
+            // Without a crossfade, queueing early only makes the gap longer.
             return Ok(());
         };
         // The queue may have changed during the requests to Spotify.

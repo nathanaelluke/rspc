@@ -527,7 +527,7 @@ mod tests {
     }
 
     #[rstest]
-    fn custom_library_and_sorting_bindings_appear_in_their_own_sections(mut ctx: Ctx) {
+    fn custom_bindings_appear_in_their_sections(mut ctx: Ctx) {
         use crate::config::{keys::key::KeySequence, sort_mode::SongSortKey};
         let config = Arc::make_mut(&mut ctx.config);
         config.keybinds.global.clear();
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[rstest]
-    fn section_headers_are_skipped_by_keys_and_mouse_and_keep_their_style(mut ctx: Ctx) {
+    fn section_headers_are_skipped(mut ctx: Ctx) {
         let config = Arc::make_mut(&mut ctx.config);
         config.scrolloff = 0;
         config.wrap_navigation = true;

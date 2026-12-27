@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_bars_scroll_only_when_the_selection_leaves_the_visible_tabs() {
+    fn narrow_bars_scroll_only_when_needed() {
         let area = Rect::new(0, 0, 23, 1);
         let mut tabs = Tabs::new(vec![" Queue ", " Directories ", " Artists ", " Albums "])
             .divider("")
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn tabs_that_fit_exactly_are_all_drawn_and_centred_with_their_dividers() {
+    fn tabs_that_fit_exactly_are_all_drawn() {
         let mut tabs = Tabs::new(vec!["ab", "cd", "ef"])
             .divider("|")
             .alignment(Alignment::Center);

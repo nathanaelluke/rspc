@@ -38,7 +38,7 @@ fn local_track_names_and_duration_are_decoded_without_overflow() {
     assert_eq!(value["duration_ms"], u64::MAX);
 }
 #[test]
-fn undecorated_and_forbidden_playlists_do_not_shift_the_folder_stack() {
+fn forbidden_playlists_do_not_shift_folders() {
     let mut list = SelectedListContent::new();
     list.contents = MessageField::some(librespot_protocol::playlist4_external::ListItems {
         items: vec![

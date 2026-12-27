@@ -25,7 +25,7 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-/// Whether a request failed only because nobody has signed in.
+/// Whether the request failed only because of a missing login.
 pub fn is_signed_out(error: &anyhow::Error) -> bool {
     error.downcast_ref() == Some(&Unavailable::NoLogin)
 }
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_backoff_expires_but_a_subscription_refusal_requires_login() {
+    fn reconnects_back_off_unless_refused() {
         let mut state = Manager::default();
         let now = Instant::now();
         state.refusal = Some((Unavailable::Offline, now));

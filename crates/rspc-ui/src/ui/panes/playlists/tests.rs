@@ -73,7 +73,7 @@ mod sorting {
     }
 
     #[rstest]
-    fn sorting_is_per_playlist_and_keeps_backend_positions_without_sending_mutations(
+    fn sorting_is_per_playlist_and_local(
         app_event_channel: (Sender<AppEvent>, Receiver<AppEvent>),
         work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
         client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
