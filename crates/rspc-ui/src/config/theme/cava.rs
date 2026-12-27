@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use crossterm::style::Color as CrosstermColor;
 use itertools::Itertools;
 use ratatui::{prelude::IntoCrossterm, style::Color as RatatuiColor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::ConfigColor;
+use super::{ConfigColor, style::parse_color};
 use crate::shared::ext::vec::VecExt;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,8 +39,6 @@ impl Default for CavaThemeFile {
 pub struct CavaTheme {
     pub bar_symbols: Vec<String>,
     pub inverted_bar_symbols: Vec<String>,
-    pub bar_symbols_count: usize,
-    pub inverted_bar_symbols_count: usize,
     pub bg_color: CrosstermColor,
     pub bar_color: CavaColor,
     pub bar_spacing: u16,
@@ -51,8 +49,6 @@ pub struct CavaTheme {
 impl Default for CavaTheme {
     fn default() -> Self {
         Self {
-            bar_symbols_count: 8,
-            inverted_bar_symbols_count: 8,
             bar_symbols: "▁▂▃▄▅▆▇█".chars().map(|c| c.to_string()).collect(),
             inverted_bar_symbols: "▔🮂🮃▀🮄🮅🮆█".chars().map(|c| c.to_string()).collect(),
             bg_color: CrosstermColor::Black,
@@ -105,143 +101,77 @@ fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
 
 impl CavaThemeFile {
     pub fn into_config(self, default_bg_color: Option<RatatuiColor>) -> Result<CavaTheme> {
+        let color = |color: &str| -> Result<CrosstermColor> {
+            Ok(RatatuiColor::from(ConfigColor::try_from(color.as_bytes())?).into_crossterm())
+        };
+        let widen = |symbols: Vec<char>| -> Vec<String> {
+            symbols
+                .into_iter()
+                .map(|c| c.to_string().repeat(self.bar_width as usize))
+                .collect()
+        };
+
         Ok(CavaTheme {
-            bar_symbols_count: self.bar_symbols.len(),
-            inverted_bar_symbols_count: self.inverted_bar_symbols.len(),
-            bar_symbols: self
-                .bar_symbols
-                .into_iter()
-                .map(|c| c.to_string().repeat(self.bar_width as usize))
-                .collect(),
-            inverted_bar_symbols: self
-                .inverted_bar_symbols
-                .into_iter()
-                .map(|c| c.to_string().repeat(self.bar_width as usize))
-                .collect(),
+            bar_symbols: widen(self.bar_symbols),
+            inverted_bar_symbols: widen(self.inverted_bar_symbols),
             bar_spacing: self.bar_spacing,
             bar_width: self.bar_width,
             orientation: self.orientation,
-            bg_color: self
-                .bg_color
-                .map(|c| -> Result<RatatuiColor> {
-                    Ok(RatatuiColor::from(ConfigColor::try_from(c.as_bytes())?))
-                })
-                .transpose()?
+            bg_color: parse_color(self.bg_color.as_deref())?
                 .or(default_bg_color)
                 .map_or(CrosstermColor::Reset, |c| c.into_crossterm()),
             bar_color: match self.bar_color {
-                CavaColorFile::Single(c) => CavaColor::Single(
-                    RatatuiColor::from(ConfigColor::try_from(c.as_bytes())?).into_crossterm(),
-                ),
-                CavaColorFile::Rows(cs) => CavaColor::Rows(
-                    cs.into_iter()
-                        .map(|c| -> Result<CrosstermColor> {
-                            Ok(RatatuiColor::from(ConfigColor::try_from(c.as_bytes())?)
-                                .into_crossterm())
-                        })
-                        .try_collect()?,
-                ),
-                CavaColorFile::Gradient(mut cs) => {
-                    let first_entry = cs
-                        .iter()
-                        .sorted_by_key(|x| x.0)
-                        .next()
-                        .context("at least 2 elements should be guaranteed by deserialization")?
-                        .1
-                        .clone();
-                    let last_entry = cs
-                        .iter()
-                        .sorted_by_key(|x| x.0)
-                        .next_back()
-                        .context("at least 2 elements should be guaranteed by deserialization")?
-                        .1
-                        .clone();
-
-                    cs.entry(0).or_insert(first_entry);
-                    cs.entry(100).or_insert(last_entry);
-                    ensure!(
-                        !cs.keys().any(|k| *k > 100),
-                        "Gradient keys must be in the range 0-100, got: {:?}",
-                        cs.keys()
-                    );
-
-                    let cs: HashMap<u8, (u8, u8, u8)> = cs
-                        .into_iter()
-                        .map(|(k, v)| -> Result<_> {
-                            match ConfigColor::try_from(v.as_bytes())? {
-                                ConfigColor::Rgb(r, g, b) => Ok((k, (r, g, b))),
-                                ConfigColor::Hex(u) => {
-                                    let r = (u >> 16) as u8;
-                                    let g = (u >> 8) as u8;
-                                    let b = u as u8;
-                                    Ok((k, (r, g, b)))
-                                }
-                                result => Err(anyhow::anyhow!(
-                                    "Gradient colors must be hex or RGB colors, got {result:?}"
-                                )),
-                            }
-                        })
-                        .try_collect()?;
-
-                    let cs = cs
-                        .into_iter()
-                        .sorted_by_key(|x| x.0)
-                        .tuple_windows()
-                        .fold(
-                            HashMap::new(),
-                            |mut acc, ((a_key, a_val), (b_key, b_val))| {
-                                if b_key - a_key == 0 {
-                                    // range only includes start and end, simply include them in the map
-                                    acc.insert(
-                                        a_key,
-                                        CrosstermColor::Rgb {
-                                            r: a_val.0,
-                                            g: a_val.1,
-                                            b: a_val.2,
-                                        },
-                                    );
-                                    acc.insert(
-                                        b_key,
-                                        CrosstermColor::Rgb {
-                                            r: b_val.0,
-                                            g: b_val.1,
-                                            b: b_val.2,
-                                        },
-                                    );
-                                } else {
-                                    // interpolate values between start and end
-                                    let total = f64::from(b_key - a_key);
-                                    for i in a_key..=b_key {
-                                        let progress = f64::from(i - a_key) / total;
-                                        acc.insert(
-                                            i,
-                                            CrosstermColor::Rgb {
-                                                r: lerp_u8(a_val.0, b_val.0, progress),
-                                                g: lerp_u8(a_val.1, b_val.1, progress),
-                                                b: lerp_u8(a_val.2, b_val.2, progress),
-                                            },
-                                        );
-                                    }
-                                }
-                                acc
-                            },
-                        )
-                        .iter()
-                        .sorted_by_key(|x| x.0)
-                        .map(|v| v.1)
-                        .copied()
-                        .collect_vec();
-
-                    ensure!(
-                        cs.len() >= 100,
-                        "Something went wrong when precalculating gradient, expected at least 100 colors, got {}. Please report this issue along with your config.",
-                        cs.len()
-                    );
-                    CavaColor::Gradient(cs)
+                CavaColorFile::Single(c) => CavaColor::Single(color(&c)?),
+                CavaColorFile::Rows(cs) => {
+                    CavaColor::Rows(cs.iter().map(|c| color(c)).try_collect()?)
                 }
+                CavaColorFile::Gradient(cs) => CavaColor::Gradient(gradient(&cs)?),
             },
         })
     }
+}
+
+/// One color for every percent from 0 to 100, interpolated between the given
+/// stops.
+fn gradient(stops: &HashMap<u8, String>) -> Result<Vec<CrosstermColor>> {
+    ensure!(
+        stops.keys().all(|k| *k <= 100),
+        "Gradient keys must be in the range 0-100, got: {:?}",
+        stops.keys()
+    );
+
+    let stops: BTreeMap<u8, (u8, u8, u8)> = stops
+        .iter()
+        .map(|(k, v)| match ConfigColor::try_from(v.as_bytes())? {
+            ConfigColor::Rgb(r, g, b) => Ok((*k, (r, g, b))),
+            ConfigColor::Hex(u) => Ok((*k, ((u >> 16) as u8, (u >> 8) as u8, u as u8))),
+            other => bail!("Gradient colors must be hex or RGB colors, got {other:?}"),
+        })
+        .try_collect()?;
+
+    (0..=100)
+        .map(|i| {
+            let below = stops.range(..=i).next_back();
+            let above = stops.range(i..).next();
+            let (from, to) = below
+                .or(above)
+                .zip(above.or(below))
+                .context("Gradient must have at least one color")?;
+            let (from_key, a) = from;
+            let (to_key, b) = to;
+
+            let progress = if from_key == to_key {
+                0.0
+            } else {
+                f64::from(i - from_key) / f64::from(to_key - from_key)
+            };
+            Ok(CrosstermColor::Rgb {
+                r: lerp_u8(a.0, b.0, progress),
+                g: lerp_u8(a.1, b.1, progress),
+                b: lerp_u8(a.2, b.2, progress),
+            })
+        })
+        .collect()
 }
 
 impl CavaColor {
@@ -256,7 +186,7 @@ impl CavaColor {
             CavaColor::Gradient(cs) => {
                 let perc = (y as f64 / height as f64 * 100.0).round() as usize;
                 *cs.get_or_last(perc)
-                    .expect("Gradient should have at least 100 elements")
+                    .expect("Gradient should have 101 elements")
             }
         }
     }
@@ -291,4 +221,25 @@ where
         )));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gradient_covers_every_percent() {
+        let stops = HashMap::from([(20, "#000000".to_owned()), (70, "#64c832".to_owned())]);
+        let rgb = |r, g, b| CrosstermColor::Rgb { r, g, b };
+
+        let colors = gradient(&stops).unwrap();
+
+        assert_eq!(colors.len(), 101);
+        assert_eq!(colors[0], rgb(0, 0, 0));
+        assert_eq!(colors[20], rgb(0, 0, 0));
+        assert_eq!(colors[45], rgb(50, 100, 25));
+        assert_eq!(colors[70], rgb(100, 200, 50));
+        assert_eq!(colors[100], rgb(100, 200, 50));
+    }
 }

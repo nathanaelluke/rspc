@@ -9,10 +9,7 @@ use crate::{
         commands::volume::Bound,
         mpd_client::{MpdClient, ValueChange},
     },
-    shared::{
-        keys::ActionEvent,
-        mouse_event::{MouseEvent, MouseEventKind},
-    },
+    shared::mouse_event::{MouseEvent, MouseEventKind},
 };
 
 #[derive(Debug)]
@@ -75,83 +72,44 @@ impl Pane for VolumePane {
         Ok(())
     }
 
-    fn before_show(&mut self, _ctx: &Ctx) -> Result<()> {
-        Ok(())
-    }
-
     fn handle_mouse_event(&mut self, event: MouseEvent, ctx: &Ctx) -> Result<()> {
-        match event.kind {
-            MouseEventKind::LeftClick | MouseEventKind::DoubleClick => {
-                if !self.area.contains(event.into()) {
-                    return Ok(());
-                }
-                // Avoid division by zero (if width is set to 0)
-                if self.area.width == 0 {
-                    return Ok(());
-                }
-
-                let volume_ratio =
-                    f32::from(event.x.saturating_sub(self.area.x)) / f32::from(self.area.width - 1);
-
-                // Safe conversion: clamped to 0-100 range and rounded, so cast is always valid
-                let new_volume = (volume_ratio * 100.0).clamp(0.0, 100.0).round() as u32;
-
-                ctx.command(move |client| {
-                    client.volume(ValueChange::Set(new_volume))?;
-                    Ok(())
-                });
-
-                ctx.render()?;
-            }
-            MouseEventKind::ScrollUp => {
-                if !self.area.contains(event.into()) {
-                    return Ok(());
-                }
-                let volume_step = ctx.config.volume_step.into();
-                ctx.command(move |client| {
-                    client.volume(ValueChange::Increase(volume_step))?;
-                    Ok(())
-                });
-            }
-            MouseEventKind::ScrollDown => {
-                if !self.area.contains(event.into()) {
-                    return Ok(());
-                }
-                let volume_step = ctx.config.volume_step.into();
-                ctx.command(move |client| {
-                    client.volume(ValueChange::Decrease(volume_step))?;
-                    Ok(())
-                });
-            }
+        let origin = match event.kind {
             MouseEventKind::Drag {
                 drag_start_position,
-            } => {
-                if !self.area.contains(drag_start_position) {
-                    return Ok(());
-                }
-
-                let volume_ratio =
-                    f32::from(event.x.saturating_sub(self.area.x)) / f32::from(self.area.width - 1);
-
-                // Safe conversion: clamped to 0-100 range and rounded, so cast is always valid
-                let new_volume = (volume_ratio * 100.0).clamp(0.0, 100.0).round() as u32;
-
-                ctx.command(move |client| {
-                    client.volume(ValueChange::Set(new_volume))?;
-                    Ok(())
-                });
-
-                ctx.render()?;
-            }
-            _ => {}
+            } => drag_start_position,
+            _ => event.into(),
+        };
+        if !self.area.contains(origin) {
+            return Ok(());
         }
 
+        let step = ctx.config.volume_step.into();
+        let change = match event.kind {
+            MouseEventKind::LeftClick
+            | MouseEventKind::DoubleClick
+            | MouseEventKind::Drag { .. } => {
+                let Some(volume) = slider_volume(self.area, event.x) else {
+                    return Ok(());
+                };
+                ValueChange::Set(volume)
+            }
+            MouseEventKind::ScrollUp => ValueChange::Increase(step),
+            MouseEventKind::ScrollDown => ValueChange::Decrease(step),
+            _ => return Ok(()),
+        };
+        ctx.command(move |client| {
+            client.volume(change)?;
+            Ok(())
+        });
+        ctx.render()?;
         Ok(())
     }
+}
 
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
-        Ok(())
-    }
+fn slider_volume(area: Rect, x: u16) -> Option<u32> {
+    let range = u32::from(area.width.saturating_sub(1));
+    let offset = u32::from(x.saturating_sub(area.x)).min(range);
+    (offset * 100 + range / 2).checked_div(range)
 }
 
 #[cfg(test)]
@@ -170,6 +128,18 @@ mod tests {
         tests::fixtures::{ctx, terminal},
         ui::panes::{Pane, volume::VolumePane},
     };
+
+    #[test]
+    fn slider_clamps_drags_and_requires_distinct_endpoints() {
+        let volume = |width, x| super::slider_volume(Rect::new(10, 0, width, 1), x);
+        assert_eq!(volume(0, 10), None);
+        assert_eq!(volume(1, 10), None);
+        assert_eq!(volume(4, 0), Some(0));
+        assert_eq!(volume(4, 11), Some(33));
+        assert_eq!(volume(4, 12), Some(67));
+        assert_eq!(volume(4, 13), Some(100));
+        assert_eq!(volume(4, 20), Some(100));
+    }
 
     fn pane() -> VolumePane {
         VolumePane::new(VolumeType::Slider(VolumeSliderConfig {

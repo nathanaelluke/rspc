@@ -1,6 +1,9 @@
-use std::{path::PathBuf, process::Command};
-
-use itertools::Itertools;
+use std::{
+    ffi::OsString,
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use crate::shared::ytdlp::{
     error::YtDlpDownloadError,
@@ -64,7 +67,7 @@ impl YtDlp {
         limit: usize,
     ) -> anyhow::Result<Vec<YtDlpSearchItem>> {
         let expr = format!("{}{}:{query}", kind.search_key(), limit.max(1));
-        let out = std::process::Command::new("yt-dlp")
+        let out = Command::new("yt-dlp")
             .args(["-J", "--flat-playlist", "--", &expr])
             .output()?;
         if !out.status.success() {
@@ -74,7 +77,7 @@ impl YtDlp {
             );
         }
         let parsed: SearchJson = serde_json::from_slice(&out.stdout)?;
-        let items = parsed
+        Ok(parsed
             .entries
             .into_iter()
             .filter_map(|e| {
@@ -82,15 +85,13 @@ impl YtDlp {
                     YtDlpHost::Soundcloud => e.webpage_url.or(e.url),
                     _ => e.url.or(e.webpage_url),
                 }
-                .or_else(|| e.id.clone().map(|id| kind.watch_url(&id)))?;
+                .or_else(|| e.id.map(|id| kind.watch_url(&id)))?;
                 Some(YtDlpSearchItem {
                     title: e.title,
                     url,
                 })
             })
-            .collect::<Vec<_>>();
-
-        Ok(items)
+            .collect())
     }
 
     pub fn download_single(
@@ -101,48 +102,25 @@ impl YtDlp {
             return Ok(YtDlpDownloadResult::new_already_downloaded(cached_file));
         }
 
-        let mut cache = id.cache_subdir(&self.cache_dir);
-        std::fs::create_dir_all(&cache)?;
-        cache.push(format!("{}.%(ext)s", id.filename));
+        let dir = id.cache_subdir(&self.cache_dir);
+        std::fs::create_dir_all(&dir)?;
 
-        let mut command = Command::new("yt-dlp");
-        command.arg("-x");
-        command.arg("--embed-thumbnail");
-        command.arg("--embed-metadata");
-        command.arg("-f");
-        command.arg("bestaudio");
-        command.arg("--convert-thumbnails");
-        command.arg("jpg");
-        command.arg("--output");
-        command.arg(cache);
-        // Everything after `--` is a URL, whatever it looks like.
-        command.arg("--");
-        command.arg(id.to_url());
-        let args = command
-            .get_args()
-            .map(|arg| format!("\"{}\"", arg.to_string_lossy()))
-            .join(" ")
-            .clone();
-        log::debug!(args = args.as_str(); "Executing yt-dlp");
-
-        let out = command.output()?;
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        let exit_code = out.status.code();
-        log::debug!(stdout = stdout.as_str().trim(), stderr = stderr.as_str().trim(), exit_code:?; "yt-dlp finished");
-
-        if exit_code != Some(0) {
-            log::error!(stderr = stderr.as_str().trim();"yt-dlp failed");
-            if let Err(err) = id.delete_cached(&self.cache_dir) {
-                log::error!(err = err.to_string().as_str(); "Failed to cleanup after yt-dlp failed");
+        let output = run(Command::new("yt-dlp")
+            .args(["-x", "--embed-thumbnail", "--embed-metadata"])
+            .args(["-f", "bestaudio", "--convert-thumbnails", "jpg", "--output"])
+            .arg(output_template(&dir, &id.filename))
+            // Everything after `--` is a URL, whatever it looks like.
+            .arg("--")
+            .arg(id.to_url()));
+        let (stdout, stderr) = match output {
+            Ok(output) => output,
+            Err(err) => {
+                if let Err(err) = id.delete_cached(&self.cache_dir) {
+                    log::error!(err:?; "Failed to cleanup after yt-dlp failed");
+                }
+                return Err(err);
             }
-
-            return Err(YtDlpDownloadError::YtDlpError {
-                stdout,
-                stderr,
-                code: exit_code,
-            });
-        }
+        };
 
         // yt-dlp for some reason does not respect output file template when
         // doing post processing with ffmpeg. This results in the file
@@ -155,12 +133,12 @@ impl YtDlp {
                 stderr,
                 stdout,
                 was_already_downloaded: false,
-                exit_code,
+                exit_code: Some(0),
             }),
             None => Err(YtDlpDownloadError::FileNotFound {
                 stdout,
                 stderr,
-                code: exit_code,
+                code: Some(0),
             }),
         }
     }
@@ -169,35 +147,10 @@ impl YtDlp {
         &self,
         playlist: &YtDlpPlaylist,
     ) -> Result<Vec<YtDlpItem>, YtDlpDownloadError> {
-        let mut command = Command::new("yt-dlp");
-        command.arg("--print");
-        command.arg("%(id)s");
-        command.arg("--flat-playlist");
-        command.arg("--compat-options");
-        command.arg("no-youtube-unavailable-videos");
-        command.arg("--");
-        command.arg(playlist.to_url());
-        let args = command
-            .get_args()
-            .map(|arg| format!("\"{}\"", arg.to_string_lossy()))
-            .join(" ")
-            .clone();
-        log::debug!(args = args.as_str(); "Executing yt-dlp");
-
-        let out = command.output()?;
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        let exit_code = out.status.code();
-        log::debug!(stdout = stdout.as_str().trim(), stderr = stderr.as_str().trim(), exit_code:?; "yt-dlp finished");
-
-        if exit_code != Some(0) {
-            log::error!(stderr = stderr.as_str().trim();"yt-dlp failed");
-            return Err(YtDlpDownloadError::YtDlpError {
-                stdout,
-                stderr,
-                code: exit_code,
-            });
-        }
+        let (stdout, _) = run(Command::new("yt-dlp")
+            .args(["--print", "%(id)s", "--flat-playlist"])
+            .args(["--compat-options", "no-youtube-unavailable-videos", "--"])
+            .arg(playlist.to_url()))?;
 
         Ok(stdout
             .lines()
@@ -214,5 +167,53 @@ impl YtDlp {
                 kind: playlist.kind,
             })
             .collect())
+    }
+}
+
+/// Runs yt-dlp and returns its stdout and stderr.
+fn run(command: &mut Command) -> Result<(String, String), YtDlpDownloadError> {
+    log::debug!(command:?; "Executing yt-dlp");
+
+    let out = command.output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let code = out.status.code();
+    log::debug!(stdout = stdout.trim(), stderr = stderr.trim(), code:?; "yt-dlp finished");
+
+    if !out.status.success() {
+        log::error!(stderr = stderr.trim(); "yt-dlp failed");
+        return Err(YtDlpDownloadError::YtDlpError {
+            stdout,
+            stderr,
+            code,
+        });
+    }
+
+    Ok((stdout, stderr))
+}
+
+/// Only the extension is left to yt-dlp, a `%` in the directory is taken as is.
+fn output_template(dir: &Path, filename: &str) -> OsString {
+    let mut template = Vec::new();
+    for byte in dir.join(filename).into_os_string().into_vec() {
+        template.push(byte);
+        if byte == b'%' {
+            template.push(b'%');
+        }
+    }
+    template.extend(b".%(ext)s");
+    OsString::from_vec(template)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_signs_in_the_cache_dir_are_not_part_of_the_template() {
+        assert_eq!(
+            output_template(Path::new("/cache/100%(id)s/youtube"), "abc"),
+            OsString::from("/cache/100%%(id)s/youtube/abc.%(ext)s")
+        );
     }
 }

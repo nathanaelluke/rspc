@@ -6,16 +6,14 @@ pub(crate) use library::CollectionEdit;
 mod protocol {
     include!(concat!(env!("OUT_DIR"), "/spotify-protocol/mod.rs"));
 }
-mod client;
+pub(crate) mod client;
 pub(crate) mod connect_auth;
 pub mod connection;
 pub mod login;
-// Retained for optional Spotify lyrics; the default setup disables lyrics.
-#[allow(dead_code)]
-mod lyrics;
+pub mod official;
 mod people;
 mod request;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 pub(crate) use request::ApiError;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -39,53 +37,80 @@ pub enum PlaylistChange {
     Rename(String),
 }
 pub async fn edit_playlist(id: &str, change: PlaylistChange) -> Result<()> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
-    playlists::edit(&session, id, change).await
+    let official = official::api().await;
+    if let Some(api) = official
+        && api.edit_playlist(id, &change).await?
+    {
+        return Ok(());
+    }
+    let session = connection::current().await?;
+    let result = playlists::edit(&session, id, change).await;
+    if let Some(api) = official {
+        api.playlist_edited(id).await;
+    }
+    result
 }
-pub async fn add_liked_tracks(uris: &[String]) -> Result<usize> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
-    library::add_tracks(&session, uris).await
-}
-pub async fn remove_liked_tracks(uris: &[String]) -> Result<usize> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
-    library::remove_tracks(&session, uris).await
-}
-pub async fn toggle_liked_tracks(uris: &[String]) -> Result<(usize, usize)> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
-    library::toggle_tracks(&session, uris).await
+/// Returns how many songs were added and removed.
+pub async fn edit_liked_tracks(uris: &[String], edit: CollectionEdit) -> Result<(usize, usize)> {
+    if let Some(api) = official::api().await {
+        return api.edit_library(uris, "track", edit).await;
+    }
+    let session = connection::current().await?;
+    library::edit_tracks(&session, uris, edit).await
 }
 pub async fn update_saved_item(uri: &str, remove: bool) -> Result<usize> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
+    if let Some(api) = official::api().await {
+        let kind = match uri.split(':').nth(1) {
+            Some(kind @ ("album" | "artist")) => kind,
+            _ => bail!("Select a Spotify album or artist"),
+        };
+        let edit = if remove {
+            CollectionEdit::Remove
+        } else {
+            CollectionEdit::Add
+        };
+        let (added, removed) = api.edit_library(&[uri.to_owned()], kind, edit).await?;
+        return Ok(added + removed);
+    }
+    let session = connection::current().await?;
     library::update_saved(&session, uri, remove).await
 }
+/// How many seconds songs overlap on this Spotify account.
+pub async fn crossfade() -> Result<u8> {
+    Ok(connection::current().await?.crossfade().await?)
+}
+pub async fn set_crossfade(seconds: u8) -> Result<()> {
+    Ok(connection::current().await?.set_crossfade(seconds).await?)
+}
 pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
-    let playlist = playlists::create(
-        &session,
-        Some(&serde_json::json!({"name":name,"public":false})),
-    )
-    .await?;
+    if let Some(api) = official::api().await {
+        return api.create_playlist(name, &uris).await;
+    }
+    let session = connection::current().await?;
+    let id = playlists::create(&session, name).await?;
     if !uris.is_empty()
-        && let Err(error) = playlists::add_items(
+        && let Err(error) = playlists::edit(
             &session,
-            playlist["id"].as_str().context("new playlist has no ID")?,
-            Some(&serde_json::json!({"uris":uris})),
+            &id,
+            PlaylistChange::Add {
+                uris,
+                position: None,
+            },
         )
         .await
     {
-        let _ = playlists::unlist(
-            &session,
-            playlist["uri"]
-                .as_str()
-                .context("new playlist has no URI")?,
-        )
-        .await;
+        if let Err(cleanup) = playlists::unlist(&session, &format!("spotify:playlist:{id}")).await {
+            log::warn!("could not remove the unfinished playlist: {cleanup:#}");
+        }
         return Err(error);
     }
     Ok(())
 }
 pub async fn remove_playlist(id: &str) -> Result<()> {
-    let session = connection::current().await.map_err(anyhow::Error::from)?;
+    if let Some(api) = official::api().await {
+        return api.remove_playlist(id).await;
+    }
+    let session = connection::current().await?;
     playlists::unlist(&session, &format!("spotify:playlist:{id}")).await
 }
 pub fn http() -> &'static reqwest::Client {
@@ -103,7 +128,16 @@ pub async fn get(
     q: &[(&str, String)],
     exclusions: &crate::config::PlaylistExclusions,
 ) -> Result<Value> {
-    let s = connection::current().await.map_err(anyhow::Error::from)?;
+    // Personalized Spotify playlists and listener profiles are absent from
+    // the Web API. Their requests need not wait for a Web API token refresh.
+    if !matches!(path, "personal-search" | "me/following/users")
+        && !path.starts_with("users/")
+        && let Some(api) = official::api().await
+        && let Some(answer) = api.get(path, q, exclusions).await?
+    {
+        return Ok(answer);
+    }
+    let s = connection::current().await?;
     let paging = request::Window::query(q, 100);
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     match parts.as_slice() {
@@ -124,69 +158,75 @@ pub async fn get(
         ["albums", id, "tracks"] => catalog::album_tracks(&s, id, paging).await,
         ["artists", id, "albums"] => catalog::artist_albums(&s, id, paging).await,
         ["playlists", id, "tracks"] => playlists::playlist_items(&s, id, q).await,
-        ["search"] => search::search(&s, q).await,
+        ["search" | "personal-search"] => search::search(&s, q).await,
         _ => bail!("unsupported Spotify read: {path}"),
     }
 }
 /// Requests for GX. Each is one round trip, except for `banned`.
 pub mod discover {
     use super::{catalog::discovery, connection};
-    use anyhow::{Error, Result};
-    pub use discovery::{BATCH, Facts, Neighbors};
+    use anyhow::Result;
+    pub use discovery::{BATCH, Circle, Facts, Neighbors};
     use std::collections::HashMap;
 
     pub async fn facts(uris: &[String]) -> Result<HashMap<String, Facts>> {
-        let session = connection::current().await.map_err(Error::from)?;
+        let session = connection::current().await?;
         discovery::facts(&session, uris).await
     }
     pub async fn neighbors(artists: &[String]) -> Result<HashMap<String, Neighbors>> {
-        let session = connection::current().await.map_err(Error::from)?;
+        let session = connection::current().await?;
         discovery::neighbors(&session, artists).await
     }
-    pub async fn listeners(artists: &[String]) -> Result<HashMap<String, u64>> {
-        let session = connection::current().await.map_err(Error::from)?;
-        discovery::listeners(&session, artists).await
+    pub async fn circles(artists: &[String]) -> Result<HashMap<String, Circle>> {
+        let session = connection::current().await?;
+        discovery::circles(&session, artists).await
     }
     pub async fn album_songs(albums: &[String]) -> Result<HashMap<String, Vec<String>>> {
-        let session = connection::current().await.map_err(Error::from)?;
+        let session = connection::current().await?;
         discovery::album_songs(&session, albums).await
     }
     pub async fn username() -> Result<String> {
-        let session = connection::current().await.map_err(Error::from)?;
+        let session = connection::current().await?;
         Ok(session.username())
     }
-    pub async fn radio(track: &str) -> Result<Vec<String>> {
-        let session = connection::current().await.map_err(Error::from)?;
-        discovery::radio(&session, track).await
+    pub async fn more_like(songs: &[String]) -> Result<Vec<String>> {
+        let session = connection::current().await?;
+        discovery::more_like(&session, songs).await
     }
     pub async fn banned() -> Result<Vec<String>> {
-        let session = connection::current().await.map_err(Error::from)?;
+        let session = connection::current().await?;
         discovery::banned(&session).await
     }
 }
+fn recent_file() -> std::path::PathBuf {
+    crate::paths::state().join("recent.json")
+}
 pub fn load_recent() -> Vec<Value> {
-    std::fs::read(crate::paths::state().join("recent.json"))
+    if cfg!(test) {
+        return Vec::new();
+    }
+    std::fs::read(recent_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 pub fn record(track: &crate::model::TrackInfo) {
+    // Unit tests share the developer's home. Player integration tests use isolated XDG paths.
+    if cfg!(test) {
+        return;
+    }
+    // Quickly changing songs record at the same time.
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _write = WRITES.lock().unwrap_or_else(|error| error.into_inner());
     let mut recent = load_recent();
     let value = serde_json::json!({"track":track,"played_at":chrono::Utc::now().to_rfc3339()});
     recent.retain(|v| v["track"]["uri"].as_str() != track.uri.as_deref());
     recent.insert(0, value);
     recent.truncate(50);
-    if let Ok(bytes) = serde_json::to_vec(&recent) {
-        let _ = crate::paths::write_private_file_atomic(
-            &crate::paths::state().join("recent.json"),
-            &bytes,
-        );
+    let saved = serde_json::to_vec(&recent)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| crate::paths::write_private_file_atomic(&recent_file(), &bytes));
+    if let Err(error) = saved {
+        log::warn!("saving recently played songs: {error:#}");
     }
-}
-
-// Kept available alongside the lyrics module; fetching is not automatic.
-#[allow(dead_code)]
-pub async fn cache_lyrics(track: crate::model::TrackInfo) -> Result<()> {
-    let client = connection::current().await.map_err(anyhow::Error::from)?;
-    lyrics::cache(&client, &track).await
 }

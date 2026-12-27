@@ -1,6 +1,6 @@
 use std::{path::PathBuf, str::FromStr};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 use crate::{
     config::cli_config::CliConfig,
@@ -29,40 +29,32 @@ pub fn init_and_download(
     }
 
     let ytdlp = YtDlp::new(cache_dir.clone());
-    let resolved = YtDlpContent::from_str(url)?;
-
-    match resolved {
-        YtDlpContent::Single(host) => {
-            match ytdlp.download_single(&host) {
-                Ok(result) => {
-                    eprintln!("Downloaded '{}'", result.file_path.display());
-                    for_each(result.file_path)?;
-                }
-                Err(err) => {
-                    eprintln!("Failed to download: {err}");
-                }
-            }
-
-            Ok(())
-        }
+    let items = match YtDlpContent::from_str(url)? {
+        YtDlpContent::Single(item) => vec![item],
         YtDlpContent::Playlist(playlist) => {
             eprintln!("Resolving playlist '{}'", playlist.id);
-            let resolved = ytdlp.resolve_playlist_urls(&playlist)?;
-            for item in resolved {
-                match ytdlp.download_single(&item) {
-                    Ok(result) => {
-                        eprintln!("Downloaded '{}' from playlist", result.file_path.display());
-                        for_each(result.file_path)?;
-                    }
-                    Err(err) => {
-                        eprintln!("Failed to download from playlist: {err}");
-                    }
-                }
-            }
+            ytdlp.resolve_playlist_urls(&playlist)?
+        }
+    };
 
-            Ok(())
+    let total = items.len();
+    let mut failed = 0;
+    for item in items {
+        let result = ytdlp
+            .download_single(&item)
+            .map_err(anyhow::Error::from)
+            .and_then(|result| {
+                eprintln!("Downloaded '{}'", result.file_path.display());
+                for_each(result.file_path)
+            });
+        if let Err(err) = result {
+            eprintln!("Failed to download: {err:#}");
+            failed += 1;
         }
     }
+    ensure!(failed == 0, "{failed} of {total} downloads failed");
+
+    Ok(())
 }
 
 pub fn search_pick_cli(kind: YtDlpHost, query: &str, limit: usize) -> anyhow::Result<String> {

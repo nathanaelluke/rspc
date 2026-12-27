@@ -1,5 +1,5 @@
-//! Bound the catalog pages on disk. Every page is rewritten when it is
-//! refreshed, so its modification time says when it was last useful.
+//! Bound the catalog in memory and its pages on disk. Every page is rewritten
+//! when it is refreshed, so its modification time says when it was last useful.
 use super::*;
 use std::{path::Path, time::SystemTime};
 
@@ -8,6 +8,18 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Catalog {
+    /// Drop prepared views that are too old to be shown again, and return the
+    /// memory that preparing the library needed for a moment.
+    pub async fn trim_memory(&self) {
+        self.drop_expired_artist_views().await;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let _ = tokio::task::spawn_blocking(|| {
+            // SAFETY: malloc_trim is thread-safe and takes only a padding size.
+            unsafe { libc::malloc_trim(0) }
+        })
+        .await;
+    }
+
     /// Remove pages nobody has needed for a month, and caches of accounts that
     /// are no longer used.
     pub async fn trim_cache(&self) {
@@ -61,7 +73,7 @@ fn trim_pages(root: &Path, now: SystemTime, max_bytes: u64) -> Result<()> {
         let age = age(&metadata, now);
         // A crash can leave the temporary half of an atomic write.
         let abandoned = name.starts_with(".rspc-") && name.ends_with(".tmp") && age > DAY;
-        let page = name.ends_with(".json") && name != "catalog-versions.json";
+        let page = name.ends_with(".json") && name != VERSIONS;
         if abandoned || page && age > MAX_AGE {
             std::fs::remove_file(path)?;
         } else if page {

@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -45,11 +45,13 @@ fn remove_old_logs(directory: &Path, now: SystemTime) -> std::io::Result<()> {
 }
 
 pub fn init(tx: Sender<AppEvent>) -> Result<LoggerHandle, FlexiLoggerError> {
-    let _ = remove_old_logs(&super::paths::log_dir()?, SystemTime::now());
-    #[cfg(debug_assertions)]
-    return init_debug(tx);
-    #[cfg(not(debug_assertions))]
-    return init_release(tx);
+    let directory = super::paths::log_dir()?;
+    let cleanup = remove_old_logs(&directory, SystemTime::now());
+    let handle = start(tx, directory)?;
+    if let Err(err) = cleanup {
+        log::warn!(err:?; "Failed to remove old logs");
+    }
+    Ok(handle)
 }
 
 pub fn init_console() -> Result<LoggerHandle, FlexiLoggerError> {
@@ -62,39 +64,40 @@ pub fn init_console() -> Result<LoggerHandle, FlexiLoggerError> {
         .start()
 }
 
-#[allow(dead_code)]
-fn init_release(tx: Sender<AppEvent>) -> Result<LoggerHandle, FlexiLoggerError> {
+fn session_log(directory: PathBuf) -> FileSpec {
+    FileSpec::default()
+        .directory(directory)
+        .basename(format!("ui-{}", std::process::id()))
+        .suppress_timestamp()
+}
+
+#[cfg(not(debug_assertions))]
+fn start(tx: Sender<AppEvent>, directory: PathBuf) -> Result<LoggerHandle, FlexiLoggerError> {
     flexi_logger::Logger::try_with_env_or_str("info")?
-        .log_to_file(
-            FileSpec::default()
-                .directory(super::paths::log_dir()?)
-                .basename(format!("ui-{}", std::process::id()))
-                .suppress_timestamp(),
-        )
-        .add_writer("status_bar", Box::new(StatusBarWriter::new(tx)))
+        .log_to_file(session_log(directory))
+        .add_writer("status_bar", Box::new(StatusBarWriter { tx }))
         .format_for_files(structured_detailed_format)
-        .set_palette("1;3;15;4;13".to_string())
         .start()
 }
 
-#[allow(dead_code)]
-fn init_debug(tx: Sender<AppEvent>) -> Result<LoggerHandle, FlexiLoggerError> {
+/// Debug builds also show the log in the logs pane.
+#[cfg(debug_assertions)]
+fn start(tx: Sender<AppEvent>, directory: PathBuf) -> Result<LoggerHandle, FlexiLoggerError> {
     flexi_logger::Logger::try_with_env_or_str("debug")?
         .log_to_file_and_writer(
-            FileSpec::default()
-                .directory(super::paths::log_dir()?)
-                .basename(format!("ui-{}", std::process::id()))
-                .suppress_timestamp(),
-            Box::new(AppEventChannelWriter::new(tx.clone())),
+            session_log(directory),
+            Box::new(AppEventChannelWriter {
+                tx: tx.clone(),
+                format_fn: None,
+            }),
         )
-        .add_writer("status_bar", Box::new(StatusBarWriter::new(tx)))
+        .add_writer("status_bar", Box::new(StatusBarWriter { tx }))
         .format_for_writer(structured_detailed_format)
         .format_for_files(structured_detailed_format)
-        .set_palette("1;3;15;4;13".to_string())
         .start()
 }
 
-pub struct NullWriter;
+struct NullWriter;
 impl flexi_logger::writers::LogWriter for NullWriter {
     fn write(
         &self,
@@ -109,17 +112,12 @@ impl flexi_logger::writers::LogWriter for NullWriter {
     }
 }
 
-pub struct StatusBarWriter {
+struct StatusBarWriter {
     tx: Sender<AppEvent>,
 }
 
-impl StatusBarWriter {
-    pub fn new(tx: Sender<AppEvent>) -> Self {
-        Self { tx }
-    }
-}
-
-pub struct AppEventChannelWriter {
+#[cfg(debug_assertions)]
+struct AppEventChannelWriter {
     tx: Sender<AppEvent>,
     format_fn: Option<flexi_logger::FormatFunction>,
 }
@@ -130,14 +128,13 @@ impl flexi_logger::writers::LogWriter for StatusBarWriter {
         _now: &mut flexi_logger::DeferredNow,
         record: &log::Record,
     ) -> std::io::Result<()> {
-        match self.tx.send(AppEvent::Status(
-            format!("{}", record.args()),
-            record.level().into(),
-            Duration::from_secs(5),
-        )) {
-            Ok(v) => Ok(v),
-            Err(err) => Err(std::io::Error::other(err)),
-        }
+        self.tx
+            .send(AppEvent::Status(
+                record.args().to_string(),
+                record.level().into(),
+                Duration::from_secs(5),
+            ))
+            .map_err(std::io::Error::other)
     }
 
     fn flush(&self) -> std::io::Result<()> {
@@ -145,15 +142,7 @@ impl flexi_logger::writers::LogWriter for StatusBarWriter {
     }
 }
 
-impl AppEventChannelWriter {
-    pub fn new(tx: Sender<AppEvent>) -> Self {
-        Self {
-            tx,
-            format_fn: None,
-        }
-    }
-}
-
+#[cfg(debug_assertions)]
 impl flexi_logger::writers::LogWriter for AppEventChannelWriter {
     fn write(
         &self,
@@ -161,12 +150,13 @@ impl flexi_logger::writers::LogWriter for AppEventChannelWriter {
         record: &log::Record,
     ) -> std::io::Result<()> {
         let mut buf = Vec::new();
-        (self.format_fn).map(|fun| fun(&mut buf, now, record));
-
-        match self.tx.send(AppEvent::Log(buf)) {
-            Ok(v) => Ok(v),
-            Err(err) => Err(std::io::Error::other(err)),
+        if let Some(format) = self.format_fn {
+            format(&mut buf, now, record)?;
         }
+
+        self.tx
+            .send(AppEvent::Log(buf))
+            .map_err(std::io::Error::other)
     }
 
     fn flush(&self) -> std::io::Result<()> {
@@ -190,18 +180,16 @@ impl From<log::Level> for Level {
     }
 }
 
-pub fn console_format(
+fn console_format(
     w: &mut dyn std::io::Write,
     _now: &mut flexi_logger::DeferredNow,
     record: &log::Record,
-) -> anyhow::Result<(), std::io::Error> {
-    let mut visitor = Visitor::new();
-    match record.key_values().visit(&mut visitor) {
-        Ok(()) => {}
-        Err(err) => {
-            return Err(std::io::Error::other(err));
-        }
-    }
+) -> std::io::Result<()> {
+    let mut visitor = Visitor::default();
+    record
+        .key_values()
+        .visit(&mut visitor)
+        .map_err(std::io::Error::other)?;
     let level = record.level();
 
     write!(
@@ -213,18 +201,16 @@ pub fn console_format(
     )
 }
 
-pub fn structured_detailed_format(
+fn structured_detailed_format(
     w: &mut dyn std::io::Write,
     now: &mut flexi_logger::DeferredNow,
     record: &log::Record,
-) -> anyhow::Result<(), std::io::Error> {
-    let mut visitor = Visitor::new();
-    match record.key_values().visit(&mut visitor) {
-        Ok(()) => {}
-        Err(err) => {
-            return Err(std::io::Error::other(err));
-        }
-    }
+) -> std::io::Result<()> {
+    let mut visitor = Visitor::default();
+    record
+        .key_values()
+        .visit(&mut visitor)
+        .map_err(std::io::Error::other)?;
     write!(
         w,
         r#"{} {:<5} thread={} {}:{} message="{}" {}"#,
@@ -239,21 +225,15 @@ pub fn structured_detailed_format(
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Visitor {
     values: Vec<(String, String)>,
 }
 
-impl Visitor {
-    fn new() -> Self {
-        Self { values: Vec::new() }
-    }
-}
-
 impl std::fmt::Display for Visitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for ele in &self.values {
-            write!(f, r#"{}="{}" "#, ele.0, ele.1)?;
+        for (key, value) in &self.values {
+            write!(f, r#"{key}="{value}" "#)?;
         }
         Ok(())
     }

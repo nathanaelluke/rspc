@@ -36,13 +36,33 @@ const INIT: &str = "init";
 const FETCH_DATA: &str = "fetch_data";
 
 impl AlbumsPane {
-    pub fn new(_ctx: &Ctx) -> Self {
+    pub fn new() -> Self {
         Self {
             stack: DirStack::default(),
             browser: Browser::new(),
             initialized: false,
             navigation: None,
         }
+    }
+
+    fn request_albums(ctx: &Ctx) {
+        let sort = ctx.config.browser_song_sort.clone();
+        ctx.query()
+            .id(INIT)
+            .replace_id(INIT)
+            .target(PaneType::Albums)
+            .query(move |client| {
+                let compare = StringCompare::from(sort.as_ref());
+                let data = client
+                    .list_tag(Tag::Album, None)
+                    .context("Cannot list tags")?
+                    .0
+                    .into_iter()
+                    .sorted_by(|a, b| compare.compare(a, b))
+                    .map(DirOrSong::name_only)
+                    .collect();
+                Ok(MpdQueryResult::DirOrSong { data, path: None })
+            });
     }
 
     pub fn navigate_to(&mut self, name: String, ctx: &Ctx) -> Result<()> {
@@ -67,19 +87,7 @@ impl Pane for AlbumsPane {
 
     fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
         if !self.initialized {
-            ctx.query()
-                .id(INIT)
-                .replace_id(INIT)
-                .target(PaneType::Albums)
-                .query(move |client| {
-                    let result = client
-                        .list_tag(Tag::Album, None)
-                        .context("Cannot list tags")?;
-                    Ok(MpdQueryResult::LsInfo {
-                        data: result.0,
-                        path: None,
-                    })
-                });
+            Self::request_albums(ctx);
             self.initialized = true;
         }
 
@@ -89,20 +97,11 @@ impl Pane for AlbumsPane {
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::Database => {
-                self.navigation = self.stack.path().as_slice().first().cloned();
-                ctx.query()
-                    .id(INIT)
-                    .replace_id(INIT)
-                    .target(PaneType::Albums)
-                    .query(move |client| {
-                        let result = client
-                            .list_tag(Tag::Album, None)
-                            .context("Cannot list tags")?;
-                        Ok(MpdQueryResult::LsInfo {
-                            data: result.0,
-                            path: None,
-                        })
-                    });
+                // Stay in the open album, unless the user is on the way to another.
+                if let Some(album) = self.stack.path().as_slice().first() {
+                    self.navigation.get_or_insert_with(|| album.clone());
+                }
+                Self::request_albums(ctx);
             }
             UiEvent::Reconnected => {
                 self.initialized = false;
@@ -136,25 +135,19 @@ impl Pane for AlbumsPane {
         ctx: &Ctx,
     ) -> Result<()> {
         match (id, data) {
-            (FETCH_DATA, MpdQueryResult::DirOrSong { data, path }) => {
-                let Some(path) = path else {
-                    log::error!(path:?, current_path:? = self.stack().path(); "Cannot insert data because path is not provided");
-                    return Ok(());
-                };
-
+            (
+                FETCH_DATA,
+                MpdQueryResult::DirOrSong {
+                    data,
+                    path: Some(path),
+                },
+            ) => {
                 self.stack_mut().insert(path, data);
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
-            (INIT, MpdQueryResult::LsInfo { data, path: _ }) => {
-                let root = data
-                    .into_iter()
-                    .sorted_by(|a, b| {
-                        StringCompare::from(ctx.config.browser_song_sort.as_ref()).compare(a, b)
-                    })
-                    .map(DirOrSong::name_only)
-                    .collect_vec();
-                self.stack = DirStack::new(root);
+            (INIT, MpdQueryResult::DirOrSong { data, .. }) => {
+                self.stack = DirStack::new(data);
                 if let Some(name) = self.navigation.take() {
                     if let Some(idx) = self
                         .stack
@@ -226,44 +219,36 @@ impl BrowserPane<DirOrSong> for AlbumsPane {
     ) -> impl FnOnce(&mut Client<'_>) -> Result<Vec<Song>> + Clone + 'static {
         move |client| match item {
             DirOrSong::Dir { name, .. } => Ok(client.find(&[Filter::new(Tag::Album, &name)])?),
-            DirOrSong::Song(song) => Ok(vec![song.clone()]),
+            DirOrSong::Song(song) => Ok(vec![song]),
         }
     }
 
     fn fetch_data(&self, selected: &DirOrSong, ctx: &Ctx) -> Result<()> {
-        let current = selected.as_path().to_owned();
-        let Some(path) = self.stack().next_path() else {
-            log::error!(stack:? = self.stack; "Cannot fetch data because next path is not available");
+        if !self.stack.path().is_empty() {
             return Ok(());
-        };
-
-        match self.stack.path().as_slice() {
-            [_album] => {}
-            [] => {
-                let sort_order = ctx.config.browser_song_sort.clone();
-                ctx.query()
-                    .id(FETCH_DATA)
-                    .replace_id("albums_data")
-                    .target(PaneType::Albums)
-                    .query(move |client| {
-                        let data = client
-                            .find(&[Filter::new(Tag::Album, current)])?
-                            .into_iter()
-                            .sorted_by(|a, b| {
-                                a.with_custom_sort(&sort_order)
-                                    .cmp(&b.with_custom_sort(&sort_order))
-                            })
-                            .map(DirOrSong::Song)
-                            .collect();
-                        Ok(MpdQueryResult::DirOrSong {
-                            data,
-                            path: Some(path),
-                        })
-                    });
-            }
-
-            _ => {}
         }
+        let current = selected.as_path().to_owned();
+        let path = self.stack.path().join(&current);
+        let sort_order = ctx.config.browser_song_sort.clone();
+        ctx.query()
+            .id(FETCH_DATA)
+            .replace_id("albums_data")
+            .target(PaneType::Albums)
+            .query(move |client| {
+                let data = client
+                    .find(&[Filter::new(Tag::Album, current)])?
+                    .into_iter()
+                    .sorted_by(|a, b| {
+                        a.with_custom_sort(&sort_order)
+                            .cmp(&b.with_custom_sort(&sort_order))
+                    })
+                    .map(DirOrSong::Song)
+                    .collect();
+                Ok(MpdQueryResult::DirOrSong {
+                    data,
+                    path: Some(path),
+                })
+            });
 
         Ok(())
     }
@@ -280,8 +265,38 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
+    #[case(None, "Open")]
+    #[case(Some("Wanted"), "Wanted")]
+    fn a_library_update_keeps_the_album_that_is_open_or_asked_for(
+        ctx: Ctx,
+        #[case] wanted: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let albums = || ["Open", "Wanted"].map(|name| DirOrSong::name_only(name.into()));
+        let mut pane = AlbumsPane::new();
+        pane.stack = DirStack::new(albums().into());
+        pane.stack.enter();
+        if let Some(name) = wanted {
+            pane.navigate_to(name.into(), &ctx).expect("navigate");
+        }
+        pane.on_event(&mut UiEvent::Database, true, &ctx)
+            .expect("library update");
+        pane.on_query_finished(
+            INIT,
+            MpdQueryResult::DirOrSong {
+                data: albums().into(),
+                path: None,
+            },
+            true,
+            &ctx,
+        )
+        .expect("album list");
+        assert_eq!(pane.stack.path().as_slice(), [expected]);
+    }
+
+    #[rstest]
     fn album_song_sort_is_remembered_without_sorting_album_names(ctx: Ctx) {
-        let mut pane = AlbumsPane::new(&ctx);
+        let mut pane = AlbumsPane::new();
         let mut song = Song {
             file: "new".into(),
             added: chrono::DateTime::from_timestamp(20, 0),

@@ -32,7 +32,6 @@ use crate::{
     mpd::commands::State,
     shared::{
         dependencies::CAVA,
-        keys::ActionEvent,
         terminal::{TERMINAL, TtyWriter},
     },
     status_warn, try_skip,
@@ -42,18 +41,17 @@ use crate::{
 #[derive(Debug)]
 pub struct CavaPane {
     area: Rect,
-    handle: Option<JoinHandle<Result<()>>>,
+    handle: Option<JoinHandle<()>>,
     command_channel: (Sender<CavaCommand>, Receiver<CavaCommand>),
     is_modal_open: bool,
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 enum CavaCommand {
     Start { area: Rect },
     Stop,
     Pause,
-    ConfigChanged { config: Cava, theme: CavaTheme },
+    ConfigChanged(Box<(Cava, CavaTheme)>),
 }
 
 struct ProcessGuard {
@@ -81,8 +79,16 @@ fn bar_layout(width: u16, bar_width: u16, bar_spacing: u16) -> Option<(u16, u16)
     Some((bars, bars * bar_width + gaps * bar_spacing))
 }
 
+/// How many rows one bar can fill.
+fn bar_height(area: Rect, orientation: Orientation) -> u16 {
+    match orientation {
+        Orientation::Top | Orientation::Bottom => area.height,
+        Orientation::Horizontal => area.height / 2,
+    }
+}
+
 impl CavaPane {
-    pub fn new(_ctx: &Ctx) -> Self {
+    pub fn new() -> Self {
         Self {
             area: Rect::default(),
             handle: None,
@@ -91,14 +97,16 @@ impl CavaPane {
         }
     }
 
-    pub fn run(&mut self, ctx: &Ctx) -> Result<()> {
+    /// Starts to draw if music plays and nothing covers the pane.
+    fn run(&self, ctx: &Ctx) -> Result<()> {
+        if self.is_modal_open || !matches!(ctx.status.state, State::Play) {
+            return Ok(());
+        }
         self.clear(ctx)?;
-        self.command(CavaCommand::Start { area: self.area })?;
-        Ok(())
+        self.command(CavaCommand::Start { area: self.area })
     }
 
-    #[inline]
-    pub fn read_cava_data(
+    fn read_cava_data(
         height: u16,
         read_buffer: &mut [u8],
         columns: &mut [f32],
@@ -112,83 +120,54 @@ impl CavaPane {
             bail!("Cava failed {err}");
         }
 
-        for x in 0..columns.len() {
-            let value = u16::from_le_bytes([read_buffer[2 * x], read_buffer[2 * x + 1]]);
-            columns[x] = value as f32 * height as f32 / 65535.0f32;
+        for (column, bytes) in columns.iter_mut().zip(read_buffer.as_chunks().0) {
+            let value = u16::from_le_bytes(*bytes);
+            *column = f32::from(value) * f32::from(height) / f32::from(u16::MAX);
         }
 
         Ok(())
     }
 
-    #[inline]
-    pub fn render_cava(
+    fn render_cava(
         writer: &TtyWriter,
         area: Rect,
-        columns: &mut [f32],
+        columns: &[f32],
         x_offset: u16,
         empty_bar_symbol: &str,
         theme: &CavaTheme,
     ) -> Result<()> {
         let mut writer = writer.lock();
-        let height = match theme.orientation {
-            Orientation::Top | Orientation::Bottom => area.height,
-            Orientation::Horizontal => area.height / 2,
-        };
+        let height = bar_height(area, theme.orientation);
 
         queue!(writer, BeginSynchronizedUpdate, SavePosition)?;
 
         for (col_idx, column) in columns.iter().enumerate() {
-            let col_idx = col_idx as u16;
-            let x = area.x + x_offset + col_idx * theme.bar_width + col_idx * theme.bar_spacing;
+            let x = area.x + x_offset + col_idx as u16 * (theme.bar_width + theme.bar_spacing);
 
-            for y in 0..height {
-                let color = theme.bar_color.get_color(y as usize, height);
-                let fill_amount = (*column - f32::from(y)).clamp(0.0, 0.99);
-
-                // render from bottom to top
-                if matches!(
-                    theme.orientation,
-                    Orientation::Horizontal | Orientation::Bottom
-                ) {
-                    let y = area.y + (height - 1) - y;
-                    queue!(writer, MoveTo(x, y))?;
-                    if fill_amount < 0.01 {
-                        queue!(
-                            writer,
-                            PrintStyledContent(empty_bar_symbol.on(theme.bg_color))
-                        )?;
-                    } else {
-                        let char_index =
-                            (fill_amount * theme.bar_symbols_count as f32).floor() as usize;
-                        let fill_char = theme.bar_symbols[char_index].as_str();
-                        queue!(
-                            writer,
-                            PrintStyledContent(fill_char.with(color).on(theme.bg_color))
-                        )?;
-                    }
-                }
-
-                // render from top to bottom with inverted characters
-                let y = match theme.orientation {
-                    Orientation::Top => Some(area.y + y),
-                    Orientation::Horizontal => Some(area.y + height + y),
-                    Orientation::Bottom => None,
+            for level in 0..height {
+                let color = theme.bar_color.get_color(usize::from(level), height);
+                let fill_amount = (*column - f32::from(level)).clamp(0.0, 0.99);
+                let mut draw = |y, symbols: &[String]| -> Result<()> {
+                    let index = (fill_amount * symbols.len() as f32) as usize;
+                    let symbol = match symbols.get(index) {
+                        Some(symbol) if fill_amount >= 0.01 => {
+                            symbol.as_str().with(color).on(theme.bg_color)
+                        }
+                        _ => empty_bar_symbol.on(theme.bg_color),
+                    };
+                    queue!(writer, MoveTo(x, y), PrintStyledContent(symbol))?;
+                    Ok(())
                 };
-                if let Some(y) = y {
-                    queue!(writer, MoveTo(x, y))?;
-                    if fill_amount < 0.01 {
-                        queue!(
-                            writer,
-                            PrintStyledContent(empty_bar_symbol.on(theme.bg_color))
-                        )?;
-                    } else {
-                        let char_index = (fill_amount * theme.inverted_bar_symbols_count as f32)
-                            .floor() as usize;
-                        let fill_char = theme.inverted_bar_symbols[char_index].as_str();
-                        queue!(
-                            writer,
-                            PrintStyledContent(fill_char.with(color).on(theme.bg_color))
-                        )?;
+
+                let upward = area.y + height - 1 - level;
+                let upright = &theme.bar_symbols;
+                let inverted = &theme.inverted_bar_symbols;
+                match theme.orientation {
+                    Orientation::Bottom => draw(upward, upright)?,
+                    Orientation::Top => draw(area.y + level, inverted)?,
+                    Orientation::Horizontal => {
+                        draw(upward, upright)?;
+                        draw(area.y + height + level, inverted)?;
                     }
                 }
             }
@@ -206,54 +185,53 @@ impl CavaPane {
             .join(format!("cava-{}.conf", std::process::id()));
         std::fs::write(&cfg_path, config.to_cava_config_file(bars)?)?;
 
-        Ok(ProcessGuard {
-            handle: std::process::Command::new("cava")
-                .arg("-p")
-                .arg(&cfg_path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .stdin(Stdio::null())
-                .spawn()?,
-            config: cfg_path,
-        })
+        match std::process::Command::new("cava")
+            .arg("-p")
+            .arg(&cfg_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(handle) => Ok(ProcessGuard {
+                handle,
+                config: cfg_path,
+            }),
+            Err(err) => {
+                let _ = std::fs::remove_file(&cfg_path);
+                Err(err).context("Failed to start cava")
+            }
+        }
     }
 
     fn run_cava_loop(
         receiver: &Receiver<CavaCommand>,
         writer: &TtyWriter,
-        cava_config: Cava,
-        cava_theme: CavaTheme,
+        mut cava_config: Cava,
+        mut cava_theme: CavaTheme,
     ) -> Result<()> {
-        let mut prev_command: Option<Result<CavaCommand, RecvError>> = None;
-        let mut cava_config = cava_config;
-        let mut cava_theme = cava_theme;
-        let mut area: Rect;
+        let mut prev_command: Option<CavaCommand> = None;
 
         'outer: loop {
             log::trace!(prev_command:?; "Waiting for command");
-            let command = prev_command.take().unwrap_or_else(|| receiver.recv());
+            let command = prev_command.take().map_or_else(|| receiver.recv(), Ok);
             log::trace!(command:?; "Received command");
-            match command {
-                Ok(CavaCommand::Start { area: new_area }) => {
-                    area = new_area;
-                }
+            let area = match command {
+                Ok(CavaCommand::Start { area }) => area,
                 Ok(CavaCommand::Pause) => {
                     continue 'outer;
                 }
                 Ok(CavaCommand::Stop) => {
                     break 'outer;
                 }
-                Ok(CavaCommand::ConfigChanged { config, theme }) => {
+                Ok(CavaCommand::ConfigChanged(new)) => {
                     log::trace!("Cava config changed, updating");
-                    cava_config = config;
-                    cava_theme = theme;
+                    (cava_config, cava_theme) = *new;
                     continue 'outer;
                 }
-                Err(RecvError) => {
-                    log::error!("Error when trying to receive CavaCommand");
-                    break 'outer;
-                }
-            }
+                // The pane is gone.
+                Err(RecvError) => break 'outer,
+            };
             let bar_width = cava_theme.bar_width;
             let bar_spacing = cava_theme.bar_spacing;
             let Some((bars, total_width)) = bar_layout(area.width, bar_width, bar_spacing) else {
@@ -263,8 +241,6 @@ impl CavaPane {
             let empty_bar_symbol = " ".repeat(bar_width as usize);
 
             let x_offset = (area.width - total_width) / 2;
-
-            log::debug!(cava_theme:?; "theme");
 
             let mut process = Self::spawn_cava(bars, &cava_config)?;
             let stdout = process
@@ -281,17 +257,14 @@ impl CavaPane {
             let mut columns = vec![0_f32; bars as usize];
             let mut buf = vec![0_u8; 2 * bars as usize];
 
-            let bar_height = match cava_theme.orientation {
-                Orientation::Top | Orientation::Bottom => area.height,
-                Orientation::Horizontal => area.height / 2,
-            };
+            let bar_height = bar_height(area, cava_theme.orientation);
 
             'inner: loop {
                 Self::read_cava_data(bar_height, &mut buf, &mut columns, stdout, stderr)?;
                 Self::render_cava(
                     writer,
                     area,
-                    &mut columns,
+                    &columns,
                     x_offset,
                     &empty_bar_symbol,
                     &cava_theme,
@@ -304,19 +277,12 @@ impl CavaPane {
                     Ok(CavaCommand::Pause) => {
                         break 'inner;
                     }
-                    Ok(CavaCommand::Start { area }) => {
-                        prev_command = Some(Ok(CavaCommand::Start { area }));
-                        break 'inner;
-                    }
-                    Ok(CavaCommand::ConfigChanged { config, theme }) => {
-                        prev_command = Some(Ok(CavaCommand::ConfigChanged { config, theme }));
+                    Ok(command) => {
+                        prev_command = Some(command);
                         break 'inner;
                     }
                     Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        log::error!("CavaCommand channel disconnected. This should never happen.");
-                        break 'outer;
-                    }
+                    Err(TryRecvError::Disconnected) => break 'outer,
                 }
             }
 
@@ -328,8 +294,14 @@ impl CavaPane {
         Ok(())
     }
 
-    pub fn spawn(&mut self, cava_config: Cava, cava_theme: CavaTheme) -> Result<()> {
-        if self.handle.is_some() {
+    /// The thread also ends when cava does, for example because its audio source
+    /// went away.
+    fn is_running(&self) -> bool {
+        (self.handle.as_ref()).is_some_and(|handle| !handle.is_finished())
+    }
+
+    fn spawn(&mut self, cava_config: Cava, cava_theme: CavaTheme) -> Result<()> {
+        if self.is_running() {
             log::debug!("Cava already running, skipping spawn");
             return Ok(());
         }
@@ -346,12 +318,11 @@ impl CavaPane {
         self.handle = Some(
             std::thread::Builder::new()
                 .name("cava".to_owned())
-                .spawn(move || -> Result<_> {
+                .spawn(move || {
                     try_skip!(
                         Self::run_cava_loop(&receiver, &writer, cava_config, cava_theme),
                         "Cava thread encountered an error"
                     );
-                    Ok(())
                 })
                 .context("Failed to spawn cava thread")?,
         );
@@ -359,13 +330,14 @@ impl CavaPane {
         Ok(())
     }
 
-    fn pause_and_clear(&mut self, ctx: &Ctx) -> Result<()> {
-        log::debug!("Stopping cava thread and clearing area");
+    fn pause_and_clear(&self, ctx: &Ctx) -> Result<()> {
+        log::debug!("Pausing cava and clearing its area");
         self.command(CavaCommand::Pause)?;
-        log::debug!("Waiting for cava thread to finish");
-        self.clear(ctx)?;
-
-        Ok(())
+        // The area is clear already, and this would erase the popup.
+        if self.is_modal_open {
+            return Ok(());
+        }
+        self.clear(ctx)
     }
 
     fn clear(&self, ctx: &Ctx) -> Result<()> {
@@ -378,13 +350,8 @@ impl CavaPane {
     }
 
     fn command(&self, cmd: CavaCommand) -> Result<()> {
-        let Some(handle) = self.handle.as_ref() else {
+        if !self.is_running() {
             log::trace!(cmd:?; "Cava thread is not running, not sending command");
-            return Ok(());
-        };
-
-        if handle.is_finished() {
-            log::debug!("Cava thread has finished, not sending command");
             return Ok(());
         }
 
@@ -415,16 +382,7 @@ impl Pane for CavaPane {
 
     fn before_show(&mut self, ctx: &Ctx) -> Result<()> {
         self.spawn(ctx.config.cava.clone(), ctx.config.theme.cava.clone())?;
-
-        if matches!(ctx.status.state, State::Play) {
-            self.run(ctx)?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_action(&mut self, _ev: &mut ActionEvent, _ctx: &mut Ctx) -> anyhow::Result<()> {
-        Ok(())
+        self.run(ctx)
     }
 
     fn on_hide(&mut self, ctx: &Ctx) -> Result<()> {
@@ -437,47 +395,37 @@ impl Pane for CavaPane {
             UiEvent::Exit => {
                 self.command(CavaCommand::Stop)?;
                 if let Some(handle) = self.handle.take() {
-                    handle.join().expect("Failed to join cava thread")?;
+                    handle.join().map_err(|_| anyhow!("Cava thread panicked"))?;
                 }
             }
             UiEvent::ConfigChanged => {
-                self.command(CavaCommand::ConfigChanged {
-                    config: ctx.config.cava.clone(),
-                    theme: ctx.config.theme.cava.clone(),
-                })?;
+                self.command(CavaCommand::ConfigChanged(Box::new((
+                    ctx.config.cava.clone(),
+                    ctx.config.theme.cava.clone(),
+                ))))?;
 
-                if is_visible && !self.is_modal_open && matches!(ctx.status.state, State::Play) {
+                if is_visible {
                     self.run(ctx)?;
                 }
             }
-            UiEvent::Displayed if is_visible => {
-                if is_visible && !self.is_modal_open && matches!(ctx.status.state, State::Play) {
-                    self.run(ctx)?;
-                }
-            }
-            UiEvent::Hidden if is_visible => {
-                if !self.is_modal_open {
-                    self.pause_and_clear(ctx)?;
-                }
-            }
-            UiEvent::ModalOpened if is_visible => {
-                if !self.is_modal_open {
+            UiEvent::Displayed if is_visible => self.run(ctx)?,
+            UiEvent::Hidden if is_visible => self.pause_and_clear(ctx)?,
+            // A popup stays open when the tab is changed, so hidden panes keep track too.
+            UiEvent::ModalOpened => {
+                if is_visible {
                     self.pause_and_clear(ctx)?;
                 }
                 self.is_modal_open = true;
             }
-            UiEvent::ModalClosed if is_visible && matches!(ctx.status.state, State::Play) => {
+            UiEvent::ModalClosed => {
                 self.is_modal_open = false;
-                self.run(ctx)?;
-            }
-            UiEvent::PlaybackStateChanged if is_visible => match ctx.status.state {
-                State::Play => {
+                if is_visible {
                     self.run(ctx)?;
                 }
-                State::Stop | State::Pause => {
-                    log::debug!("CavaPane: Player event received, clearing cava area");
-                    self.pause_and_clear(ctx)?;
-                }
+            }
+            UiEvent::PlaybackStateChanged if is_visible => match ctx.status.state {
+                State::Play => self.run(ctx)?,
+                State::Stop | State::Pause => self.pause_and_clear(ctx)?,
             },
             _ => {}
         }
@@ -485,23 +433,84 @@ impl Pane for CavaPane {
     }
 
     fn resize(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
-        if self.is_modal_open {
-            return Ok(());
-        }
-
         self.area = area;
         self.pause_and_clear(ctx)?;
-
-        if matches!(ctx.status.state, State::Play) {
-            self.run(ctx)?;
-        }
-        Ok(())
+        self.run(ctx)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bar_layout;
+    use super::*;
+    use crate::tests::fixtures::ctx;
+    use rstest::rstest;
+
+    #[rstest]
+    fn closing_a_modal_while_paused_reenables_the_visualizer(mut ctx: Ctx) {
+        let mut pane = CavaPane::new();
+        pane.is_modal_open = true;
+        ctx.status.state = State::Pause;
+        let area = Rect::new(2, 3, 40, 5);
+        pane.resize(area, &ctx).expect("resize while covered");
+        pane.on_event(&mut UiEvent::ModalClosed, true, &ctx)
+            .expect("close");
+        assert!(!pane.is_modal_open);
+        assert_eq!(pane.area, area);
+    }
+
+    #[rstest]
+    fn nothing_starts_behind_a_popup(mut ctx: Ctx) {
+        let mut pane = CavaPane::new();
+        let commands = pane.command_channel.1.clone();
+        let (seen, log) = crossbeam::channel::unbounded();
+        pane.handle = Some(std::thread::spawn(move || {
+            while let Ok(command) = commands.recv() {
+                let stop = matches!(command, CavaCommand::Stop);
+                seen.send(command).expect("log");
+                if stop {
+                    break;
+                }
+            }
+        }));
+        ctx.status.state = State::Play;
+        // The popup opens on another tab.
+        pane.on_event(&mut UiEvent::ModalOpened, false, &ctx)
+            .expect("open");
+        pane.before_show(&ctx).expect("show");
+        ctx.status.state = State::Pause;
+        pane.on_event(&mut UiEvent::PlaybackStateChanged, true, &ctx)
+            .expect("pause");
+        ctx.status.state = State::Play;
+        pane.on_event(&mut UiEvent::PlaybackStateChanged, true, &ctx)
+            .expect("play");
+        pane.on_event(&mut UiEvent::ModalClosed, true, &ctx)
+            .expect("close");
+        pane.on_event(&mut UiEvent::Exit, true, &ctx).expect("exit");
+        assert!(matches!(
+            log.try_iter().collect::<Vec<_>>()[..],
+            [
+                CavaCommand::Pause,
+                CavaCommand::Start { .. },
+                CavaCommand::Stop
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_finished_thread_does_not_count_as_running() {
+        let mut pane = CavaPane::new();
+        assert!(!pane.is_running());
+        let (stop, stopped) = crossbeam::channel::bounded::<()>(0);
+        pane.handle = Some(std::thread::spawn(move || {
+            assert!(stopped.recv().is_err());
+        }));
+        assert!(pane.is_running());
+        drop(stop);
+        while pane.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            std::thread::yield_now();
+        }
+        assert!(!pane.is_running());
+    }
 
     #[test]
     fn bars_are_only_laid_out_when_they_fit() {

@@ -1,6 +1,6 @@
 //! An invented library, for demo mode and tests.
 use super::{
-    galaxy::{Galaxy, Known, Origin, Store, heard_songs},
+    galaxy::{Collection, Galaxy, Known, Origin, Store},
     history::{History, Play},
     now,
 };
@@ -169,19 +169,22 @@ fn invent() -> (Galaxy, History) {
             store.songs.insert(
                 uri.clone(),
                 Known {
-                    track: track.clone(),
+                    track: track.clone().into(),
                     plays: Some((artist.2 as f32 * rng.random_range(0.2..30.0)) as u64),
-                    tags,
+                    tags: tags.into(),
                     at: None,
+                    checked: end,
                 },
             );
             if new {
                 let origin = if rng.random_range(0..2) == 0 {
                     Origin::Related {
                         artist: artists[rng.random_range(0..4)].1.clone(),
+                        steps: rng.random_range(1..3),
                     }
                 } else {
-                    Origin::Radio {
+                    Origin::Near {
+                        steps: rng.random_range(1..3),
                         title: format!("{} {}", word(FIRST, &mut rng), word(LAST, &mut rng)),
                     }
                 };
@@ -208,7 +211,7 @@ fn invent() -> (Galaxy, History) {
             }
         }
     }
-    let heard = heard_songs(&library, &history);
-    let galaxy = Galaxy::assemble(&heard, &HashSet::new(), &history, &mut store);
+    let collection = Collection::new(library, history.clone());
+    let galaxy = Galaxy::assemble(&collection, &mut store, end);
     (galaxy, history)
 }

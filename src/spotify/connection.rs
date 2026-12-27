@@ -65,8 +65,10 @@ impl Manager {
                 } else {
                     Unavailable::Offline
                 };
-                if reason == Unavailable::NotPremium {
-                    let _ = login::forget();
+                if reason == Unavailable::NotPremium
+                    && let Err(error) = login::forget()
+                {
+                    log::warn!("could not remove the Spotify login: {error}");
                 }
                 self.refusal = Some((reason, Instant::now()));
                 log::warn!("Spotify connection: {error:#}");
@@ -191,9 +193,7 @@ pub(crate) async fn catalog_for_pairing() -> Result<Session> {
     let credential = login::cache()?
         .credentials()
         .context("Run rspc login to authorize Spotify")?;
-    let client = state
-        .publish(open_catalog(credential).await.map(Some))
-        .map_err(anyhow::Error::from)?;
+    let client = state.publish(open_catalog(credential).await.map(Some))?;
     client
         .catalog_session()
         .context("Catalog connection is unavailable")
@@ -214,23 +214,39 @@ pub(crate) fn description() -> &'static str {
         },
     }
 }
+/// Soloist already confirmed playback. Check identity locally without
+/// depending on the library, profiles or a live catalog connection.
 pub(crate) async fn check_pairing() -> Result<()> {
-    let client = current().await.map_err(anyhow::Error::from)?;
     let paired = super::auth::paired_username().await?;
+    let credentials = login::cache()?.credentials();
+    check_accounts(paired.as_deref(), credentials.as_ref())
+}
+
+fn check_accounts(paired: Option<&str>, catalog: Option<&Credentials>) -> Result<()> {
+    let user = paired
+        .filter(|user| !user.is_empty())
+        .context("Soloist has not saved its pairing yet")?;
     anyhow::ensure!(
-        paired.as_deref() == Some(client.username().as_str()),
+        catalog.is_none_or(|credentials| credentials.username.as_deref() == Some(user)),
         "Soloist and the catalog need a matching Spotify login"
     );
-    client.prepare().await?;
-    client.collection_page("collection", "", 1).await?;
-    if client.catalog_session().is_some() {
-        super::people::following(&client).await?;
-    }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_needs_no_catalog_but_rejects_a_different_account() {
+        assert!(check_accounts(Some("listener"), None).is_ok());
+        assert!(check_accounts(None, None).is_err());
+        let mut cached = Credentials::with_access_token("fixture");
+        assert!(check_accounts(Some("listener"), Some(&cached)).is_err());
+        cached.username = Some("listener".into());
+        assert!(check_accounts(Some("listener"), Some(&cached)).is_ok());
+        assert!(check_accounts(Some("other"), Some(&cached)).is_err());
+    }
+
     #[test]
     fn reconnect_backoff_expires_but_a_subscription_refusal_requires_login() {
         let mut state = Manager::default();

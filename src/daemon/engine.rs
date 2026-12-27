@@ -1,7 +1,7 @@
 use super::{
     catalog::Catalog,
     options::{self, Options},
-    queue::{Entry, Queue},
+    queue::{Entry, POSITION_OUT_OF_RANGE, Queue},
 };
 use crate::{
     playback::{AudioEvent, AudioUpdate, Backend},
@@ -40,9 +40,14 @@ pub struct Player {
     pub pending_ids: Vec<u32>,
     pub error: String,
     pub backend: Option<Backend>,
-    request: Option<u64>,
-    external: bool,
-    loading: Option<Instant>,
+    pub(super) request: Option<u64>,
+    pub(super) external: bool,
+    pub(super) loading: Option<Instant>,
+    setup_time: Duration,
+    /// Preparation and time to the first playing event for the last Spotify load.
+    last_spotify_start: Option<(Duration, Duration)>,
+    /// The song that was stopped. Its player may report it once more.
+    dismissed: Option<String>,
     shuffle: Option<Shuffle>,
     volume_source: VolumeSource,
     /// The user asked for the next song.
@@ -72,6 +77,9 @@ struct Shuffle {
     queue_version: Option<u32>,
 }
 const MAX_SHUFFLE_HISTORY: usize = 1000;
+/// Soloist sometimes does nothing for 20 seconds when a song ends, and then plays
+/// what it was asked for. Giving up at that moment would stop the music.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 impl Shuffle {
     fn sync(&mut self, queue: &Queue, repeat: bool) {
         use rand::seq::SliceRandom;
@@ -163,6 +171,22 @@ impl Player {
         } else {
             None
         }
+    }
+
+    /// The entries that are still to come, in the order of the queue.
+    pub(super) fn unplayed(&self) -> impl Iterator<Item = &super::queue::Entry> {
+        let start = self.queue.cursor().map_or(0, |index| index + 1);
+        let shuffle = self.shuffle.as_ref().filter(|_| self.random);
+        let entries = self.queue.entries.iter().enumerate();
+        entries.filter_map(move |(index, entry)| {
+            match shuffle {
+                Some(shuffle) => {
+                    Some(entry.id) != self.queue.current && !shuffle.played.contains(&entry.id)
+                }
+                None => index >= start,
+            }
+            .then_some(entry)
+        })
     }
 
     fn previous_target(&mut self, index: usize) -> PlayTarget {
@@ -288,7 +312,7 @@ pub struct Engine {
     announced_notice: std::sync::Mutex<Option<String>>,
     pub queue_path: PathBuf,
     saved_options: std::sync::Mutex<Options>,
-    soloist: RwLock<Option<Arc<Soloist>>>,
+    pub(super) soloist: RwLock<Option<Arc<Soloist>>>,
     soloist_init: Mutex<()>,
     soloist_epoch: AtomicU64,
     local_audio: RwLock<Option<Arc<super::local::Player>>>,
@@ -297,6 +321,7 @@ pub struct Engine {
     pub gx: super::gx::Gx,
     tx: mpsc::UnboundedSender<AudioUpdate>,
     dirty: AtomicBool,
+    pub(super) crossfade: super::crossfade::Crossfade,
 }
 
 pub(super) enum PlayTarget {
@@ -359,6 +384,9 @@ impl Engine {
                 request: None,
                 external: false,
                 loading: None,
+                setup_time: Duration::ZERO,
+                last_spotify_start: None,
+                dismissed: None,
                 shuffle: None,
                 skipping: false,
                 volume_source: match options.volume {
@@ -384,7 +412,12 @@ impl Engine {
             gx,
             tx,
             dirty: AtomicBool::new(false),
+            crossfade: Default::default(),
         }))
+    }
+    #[cfg(test)]
+    pub(super) fn expect_soloist(&self, epoch: u64) {
+        self.soloist_epoch.store(epoch, Ordering::Relaxed);
     }
     pub fn changed(&self, subs: Vec<&'static str>) {
         self.events.send_modify(|v| {
@@ -398,6 +431,8 @@ impl Engine {
         self.dirty.store(true, Ordering::Relaxed);
     }
     pub async fn flush(&self) -> Result<()> {
+        // The queue has to be saved even if this fails.
+        let gx = self.gx.flush().await;
         if self.dirty.swap(false, Ordering::Relaxed) {
             let queue = self.player.lock().await.queue.clone();
             let path = self.queue_path.clone();
@@ -419,12 +454,22 @@ impl Engine {
                 .context("settings persistence task failed")??;
             *self.saved_options.lock().unwrap() = options;
         }
-        Ok(())
+        gx
     }
     pub async fn clear_error(&self) {
         self.player.lock().await.error.clear();
         self.catalog.clear_notice();
+        crate::spotify::official::clear_notice();
         self.changed(vec!["player"]);
+    }
+    /// Bitrate and format of a local file, as fields of a status reply.
+    pub fn local_format(&self) -> String {
+        // Connecting or releasing an MPD output must not hold up status replies.
+        self.local_audio
+            .try_read()
+            .ok()
+            .and_then(|local| local.as_ref().map(|l| l.format()))
+            .unwrap_or_default()
     }
     pub async fn playback(&self) -> Playback {
         self.player.lock().await.playback()
@@ -438,11 +483,13 @@ impl Engine {
             return Ok(Arc::clone(n));
         }
         // Its files stay locked until it has exited.
-        if let Some(old) = self.soloist.write().await.take() {
+        let old = self.soloist.write().await.take();
+        if let Some(old) = old {
             old.shutdown().await;
         }
         let epoch = self.soloist_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let n = Arc::new(Soloist::connect(epoch, self.tx.clone()).await?);
+        let options = self.catalog.settings.lock().unwrap().player.clone();
+        let n = Arc::new(Soloist::connect(epoch, &options, self.tx.clone()).await?);
         *self.soloist.write().await = Some(Arc::clone(&n));
         Ok(n)
     }
@@ -464,8 +511,7 @@ impl Engine {
             old.shutdown().await;
         }
         let player =
-            super::local::Player::connect(self.catalog.local.settings.clone(), self.tx.clone())
-                .await?;
+            super::local::Player::connect(self.catalog.local.settings(), self.tx.clone()).await?;
         *slot = Some(Arc::clone(&player));
         Ok(player)
     }
@@ -545,14 +591,15 @@ impl Engine {
         self.play_inner_at(target, 0).await
     }
 
-    async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
+    pub(super) async fn play_inner_at(&self, target: PlayTarget, position_ms: u64) -> Result<()> {
+        let started = Instant::now();
         let (entry, previous_backend, backend, mut volume, restored) = {
             let p = self.player.lock().await;
             let entry = p
                 .queue
                 .entries
                 .get(target.index(&p.queue)?)
-                .context("queue position out of range")?
+                .context(POSITION_OUT_OF_RANGE)?
                 .clone();
             let uri = entry.track.uri.as_deref().context("track has no URI")?;
             let backend = Backend::for_uri(uri)?;
@@ -569,13 +616,17 @@ impl Engine {
                 Backend::Spotify => {
                     let player = self.soloist().await?;
                     let request = player.reserve(uri, entry.track.duration_ms)?;
-                    if let Some(local) = self.local_audio.read().await.as_ref() {
+                    let local = self.local_audio.read().await.clone();
+                    if let Some(local) = local {
                         if previous_backend == Some(Backend::Mpd)
                             && let Some(latest) = local.mixer_volume().await
                         {
                             volume = Some(latest);
                         }
-                        local.stop().await?;
+                        if let Err(error) = local.stop().await {
+                            self.stop_inner().await;
+                            return Err(error);
+                        }
                     }
                     soloist = Some(player);
                     request
@@ -586,8 +637,14 @@ impl Engine {
                         volume = volume.map(|level| level.min(latest));
                     }
                     let _setup = self.soloist_init.lock().await;
-                    if let Some(spotify) = self.soloist.read().await.as_ref() {
-                        spotify.suspend().await?;
+                    let spotify = self.soloist.read().await.clone();
+                    if let Some(spotify) = spotify
+                        && let Err(error) = spotify.suspend().await
+                    {
+                        // It ignores the song that it still plays by now, so
+                        // nothing would notice the end of that song.
+                        self.stop_inner().await;
+                        return Err(error);
                     }
                     local = Some(player);
                     self.local_request.fetch_add(1, Ordering::Relaxed) + 1
@@ -595,6 +652,7 @@ impl Engine {
             })
         };
         let mut left = None;
+        self.gx_dry(false);
         {
             let mut p = self.player.lock().await;
             if p.stopped || p.external {
@@ -614,6 +672,7 @@ impl Engine {
             p.position_ms = position_ms;
             p.last_tick = Instant::now();
             p.loading = (!self.catalog.demo).then(Instant::now);
+            p.setup_time = started.elapsed();
             p.error.clear();
             p.external = false;
             p.backend = Some(backend);
@@ -622,9 +681,11 @@ impl Engine {
                 p.set_volume(volume, Instant::now());
             }
         }
-        self.record_listening(left);
-        if let Some(soloist) = soloist {
-            let result = async {
+        // The selection has changed even if its player fails from here on.
+        self.mark_dirty();
+        // Get the next Spotify song loading before writing history to disk.
+        let result = if let Some(soloist) = soloist {
+            async {
                 soloist.load(uri, volume).await?;
                 if position_ms > 0 {
                     soloist
@@ -633,11 +694,14 @@ impl Engine {
                 }
                 Ok::<_, anyhow::Error>(())
             }
-            .await;
-            if let Err(error) = result {
-                self.fail_inner(error.to_string()).await;
-                return Err(error);
-            }
+            .await
+        } else {
+            Ok(())
+        };
+        self.record_listening(left);
+        if let Err(error) = result {
+            self.fail_inner(error.to_string()).await;
+            return Err(error);
         }
         if let Some(local) = local {
             let request = request.context("missing local playback request")?;
@@ -647,7 +711,6 @@ impl Engine {
             }
         }
         self.sync_pending().await;
-        self.mark_dirty();
         self.changed(vec!["player"]);
         Ok(())
     }
@@ -658,18 +721,19 @@ impl Engine {
     }
 
     async fn pause_inner(&self, paused: Option<bool>) -> Result<()> {
-        let state = self.playback().await;
-        let pause = paused.unwrap_or(state.playing);
-        let (backend, request) = {
+        let (state, index, backend, request) = {
             let p = self.player.lock().await;
-            (p.backend, p.request)
+            (p.playback(), p.queue.cursor(), p.backend, p.request)
         };
-        if !pause && (state.stopped || backend.is_none()) {
-            let index = self.player.lock().await.queue.cursor().unwrap_or(0);
-            let position_ms = if state.stopped { 0 } else { state.position_ms };
-            self.play_inner_at(PlayTarget::Position(index), position_ms)
-                .await?;
-            return Ok(());
+        let pause = paused.unwrap_or(state.playing);
+        if state.stopped || backend.is_none() {
+            if pause {
+                return Ok(());
+            }
+            // Stopped playback has the position zero.
+            return self
+                .play_inner_at(PlayTarget::Position(index.unwrap_or(0)), state.position_ms)
+                .await;
         }
         match backend {
             Some(Backend::Mpd) => {
@@ -706,12 +770,16 @@ impl Engine {
     pub async fn stop(&self) {
         let _control = self.control.lock().await;
         self.stop_inner().await;
+        self.gx_dry(false);
     }
     // The caller serializes playback transitions with the control lock.
     async fn stop_inner(&self) {
         let left = {
             let mut p = self.player.lock().await;
             let left = p.leaving();
+            if let Some(at) = p.queue.cursor() {
+                p.dismissed = p.queue.entries[at].track.uri.clone();
+            }
             p.stopped = true;
             p.playing = false;
             p.loading = None;
@@ -766,7 +834,7 @@ impl Engine {
                 .queue
                 .entries
                 .get(target.index(&p.queue)?)
-                .context("queue position out of range")?;
+                .context(POSITION_OUT_OF_RANGE)?;
             (
                 entry.id,
                 seek_position_ms(seconds, 0, entry.track.duration_ms)?,
@@ -780,17 +848,16 @@ impl Engine {
     }
 
     async fn seek_inner(&self, seconds: f64, relative: bool) -> Result<()> {
-        let state = self.playback().await;
+        let (state, backend, request) = {
+            let p = self.player.lock().await;
+            (p.playback(), p.backend, p.request)
+        };
         let duration = state.entry.as_ref().map_or(0, |e| e.track.duration_ms);
         let ms = seek_position_ms(
             seconds,
             if relative { state.position_ms } else { 0 },
             duration,
         )?;
-        let (backend, request) = {
-            let p = self.player.lock().await;
-            (p.backend, p.request)
-        };
         match backend {
             Some(Backend::Mpd) => {
                 let local = self.local_audio.read().await.clone();
@@ -889,7 +956,6 @@ impl Engine {
     pub async fn next(&self, previous: bool) -> Result<()> {
         let _control = self.control.lock().await;
         if !previous {
-            self.gx_skipping().await;
             self.player.lock().await.skipping = true;
         }
         let result = self.next_inner(previous).await;
@@ -906,11 +972,11 @@ impl Engine {
         }
         let (next, old) = {
             let mut p = self.player.lock().await;
-            let i = p.queue.cursor().unwrap_or(0);
-            let next = if previous {
-                Some(p.previous_target(i))
-            } else {
-                p.next_target(i)
+            let next = match p.queue.cursor() {
+                Some(index) if !previous => p.next_target(index),
+                // Nothing was selected yet, so begin with the first song.
+                None if !previous => p.queue.entries.first().map(|_| PlayTarget::Position(0)),
+                cursor => Some(p.previous_target(cursor.unwrap_or(0))),
             };
             (next, p.queue.current)
         };
@@ -918,6 +984,7 @@ impl Engine {
             self.play_inner(target).await?;
         } else {
             self.stop_inner().await;
+            self.gx_dry(true);
         }
         if !previous {
             self.finish_transition(old, false).await;
@@ -962,12 +1029,17 @@ impl Engine {
 
     pub async fn edit_queue<T>(&self, edit: impl FnOnce(&mut Queue) -> Result<T>) -> Result<T> {
         let _control = self.control.lock().await;
-        let (value, changed_current, replacement, paused) = {
+        let (value, replaced, replacement, paused) = {
             let mut p = self.player.lock().await;
             let old = p.queue.current;
             let value = edit(&mut p.queue)?;
-            let changed = old != p.queue.current;
-            let replacement = if changed && !p.stopped {
+            let selected = old != p.queue.current;
+            if selected {
+                self.changed(vec!["player"]);
+            }
+            // Editing a stopped queue must not start anything.
+            let replaced = selected && !p.stopped;
+            let replacement = if replaced {
                 let target = p.replacement();
                 p.queue.current = target
                     .as_ref()
@@ -979,12 +1051,12 @@ impl Engine {
             };
             (
                 value,
-                changed,
+                replaced,
                 replacement,
                 !p.playing && p.loading.is_none(),
             )
         };
-        let transition = if changed_current {
+        let transition = if replaced {
             match replacement {
                 Some(_) if paused => {
                     // Selecting a replacement must not briefly start audio.
@@ -997,6 +1069,7 @@ impl Engine {
                 Some(target) => self.play_inner(target).await,
                 None => {
                     self.stop_inner().await;
+                    self.gx_dry(true);
                     Ok(())
                 }
             }
@@ -1015,15 +1088,6 @@ impl Engine {
         self.sync_pending().await;
         self.mark_dirty();
         self.changed(vec!["playlist"]);
-    }
-    #[cfg(test)]
-    async fn finished(&self) -> Result<()> {
-        let _control = self.control.lock().await;
-        let result = self.finish_queue().await;
-        if let Err(error) = &result {
-            self.fail_inner(format!("{error:#}")).await;
-        }
-        result
     }
     async fn finish_queue(&self) -> Result<()> {
         let (single, repeat, index, current) = {
@@ -1048,9 +1112,12 @@ impl Engine {
         Ok(())
     }
     pub async fn audio_event(&self, backend: Backend, epoch: u64, event: AudioEvent) -> Result<()> {
-        if backend == Backend::Mpd && matches!(event, AudioEvent::LibraryChanged) {
-            self.catalog.local.invalidate().await;
-            self.changed(vec!["database", "stored_playlist", "update"]);
+        if let AudioEvent::LibraryChanged { files } = event {
+            self.changed(if files {
+                vec!["database", "stored_playlist", "update"]
+            } else {
+                vec!["stored_playlist"]
+            });
             return Ok(());
         }
         if backend == Backend::Spotify && self.soloist_epoch.load(Ordering::Relaxed) != epoch {
@@ -1139,6 +1206,8 @@ impl Engine {
                     });
                 let (index, added) = match index {
                     Some(i) => (i, false),
+                    // The queue was cleared since.
+                    None if p.stopped && !playing && p.dismissed == track.uri => return Ok(()),
                     None => {
                         let end = p.queue.entries.len();
                         p.queue.add(vec![track.clone()], end)?;
@@ -1153,10 +1222,9 @@ impl Engine {
                     queue_changed = true;
                 }
                 let entry = entry.clone();
-                let first = !p.external || p.queue.current != Some(entry.id);
-                let left = (p.queue.current != Some(entry.id))
-                    .then(|| p.leaving())
-                    .flatten();
+                let selected = p.queue.current != Some(entry.id);
+                let first = !p.external || selected;
+                let left = if selected { p.leaving() } else { None };
                 p.queue.current = Some(entry.id);
                 p.request = None;
                 p.external = true;
@@ -1176,7 +1244,9 @@ impl Engine {
                 if first && playing && !self.catalog.demo {
                     Self::record_play(entry.track);
                 }
-                self.mark_dirty();
+                if selected || queue_changed {
+                    self.mark_dirty();
+                }
                 let mut subs = vec!["player"];
                 if queue_changed {
                     subs.push("playlist");
@@ -1197,8 +1267,11 @@ impl Engine {
                 p.position_ms = position;
                 p.last_tick = Instant::now();
                 p.playing = playing;
-                if playing {
-                    p.loading = None;
+                if playing
+                    && let Some(start) = p.loading.take()
+                    && backend == Backend::Spotify
+                {
+                    p.last_spotify_start = Some((p.setup_time, start.elapsed()));
                 }
                 let track = if first {
                     p.queue
@@ -1289,7 +1362,16 @@ impl Engine {
                 self.changed(vec!["player"]);
             }
             AudioEvent::Error(error) => {
+                let playback = p.playback();
                 drop(p);
+                let died = backend == Backend::Spotify && playback.playing && {
+                    let soloist = self.soloist.read().await;
+                    soloist.as_ref().is_some_and(|n| n.invalid())
+                };
+                if let Some(entry) = playback.entry.filter(|_| died) {
+                    // That is not the fault of the song.
+                    self.gx_interrupted(entry.id, playback.position_ms);
+                }
                 self.fail_inner(format!(
                     "{}: {error}",
                     if backend == Backend::Spotify {
@@ -1299,14 +1381,14 @@ impl Engine {
                     }
                 ))
                 .await;
-                if self
-                    .soloist
-                    .read()
-                    .await
-                    .as_ref()
-                    .is_some_and(|n| n.invalid())
-                {
-                    self.soloist.write().await.take();
+                if backend != Backend::Spotify {
+                    return Ok(());
+                }
+                // A new player may be starting without the control lock.
+                let _setup = self.soloist_init.lock().await;
+                let dead = self.soloist.write().await.take_if(|n| n.invalid());
+                if let Some(dead) = dead {
+                    dead.shutdown().await;
                 }
             }
             AudioEvent::Inactive if p.loading.is_none() => {
@@ -1346,8 +1428,7 @@ impl Engine {
         }
     }
     fn record_play(track: crate::model::TrackInfo) {
-        let history = track.clone();
-        tokio::task::spawn_blocking(move || crate::spotify::record(&history));
+        tokio::task::spawn_blocking(move || crate::spotify::record(&track));
     }
     /// Status includes the catalog's notice, so tell listeners when it changes.
     fn announce_notice(&self) {
@@ -1360,11 +1441,16 @@ impl Engine {
     }
     pub async fn tick(&self) -> Result<()> {
         self.announce_notice();
-        match self.catalog.reload_playlist_settings().await {
+        let crossfade = self.crossfade();
+        match self.catalog.reload_settings().await {
             Ok(true) => self.changed(vec!["stored_playlist"]),
-            Err(error) => log::warn!("playlist exclusions: {error:#}"),
+            Err(error) => log::warn!("{error:#}"),
             _ => {}
         }
+        if self.crossfade() != crossfade {
+            self.changed(vec!["options"]);
+        }
+        self.gx.configure(self.catalog.settings.lock().unwrap().gx);
         if self.catalog.demo {
             let _control = self.control.lock().await;
             let s = self.playback().await;
@@ -1378,23 +1464,31 @@ impl Engine {
             }
         } else {
             let _control = self.control.lock().await;
-            let timeout = self
-                .player
-                .lock()
-                .await
-                .loading
-                .is_some_and(|at| at.elapsed() > Duration::from_secs(20));
-            if timeout {
-                self.fail_inner("Audio did not start within 20 seconds. Check rspc doctor; retry play to reconnect.".into()).await;
+            let loading = self.player.lock().await.loading;
+            if loading.is_some_and(|at| at.elapsed() > START_TIMEOUT) {
+                self.fail_inner(format!(
+                    "Audio did not start within {} seconds. Check rspc doctor; retry play to reconnect.",
+                    START_TIMEOUT.as_secs()
+                ))
+                .await;
+            } else if loading.is_some() {
+                let soloist = self.soloist.read().await.clone();
+                if let Some(soloist) = soloist
+                    && let Err(error) = soloist.ask_again().await
+                {
+                    log::debug!("asking for a song again: {error:#}");
+                }
             }
         }
         Ok(())
     }
     pub async fn shutdown_audio(&self) {
-        if let Some(local) = self.local_audio.write().await.take() {
+        let local = self.local_audio.write().await.take();
+        if let Some(local) = local {
             local.shutdown().await;
         }
-        if let Some(soloist) = self.soloist.write().await.take() {
+        let soloist = self.soloist.write().await.take();
+        if let Some(soloist) = soloist {
             soloist.shutdown().await;
         }
     }
@@ -1402,6 +1496,7 @@ impl Engine {
         self.catalog.local.watch(self.tx.clone());
     }
     pub async fn diagnostics(&self) -> String {
+        let library_api = crate::spotify::official::description().await;
         let p = self.player.lock().await;
         let loading = p.loading.is_some();
         let error = super::protocol::clean(&p.error);
@@ -1413,6 +1508,15 @@ impl Engine {
         let queue_control = if p.external { "spotify" } else { "rspc" };
         let catalog_auth = crate::spotify::connection::description();
         let request = p.request.unwrap_or(0);
+        let timing = p
+            .last_spotify_start
+            .map_or_else(String::new, |(setup, load)| {
+                format!(
+                    "last_spotify_setup_ms: {}\nlast_spotify_load_ms: {}\n",
+                    setup.as_millis(),
+                    load.as_millis()
+                )
+            });
         drop(p);
         let n = self.soloist.read().await;
         let detail = n
@@ -1426,15 +1530,13 @@ impl Engine {
             .as_ref()
             .map(|p| p.diagnostics())
             .unwrap_or_else(|| "mpd_connected: 0\n".into());
+        let requests = crate::spotify::client::diagnostics();
+        let gx = self.gx.diagnostics();
         format!(
-            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nplayer_request: {request}\nloading: {}\n{}{local}error: {error}\n",
+            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{timing}{}{local}{requests}{gx}error: {error}\n",
             u8::from(loading),
             detail
         )
-    }
-    #[cfg(test)]
-    async fn soloist_event(&self, epoch: u64, event: AudioEvent) -> Result<()> {
-        self.audio_event(Backend::Spotify, epoch, event).await
     }
 }
 

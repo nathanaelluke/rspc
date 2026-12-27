@@ -1,4 +1,5 @@
 mod catalog;
+mod crossfade;
 mod engine;
 mod filter;
 mod gx;
@@ -16,6 +17,8 @@ use std::{
 };
 use tokio::{net::UnixListener, task::JoinSet};
 pub struct DaemonOptions {
+    /// An explicit config also supplies the fallback top-level MPD settings.
+    /// Otherwise use rspc's config and look for those settings in rmpc's.
     pub config: Option<PathBuf>,
     pub socket: PathBuf,
     pub queue: PathBuf,
@@ -154,25 +157,38 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     let engine = engine::Engine::new(options.demo, options.queue, tx).await?;
+    let config = options
+        .config
+        .clone()
+        .unwrap_or_else(|| crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"));
     if let Err(error) = engine
         .catalog
-        .playlist_settings
+        .settings
         .lock()
         .unwrap()
-        .configure(options.config)
+        .configure(Some(config))
     {
         // The interface explains config errors. Music must still play, and the
-        // exclusions load as soon as the file is fixed.
-        log::warn!("playlist exclusions are off until the config is fixed: {error:#}");
+        // settings load as soon as the file is fixed.
+        log::warn!("the config is not used until it is fixed: {error:#}");
     }
+    {
+        let settings = engine.catalog.settings.lock().unwrap();
+        engine
+            .catalog
+            .local
+            .configure(&settings.mpd, options.config.as_deref());
+        engine.gx.configure(settings.gx);
+    }
+    // Finish migration before clients or periodic saves can change the queue.
+    engine.gx_reunite().await;
     if !options.demo {
         engine.watch_local();
         let mixer = Arc::clone(&engine);
         tasks.spawn(async move {
             mixer.seed_volume().await;
         });
-    }
-    if !options.demo {
+
         let catalog = Arc::clone(&engine.catalog);
         let notify = Arc::clone(&engine);
         tasks.spawn(async move {
@@ -190,6 +206,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
+                catalog.trim_memory().await;
                 tokio::time::sleep(Duration::from_secs(15 * 60)).await;
                 // The cache is prepared. Without an interface, nobody would see
                 // newer data, so wait for one instead of polling Spotify.
@@ -211,8 +228,16 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 }
             }
         });
-    }
-    if !options.demo {
+
+        let catalog = Arc::clone(&engine.catalog);
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(5 * 60));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                clock.tick().await;
+                catalog.trim_memory().await;
+            }
+        });
         let catalog = Arc::clone(&engine.catalog);
         tasks.spawn(async move {
             let mut clock = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -239,9 +264,24 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 log::warn!("audio setup: {e}");
             }
         });
+        let fader = Arc::clone(&engine);
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(1));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                clock.tick().await;
+                fader.prepare_crossfade().await;
+            }
+        });
     }
-    tasks.spawn(Arc::clone(&engine).gx_feeder());
-    tasks.spawn(Arc::clone(&engine).gx_mapper());
+    tasks.spawn(gx::keep_running(
+        Arc::clone(&engine),
+        engine::Engine::gx_feeder,
+    ));
+    tasks.spawn(gx::keep_running(
+        Arc::clone(&engine),
+        engine::Engine::gx_mapper,
+    ));
     let mut shutdown = engine.shutdown.subscribe();
     let persist = Arc::clone(&engine);
     let (persist_stop, mut persist_end) = tokio::sync::oneshot::channel::<()>();
@@ -252,7 +292,9 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 _ = &mut persist_end => break,
                 _ = clock.tick() => {
                     if let Err(error) = persist.flush().await {
-                        log::error!("saving queue: {error}");
+                        log::error!("saving the session: {error:#}");
+                        // A full disk must not get a log line every 250 ms.
+                        clock.reset_after(Duration::from_secs(5));
                     }
                 }
             }
@@ -347,9 +389,11 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     while tasks.join_next().await.is_some() {}
     let _ = persist_stop.send(());
     let _ = persistence.await;
-    engine.stop().await;
+    // An interrupted task may not have announced its change. Save before the
+    // players stop, which can outlast the patience of whoever ends the daemon.
     engine.mark_dirty();
     let saved = engine.flush().await;
+    engine.stop().await;
     engine.shutdown_audio().await;
     drop(listener);
     drop(socket);
@@ -364,7 +408,7 @@ mod startup_socket_tests {
 
     fn options(dir: &Path, socket: &str) -> DaemonOptions {
         DaemonOptions {
-            config: None,
+            config: Some(dir.join("config.ron")),
             socket: dir.join(socket),
             queue: dir.join(format!("{socket}.json")),
             demo: true,

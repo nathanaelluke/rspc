@@ -1,15 +1,9 @@
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 
 use crate::mpd::{FromMpd, LineHandled, errors::MpdError};
 
-#[derive(Debug, Default, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Default, IntoIterator)]
 pub struct MpdList(pub Vec<String>);
-
-impl From<Vec<String>> for MpdList {
-    fn from(value: Vec<String>) -> Self {
-        MpdList(value)
-    }
-}
 
 impl FromMpd for MpdList {
     fn next_internal(&mut self, _key: &str, value: String) -> Result<LineHandled, MpdError> {

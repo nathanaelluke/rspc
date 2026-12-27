@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
 
@@ -16,7 +15,6 @@ use crate::{
     mpd::{commands::Status, version::Version},
     shared::{
         events::{AppEvent, ClientRequest, WorkRequest},
-        ipc::ipc_stream::IpcStream,
         keys::KeyResolver,
         lrc::LrcIndex,
         ring_vec::RingVec,
@@ -24,14 +22,6 @@ use crate::{
     },
     ui::input::InputManager,
 };
-
-pub mod mpd_client;
-
-#[fixture]
-pub fn ipc_stream() -> IpcStream {
-    let pair = UnixStream::pair().expect("UnixStream pair should not fail");
-    pair.0.into()
-}
 
 #[fixture]
 pub fn status() -> Status {
@@ -63,7 +53,6 @@ pub fn ctx(
 
     let scheduler = Scheduler::new((app_event_channel.0.clone(), unbounded().0));
     let key_resolver = KeyResolver::new(&config);
-    Box::leak(Box::new(app_event_channel.1.clone()));
     Ctx {
         ytdlp_manager: YtDlpManager::new(work_request_channel.0.clone()),
         mpd_version: Version::new(1, 0, 0),
@@ -72,7 +61,8 @@ pub fn ctx(
         queue: Vec::default(),
         stickers: HashMap::new(),
         active_tab: TabName::from("test_tab"),
-        app_event_sender: app_event_channel.0.clone(),
+        app_event_sender: app_event_channel.0,
+        _fixture_receiver: Some(app_event_channel.1),
         work_sender: work_request_channel.0.clone(),
         client_request_sender: client_request_channel.0.clone(),
         supported_commands: HashSet::new(),

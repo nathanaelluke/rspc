@@ -7,6 +7,8 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol
       (lib.fileset.difference ../../crates (lib.fileset.maybeMissing ../../crates/rspc-ui/target))
+      # Both configuration parsers test examples from the documentation.
+      (lib.fileset.difference ../../website/src/content/docs ../../website/src/content/docs/assets)
       ../../config ../../assets ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
       ../../packaging/aur ../../packaging/soloist-sources.json ../../packaging/rspc.service

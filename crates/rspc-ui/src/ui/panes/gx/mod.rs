@@ -1,5 +1,5 @@
-//! GX: a galaxy of songs you know and songs you have never heard, and the way
-//! that the rspc player takes through it.
+//! GX: a galaxy of songs you know and songs you have never heard, from which the
+//! rspc player adds songs to the queue.
 mod form;
 mod look;
 mod map;
@@ -17,16 +17,22 @@ use self::{
 use super::Pane;
 use crate::{
     MpdQueryResult,
-    config::{keys::CommonAction, tabs::PaneType},
+    config::{
+        keys::{CommonAction, GxActions},
+        tabs::PaneType,
+    },
     ctx::Ctx,
     mpd::{
-        commands::gx::{GxSession, GxStars},
+        commands::{
+            State,
+            gx::{GxRegion, GxSession, GxStars},
+        },
         mpd_client::MpdClient,
     },
     shared::{
         events::AppEvent,
         keys::ActionEvent,
-        macros::status_warn,
+        macros::{status_info, status_warn},
         mouse_event::{MouseEvent, MouseEventKind},
     },
     ui::{
@@ -37,22 +43,37 @@ use crate::{
 
 const SESSION: &str = "gx_session";
 const STARS: &str = "gx_stars";
-/// Time between the pictures of a turning galaxy.
-const FRAME: Duration = Duration::from_millis(33);
 /// Columns of the form next to the map.
-const FORM: u16 = 32;
+const FORM: u16 = 36;
 /// Too narrow for a map next to the form.
-const NARROW: u16 = 74;
+const NARROW: u16 = 78;
+
+/// The daemon keeps this many characters of a box.
+const MAX_TEXT: usize = 200;
 
 #[derive(Debug)]
 pub struct GxPane {
     session: GxSession,
     map: Map,
-    form: Form,
-    /// The box that was changed last; a problem with it is told once.
-    changed: Option<&'static str>,
     view: View,
+    form: Form,
+    /// The box that was changed last and its text; a problem with it is told once.
+    changed: Option<(&'static str, String)>,
     form_area: Rect,
+    /// When the map moves on.
+    next: Option<Instant>,
+}
+
+/// Whether to wake up after this time. Not if that happens before anyway:
+/// everything that draws the map would otherwise start one more timer that
+/// never ends.
+fn wake(next: &mut Option<Instant>, now: Instant, time: Duration) -> bool {
+    let due = now + time;
+    let wake = next.is_none_or(|next| next <= now || next > due);
+    if wake {
+        *next = Some(due);
+    }
+    wake
 }
 
 impl GxPane {
@@ -60,15 +81,16 @@ impl GxPane {
         Self {
             session: GxSession::default(),
             map: Map::new(),
+            view: ctx.config.gx.view,
             form: Form::new(ctx),
             changed: None,
-            view: View::default(),
             form_area: Rect::default(),
+            next: None,
         }
     }
 
     pub fn owns_input_buffer(&self, id: BufferId) -> bool {
-        self.form.fields().any(|field| field.buffer == id)
+        self.form.owns(id)
     }
 
     fn supported(ctx: &Ctx) -> bool {
@@ -85,9 +107,9 @@ impl GxPane {
         }
     }
 
-    fn send(ctx: &Ctx, action: &'static str) {
+    fn send(ctx: &Ctx, action: &'static str, args: &'static [&'static str]) {
         if Self::supported(ctx) {
-            ctx.command(move |client| Ok(client.gx(action, &[])?));
+            ctx.command(move |client| Ok(client.gx(action, args)?));
         }
     }
 
@@ -97,14 +119,14 @@ impl GxPane {
         let known = self.session.inputs.entry(name.to_owned()).or_default();
         if *known != value && Self::supported(ctx) {
             known.clone_from(&value);
-            self.changed = Some(name);
+            self.changed = Some((name, value.clone()));
             ctx.command(move |client| Ok(client.gx("set", &[name, &value])?));
         }
     }
 
     fn commit(&mut self, ctx: &Ctx) {
         if let Row::Field(field) = self.form.focused() {
-            let (name, value) = (field.name, ctx.input.value(field.buffer));
+            let (name, value) = (field.name, field.value(ctx));
             self.set(name, &value, ctx);
         }
     }
@@ -117,48 +139,68 @@ impl GxPane {
         }
     }
 
+    fn reset(&mut self, ctx: &Ctx) {
+        let names: Vec<_> = self.form.fields().map(|field| field.name).collect();
+        for name in names {
+            self.set(name, "", ctx);
+        }
+        self.form.fill(ctx, &self.session);
+    }
+
     fn activate(&mut self, ctx: &Ctx) {
+        if let Some(buffer) = self.form.buffer() {
+            ctx.input.insert_mode(buffer);
+            return;
+        }
         match self.form.focused() {
-            Row::Field(field) => ctx.input.insert_mode(field.buffer),
-            Row::View => self.view = self.view.next(),
-            Row::Button(Action::Toggle) => {
-                Self::send(ctx, if self.session.on { "stop" } else { "start" });
+            Row::Button(Action::Add) => {
+                Self::send(ctx, "add", &[]);
+                status_info!("Adding songs to the queue");
             }
-            Row::Button(Action::Next) if self.session.on => Self::send(ctx, "next"),
-            Row::Button(Action::Next) => status_warn!("Start GX to get a batch"),
-            Row::Button(Action::Reset) => {
-                let names: Vec<_> = self.form.fields().map(|field| field.name).collect();
-                for name in names {
-                    self.set(name, "", ctx);
-                }
-                self.form.fill(ctx, &self.session);
+            Row::Button(Action::Endless) => {
+                Self::send(
+                    ctx,
+                    "endless",
+                    if self.session.endless { &["0"] } else { &["1"] },
+                );
             }
-            Row::Rule => {}
+            Row::Button(Action::Reset) => self.reset(ctx),
+            Row::View => self.view = self.view.step(true),
+            Row::Field(_) | Row::Rule => {}
         }
     }
 
-    /// Add the name of a region to the genres, or take it out again.
-    fn toggle_region(&mut self, name: &str, ctx: &Ctx) {
-        let sounds = self
-            .session
-            .inputs
-            .get("sound")
-            .cloned()
-            .unwrap_or_default();
-        let mut sounds: Vec<_> = sounds
+    /// Type what asks for a region, or take it out again.
+    fn toggle(&mut self, region: &GxRegion, ctx: &Ctx) {
+        if region.input == "sound" {
+            self.toggle_genre(&region.text, ctx);
+            return;
+        }
+        let field = self.form.fields().find(|field| field.name == region.input);
+        if let Some(name) = field.map(|field| field.name) {
+            let asked = map::asked(&self.session, region);
+            self.set(name, if asked { "" } else { &region.text }, ctx);
+            self.form.fill(ctx, &self.session);
+        }
+    }
+
+    /// Add this name to the genres, or take it out again.
+    fn toggle_genre(&mut self, name: &str, ctx: &Ctx) {
+        let genres = self.session.inputs.get("sound").cloned();
+        let genres = genres.unwrap_or_default();
+        let mut genres: Vec<_> = genres
             .split([',', ';'])
             .map(str::trim)
             .filter(|item| !item.is_empty())
-            .map(ToOwned::to_owned)
             .collect();
-        let count = sounds.len();
-        sounds.retain(|item| !map::has(item, name));
-        if sounds.len() == count {
-            sounds.push(name.to_owned());
+        let count = genres.len();
+        genres.retain(|item| !map::has(item, name));
+        if genres.len() == count {
+            genres.push(name);
         }
-        self.set("sound", &sounds.join(", "), ctx);
+        let genres = genres.join(", ");
+        self.set("sound", &genres, ctx);
         self.form.fill(ctx, &self.session);
-        self.form.focus("sound");
     }
 
     fn act(&mut self, action: &CommonAction, ctx: &Ctx) -> bool {
@@ -173,9 +215,15 @@ impl GxPane {
                     self.activate(ctx);
                 }
             }
+            CommonAction::Left | CommonAction::Right => {
+                if !matches!(self.form.focused(), Row::View) {
+                    return false;
+                }
+                self.view = self.view.step(matches!(action, CommonAction::Right));
+            }
             CommonAction::Delete => {
-                if let Row::Field(field) = self.form.focused() {
-                    ctx.input.clear_buffer(field.buffer);
+                if let Some(buffer) = self.form.buffer() {
+                    ctx.input.clear_buffer(buffer);
                     self.commit(ctx);
                 }
             }
@@ -220,20 +268,27 @@ impl Pane for GxPane {
             .iter()
             .filter(|pick| Some(pick.batch) == batch)
             .collect();
-        let moving = self.map.render(
+        let now = Instant::now();
+        let speed = ctx.config.gx.rotation_speed;
+        let again = self.map.render(
             map,
             buf,
             &Scene {
                 session: &self.session,
                 batch: &batch,
                 playing,
+                // A galaxy that stands still has no reason to be drawn again.
+                lively: ctx.status.state == State::Play && speed > 0.0,
+                speed,
                 view: self.view,
                 look: &look,
-                now: Instant::now(),
+                now,
             },
         );
-        if moving {
-            ctx.scheduler.schedule(FRAME, |(events, _)| {
+        if let Some(time) = again
+            && wake(&mut self.next, now, time)
+        {
+            ctx.scheduler.schedule(time, |(events, _)| {
                 events.send(AppEvent::RequestRender)?;
                 Ok(())
             });
@@ -283,13 +338,14 @@ impl Pane for GxPane {
                     return Ok(());
                 };
                 // An answer from before the change says nothing about it.
-                let arrived = self
-                    .changed
-                    .is_some_and(|name| session.inputs.get(name) == self.session.inputs.get(name));
+                let arrived = self.changed.as_ref().is_some_and(|(name, value)| {
+                    let received = session.inputs.get(*name).map_or("", String::as_str);
+                    value.chars().take(MAX_TEXT).eq(received.chars())
+                });
                 self.session = *session;
                 self.form.fill(ctx, &self.session);
                 if arrived
-                    && let Some(name) = self.changed.take()
+                    && let Some((name, _)) = self.changed.take()
                     && let Some(problem) = self.session.problems.get(name)
                 {
                     status_warn!("{problem}");
@@ -323,6 +379,18 @@ impl Pane for GxPane {
     }
 
     fn handle_action(&mut self, event: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
+        if Self::supported(ctx)
+            && let Some(action) = event.claim_gx().copied()
+        {
+            match action {
+                GxActions::Reset => self.reset(ctx),
+                GxActions::NextView | GxActions::PreviousView => {
+                    self.view = self.view.step(action == GxActions::NextView);
+                }
+            }
+            ctx.render()?;
+            return Ok(());
+        }
         let Some(action) = event.claim_common().cloned() else {
             return Ok(());
         };
@@ -347,10 +415,14 @@ impl Pane for GxPane {
                     if double {
                         self.activate(ctx);
                     }
-                } else if !double
-                    && let Some(name) = self.map.name_at(event.into()).map(ToOwned::to_owned)
-                {
-                    self.toggle_region(&name, ctx);
+                } else if !double {
+                    let at = event.into();
+                    if let Some(region) = self.map.name_at(at).cloned() {
+                        self.toggle(&region, ctx);
+                    } else if let Some(region) = self.map.region_at(at).map(ToOwned::to_owned) {
+                        let view = self.map.view().id();
+                        ctx.command(move |client| Ok(client.gx("play", &[view, &region])?));
+                    }
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp

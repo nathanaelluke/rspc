@@ -28,27 +28,27 @@ impl Default for LevelStylesFile {
             trace: StyleFile {
                 fg: Some("magenta".to_string()),
                 bg: Some("black".to_string()),
-                modifiers: None,
+                ..Default::default()
             },
             debug: StyleFile {
                 fg: Some("light_green".to_string()),
                 bg: Some("black".to_string()),
-                modifiers: None,
+                ..Default::default()
             },
             warn: StyleFile {
                 fg: Some("yellow".to_string()),
                 bg: Some("black".to_string()),
-                modifiers: None,
+                ..Default::default()
             },
             error: StyleFile {
                 fg: Some("red".to_string()),
                 bg: Some("black".to_string()),
-                modifiers: None,
+                ..Default::default()
             },
             info: StyleFile {
                 fg: Some("blue".to_string()),
                 bg: Some("black".to_string()),
-                modifiers: None,
+                ..Default::default()
             },
         }
     }

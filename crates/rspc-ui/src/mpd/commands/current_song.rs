@@ -5,7 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::metadata_tag::MetadataTag;
-use crate::mpd::{FromMpd, LineHandled, ParseErrorExt, errors::MpdError};
+use crate::mpd::{
+    FromMpd, LineHandled, ParseErrorExt, audio_field, errors::MpdError, parse_duration,
+};
 
 #[derive(Default, Serialize, PartialEq, Eq, Clone)]
 pub struct Song {
@@ -25,33 +27,19 @@ impl Song {
     }
 
     pub fn samplerate(&self) -> Option<u32> {
-        self.metadata.get("format").and_then(|audio| {
-            audio
-                .first()
-                .split(':')
-                .next()
-                .and_then(|rate_str| rate_str.parse().ok())
-        })
+        self.audio_field(0)
     }
 
     pub fn bits(&self) -> Option<u32> {
-        self.metadata.get("format").and_then(|audio| {
-            audio
-                .first()
-                .split(':')
-                .nth(1)
-                .and_then(|bits_str| bits_str.parse().ok())
-        })
+        self.audio_field(1)
     }
 
     pub fn channels(&self) -> Option<u32> {
-        self.metadata.get("format").and_then(|audio| {
-            audio
-                .first()
-                .split(':')
-                .nth(2)
-                .and_then(|channels_str| channels_str.parse().ok())
-        })
+        self.audio_field(2)
+    }
+
+    fn audio_field(&self, index: usize) -> Option<u32> {
+        audio_field(self.metadata.get("format")?.first(), index)
     }
 }
 
@@ -75,7 +63,7 @@ impl FromMpd for Song {
             "file" => self.file = value,
             "id" => self.id = value.parse().logerr(key, &value)?,
             "duration" => {
-                self.duration = Some(Duration::from_secs_f64(value.parse().logerr(key, &value)?));
+                self.duration = Some(parse_duration(key, &value)?);
             }
             "time" => {} // deprecated or ignored
             "last-modified" => {

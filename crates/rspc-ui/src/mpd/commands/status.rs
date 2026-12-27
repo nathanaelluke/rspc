@@ -4,7 +4,9 @@ use anyhow::anyhow;
 use serde::Serialize;
 
 use super::Volume;
-use crate::mpd::{FromMpd, LineHandled, ParseErrorExt, errors::MpdError};
+use crate::mpd::{
+    FromMpd, LineHandled, ParseErrorExt, audio_field, errors::MpdError, parse_duration,
+};
 
 #[derive(Debug, Serialize, Default, Clone)]
 pub struct Status {
@@ -49,30 +51,15 @@ pub struct Status {
 
 impl Status {
     pub fn samplerate(&self) -> Option<u32> {
-        self.audio.as_ref().and_then(|audio| {
-            audio
-                .split(':')
-                .next()
-                .and_then(|rate_str| rate_str.parse().ok())
-        })
+        audio_field(self.audio.as_deref()?, 0)
     }
 
     pub fn bits(&self) -> Option<u32> {
-        self.audio.as_ref().and_then(|audio| {
-            audio
-                .split(':')
-                .nth(1)
-                .and_then(|bits_str| bits_str.parse().ok())
-        })
+        audio_field(self.audio.as_deref()?, 1)
     }
 
     pub fn channels(&self) -> Option<u32> {
-        self.audio.as_ref().and_then(|audio| {
-            audio
-                .split(':')
-                .nth(2)
-                .and_then(|channels_str| channels_str.parse().ok())
-        })
+        audio_field(self.audio.as_deref()?, 2)
     }
 }
 
@@ -96,9 +83,9 @@ impl FromMpd for Status {
             "songid" => self.songid = Some(value.parse().logerr(key, &value)?),
             "nextsong" => self.nextsong = Some(value.parse().logerr(key, &value)?),
             "nextsongid" => self.nextsongid = Some(value.parse().logerr(key, &value)?),
-            "elapsed" => self.elapsed = Duration::from_secs_f32(value.parse().logerr(key, &value)?),
+            "elapsed" => self.elapsed = parse_duration(key, &value)?,
             "duration" => {
-                self.duration = Duration::from_secs_f32(value.parse().logerr(key, &value)?);
+                self.duration = parse_duration(key, &value)?;
             }
             "bitrate" if value != "0" => self.bitrate = Some(value.parse().logerr(key, &value)?),
             "xfade" => self.xfade = Some(value.parse().logerr(key, &value)?),
@@ -128,12 +115,10 @@ pub enum State {
     Pause,
 }
 
-#[derive(Debug, Serialize, Default, Clone, Copy, strum::AsRefStr)]
+#[derive(Debug, Serialize, Default, Clone, Copy, strum::Display)]
 pub enum OnOffOneshot {
-    #[strum(serialize = "On")]
     On,
     #[default]
-    #[strum(serialize = "Off")]
     Off,
     #[strum(serialize = "OS")]
     Oneshot,
@@ -162,21 +147,6 @@ impl OnOffOneshot {
             OnOffOneshot::Off => "0",
             OnOffOneshot::Oneshot => "oneshot",
         }
-    }
-}
-
-impl std::fmt::Display for OnOffOneshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                OnOffOneshot::On => "On",
-                OnOffOneshot::Off => "Off",
-                OnOffOneshot::Oneshot => "OS",
-            }
-        )?;
-        Ok(())
     }
 }
 

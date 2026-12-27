@@ -31,10 +31,10 @@ fn songs<'a>(tracks: impl IntoIterator<Item = &'a TrackInfo>) -> Info {
     let mut albums = HashSet::new();
     let mut genres = HashSet::new();
     let mut count = 0;
-    let mut duration_ms = 0;
+    let mut duration_ms = 0_u64;
     for track in tracks {
         count += 1;
-        duration_ms += track.duration_ms;
+        duration_ms = duration_ms.saturating_add(track.duration_ms);
         artists.extend(&track.artists);
         albums.insert(&track.album);
         genres.extend(&track.genres);
@@ -249,7 +249,7 @@ impl Catalog {
                 self.browse_people(path).await?.0.len(),
             )),
             _ if path.starts_with("Artists/") => {
-                Box::pin(self.selection_info("artist", &path[8..])).await
+                Box::pin(self.selection_info("artist", &path["Artists/".len()..])).await
             }
             _ if path.starts_with("rspc://catalog/") => {
                 let (directories, tracks) = self.browse_catalog(path).await?;

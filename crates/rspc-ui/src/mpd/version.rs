@@ -2,7 +2,7 @@ use std::{fmt::Display, str::FromStr};
 
 use super::errors::MpdError;
 
-#[derive(Eq, PartialEq, Debug, Clone, Copy)]
+#[derive(Eq, PartialEq, Ord, PartialOrd, Debug, Clone, Copy)]
 pub struct Version {
     pub major: u8,
     pub minor: u8,
@@ -30,35 +30,21 @@ impl FromStr for Version {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.trim().split('.');
-        let major = parts.next().ok_or(MpdError::Parse(format!(
-            "Cannot parse major version from '{s}'"
-        )))?;
-        let minor = parts.next().ok_or(MpdError::Parse(format!(
-            "Cannot parse minor version from '{s}'"
-        )))?;
-        let patch = parts.next().ok_or(MpdError::Parse(format!(
-            "Cannot parse patch version from '{s}'"
-        )))?;
+        let mut number = |name| {
+            Ok::<_, MpdError>(
+                parts
+                    .next()
+                    .ok_or_else(|| {
+                        MpdError::Parse(format!("Cannot parse {name} version from '{s}'"))
+                    })?
+                    .parse::<u8>()?,
+            )
+        };
         Ok(Self {
-            major: major.parse()?,
-            minor: minor.parse()?,
-            patch: patch.parse()?,
+            major: number("major")?,
+            minor: number("minor")?,
+            patch: number("patch")?,
         })
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.major
-            .cmp(&other.major)
-            .then(self.minor.cmp(&other.minor))
-            .then(self.patch.cmp(&other.patch))
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -68,34 +54,14 @@ mod tests {
     use crate::mpd::version::Version;
 
     #[test]
-    fn test_version_eq() {
-        let version_1: Version = "0.22.0".parse().unwrap();
-        let version_2: Version = "0.22.0".parse().unwrap();
-
-        assert_eq!(version_1, version_2);
-    }
-
-    #[test]
-    fn test_version_major() {
-        let version_1: Version = "1.23.0".parse().unwrap();
-        let version_2: Version = "0.28.0".parse().unwrap();
-
-        assert!(version_1 > version_2);
-    }
-
-    #[test]
-    fn test_version_minor() {
-        let version_1: Version = "0.23.0".parse().unwrap();
-        let version_2: Version = "0.22.0".parse().unwrap();
-
-        assert!(version_1 > version_2);
-    }
-
-    #[test]
-    fn test_version_patch() {
-        let version_1: Version = "0.22.1".parse().unwrap();
-        let version_2: Version = "0.22.0".parse().unwrap();
-
-        assert!(version_1 > version_2);
+    fn versions_are_ordered_by_their_most_significant_part() {
+        for (older, newer) in [
+            ("0.28.0", "1.23.0"),
+            ("0.22.9", "0.23.0"),
+            ("0.22.0", "0.22.1"),
+        ] {
+            assert!(older.parse::<Version>().unwrap() < newer.parse().unwrap());
+        }
+        assert!("0.23".parse::<Version>().is_err());
     }
 }

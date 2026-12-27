@@ -110,12 +110,7 @@ pub fn theme_paths(
         return vec![path.to_path_buf()];
     }
 
-    let config_dir = config_path.parent().unwrap_or_else(|| {
-        panic!(
-            "Expected config path to have parent directory. Path: '{}'",
-            config_path.display()
-        )
-    });
+    let config_dir = config_path.parent().unwrap_or(Path::new(""));
 
     vec![
         config_dir.join("themes").join(format!("{theme_name}.ron")),
@@ -127,7 +122,7 @@ pub fn theme_paths(
 }
 
 #[cfg(test)]
-mod privacy_tests {
+mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 

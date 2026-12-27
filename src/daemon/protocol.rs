@@ -2,10 +2,11 @@
 use super::{
     engine::Engine,
     filter,
-    queue::{Entry, Queue},
+    queue::{Entry, InvalidArgument, MissingQueueId, Queue},
 };
+use crate::playback::Backend;
 use anyhow::{Context, Result, bail, ensure};
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -33,37 +34,14 @@ impl std::fmt::Display for MissingArtwork {
 }
 impl std::error::Error for MissingArtwork {}
 
-#[derive(Debug)]
-struct InvalidArgument(&'static str);
-impl std::fmt::Display for InvalidArgument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl std::error::Error for InvalidArgument {}
-
 fn failure(command: &str, index: usize, error: &anyhow::Error) -> String {
     let code = if error.is::<UnknownCommand>() {
         5
-    } else if error.is::<super::queue::MissingQueueId>() || error.is::<MissingArtwork>() {
+    } else if error.is::<MissingQueueId>() || error.is::<MissingArtwork>() {
         50
     } else if error.is::<InvalidArgument>()
         || error.is::<std::num::ParseIntError>()
         || error.is::<std::num::ParseFloatError>()
-        || error.chain().any(|cause| {
-            matches!(
-                cause.to_string().as_str(),
-                "missing command argument"
-                    | "queue position out of range"
-                    | "queue position is too large"
-                    | "queue index out of range"
-                    | "queue range out of bounds"
-                    | "cannot move the current song relative to itself"
-                    | "invalid shuffle range"
-                    | "invalid playlist save mode"
-                    | "invalid playlist range"
-            )
-        })
     {
         2
     } else {
@@ -73,6 +51,10 @@ fn failure(command: &str, index: usize, error: &anyhow::Error) -> String {
         "ACK [{code}@{index}] {{{command}}} {}\n",
         clean(&format!("{error:#}"))
     )
+}
+
+fn unparsable(index: usize, error: &anyhow::Error) -> String {
+    format!("ACK [2@{index}] {{}} {}\n", clean(&error.to_string()))
 }
 
 const COMMANDS: &[&str] = &[
@@ -87,9 +69,9 @@ const COMMANDS: &[&str] = &[
     "rspc_gx",
     "rspc_gx_stars",
     "rspc_gx_set",
-    "rspc_gx_start",
-    "rspc_gx_stop",
-    "rspc_gx_next",
+    "rspc_gx_add",
+    "rspc_gx_endless",
+    "rspc_gx_play",
     "rspc_gx_reload",
     "rspc_diagnostics",
     "rspc_pair",
@@ -102,6 +84,7 @@ const COMMANDS: &[&str] = &[
     "notcommands",
     "binarylimit",
     "tagtypes",
+    "stringnormalization",
     "status",
     "stats",
     "currentsong",
@@ -135,6 +118,7 @@ const COMMANDS: &[&str] = &[
     "random",
     "single",
     "consume",
+    "crossfade",
     "idle",
     "noidle",
     "list",
@@ -180,12 +164,14 @@ const MAX_BINARY_LIMIT: usize = 8_400_896;
 
 struct ClientState {
     binary_limit: usize,
+    ignore_diacritics: bool,
 }
 
 impl ClientState {
     fn new() -> Self {
         Self {
             binary_limit: super::local::DEFAULT_BINARY_LIMIT,
+            ignore_diacritics: false,
         }
     }
 
@@ -201,15 +187,36 @@ impl ClientState {
             self.binary_limit = limit;
             return Ok(Vec::new());
         }
-        let reply = execute_command(engine, args, self.binary_limit).await?;
-        if matches!(args[0].as_str(), "albumart" | "readpicture") {
-            limit_binary_response(reply, self.binary_limit)
-        } else {
-            Ok(reply)
+        if args[0] == "stringnormalization" {
+            return self.string_normalization(&args[1..]);
         }
+        execute_command(engine, args, self).await
+    }
+
+    /// Which differences between letters a search ignores.
+    fn string_normalization(&mut self, args: &[String]) -> Result<Vec<u8>> {
+        const NAME: &str = "strip_diacritics";
+        let Some((action, names)) = args.split_first() else {
+            let enabled = self.ignore_diacritics.then_some(NAME);
+            return Ok(fields("stringnormalization: ", enabled).into_bytes());
+        };
+        let enable = match action.as_str() {
+            "available" => return Ok(fields("stringnormalization: ", [NAME]).into_bytes()),
+            "all" | "enable" => true,
+            "clear" | "disable" => false,
+            _ => return Err(InvalidArgument("unknown sub command").into()),
+        };
+        if matches!(action.as_str(), "enable" | "disable")
+            && (names.is_empty() || names.iter().any(|name| name != NAME))
+        {
+            return Err(InvalidArgument("unknown string normalization").into());
+        }
+        self.ignore_diacritics = enable;
+        Ok(Vec::new())
     }
 }
 
+/// MPD's own binary limit cannot be set as low as a client may ask.
 fn limit_binary_response(reply: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
     let mut start = 0;
     while let Some(end) = reply[start..].iter().position(|&byte| byte == b'\n') {
@@ -238,11 +245,12 @@ fn limit_binary_response(reply: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
 struct CommandList {
     separators: bool,
     bytes: usize,
-    commands: Vec<Vec<String>>,
+    /// A line that cannot be parsed fails only when its turn comes.
+    commands: Vec<Result<Vec<String>>>,
 }
 
 impl CommandList {
-    fn push(&mut self, args: Vec<String>, bytes: usize) -> Result<()> {
+    fn push(&mut self, args: Result<Vec<String>>, bytes: usize) -> Result<()> {
         ensure!(
             self.commands.len() < MAX_COMMAND_LIST_LENGTH
                 && self.bytes + bytes <= MAX_COMMAND_LIST_BYTES,
@@ -254,13 +262,15 @@ impl CommandList {
     }
 }
 
-async fn read_command(read: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<usize> {
+/// Read one line. Returns false at the end of the stream, where an unfinished
+/// line must not run: `delete 1` may have been the start of `delete 12`.
+async fn read_command(read: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<bool> {
     // Keep partial bytes in `line` when an idle event cancels the read. Limit
     // the read itself so a missing newline cannot grow the buffer indefinitely.
     let remaining = MAX_COMMAND_BYTES.saturating_sub(line.len()) + 1;
-    let bytes = read.take(remaining as u64).read_until(b'\n', line).await?;
+    read.take(remaining as u64).read_until(b'\n', line).await?;
     ensure!(line.len() <= MAX_COMMAND_BYTES, "command too long");
-    Ok(bytes)
+    Ok(line.ends_with(b"\n"))
 }
 
 pub fn words(line: &str) -> Result<Vec<String>> {
@@ -300,42 +310,88 @@ pub fn words(line: &str) -> Result<Vec<String>> {
 pub fn clean(value: &str) -> String {
     value.replace(['\n', '\r', '\0'], " ")
 }
+fn append_field(reply: &mut String, prefix: &str, value: &str) {
+    reply.push_str(prefix);
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if matches!(byte, b'\n' | b'\r' | 0) {
+            // These single-byte characters are always UTF-8 boundaries.
+            reply.push_str(&value[start..i]);
+            reply.push(' ');
+            start = i + 1;
+        }
+    }
+    reply.push_str(&value[start..]);
+    reply.push('\n');
+}
+
+fn fields(prefix: &str, values: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut reply = String::new();
+    for value in values {
+        append_field(&mut reply, prefix, value.as_ref());
+    }
+    reply
+}
+
 pub fn song(entry: &Entry, position: Option<usize>) -> String {
+    let mut reply = String::with_capacity(256);
+    append_song(&mut reply, entry, position);
+    reply
+}
+
+/// Encode directly into the shared response buffer, including for large queues.
+fn append_song(s: &mut String, entry: &Entry, position: Option<usize>) {
     let t = &entry.track;
-    let mut s = format!(
-        "file: {}\nTitle: {}\nAlbum: {}\nTrack: {}\nDate: {}\nTime: {}\nduration: {:.3}\n",
-        clean(t.uri.as_deref().unwrap_or("")),
-        clean(&t.name),
-        clean(&t.album),
-        t.track_number,
-        clean(t.release_date.as_deref().unwrap_or("")),
+    append_field(s, "file: ", t.uri.as_deref().unwrap_or_default());
+    let date = t.release_date.as_deref().unwrap_or_default();
+    // An empty tag would count as known and hide what a theme shows instead.
+    for (field, value) in [
+        ("Title: ", &*t.name),
+        ("Album: ", &t.album),
+        ("Date: ", date),
+    ] {
+        if !value.is_empty() {
+            append_field(s, field, value);
+        }
+    }
+    if t.track_number > 0 {
+        writeln!(s, "Track: {}", t.track_number).unwrap();
+    }
+    writeln!(
+        s,
+        "Time: {}\nduration: {:.3}",
         t.duration_ms / 1000,
         t.duration_ms as f64 / 1000.0
-    );
+    )
+    .unwrap();
     if t.disc_number > 0 {
-        s.push_str(&format!("Disc: {}\n", t.disc_number));
+        writeln!(s, "Disc: {}", t.disc_number).unwrap();
     }
     for artist in &t.artists {
-        s.push_str(&format!("Artist: {}\n", clean(artist)));
+        append_field(s, "Artist: ", artist);
     }
     if let Some(added_at) = t.added_at {
-        s.push_str(&format!("Added: {}\n", added_at.to_rfc3339()));
+        writeln!(s, "Added: {}", added_at.to_rfc3339()).unwrap();
     }
     for genre in &t.genres {
-        s.push_str(&format!("Genre: {}\n", clean(genre)));
+        append_field(s, "Genre: ", genre);
     }
     for artist in t.album_artists() {
-        s.push_str(&format!("AlbumArtist: {}\n", clean(artist)));
+        append_field(s, "AlbumArtist: ", artist);
+    }
+    for (tag, value) in &t.tags {
+        if !tag.is_empty() && !tag.contains(['\n', '\r', '\0', ':']) {
+            append_field(s, &format!("{tag}: "), value);
+        }
     }
     if let Some(position) = position {
-        s.push_str(&format!("Pos: {position}\nId: {}\n", entry.id));
+        writeln!(s, "Pos: {position}\nId: {}", entry.id).unwrap();
     }
-    s
 }
 fn arg(args: &[String], n: usize) -> Result<&str> {
     args.get(n)
         .map(String::as_str)
-        .context("missing command argument")
+        .context(InvalidArgument("missing command argument"))
 }
 fn range(text: &str, len: usize) -> Result<(usize, usize)> {
     if let Some((start, end)) = text.split_once(':') {
@@ -347,7 +403,7 @@ fn range(text: &str, len: usize) -> Result<(usize, usize)> {
         let start: usize = text.parse()?;
         let end = start
             .checked_add(1)
-            .context("queue position is too large")?;
+            .context(InvalidArgument("queue position is too large"))?;
         Ok((start, end))
     }
 }
@@ -370,11 +426,11 @@ fn queue_range(queue: &Queue, text: &str, by_id: bool) -> Result<(usize, usize)>
 }
 async fn list_songs(engine: &Engine, tracks: Vec<crate::model::TrackInfo>) -> Vec<u8> {
     let tracks = engine.catalog.remember(tracks).await;
-    tracks
-        .into_iter()
-        .map(|track| song(&Entry { id: 0, track }, None))
-        .collect::<String>()
-        .into_bytes()
+    let mut reply = String::with_capacity(tracks.len().min(4096) * 256);
+    for track in tracks {
+        append_song(&mut reply, &Entry { id: 0, track }, None);
+    }
+    reply.into_bytes()
 }
 
 #[cfg(test)]
@@ -382,7 +438,11 @@ pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
     ClientState::new().execute(engine, args).await
 }
 
-async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) -> Result<Vec<u8>> {
+async fn execute_command(
+    engine: &Engine,
+    args: &[String],
+    client: &ClientState,
+) -> Result<Vec<u8>> {
     let command = arg(args, 0)?;
     let text = match command {
         "ping" | "password" | "noidle" => String::new(),
@@ -442,23 +502,26 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
         }
         "rspc_gx" => {
             engine.gx_wanted();
-            format!("gx: {}\n", engine.gx.snapshot())
+            format!("gx: {}\n", engine.gx.session_json())
         }
         "rspc_gx_stars" => format!("gx_stars: {}\n", engine.gx.stars()),
         "rspc_gx_set" => {
             engine.gx_set(arg(args, 1)?, arg(args, 2)?)?;
             String::new()
         }
-        "rspc_gx_start" => {
-            engine.gx_start().await;
+        "rspc_gx_add" => {
+            let count = args.get(1).map(|count| count.parse()).transpose()?;
+            engine.gx_add(count).await?;
             String::new()
         }
-        "rspc_gx_stop" => {
-            engine.gx_stop().await?;
+        "rspc_gx_endless" => {
+            engine.gx_endless(arg(args, 1)? == "1").await;
             String::new()
         }
-        "rspc_gx_next" => {
-            engine.gx_next();
+        "rspc_gx_play" => {
+            engine
+                .gx_play(arg(args, 1)?, args.get(2).map_or("", String::as_str))
+                .await?;
             String::new()
         }
         "rspc_gx_reload" => {
@@ -466,7 +529,18 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             String::new()
         }
         "rspc_diagnostics" => engine.diagnostics().await,
-        "rspc_pair" => engine.prepare_audio().await?,
+        "rspc_pair" => {
+            let reply = engine.prepare_audio().await?;
+            let device = engine
+                .catalog
+                .settings
+                .lock()
+                .unwrap()
+                .player
+                .device_name
+                .clone();
+            format!("{reply}device: {}\n", clean(&device))
+        }
         "rspc_login" => engine.login_spotify().await?,
         "rspc_check_spotify" => {
             ensure!(
@@ -483,28 +557,32 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             "name: rspc\nengine: rspc\nfrontend: rspc-ui\ndemo: {}\n",
             u8::from(engine.catalog.demo)
         ),
-        "commands" => COMMANDS.iter().map(|c| format!("command: {c}\n")).collect(),
+        "commands" => fields("command: ", COMMANDS),
         "notcommands" | "channels" | "urlhandlers" => String::new(),
         "tagtypes" => {
             if args.len() == 1 {
-                [
-                    "Artist",
-                    "AlbumArtist",
-                    "Album",
-                    "Title",
-                    "Track",
-                    "Date",
-                    "Genre",
-                ]
-                .iter()
-                .map(|t| format!("tagtype: {t}\n"))
-                .collect()
+                fields(
+                    "tagtype: ",
+                    [
+                        "Artist",
+                        "AlbumArtist",
+                        "Album",
+                        "Title",
+                        "Track",
+                        "Disc",
+                        "Date",
+                        "OriginalDate",
+                        "Genre",
+                        "Composer",
+                    ],
+                )
             } else {
                 String::new()
             }
         }
         "config" => "music_directory: /rspc\n".into(),
         "status" => {
+            let format = engine.local_format();
             let p = engine.player.lock().await;
             let state = p.playback();
             let mode = if state.stopped {
@@ -535,6 +613,9 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 state.position_ms as f64 / 1000.0,
                 state.entry.as_ref().map_or(0, |e| e.track.duration_ms) as f64 / 1000.0
             );
+            if let Some(seconds) = engine.crossfade().filter(|seconds| *seconds > 0) {
+                s.push_str(&format!("xfade: {seconds}\n"));
+            }
             if let Some(i) = p.queue.cursor() {
                 s.push_str(&format!("song: {i}\nsongid: {}\n", p.queue.entries[i].id));
                 if let Some(index) = p.next_song_position(i)
@@ -542,6 +623,9 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 {
                     s.push_str(&format!("nextsong: {index}\nnextsongid: {}\n", next.id));
                 }
+            }
+            if !state.stopped && matches!(p.backend, Some(Backend::Mpd)) {
+                s.push_str(&format);
             }
             let error = Some(state.error)
                 .filter(|error| !error.is_empty())
@@ -573,35 +657,29 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
         }
         "playlistinfo" | "playlistid" | "plchanges" | "plchangesposid" => {
             let p = engine.player.lock().await;
-            let wanted = args.get(1).map(String::as_str);
-            let selected = if command == "playlistinfo" {
-                wanted
-                    .map(|v| range(v, p.queue.entries.len()))
-                    .transpose()?
-            } else {
-                None
+            let (start, end) = match args.get(1) {
+                // Every song is reported as changed, whatever version is given.
+                Some(text) if command.starts_with("playlist") => {
+                    queue_range(&p.queue, text, command == "playlistid")?
+                }
+                _ => (0, p.queue.entries.len()),
             };
-            let id = if command == "playlistid" {
-                wanted.map(str::parse::<u32>).transpose()?
-            } else {
-                None
-            };
-            p.queue
+            let entries = p
+                .queue
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(i, e)| {
-                    selected.is_none_or(|(a, b)| *i >= a && *i < b)
-                        && id.is_none_or(|id| e.id == id)
-                })
-                .map(|(i, e)| {
-                    if command == "plchangesposid" {
-                        format!("cpos: {i}\nId: {}\n", e.id)
-                    } else {
-                        song(e, Some(i))
-                    }
-                })
-                .collect()
+                .skip(start)
+                .take(end.saturating_sub(start));
+            let mut reply = String::with_capacity(entries.len().min(4096) * 256);
+            for (i, entry) in entries {
+                if command == "plchangesposid" {
+                    writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
+                } else {
+                    append_song(&mut reply, entry, Some(i));
+                }
+            }
+            reply
         }
         "add" | "addid" => {
             let tracks = engine.catalog.resolve(arg(args, 1)?).await?;
@@ -655,7 +733,10 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                         .map(|v| range(v, queue.entries.len()))
                         .transpose()?
                         .unwrap_or((0, queue.entries.len()));
-                    ensure!(a <= b && b <= queue.entries.len(), "invalid shuffle range");
+                    ensure!(
+                        a <= b && b <= queue.entries.len(),
+                        InvalidArgument("invalid shuffle range")
+                    );
                     use rand::seq::SliceRandom;
                     queue.entries[a..b].shuffle(&mut rand::rng());
                     queue.changed();
@@ -671,7 +752,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                     let b = queue_index(queue, arg(args, 2)?, command == "swapid")?;
                     ensure!(
                         a < queue.entries.len() && b < queue.entries.len(),
-                        "queue index out of range"
+                        InvalidArgument("queue index out of range")
                     );
                     queue.entries.swap(a, b);
                     queue.changed();
@@ -693,7 +774,13 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             String::new()
         }
         "pause" => {
-            engine.pause(args.get(1).map(|v| v != "0")).await?;
+            let paused = match args.get(1).map(String::as_str) {
+                None => None,
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                Some(_) => bail!(InvalidArgument("expected 0 or 1")),
+            };
+            engine.pause(paused).await?;
             String::new()
         }
         "stop" => {
@@ -736,7 +823,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 "0" => 0,
                 "1" => 1,
                 "oneshot" if matches!(command, "single" | "consume") => 2,
-                _ => bail!("invalid playback mode"),
+                _ => bail!(InvalidArgument("invalid playback mode")),
             };
             {
                 let mut p = engine.player.lock().await;
@@ -756,15 +843,18 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             engine.changed(vec!["options"]);
             String::new()
         }
+        "crossfade" => {
+            let seconds: u32 = arg(args, 1)?.parse()?;
+            engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
+            String::new()
+        }
         "list" => {
             let tag = arg(args, 1)?;
-            engine
+            let tags = engine
                 .catalog
                 .tags(tag, args.get(2).map(String::as_str).unwrap_or(""))
-                .await?
-                .iter()
-                .map(|v| format!("{}: {}\n", clean(tag), clean(v)))
-                .collect()
+                .await?;
+            fields(&format!("{}: ", clean(tag)), tags)
         }
         "find" | "search" | "findadd" | "searchadd" => {
             let search = command.starts_with("search");
@@ -783,11 +873,14 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 filter_args = filters;
                 position = Some(value.as_str());
             }
-            let filters = if expression || filter_args.len() == 1 {
+            let mut filters = if expression || filter_args.len() == 1 {
                 filter::parse(query)?
             } else {
                 filter::parse_pairs(filter_args, search)?
             };
+            for filter in &mut filters {
+                filter.ignore_diacritics = client.ignore_diacritics;
+            }
             let tracks = engine.catalog.find_filtered(&filters, search).await?;
             if add {
                 engine
@@ -820,10 +913,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 Err(e) => engine.catalog.report_partial(&e),
             }
             names.sort();
-            names
-                .iter()
-                .map(|name| format!("playlist: {}\n", clean(name)))
-                .collect()
+            fields("playlist: ", names)
         }
         "playlistadd" | "playlistdelete" | "playlistmove" | "playlistclear" | "save" | "rename"
         | "rm" => {
@@ -886,10 +976,10 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             {
                 let len = tracks.len();
                 let (a, b) = range(r, if command == "load" { usize::MAX } else { len })?;
-                ensure!(a <= b, "invalid playlist range");
-                if command == "listplaylistinfo" {
-                    ensure!(b <= len, "invalid playlist range");
-                }
+                ensure!(
+                    a <= b && (command == "load" || b <= len),
+                    InvalidArgument("invalid playlist range")
+                );
                 tracks = tracks[a.min(len)..b.min(len)].to_vec();
             }
             if command == "load" {
@@ -905,10 +995,10 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                     .await?;
                 String::new()
             } else if command == "listplaylist" {
-                tracks
-                    .iter()
-                    .map(|t| format!("file: {}\n", clean(t.uri.as_deref().unwrap_or(""))))
-                    .collect()
+                fields(
+                    "file: ",
+                    tracks.iter().map(|t| t.uri.as_deref().unwrap_or("")),
+                )
             } else {
                 return Ok(list_songs(engine, tracks).await);
             }
@@ -919,23 +1009,16 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 return Ok(list_songs(engine, engine.catalog.selection_tracks(path).await?).await);
             }
             if command == "listall" && (path.is_empty() || path == "/") {
-                return Ok(engine
-                    .catalog
-                    .library_tracks()
-                    .await?
-                    .iter()
-                    .filter_map(|track| track.uri.as_ref())
-                    .map(|uri| format!("file: {}\n", clean(uri)))
-                    .collect::<String>()
-                    .into_bytes());
+                let tracks = engine.catalog.library_tracks().await?;
+                return Ok(fields(
+                    "file: ",
+                    tracks.iter().filter_map(|track| track.uri.as_ref()),
+                )
+                .into_bytes());
             }
             if path == "People" || path.starts_with("People/") {
                 let (directories, tracks) = engine.catalog.browse_people(path).await?;
-                let mut reply = directories
-                    .iter()
-                    .map(|path| format!("directory: {}\n", clean(path)))
-                    .collect::<String>()
-                    .into_bytes();
+                let mut reply = fields("directory: ", directories).into_bytes();
                 reply.extend(list_songs(engine, tracks).await);
                 return Ok(reply);
             }
@@ -944,52 +1027,36 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             }
             if path.starts_with("rspc://catalog/") {
                 let (directories, tracks) = engine.catalog.browse_catalog(path).await?;
-                let mut reply = directories
-                    .iter()
-                    .map(|path| format!("directory: {}\n", clean(path)))
-                    .collect::<String>()
-                    .into_bytes();
+                let mut reply = fields("directory: ", directories).into_bytes();
                 reply.extend(list_songs(engine, tracks).await);
                 return Ok(reply);
             }
             if path.is_empty() || path == "/" {
-                [
-                    "Liked Songs",
-                    "Recently Played",
-                    "Playlists",
-                    "Albums",
-                    "Artists",
-                    "People",
-                    "Local Files",
-                    "Local Playlists",
-                ]
-                .iter()
-                .map(|d| format!("directory: {d}\n"))
-                .collect()
+                fields(
+                    "directory: ",
+                    [
+                        "Liked Songs",
+                        "Recently Played",
+                        "Playlists",
+                        "Albums",
+                        "Artists",
+                        "People",
+                        "Local Files",
+                        "Local Playlists",
+                    ],
+                )
             } else if path == "Local Files" || path.starts_with("Local Files/") {
                 let local_path = path.strip_prefix("Local Files/").unwrap_or("");
                 let browse = engine
                     .catalog
                     .local
-                    .browse(local_path, command == "listall" || command == "listallinfo")
+                    .browse(local_path, command == "listall")
                     .await?;
-                let mut reply: Vec<u8> = browse
-                    .directories
-                    .iter()
-                    .map(|d| format!("directory: {}\n", clean(d)))
-                    .collect::<String>()
-                    .into_bytes();
+                let mut reply = fields("directory: ", browse.directories).into_bytes();
                 reply.extend(list_songs(engine, browse.tracks).await);
                 return Ok(reply);
             } else if path == "Local Playlists" {
-                engine
-                    .catalog
-                    .local
-                    .playlists()
-                    .await?
-                    .iter()
-                    .map(|name| format!("playlist: {}\n", clean(name)))
-                    .collect()
+                fields("playlist: ", engine.catalog.local.playlists().await?)
             } else if path == "Liked Songs" && command == "lsinfo" {
                 // The interface loads this folder on launch. Without a login it
                 // is empty, which is no error for people who use local music.
@@ -999,26 +1066,23 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 };
                 return Ok(list_songs(engine, tracks).await);
             } else if path == "Playlists" {
-                engine
-                    .catalog
-                    .playlist_names()
-                    .await?
-                    .keys()
-                    .map(|name| format!("directory: Playlists/{}\n", clean(name)))
-                    .collect()
+                fields(
+                    "directory: Playlists/",
+                    engine.catalog.playlist_names().await?.keys(),
+                )
             } else if path == "Albums" || path == "Artists" {
                 let (tag, kind) = if path == "Albums" {
                     ("Album", "album")
                 } else {
                     ("Artist", "artist")
                 };
-                super::catalog::Catalog::library_directories(
-                    kind,
-                    engine.catalog.tags(tag, "").await?,
+                fields(
+                    "directory: ",
+                    super::catalog::Catalog::library_directories(
+                        kind,
+                        engine.catalog.tags(tag, "").await?,
+                    ),
                 )
-                .into_iter()
-                .map(|path| format!("directory: {path}\n"))
-                .collect()
             } else {
                 return Ok(list_songs(engine, engine.catalog.resolve(path).await?).await);
             }
@@ -1027,18 +1091,20 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             let uri = arg(args, 1)?;
             let offset: usize = arg(args, 2)?.parse()?;
             if let Some(file) = uri.strip_prefix("mpd:") {
-                return engine
+                let reply = engine
                     .catalog
                     .local
-                    .artwork(command, file, offset, binary_limit)
-                    .await;
+                    .artwork(command, file, offset, client.binary_limit)
+                    .await?;
+                return limit_binary_response(reply, client.binary_limit);
             }
             let tracks = engine.catalog.resolve(uri).await?;
             let track = tracks.first().context("track not found")?;
             let uri = track.image_url.as_deref().ok_or(MissingArtwork)?;
             let data = engine.catalog.artwork(uri).await?;
             ensure!(offset <= data.len(), "artwork offset out of range");
-            let end = (offset + binary_limit.min(super::local::MAX_ARTWORK_CHUNK)).min(data.len());
+            let end =
+                (offset + client.binary_limit.min(super::local::MAX_ARTWORK_CHUNK)).min(data.len());
             let mut reply = format!(
                 "size: {}\ntype: image/jpeg\nbinary: {}\n",
                 data.len(),
@@ -1073,8 +1139,10 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
         }
         "update" | "rescan" => {
             engine.catalog.invalidate().await;
-            if !engine.catalog.demo {
-                let _ = engine.catalog.local.request(command).await;
+            if !engine.catalog.demo
+                && let Err(error) = engine.catalog.local.request(command).await
+            {
+                log::info!("MPD does not look for new files: {error:#}");
             }
             engine.changed(vec!["database", "update"]);
             "updating_db: 1\n".into()
@@ -1095,7 +1163,7 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
     // Shared with the idle wait so a cancelled read keeps any partial command.
     let mut line = Vec::new();
     loop {
-        if read_command(&mut read, &mut line).await? == 0 {
+        if !read_command(&mut read, &mut line).await? {
             return Ok(());
         }
         let command_bytes = line.len();
@@ -1105,9 +1173,10 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             Ok(a) if !a.is_empty() => a,
             Ok(_) => continue,
             Err(e) => {
-                write
-                    .write_all(format!("ACK [2@0] {{}} {}\n", clean(&e.to_string())).as_bytes())
-                    .await?;
+                match &mut pending {
+                    Some(list) => list.push(Err(e), command_bytes)?,
+                    None => write.write_all(unparsable(0, &e).as_bytes()).await?,
+                }
                 continue;
             }
         };
@@ -1142,6 +1211,14 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             } = pending.take().context("no active command list")?;
             let mut failed = false;
             for (i, args) in commands.iter().enumerate() {
+                let args = match args {
+                    Ok(args) => args,
+                    Err(e) => {
+                        write.write_all(unparsable(i, e).as_bytes()).await?;
+                        failed = true;
+                        break;
+                    }
+                };
                 if args[0] == "close" {
                     return Ok(());
                 }
@@ -1165,7 +1242,7 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             continue;
         }
         if let Some(list) = &mut pending {
-            list.push(args, command_bytes)?;
+            list.push(Ok(args), command_bytes)?;
             continue;
         }
         if cmd == "idle" {
@@ -1192,12 +1269,22 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
                     break;
                 }
                 tokio::select! {
-                    result=events.changed()=>{if result.is_err(){return Ok(());}}
-                    n=read_command(&mut read, &mut line)=>{
-                        if n?==0{return Ok(());}
+                    result = events.changed() => {
+                        if result.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    complete = read_command(&mut read, &mut line) => {
+                        if !complete? {
+                            return Ok(());
+                        }
                         let cancel = std::str::from_utf8(&line)?.trim() == "noidle";
                         line.clear();
-                        if !cancel{write.write_all(b"ACK [2@0] {idle} expected noidle\n").await?;}else{write.write_all(b"OK\n").await?;}
+                        if cancel {
+                            write.write_all(b"OK\n").await?;
+                        } else {
+                            write.write_all(b"ACK [2@0] {idle} expected noidle\n").await?;
+                        }
                         break;
                     }
                 }

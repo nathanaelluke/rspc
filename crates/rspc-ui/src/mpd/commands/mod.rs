@@ -6,7 +6,6 @@ pub mod idle;
 pub mod library;
 pub mod list;
 pub mod list_all;
-pub mod list_files;
 pub mod list_mounts;
 pub mod list_playlist;
 pub mod list_playlists;
@@ -24,7 +23,6 @@ pub use self::{
     current_song::Song,
     decoders::Decoder,
     idle::IdleEvent,
-    list_files::ListFiles,
     list_mounts::Mounts,
     list_playlists::Playlist,
     lsinfo::LsInfo,

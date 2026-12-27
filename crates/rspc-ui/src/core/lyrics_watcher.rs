@@ -10,9 +10,9 @@ use notify_debouncer_full::{
     },
 };
 
-use crate::shared::{events::WorkRequest, macros::try_skip};
+use crate::shared::{events::WorkRequest, lrc::is_lrc_file, macros::try_skip};
 
-#[must_use = "Returns a drop guard for the config directory watcher"]
+#[must_use = "Returns a drop guard for the lyrics directory watcher"]
 pub(crate) fn init(
     lyrics_directory: &Path,
     request_tx: Sender<WorkRequest>,
@@ -49,13 +49,8 @@ pub(crate) fn init(
                         continue;
                     }
 
-                    for path in paths {
-                        if path.extension().is_none_or(|ext| ext != "lrc") {
-                            continue;
-                        }
-
+                    for path in paths.into_iter().filter(|path| is_lrc_file(path)) {
                         log::debug!(path:?; "File event");
-
                         try_skip!(
                             request_tx.send(WorkRequest::IndexSingleLrc { path }),
                             "Failed to send lyrics changed event"
@@ -66,8 +61,8 @@ pub(crate) fn init(
         )?
     };
 
-    log::info!(lyrics_dir:? = lyrics_directory.to_str(); "Watching for changes");
     watcher.watch(lyrics_directory, RecursiveMode::Recursive)?;
+    log::info!(lyrics_dir:? = lyrics_directory.to_str(); "Watching for changes");
 
     Ok(watcher)
 }

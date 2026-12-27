@@ -34,6 +34,7 @@ pub fn files(bytes: &[u8], wanted: impl Fn(&str) -> bool, limit: u64) -> Result<
         );
         let method = number(bytes, at + 10, 2)?;
         let packed = number(bytes, at + 20, 4)?;
+        let unpacked = number(bytes, at + 24, 4)?;
         let name_length = number(bytes, at + 28, 2)?;
         let extra = number(bytes, at + 30, 2)? + number(bytes, at + 32, 2)?;
         let header = number(bytes, at + 42, 4)?;
@@ -44,22 +45,26 @@ pub fn files(bytes: &[u8], wanted: impl Fn(&str) -> bool, limit: u64) -> Result<
         if !wanted(&String::from_utf8_lossy(name)) {
             continue;
         }
-        let start = header + 30 + number(bytes, header + 26, 2)? + number(bytes, header + 28, 2)?;
+        ensure!(unpacked as u64 <= left, "the archive is too large");
+        let local = bytes
+            .get(header..)
+            .filter(|record| record.starts_with(b"PK\x03\x04"))
+            .context("the archive is damaged")?;
+        let start = 30 + number(local, 26, 2)? + number(local, 28, 2)?;
         let data = start
             .checked_add(packed)
-            .and_then(|end| bytes.get(start..end))
+            .and_then(|end| local.get(start..end))
             .context("the archive is damaged")?;
         let mut contents = Vec::new();
         match method {
-            0 => data.take(left + 1).read_to_end(&mut contents)?,
+            0 => data.take(unpacked as u64 + 1).read_to_end(&mut contents)?,
             8 => flate2::read::DeflateDecoder::new(data)
-                .take(left + 1)
+                .take(unpacked as u64 + 1)
                 .read_to_end(&mut contents)?,
             _ => bail!("the archive uses an unknown compression; unpack it first"),
         };
-        left = left
-            .checked_sub(contents.len() as u64)
-            .context("the archive is too large")?;
+        ensure!(contents.len() == unpacked, "the archive is damaged");
+        left -= unpacked as u64;
         found.push(contents);
     }
     Ok(found)
@@ -127,6 +132,13 @@ mod tests {
             [b"stored".to_vec(), "deflated ".repeat(50).into_bytes()]
         );
         assert!(files(&zip, json, 100).is_err());
+        let mut bad_header = zip.clone();
+        bad_header[0] = 0;
+        assert!(files(&bad_header, json, 1000).is_err());
+        let mut bad_length = zip.clone();
+        let directory = number(&zip, zip.len() - 6, 4).unwrap();
+        bad_length[directory + 24] += 1;
+        assert!(files(&bad_length, json, 1000).is_err());
         for length in 0..zip.len() {
             let _ = files(&zip[..length], json, 1000);
         }

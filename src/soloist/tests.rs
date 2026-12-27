@@ -54,19 +54,13 @@ async fn saved_session_restoration_waits_past_the_initial_logged_out_event() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         socket
-            .send(Message::Text(
-                json!({"type":"auth_state","logged_in":false})
-                    .to_string()
-                    .into(),
-            ))
+            .send(frame(&json!({"type":"auth_state","logged_in":false})))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         socket
-            .send(Message::Text(
-                json!({"type":"auth_state","logged_in":true,"is_active":false})
-                    .to_string()
-                    .into(),
+            .send(frame(
+                &json!({"type":"auth_state","logged_in":true,"is_active":false}),
             ))
             .await
             .unwrap();
@@ -93,10 +87,8 @@ async fn seek_after_play_waits_for_the_selected_track_to_be_ready() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         socket
-            .send(Message::Text(
-                json!({"type":"auth_state","logged_in":true,"is_active":true})
-                    .to_string()
-                    .into(),
+            .send(frame(
+                &json!({"type":"auth_state","logged_in":true,"is_active":true}),
             ))
             .await
             .unwrap();
@@ -105,17 +97,17 @@ async fn seek_after_play_waits_for_the_selected_track_to_be_ready() {
             tokio::select! {
                 _ = &mut ready, if !track_ready => {
                     track_ready = true;
-                    socket.send(Message::Text(json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:test"}}).to_string().into())).await.unwrap();
+                    socket.send(frame(&json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:test"}}))).await.unwrap();
                 }
                 message = socket.next() => {
                     let Some(Ok(Message::Text(text))) = message else { break };
                     let value: Value = serde_json::from_str(&text).unwrap();
                     if value["command"] == "seek" {
                         assert!(track_ready, "seek was dispatched before the track was ready");
-                        socket.send(Message::Text(json!({"type":"command_result","command":"seek"}).to_string().into())).await.unwrap();
+                        socket.send(frame(&json!({"type":"command_result","command":"seek"}))).await.unwrap();
                         break;
                     } else if value["command"] != "get_state" {
-                        socket.send(Message::Text(json!({"type":"command_result","command":value["command"]}).to_string().into())).await.unwrap();
+                        socket.send(frame(&json!({"type":"command_result","command":value["command"]}))).await.unwrap();
                     }
                 }
             }
@@ -153,10 +145,8 @@ async fn stopping_an_inactive_device_does_not_send_playback_controls() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         socket
-            .send(Message::Text(
-                json!({"type":"auth_state", "logged_in":true, "is_active":false})
-                    .to_string()
-                    .into(),
+            .send(frame(
+                &json!({"type":"auth_state", "logged_in":true, "is_active":false}),
             ))
             .await
             .unwrap();
@@ -181,6 +171,40 @@ async fn stopping_an_inactive_device_does_not_send_playback_controls() {
 }
 
 #[tokio::test]
+async fn an_abandoned_play_request_does_not_hide_the_pause_before_local_music() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let auth = json!({"type":"auth_state","logged_in":true,"is_active":true});
+        socket.send(frame(&auth)).await.unwrap();
+        while let Some(Ok(Message::Text(received))) = socket.next().await {
+            let value: Value = serde_json::from_str(&received).unwrap();
+            if value["command"] == "pause" {
+                for reply in [
+                    json!({"type":"command_result","command":"pause"}),
+                    json!({"type":"playback_changed","status":"paused"}),
+                ] {
+                    socket.send(frame(&reply)).await.unwrap();
+                }
+            }
+        }
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    let (tx, _updates) = mpsc::unbounded_channel();
+    let soloist = Soloist::from_socket(1, socket, None, None, tx);
+    authenticated(&soloist).await;
+    // The daemon gave up between reserving the song and asking for it.
+    soloist.reserve("spotify:track:test", 10_000).unwrap();
+    soloist.suspend().await.unwrap();
+    drop(soloist);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_late_acknowledgement_cannot_complete_the_next_command() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -189,13 +213,7 @@ async fn a_late_acknowledgement_cannot_complete_the_next_command() {
     let (next_sent, next_received) = oneshot::channel();
     let (release, acknowledge) = oneshot::channel();
     let server = tokio::spawn(async move {
-        let auth = || {
-            Message::Text(
-                json!({"type":"auth_state", "logged_in":true, "is_active":true})
-                    .to_string()
-                    .into(),
-            )
-        };
+        let auth = || frame(&json!({"type":"auth_state", "logged_in":true, "is_active":true}));
         let (stream, _) = listener.accept().await.unwrap();
         let mut old = tokio_tungstenite::accept_async(stream).await.unwrap();
         old.send(auth()).await.unwrap();
@@ -213,13 +231,7 @@ async fn a_late_acknowledgement_cannot_complete_the_next_command() {
         while let Some(Ok(Message::Text(text))) = fresh.next().await {
             let value: Value = serde_json::from_str(&text).unwrap();
             if value["command"] == "seek" {
-                let result = || {
-                    Message::Text(
-                        json!({"type":"command_result", "command":"seek"})
-                            .to_string()
-                            .into(),
-                    )
-                };
+                let result = || frame(&json!({"type":"command_result", "command":"seek"}));
                 let _ = old.send(result()).await;
                 next_sent.send(()).unwrap();
                 acknowledge.await.unwrap();
@@ -543,10 +555,8 @@ async fn rejected_controls_restore_the_manual_pause_state() {
             let request: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(request["command"], command);
             socket
-                .send(Message::Text(
-                    json!({"type":"error", "message":"rejected control"})
-                        .to_string()
-                        .into(),
+                .send(frame(
+                    &json!({"type":"error", "message":"rejected control"}),
                 ))
                 .await
                 .unwrap();
@@ -576,10 +586,8 @@ async fn websocket_controls_wait_for_ack_and_receive_state() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         socket
-            .send(Message::Text(
-                json!({"type":"auth_state","logged_in":true,"is_active":false})
-                    .to_string()
-                    .into(),
+            .send(frame(
+                &json!({"type":"auth_state","logged_in":true,"is_active":false}),
             ))
             .await
             .unwrap();
@@ -589,21 +597,17 @@ async fn websocket_controls_wait_for_ack_and_receive_state() {
             let name = v["command"].as_str().unwrap();
             seen.push(name.to_owned());
             if name == "set_shuffle" {
-                socket.send(Message::Text(json!({"type":"playback_state","status":"playing","is_active":true,"volume":17,"item":{"uri":"spotify:track:test"}}).to_string().into())).await.unwrap();
+                socket.send(frame(&json!({"type":"playback_state","status":"playing","is_active":true,"volume":17,"item":{"uri":"spotify:track:test"}}))).await.unwrap();
             }
             if name == "set_repeat_context" {
-                socket.send(Message::Text(json!({"type":"track_changed","item":{"uri":"spotify:track:restored-context"}}).to_string().into())).await.unwrap();
+                socket.send(frame(&json!({"type":"track_changed","item":{"uri":"spotify:track:restored-context"}}))).await.unwrap();
             }
             socket
-                .send(Message::Text(
-                    json!({"type":"command_result","command":name})
-                        .to_string()
-                        .into(),
-                ))
+                .send(frame(&json!({"type":"command_result","command":name})))
                 .await
                 .unwrap();
             if name == "play" {
-                socket.send(Message::Text(json!({"type":"playback_state","is_active":true,"status":"playing","item":{"uri":v["uri"],"decorations":{"playback":{"duration_ms":10000}}},"position":{"position_ms":25,"speed":1.0}}).to_string().into())).await.unwrap();
+                socket.send(frame(&json!({"type":"playback_state","is_active":true,"status":"playing","item":{"uri":v["uri"],"decorations":{"playback":{"duration_ms":10000}}},"position":{"position_ms":25,"speed":1.0}}))).await.unwrap();
             }
             if name == "pause" {
                 break;
@@ -616,13 +620,7 @@ async fn websocket_controls_wait_for_ack_and_receive_state() {
         .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let soloist = Soloist::from_socket(3, socket, None, None, tx);
-    for _ in 0..100 {
-        if soloist.logged_in() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert!(soloist.logged_in());
+    authenticated(&soloist).await;
     let id = soloist.reserve("spotify:track:test", 10000).unwrap();
     soloist.load("spotify:track:test", Some(31)).await.unwrap();
     loop {
@@ -645,7 +643,6 @@ async fn websocket_controls_wait_for_ack_and_receive_state() {
     let volume = commands.iter().position(|c| c == "set_volume").unwrap();
     let play = commands.iter().position(|c| c == "play").unwrap();
     assert!(activate < volume && volume < play);
-    assert!(commands.iter().any(|c| c == "play"));
     assert!(commands.iter().any(|c| c == "seek"));
 }
 
@@ -676,6 +673,129 @@ fn recommendations_after_natural_end_do_not_take_over_the_rspc_queue() {
         state.request, 7,
         "queue ownership must survive automatic recommendations"
     );
+}
+
+#[test]
+fn a_recommendation_that_comes_early_is_the_end_of_the_song() {
+    // After a seek, the next song may be here before the new position is.
+    let upcoming = |source: &str| {
+        json!({"type":"queue_changed","previous":[],"upcoming":[
+            {"source":source,"item":{"uri":"spotify:track:next"}}]})
+    };
+    let next = json!({"type":"track_changed","item":{"uri":"spotify:track:next"}});
+    let mut state = playing();
+    state.position = 100;
+    state.at = None;
+    assert!(state.event(&upcoming("autoplay")).is_empty());
+    let events = state.event(&next);
+    assert!(matches!(events[..], [AudioEvent::Ended { request: 7 }]));
+    assert_eq!(state.request, 7);
+
+    // What someone lined up on another device is not a recommendation.
+    let mut state = playing();
+    state.position = 100;
+    state.at = None;
+    state.event(&upcoming("queue"));
+    let events = state.event(&next);
+    assert!(matches!(events[..], [AudioEvent::ExternalState { .. }]));
+
+    // The next song has its own recommendations.
+    let mut state = playing();
+    state.event(&upcoming("autoplay"));
+    state.reserve("spotify:track:b", 8);
+    assert!(state.recommended.is_empty());
+}
+
+#[test]
+fn an_idle_player_close_to_the_end_is_done() {
+    for (position, status, done) in [
+        (298_000, "idle", true),
+        (291_000, "idle", true),
+        (150_000, "idle", false),
+        (298_000, "paused", false),
+        (299_900, "paused", true),
+        (298_000, "buffering", false),
+    ] {
+        let mut state = playing();
+        state.duration = 300_000;
+        state.position = position;
+        state.at = None;
+        let events = state.event(&json!({"type":"playback_changed","status":status}));
+        let ended = |event: &AudioEvent| matches!(event, AudioEvent::Ended { .. });
+        assert_eq!(events.iter().any(ended), done, "{position} {status}");
+    }
+}
+
+#[test]
+fn only_a_player_that_stays_idle_has_dropped_the_song() {
+    let mut state = playing();
+    state.reserve("spotify:track:b", 8);
+    let later = |state: &mut State| state.at = Instant::now().checked_sub(DROPPED);
+    later(&mut state);
+    assert!(!state.dropped(), "it is still loading");
+    state.event(&json!({"type":"playback_changed","status":"idle"}));
+    assert!(!state.dropped(), "it may still begin");
+    later(&mut state);
+    assert!(state.dropped());
+    state.manual_pause = true;
+    assert!(!state.dropped());
+    state.manual_pause = false;
+    state.event(&json!({"type":"playback_state","status":"playing","is_active":true,"item":{"uri":"spotify:track:b"}}));
+    later(&mut state);
+    assert!(!state.dropped());
+}
+
+#[tokio::test]
+async fn a_dropped_song_is_asked_for_once_more() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let auth = json!({"type":"auth_state","logged_in":true,"is_active":true});
+        socket.send(frame(&auth)).await.unwrap();
+        let mut plays = 0;
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let command: Value = serde_json::from_str(&text).unwrap();
+            let mut replies = vec![json!({"type":"command_result","command":command["command"]})];
+            if command["command"] == "play" {
+                assert_eq!(command["uri"], "spotify:track:test");
+                plays += 1;
+                replies.push(json!({"type":"playback_changed","status":"idle"}));
+            }
+            for reply in replies {
+                socket.send(frame(&reply)).await.unwrap();
+            }
+            if plays == 2 {
+                return;
+            }
+        }
+        panic!("the song was not asked for again");
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let (tx, _updates) = mpsc::unbounded_channel();
+    let soloist = Soloist::from_socket(3, socket, None, None, tx);
+    let until = async |what: &dyn Fn(&State) -> bool| {
+        while !what(&soloist.state.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    until(&|state| state.logged_in).await;
+    soloist.reserve("spotify:track:test", 10_000).unwrap();
+    soloist.load("spotify:track:test", None).await.unwrap();
+    until(&|state| state.status == "idle").await;
+    // Not before the player had its time.
+    soloist.ask_again().await.unwrap();
+    assert!(!soloist.state.lock().unwrap().repeated);
+    soloist.state.lock().unwrap().at = Instant::now().checked_sub(DROPPED);
+    soloist.ask_again().await.unwrap();
+    assert!(soloist.state.lock().unwrap().repeated);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -742,4 +862,50 @@ async fn the_key_reaches_soloist_on_standard_input_only() {
     assert!(!read("args").contains("fixture-key"));
     std::fs::write(&player, "#!/bin/sh\nexit 3\n").unwrap();
     assert!(store_key(&player, dir.path(), "fixture-key").await.is_err());
+}
+
+#[test]
+fn an_unreadable_key_is_not_reported_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    let error = read_key(&path).unwrap_err().to_string();
+    assert!(error.contains("missing"), "{error}");
+    std::fs::create_dir(&path).unwrap();
+    let error = read_key(&path).unwrap_err().to_string();
+    assert!(error.contains("Cannot read"), "{error}");
+}
+
+#[test]
+fn the_config_decides_how_the_player_starts() {
+    assert_eq!(
+        arguments(&PlayerSettings::default()),
+        ["-n", "rspc", "-z", "256"]
+    );
+    let options = PlayerSettings {
+        device_name: "Desk".into(),
+        audio_device: Some("alsa_output.usb".into()),
+        exclusive_output: true,
+        normalization: Some(Normalization::Loud),
+        cache_size_mb: 0,
+    };
+    assert_eq!(
+        arguments(&options).join(" "),
+        "-n Desk -z 0 -d alsa_output.usb -e --volume-normalization loud"
+    );
+}
+
+#[test]
+fn a_volume_that_spotify_replaces_at_the_start_is_set_again_once() {
+    let changed = |volume| json!({"type":"volume_changed","volume":volume});
+    let soon = Instant::now() + Duration::from_secs(1);
+    let mut s = State {
+        start_volume: Some((15, soon)),
+        ..Default::default()
+    };
+    assert_eq!(s.replaced_volume(&changed(15)), None);
+    assert_eq!(s.replaced_volume(&changed(100)), Some(15));
+    assert_eq!(s.replaced_volume(&changed(40)), None);
+    // Too late to come from Spotify itself.
+    s.start_volume = Some((15, Instant::now()));
+    assert_eq!(s.replaced_volume(&changed(100)), None);
 }

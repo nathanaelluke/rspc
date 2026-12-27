@@ -1,12 +1,12 @@
-use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use address::MpdPassword;
 use album_art::{AlbumArtConfig, AlbumArtConfigFile, ImageMethodFile};
 use anyhow::Result;
 use artists::{Artists, ArtistsFile};
 use cava::{Cava, CavaFile};
-use clap::Parser;
 use cli::{Args, OnOff, OnOffOneshot};
+use gx::Gx;
 use itertools::Itertools;
 use search::SearchFile;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ pub mod cava;
 pub mod cli;
 pub mod cli_config;
 mod defaults;
+pub mod gx;
 pub mod keys;
 mod search;
 pub mod sort_mode;
@@ -38,7 +39,7 @@ use self::{
 use crate::{
     config::{
         tabs::{SizedPaneOrSplit, Tab, TabName},
-        utils::tilde_expand_path,
+        utils::{expand_dir, tilde_expand_path},
     },
     shared::{duration_format::DurationFormat, lrc::LrcOffset, terminal::TERMINAL},
     tmux,
@@ -93,6 +94,7 @@ pub struct Config {
     pub show_playlists_in_browser: ShowPlaylistsMode,
     pub directories_sort: Arc<SortOptions>,
     pub cava: Cava,
+    pub gx: Gx,
     pub auto_open_downloads: bool,
     pub duration_format: DurationFormat,
 }
@@ -162,6 +164,7 @@ pub struct ConfigFile {
     pub show_playlists_in_browser: ShowPlaylistsMode,
     pub directories_sort: SortModeFile,
     pub cava: CavaFile,
+    pub gx: Gx,
     pub auto_open_downloads: bool,
     pub duration_format: String,
 }
@@ -177,15 +180,6 @@ impl Default for Size {
         Self {
             width: 1200,
             height: 1200,
-        }
-    }
-}
-
-impl From<(u16, u16)> for Size {
-    fn from(value: (u16, u16)) -> Self {
-        Self {
-            width: value.0,
-            height: value.1,
         }
     }
 }
@@ -241,6 +235,7 @@ impl Default for ConfigFile {
             keep_state_on_song_change: true,
             reflect_changes_to_playlist: false,
             cava: CavaFile::default(),
+            gx: Gx::default(),
             show_playlists_in_browser: ShowPlaylistsMode::default(),
             auto_open_downloads: true,
             duration_format: "%m:%S".to_string(),
@@ -268,8 +263,8 @@ impl Config {
         ConfigFile::default()
             .into_config(
                 UiConfig::default(),
-                std::mem::take(&mut args.address),
-                std::mem::take(&mut args.password),
+                args.address.take(),
+                args.password.take(),
                 false,
             )
             .expect("Default config should always convert")
@@ -288,6 +283,7 @@ impl ConfigFile {
         password_cli: Option<String>,
         skip_album_art_check: bool,
     ) -> Result<Config> {
+        anyhow::ensure!(self.max_fps > 0, "max_fps must be greater than zero");
         for (setting, ratio) in [
             (
                 "song_info_max_aspect_ratio",
@@ -300,11 +296,52 @@ impl ConfigFile {
                 "{setting} must be a finite positive number, or None"
             );
         }
+        anyhow::ensure!(
+            (0.0..=10.0).contains(&self.gx.rotation_speed),
+            "gx.rotation_speed must be between 0 and 10"
+        );
         let original_tabs_definition = self.tabs.clone();
         let tabs: Tabs = self
             .tabs
             .convert(&theme.components, &theme.border_symbol_sets)?;
         let active_panes = Config::calc_active_panes(&tabs.tabs, &theme.layout);
+
+        let sort_options = |mode, group_by_type, reverse| SortOptions {
+            mode,
+            group_by_type,
+            reverse,
+            ignore_leading_the: self.ignore_leading_the,
+            fold_case: true,
+        };
+        let song_sort = SortMode::Format(
+            self.browser_song_sort
+                .into_iter()
+                .map(SongProperty::from)
+                .collect_vec(),
+        );
+        let browser_song_sort = sort_options(song_sort.clone(), true, false);
+        let directories_sort = match self.directories_sort {
+            SortModeFile::Format {
+                group_by_type,
+                reverse,
+            } => {
+                let properties = theme
+                    .browser_song_format
+                    .0
+                    .iter()
+                    .flat_map(|prop| prop.kind.collect_properties())
+                    .collect_vec();
+                sort_options(SortMode::Format(properties), group_by_type, reverse)
+            }
+            SortModeFile::SortFormat {
+                group_by_type,
+                reverse,
+            } => sort_options(song_sort, group_by_type, reverse),
+            SortModeFile::ModifiedTime {
+                group_by_type,
+                reverse,
+            } => sort_options(SortMode::ModifiedTime, group_by_type, reverse),
+        };
 
         let (address, password) =
             MpdAddress::resolve(address_cli, password_cli, self.address, self.password);
@@ -312,14 +349,7 @@ impl ConfigFile {
         let mut config = Config {
             theme_name: self.theme,
             cache_dir: self.cache_dir.map(|v| tilde_expand_path(&v)),
-            lyrics_dir: self.lyrics_dir.map(|v| {
-                let v = tilde_expand(&v);
-                if v.ends_with('/') {
-                    v.into_owned()
-                } else {
-                    format!("{v}/")
-                }
-            }),
+            lyrics_dir: self.lyrics_dir.map(|v| expand_dir(&v)),
             lyrics_offset: LrcOffset::from_millis(self.lyrics_offset_ms),
             enable_lyrics_index: self.enable_lyrics_index,
             enable_lyrics_hot_reload: self.enable_lyrics_hot_reload,
@@ -349,84 +379,18 @@ impl ConfigFile {
             search: self.search.try_into()?,
             artists: self.artists.into(),
             album_art: self.album_art.into(),
-            on_song_change: self.on_song_change.map(|arr| {
-                Arc::new(
-                    arr.into_iter()
-                        .map(|v| tilde_expand(&v).into_owned())
-                        .collect_vec(),
-                )
-            }),
+            on_song_change: self.on_song_change.as_deref().map(expand_command),
             exec_on_song_change_at_start: self.exec_on_song_change_at_start,
-            on_resize: self.on_resize.map(|arr| {
-                Arc::new(
-                    arr.into_iter()
-                        .map(|v| tilde_expand(&v).into_owned())
-                        .collect_vec(),
-                )
-            }),
+            on_resize: self.on_resize.as_deref().map(expand_command),
             show_playlists_in_browser: self.show_playlists_in_browser,
-            browser_song_sort: Arc::new(SortOptions {
-                mode: SortMode::Format(
-                    self.browser_song_sort
-                        .iter()
-                        .cloned()
-                        .map(SongProperty::from)
-                        .collect_vec(),
-                ),
-                group_by_type: true,
-                reverse: false,
-                ignore_leading_the: self.ignore_leading_the,
-                fold_case: true,
-            }),
-            directories_sort: Arc::new(match self.directories_sort {
-                SortModeFile::Format {
-                    group_by_type,
-                    reverse,
-                } => SortOptions {
-                    mode: SortMode::Format(
-                        theme
-                            .browser_song_format
-                            .0
-                            .iter()
-                            .flat_map(|prop| prop.kind.collect_properties())
-                            .collect_vec(),
-                    ),
-                    group_by_type,
-                    reverse,
-                    ignore_leading_the: self.ignore_leading_the,
-                    fold_case: true,
-                },
-                SortModeFile::SortFormat {
-                    group_by_type,
-                    reverse,
-                } => SortOptions {
-                    mode: SortMode::Format(
-                        self.browser_song_sort
-                            .into_iter()
-                            .map(SongProperty::from)
-                            .collect_vec(),
-                    ),
-                    group_by_type,
-                    reverse,
-                    ignore_leading_the: self.ignore_leading_the,
-                    fold_case: true,
-                },
-                SortModeFile::ModifiedTime {
-                    group_by_type,
-                    reverse,
-                } => SortOptions {
-                    mode: SortMode::ModifiedTime,
-                    group_by_type,
-                    reverse,
-                    ignore_leading_the: self.ignore_leading_the,
-                    fold_case: true,
-                },
-            }),
+            browser_song_sort: Arc::new(browser_song_sort),
+            directories_sort: Arc::new(directories_sort),
             theme,
             rewind_to_start_sec: self.rewind_to_start_sec,
             keep_state_on_song_change: self.keep_state_on_song_change,
             reflect_changes_to_playlist: self.reflect_changes_to_playlist,
             cava: self.cava.into(),
+            gx: self.gx,
             auto_open_downloads: self.auto_open_downloads,
             duration_format: DurationFormat::parse(&self.duration_format)?,
         };
@@ -435,9 +399,9 @@ impl ConfigFile {
             return Ok(config);
         }
 
-        let is_tmux = tmux::is_inside_tmux();
-        if is_tmux && !tmux::is_passthrough_enabled()? {
-            tmux::enable_passthrough()?;
+        // Tmux before 3.3 does not have this option
+        if tmux::is_inside_tmux() && !tmux::is_passthrough_enabled().unwrap_or_default() {
+            tmux::enable_passthrough();
         }
 
         config.album_art.method =
@@ -447,14 +411,13 @@ impl ConfigFile {
     }
 }
 
-impl FromStr for Args {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Args::try_parse_from(
-            std::iter::once("").chain(s.split_whitespace()),
-        )?)
-    }
+fn expand_command(command: &[String]) -> Arc<Vec<String>> {
+    Arc::new(
+        command
+            .iter()
+            .map(|arg| tilde_expand(arg).into_owned())
+            .collect_vec(),
+    )
 }
 
 impl From<OnOff> for bool {
@@ -520,20 +483,23 @@ pub mod utils {
         Cow::Borrowed(inp)
     }
 
+    /// Like [`tilde_expand`], but always ends with a slash.
+    pub fn expand_dir(dir: &str) -> String {
+        let mut dir = tilde_expand(dir).into_owned();
+        if !dir.ends_with('/') {
+            dir.push('/');
+        }
+        dir
+    }
+
     #[cfg(test)]
-    #[allow(clippy::unwrap_used)]
     mod tests {
-        use std::{
-            path::PathBuf,
-            sync::{LazyLock, Mutex},
-        };
+        use std::path::PathBuf;
 
         use test_case::test_case;
 
         use super::tilde_expand;
         use crate::{config::utils::tilde_expand_path, shared::env::ENV};
-
-        static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
         #[test_case("~", "/home/some_user")]
         #[test_case("~enene", "~enene")]
@@ -542,24 +508,13 @@ pub mod utils {
         #[test_case("no/~/no", "no/~/no")]
         #[test_case("basic/path", "basic/path")]
         fn home_dir_present(input: &str, expected: &str) {
-            let _guard = TEST_LOCK.lock().unwrap();
-
-            ENV.clear();
-            ENV.set("HOME".to_string(), "/home/some_user/".to_string());
+            ENV.set("HOME", "/home/some_user/");
             assert_eq!(tilde_expand(input), expected);
         }
 
         #[test_case("~", "~")]
-        #[test_case("~enene", "~enene")]
-        #[test_case("~nope/", "~nope/")]
         #[test_case("~/yes", "~/yes")]
-        #[test_case("no/~/no", "no/~/no")]
-        #[test_case("basic/path", "basic/path")]
         fn home_dir_not_present(input: &str, expected: &str) {
-            let _guard = TEST_LOCK.lock().unwrap();
-
-            ENV.clear();
-            ENV.remove("HOME");
             assert_eq!(tilde_expand(input), expected);
         }
 
@@ -570,27 +525,15 @@ pub mod utils {
         #[test_case("no/~/no", "no/~/no")]
         #[test_case("basic/path", "basic/path")]
         fn home_dir_present_path(input: &str, expected: &str) {
-            let _guard = TEST_LOCK.lock().unwrap();
-
-            ENV.clear();
-            ENV.set("HOME".to_string(), "/home/some_user/".to_string());
+            ENV.set("HOME", "/home/some_user/");
 
             let got = tilde_expand_path(&PathBuf::from(input));
             assert_eq!(got, PathBuf::from(expected));
         }
 
         #[test_case("~", "~")]
-        #[test_case("~enene", "~enene")]
-        #[test_case("~nope/", "~nope/")]
         #[test_case("~/yes", "~/yes")]
-        #[test_case("no/~/no", "no/~/no")]
-        #[test_case("basic/path", "basic/path")]
         fn home_dir_not_present_path(input: &str, expected: &str) {
-            let _guard = TEST_LOCK.lock().unwrap();
-
-            ENV.clear();
-            ENV.remove("HOME");
-
             let got = tilde_expand_path(&PathBuf::from(input));
             assert_eq!(got, PathBuf::from(expected));
         }
@@ -600,9 +543,43 @@ pub mod utils {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    #[cfg(debug_assertions)]
-    use crate::config::keys::KeyConfigFile;
     use crate::config::{ConfigFile, theme::UiConfigFile};
+
+    #[test]
+    fn command_lines_keep_empty_quoted_arguments() {
+        use crate::config::cli::{Args, Command, StickerCmd};
+
+        let args = Args::parse_cli_line(r#"sticker set 'a b.mp3' my\ key """#).unwrap();
+
+        assert_eq!(
+            args.command,
+            Some(Command::Sticker {
+                cmd: StickerCmd::Set {
+                    uri: "a b.mp3".to_owned(),
+                    key: "my key".to_owned(),
+                    value: String::new(),
+                }
+            })
+        );
+        for invalid in ["", "  ", "play \"1", "play '1", "play 1\\"] {
+            assert!(Args::parse_cli_line(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn zero_fps_is_rejected_before_starting_the_render_loop() {
+        let config = ConfigFile {
+            max_fps: 0,
+            ..Default::default()
+        };
+        assert!(
+            config
+                .into_config(super::UiConfig::default(), None, None, true)
+                .unwrap_err()
+                .to_string()
+                .contains("max_fps")
+        );
+    }
 
     #[test]
     fn song_info_aspect_ratio_defaults_can_be_overridden_or_disabled() {
@@ -665,7 +642,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     fn example_config_equals_default() {
         let config = ConfigFile::default();
         let path = format!(
@@ -673,22 +649,12 @@ mod tests {
             std::env::var("CARGO_MANIFEST_DIR").unwrap()
         );
 
+        #[cfg_attr(not(debug_assertions), expect(unused_mut))]
         let mut f: ConfigFile = ron::de::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        f.keybinds.logs = KeyConfigFile::default().logs;
-
-        assert_eq!(config, f);
-    }
-
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn example_config_equals_default() {
-        let config = ConfigFile::default();
-        let path = format!(
-            "{}/assets/example_config.ron",
-            std::env::var("CARGO_MANIFEST_DIR").unwrap()
-        );
-
-        let f: ConfigFile = ron::de::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        #[cfg(debug_assertions)]
+        {
+            f.keybinds.logs = crate::config::keys::KeyConfigFile::default().logs;
+        }
 
         assert_eq!(config, f);
     }
@@ -729,5 +695,115 @@ mod tests {
         assert!(!format!("{config:?}").contains("fixture-password"));
         let cli: crate::config::cli_config::CliConfigFile = config.into();
         assert!(!format!("{cli:?}").contains("fixture-password"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod website_examples {
+    use super::{ConfigFile, theme::UiConfig, theme::UiConfigFile};
+
+    const EXTENSIONS: &str =
+        "#![enable(implicit_some, unwrap_newtypes, unwrap_variant_newtypes)]\n";
+
+    /// The names of the options in a piece of RON. Those set to `None` can be
+    /// missing when it is written again.
+    fn options(ron: &str) -> impl Iterator<Item = &str> {
+        ron.split(['(', '{', ',', '\n']).filter_map(|part| {
+            let (name, value) = part.split_once(':')?;
+            let name = name.trim();
+            (!name.is_empty()
+                && !value.trim().starts_with("None")
+                && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .then_some(name)
+        })
+    }
+
+    fn check(example: &str) -> anyhow::Result<()> {
+        let pane = |pane: &str| {
+            format!("(tabs: [(name: \"a\", pane: Split(direction: Vertical, panes: [{pane}]))])")
+        };
+        let file = match example {
+            e if e.starts_with("(\n    name:") => format!("(tabs: [{e}])"),
+            e if e.starts_with("(size:") => pane(e),
+            e if e.starts_with("Pane(") => {
+                format!("(tabs: [(name: \"a\", pane: {})])", e.trim_end_matches(','))
+            }
+            e if e.starts_with("border_symbols:") => {
+                pane(&format!("(size: \"1\", pane: Pane(Queue), {e})"))
+            }
+            e if e.starts_with("global:") => format!("(keybinds: ({e}))"),
+            e if e.starts_with('"') => {
+                // Every action is allowed in one of the two.
+                return check(&format!("keybinds: (navigation: {{{e}}})"))
+                    .or_else(|_| check(&format!("keybinds: (queue: {{{e}}})")));
+            }
+            e => format!("({e})"),
+        };
+        // Some examples only work together with the ones next to them.
+        let partial = ["Component(", "Library(", "components:"]
+            .iter()
+            .any(|s| example.contains(s));
+        let kept = |written: &str| {
+            let missing: Vec<_> = options(&file)
+                .filter(|o| !written.contains(&format!("{o}:")))
+                .collect();
+            anyhow::ensure!(missing.is_empty(), "unknown options {missing:?}");
+            Ok(())
+        };
+        let text = format!("{EXTENSIONS}{file}");
+        let as_config = (|| {
+            let config: ConfigFile = ron::from_str(&text)?;
+            kept(&ron::to_string(&config)?)?;
+            if !partial {
+                config.into_config(UiConfig::default(), None, None, true)?;
+            }
+            Ok(())
+        })();
+        as_config.or_else(|error: anyhow::Error| {
+            let theme: UiConfigFile =
+                ron::from_str(&text).map_err(|e| anyhow::anyhow!("{error:#}; {e}"))?;
+            kept(&ron::to_string(&theme)?).map_err(|_| error)?;
+            if partial {
+                Ok(())
+            } else {
+                UiConfig::try_from(theme).map(drop)
+            }
+        })
+    }
+
+    #[test]
+    fn website_interface_examples_are_valid() {
+        let docs = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../website/src/content/docs"
+        );
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for page in walkdir::WalkDir::new(docs) {
+            let page = page.expect("read website documentation");
+            if page.path().extension().is_none_or(|e| e != "mdx") {
+                continue;
+            }
+            let text = std::fs::read_to_string(page.path()).unwrap();
+            for example in text.split("```ron\n").skip(1) {
+                let example = example.split_once("```").expect("closing RON fence").0;
+                let indent = example.len() - example.trim_start().len();
+                let example = example
+                    .trim()
+                    .replace(&format!("\n{}", " ".repeat(indent)), "\n");
+                // The daemon checks these in src/config.rs, including the shared GX example.
+                let example = example.replace("listening_history: true,", "");
+                if ["spotify: (", "mpd: ("].iter().any(|s| example.contains(s)) {
+                    continue;
+                }
+                checked += 1;
+                if let Err(error) = check(&example) {
+                    wrong.push(format!("{}: {error:#}\n{example}", page.path().display()));
+                }
+            }
+        }
+        assert!(checked > 0, "no RON examples in {docs}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 }

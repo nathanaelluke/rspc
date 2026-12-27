@@ -6,12 +6,12 @@ pub mod span {
 
     pub trait SpanExt {
         /// Truncate the end of the span's content to the specified number of
-        /// characters. Returns how many characters were consumed form
+        /// characters. Returns how many characters were consumed from
         /// the specified remaining length.
         fn truncate_end(&mut self, remaining_length: usize) -> usize;
 
         /// Truncate the start of the span's content to the specified number of
-        /// characters. Returns how many characters were consumed form
+        /// characters. Returns how many characters were consumed from
         /// the specified remaining length.
         fn truncate_start(&mut self, remaining_length: usize) -> usize;
     }
@@ -201,10 +201,8 @@ pub mod error {
                 MpdError::ValueExpected(e) => {
                     format!("Expected Value but got '{e}'")
                 }
-                MpdError::UnsupportedMpdVersion(e) => {
-                    format!("Unsupported MPD version: {e}")
-                }
                 MpdError::TimedOut(_) => "Request to MPD timed out".to_string(),
+                MpdError::UnsupportedMpdVersion(e) => format!("Unsupported MPD version: {e}"),
             }
         }
     }
@@ -329,41 +327,6 @@ pub mod duration {
         #[test_case(Duration::from_secs(99999), "1d, 3h, 46m, 39s")]
         fn duration_format(input: Duration, expected: &str) {
             assert_eq!(input.format_to_duration(", "), expected);
-        }
-    }
-}
-
-#[allow(unused)]
-pub mod mpsc {
-    use crossbeam::channel::{Receiver, RecvError, TryRecvError};
-
-    pub trait RecvLast<T> {
-        fn recv_last(&self) -> Result<T, RecvError>;
-        fn try_recv_last(&self) -> Result<T, TryRecvError>;
-    }
-
-    impl<T> RecvLast<T> for Receiver<T> {
-        /// recv the last message in the channel and drop all the other ones
-        fn recv_last(&self) -> Result<T, RecvError> {
-            self.recv().map(|data| {
-                let mut result = data;
-                while let Ok(newer_data) = self.try_recv() {
-                    result = newer_data;
-                }
-                result
-            })
-        }
-
-        /// recv the last message in the channel in a non-blocking manner and
-        /// drop all the other ones
-        fn try_recv_last(&self) -> Result<T, TryRecvError> {
-            self.try_recv().map(|data| {
-                let mut result = data;
-                while let Ok(newer_data) = self.try_recv() {
-                    result = newer_data;
-                }
-                result
-            })
         }
     }
 }
@@ -525,7 +488,6 @@ pub mod btreeset_ranges {
 
             let ranges = input.ranges().rev().collect_vec();
 
-            dbg!(&ranges);
             assert_eq!(ranges[0].clone().count(), 4);
             assert_eq!(ranges[1].clone().count(), 1);
             assert_eq!(ranges[2].clone().count(), 2);
@@ -544,10 +506,8 @@ pub mod btreeset_ranges {
 pub mod rect {
     use ratatui::layout::Rect;
 
-    #[allow(unused)]
     pub trait RectExt {
         fn shrink_from_top(self, amount: u16) -> Rect;
-        fn shrink_horizontally(self, amount: u16) -> Rect;
         fn overlaps_in_y(&self, other: &Self) -> bool;
         fn overlaps_in_x(&self, other: &Self) -> bool;
     }
@@ -556,12 +516,6 @@ pub mod rect {
         fn shrink_from_top(mut self, amount: u16) -> Rect {
             self.height = self.height.saturating_sub(amount);
             self.y = self.y.saturating_add(amount);
-            self
-        }
-
-        fn shrink_horizontally(mut self, amount: u16) -> Rect {
-            self.width = self.width.saturating_sub(amount * 2);
-            self.x = self.x.saturating_add(amount);
             self
         }
 

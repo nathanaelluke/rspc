@@ -13,9 +13,12 @@ pub struct ArtistAlbum {
     pub uri: String,
     pub name: String,
     pub date: String,
+    /// From the `OriginalDate` tag of local files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original_date: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ArtistRef {
     pub id: Option<String>,
     pub name: String,
@@ -50,8 +53,17 @@ pub struct TrackInfo {
     pub explicit: bool,
     pub is_local: bool,
     pub is_playable: bool,
+    /// Everything else that MPD knows about a file, by MPD's names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<(String, String)>,
 }
 impl TrackInfo {
+    pub fn tag<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.tags
+            .iter()
+            .filter(move |(tag, _)| tag.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
     pub fn album_artists(&self) -> &[String] {
         if self.album_artists.is_empty() {
             &self.artists
@@ -81,6 +93,7 @@ impl Default for TrackInfo {
             explicit: false,
             is_local: false,
             is_playable: true,
+            tags: Vec::new(),
         }
     }
 }

@@ -62,7 +62,10 @@ pub enum AudioEvent {
         value: u8,
         observed_at: Instant,
     },
-    LibraryChanged,
+    /// `files` is false if only playlists changed.
+    LibraryChanged {
+        files: bool,
+    },
     Metadata {
         request: u64,
         track: TrackInfo,

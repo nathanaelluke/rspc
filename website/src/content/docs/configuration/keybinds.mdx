@@ -1,0 +1,247 @@
+---
+title: Keybinds
+description: Default keybinds, all actions and how to change them
+sidebar:
+    order: 3
+---
+
+Keybinds are set under `keybinds` in `~/.config/rspc/config.ron`. They are vim-like by default. Press `?` in rspc to see the ones you have.
+
+```ron
+keybinds: (
+    global: {
+        "<Space>": TogglePause,
+        "<A-l>": SwitchToTab("Liked Songs"),
+    },
+    navigation: {
+        "e": AddOptions(kind: Action(position: AfterCurrentSong)),
+    },
+),
+```
+
+There are four sections:
+
+- `global` works everywhere
+- `navigation` works in lists
+- `queue` only works in the queue
+- `gx` only works in the GX tab.
+
+Your own keybinds are added to the defaults and replace whatever was on the same key, in all sections. Set `clear: true` inside `keybinds` if you want to start without any.
+
+## Writing keys
+
+| Key | Written as |
+| --- | --- |
+| Letters, numbers and symbols | `a`, `A`, `5`, `?` |
+| With Ctrl, Alt or Shift | `<C-a>`, `<A-a>`, `<S-Tab>`, `<C-S-Up>` |
+| Special keys | `<CR>` or `<Enter>`, `<Esc>`, `<Space>`, `<Tab>`, `<BS>` or `<Backspace>`, `<Del>`, `<Insert>`, `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Up>`, `<Down>`, `<Left>`, `<Right>`, `<F1>` to `<F12>` |
+| Several keys one after another | `gg`, `<C-w>j` |
+
+rspc waits a second for the next key, which you can change with `normal_timeout_ms`.
+
+## Default keybinds
+
+### Global
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `q` | `Quit` | Close the interface, the music keeps playing |
+| `?` | `ShowHelp` | Show all keybinds |
+| `:` | `CommandMode` | Enter [command mode](/rspc/reference/cli/#command-mode) |
+| `p` | `TogglePause` | Pause or resume playback |
+| `S` | `Stop` | Stop playback |
+| `>` / `<` | `NextTrack` / `PreviousTrack` | Next or previous track in the queue |
+| `f` / `b` | `SeekForward` / `SeekBack` | Seek 5 seconds |
+| `.` / `,` | `VolumeUp` / `VolumeDown` | Change volume by `volume_step` |
+| `z` | `ToggleRepeat` | Start again after the last song |
+| `x` | `ToggleRandom` | Play in random order |
+| `c` | `ToggleConsume` | Remove songs from the queue after they have played. Goes through oneshot, on and off. |
+| `v` | `ToggleSingle` | Stop after the current song, or repeat it if repeat is on. Goes through oneshot, on and off. |
+| `<Tab>` / `gt` | `NextTab` | Switch to next tab |
+| `<S-Tab>` / `gT` | `PreviousTab` | Switch to previous tab |
+| `1` to `9`, `0` | `SwitchToTabIndex(1)` to `SwitchToTabIndex(10)` | Switch to tab by position |
+| `oI` | `ShowCurrentSongInfo` | Show info for the current song |
+| `oo` | `ShowOutputs` | Show the audio output |
+| `op` | `ShowDecoders` | Show the decoders |
+| `od` | `ShowDownloads` | Show downloads from [YouTube](/rspc/guides/youtube/) |
+| `oP` | `Partition()` | Show the partitions. Only useful with [`rspc --local`](/rspc/guides/local-music/#without-spotify). |
+| `<C-u>` / `<C-U>` | `Update` / `Rescan` | Let MPD look for new files, or read all of them again |
+| `R` | `AddRandom` | Add random songs, artists or albums to the queue |
+
+### Navigation
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `j` / `k` / `h` / `l` (and arrow keys) | `Down` / `Up` / `Left` / `Right` | Move cursor or columns. `Right` on a song adds all songs in the list to the queue. |
+| `<C-w>j/k/h/l` (or `<C-Arrow>`) | `PaneDown` / `PaneUp` / `PaneLeft` / `PaneRight` | Focus an adjacent pane |
+| `gg` / `G` | `Top` / `Bottom` | Jump to top or bottom |
+| `<C-u>` / `<C-d>` | `UpHalf` / `DownHalf` | Jump half a screen |
+| `<C-b>` / `<C-f>` (or `<PageUp>` / `<PageDown>`) | `PageUp` / `PageDown` | Jump one screen |
+| `J` / `K` | `MoveDown` / `MoveUp` | Move marked or current items in the queue or a playlist |
+| `<CR>` | `Confirm` | Enter directory, or replace the queue with the songs in the list and play from this one |
+| `<Esc>` / `<C-c>` | `Close` | Close window or cancel filter |
+| `m` | `Select` | Mark item without moving cursor |
+| `V` | `SelectRange` | Start or finish selecting a range |
+| `<C-Space>` | `InvertSelection` | Invert marked items |
+| `/` / `n` / `N` | `EnterSearch` / `NextResult` / `PreviousResult` | Filter current list |
+| `a` / `A` | `Add` / `AddAll` | Add item or all items to the end of the queue |
+| `D` | `Delete` | Delete item, playlist, or remove from Liked Songs |
+| `<C-r>` | `Rename` | Rename playlist |
+| `i` | `FocusInput` | Focus text input box |
+| `oi` | `ShowInfo` | Show info for item under cursor |
+| `<C-z>` | `ContextMenu()` | Open a menu for Liked Songs, saving albums, following artists and playlists |
+| `<C-s>s` / `<C-s>a` | `Save(...)` | Save selected or all items to a playlist |
+| `<C-s>l` | `ToggleLikedSongs` | Add the selected or marked tracks to your Liked Songs, or remove them |
+| `<C-s>L` | `AddToLikedSongs(current: true)` | Add the current track to your Liked Songs |
+| `r` | `Rate()` | Rate the song. Only with [`rspc --local`](/rspc/guides/local-music/#without-spotify). |
+| `sr` | `Sort(by: Recent)` | Sort songs by when you added them, newest first |
+| `st` / `sa` / `sA` / `sd` | `Sort(by: Title)`, `Artist`, `Album` or `Duration` | Sort songs by one of these |
+| `so` | `Sort(by: Original)` | Back to the original order |
+| `ss` | `ReverseSort` | Reverse the current order |
+
+Sorting works in playlists, albums, Liked Songs and Directories. It only changes what you see and is remembered for each of them.
+
+### Queue
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `<CR>` | `Play` | Play track under cursor |
+| `d` / `D` | `Delete` / `DeleteAll` | Remove track or clear queue |
+| `C` | `JumpToCurrent` | Move cursor to playing track |
+| `X` | `Shuffle` | Shuffle the queue |
+
+### GX
+
+| Key | Action | Info |
+| --- | --- | --- |
+| `m` / `d` | `NextView` | Arrange the galaxy by the next thing (`Genre`, `Released`, `Song plays`, `Artist listeners`) |
+| `M` | `PreviousView` | Arrange it by the previous one |
+| `D` | `Reset` | Clear all seven text boxes. |
+
+## More actions
+
+These have no key by default.
+
+### Global
+
+| Action | Info |
+| --- | --- |
+| `SwitchToTab("Queue")` | Switch to a tab by its name |
+| `SeekToStart` | Go to the start of the current track |
+| `CrossfadeUp` / `CrossfadeDown` | Change the [crossfade](/rspc/configuration/spotify/#crossfade) by a second. |
+| `ToggleSingleOnOff` / `ToggleConsumeOnOff` | Like `ToggleSingle` and `ToggleConsume` without oneshot |
+| `Command(...)` / `ExternalCommand(...)` | See [Running commands](#running-commands) |
+
+### Navigation
+
+| Action | Info |
+| --- | --- |
+| `Insert` / `InsertAll` | Add item or all items after the current song |
+| `AddReplace` / `AddAllReplace` | Replace the queue with the item or all items |
+| `AddOptions(...)` | Add somewhere else or ask, see below |
+| `AddToLikedSongs()` | Add the selected or marked tracks to your Liked Songs |
+| `DeleteFromPlaylist(...)` | Remove songs from a playlist, see below |
+
+### Queue
+
+`SortByColumn(1)` sorts the queue by its first column. Do it again to reverse the order.
+
+## Actions with options
+
+### `AddOptions`
+
+`AddOptions(kind: Action(...))` adds right away:
+
+```ron
+"e": AddOptions(kind: Action(position: AfterCurrentSong, autoplay: First, all: false)),
+```
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `position` | `EndOfQueue` | `StartOfQueue`, `EndOfQueue`, `BeforeCurrentSong`, `AfterCurrentSong`, `BeforeCurrentAlbum`, `AfterCurrentAlbum` or `Replace` |
+| `autoplay` | `Hovered` | What to play then: `First`, `Hovered` (the one under the cursor), `HoveredOrFirst` or `None` |
+| `all` | `false` | Add everything in the list |
+
+`AddOptions()` asks where to add it. You can write your own list for that with `Modal`:
+
+```ron
+"e": AddOptions(kind: Modal([
+    ("Next", (position: AfterCurrentSong, autoplay: None)),
+    ("Replace and play", (position: Replace, autoplay: First)),
+])),
+```
+
+### `Save`
+
+```ron
+"<C-s>s": Save(kind: Modal(all: false, duplicates_strategy: Ask)),
+"<C-s>f": Save(kind: Playlist(name: "Favorites", all: false, duplicates_strategy: NonDuplicate)),
+```
+
+`Modal` asks for the playlist and `Playlist` always uses the same one. `all: true` takes everything in the list. `duplicates_strategy` says what to do if some of the songs are already in there:
+
+| Strategy | Info |
+| --- | --- |
+| `Ask` | Ask you |
+| `All` | Add all songs anyway |
+| `NonDuplicate` | Only add the ones that are new |
+| `None` | Do not add any |
+
+### `DeleteFromPlaylist`
+
+```ron
+"<C-s>d": DeleteFromPlaylist(kind: Modal(all: false, confirmation: true)),
+"<C-s>D": DeleteFromPlaylist(kind: Playlist(name: "Favorites", all: false, confirmation: false)),
+```
+
+### `Rate`
+
+Ratings are saved as stickers in MPD, so they only work with [`rspc --local`](/rspc/guides/local-music/#without-spotify).
+
+```ron
+"r": Rate(),
+"R": Rate(kind: Value(10), current: true),
+"L": Rate(kind: Like()),
+```
+
+`kind` is `Modal(values: [0, 5, 10], custom: true, like: true)`, `Value(...)`, `Like()`, `Neutral()` or `Dislike()`. `current: true` rates the current song instead of the one under the cursor. `min_rating` and `max_rating` are the limits for your own values, `0` and `10` by default.
+
+## Older keybinds
+
+- In `global`, `QueueTab`, `DirectoriesTab`, `ArtistsTab`, `AlbumsTab`, `PlaylistsTab` and `SearchTab` switch to the tab with that exact name minus `Tab`. For example, `QueueTab` does the same as `SwitchToTab("Queue")`. If you rename a tab, use `SwitchToTab` with its new name.
+- In `gx`, `NextMap` and `NextDimension` still work as `NextView`. `PreviousMap` and `NextUpDimension` both mean `PreviousView`.
+- In `queue`, the old `Save`, `AddToPlaylist` and `ShowInfo` actions do nothing. Bind `Save(...)` and `ShowInfo` in `navigation` instead.
+
+## Running commands
+
+`Command` runs something from [command mode](/rspc/reference/cli/#command-mode):
+
+```ron
+global: {
+    "<C-p>": Command(command: "load \"My Playlist\"", description: "Load My Playlist"),
+}
+```
+
+Names with spaces need quotes. Single and double quotes both work. Use double quotes if the name has a `'` in it, and `\\` for a backslash.
+
+`ExternalCommand` runs a program. It takes a list of arguments, so nothing needs quotes:
+
+```ron
+global: {
+    "<C-n>": ExternalCommand(command: ["notify-send", "Hello"], description: "Say hello"),
+}
+```
+
+It gets the current and the selected songs in [environment variables](/rspc/configuration/#running-your-own-commands). `description` is shown in the list of keybinds.
+
+## Mouse
+
+| | |
+| --- | --- |
+| Click | Select an item, switch tabs, focus a pane |
+| Double click | Play a song in the queue. In other lists, enter a directory or add all songs in the list to the queue. In Search it only adds the one you click. |
+| Middle click | Remove a song from the queue, or add an item to it from other lists |
+| Right click | Open the menu for an item |
+| Mouse wheel | Scroll, or change the volume on the volume slider |
+
+You can also click the progress bar to seek, drag scrollbars and the volume slider, and click the names of the columns to sort the queue. Turn the mouse off with `enable_mouse: false`.

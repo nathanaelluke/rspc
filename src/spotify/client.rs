@@ -1,17 +1,34 @@
 //! Spotify catalog transport. Reads, edits and search share one authenticated
 //! session, HTTP pool, response limit and rate-limit deadline.
-use super::auth::{Authentication, RequestAuth, SoloistAuth};
+use super::auth::{Authentication, RequestAuth, SoloistAuth, Source};
 use super::protocol::collection::{PageRequest, PageResponse, WriteRequest};
+use super::protocol::playback_settings::{
+    Field, FieldValue, GetSettingsRequest, GetSettingsResponse, WriteUserSettingValueRequest,
+    field_value,
+};
 use librespot_core::{Error, SpotifyId, error::ErrorKind, session::Session};
 use librespot_protocol::playlist4_external::{ListChanges, SelectedListContent};
 use protobuf::Message;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const COLLECTION_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
-const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+// Catalog requests and HTTP 429 responses across reconnects.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn diagnostics() -> String {
+    format!(
+        "spotify_requests: {}\nspotify_requests_refused: {}\n",
+        REQUESTS.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed)
+    )
+}
 
 pub struct Client {
     #[cfg(test)]
@@ -39,24 +56,18 @@ impl Client {
         client
     }
     pub fn new(session: Session) -> Self {
-        Self {
-            #[cfg(test)]
-            fixture_endpoint: None,
-            auth: Authentication::Catalog(session),
-            entities: Default::default(),
-            collections: Default::default(),
-            playlists: Default::default(),
-            search: Default::default(),
-            fallback: Mutex::new(Fallback::default()),
-            cooldown: Mutex::new(None),
-        }
+        Self::with_auth(Authentication::Catalog(session))
     }
 
     pub(super) fn paired(auth: SoloistAuth) -> Self {
+        Self::with_auth(Authentication::Soloist(Box::new(auth)))
+    }
+
+    fn with_auth(auth: Authentication) -> Self {
         Self {
             #[cfg(test)]
             fixture_endpoint: None,
-            auth: Authentication::Soloist(Box::new(auth)),
+            auth,
             entities: Default::default(),
             collections: Default::default(),
             playlists: Default::default(),
@@ -185,13 +196,13 @@ impl Client {
         &self,
         changes: &ListChanges,
     ) -> Result<SelectedListContent, Error> {
-        let username: String =
-            url::form_urlencoded::byte_serialize(self.username().as_bytes()).collect();
-        self.list_changes(
-            &format!("/playlist/v2/user/{username}/rootlist/changes"),
-            changes,
-        )
-        .await
+        let path = format!("{}/changes", self.rootlist_path());
+        self.list_changes(&path, changes).await
+    }
+
+    pub(super) fn rootlist_path(&self) -> String {
+        let username = super::request::segment(&self.username());
+        format!("/playlist/v2/user/{username}/rootlist")
     }
 
     async fn list_changes(
@@ -210,6 +221,49 @@ impl Client {
             )
             .await?;
         Ok(SelectedListContent::parse_from_bytes(&bytes)?)
+    }
+
+    /// How many seconds songs overlap on this Spotify account.
+    pub async fn crossfade(&self) -> Result<u8, Error> {
+        let bytes = self
+            .post(
+                "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/GetSettings",
+                "application/x-protobuf",
+                GetSettingsRequest {
+                    requested_setting_fields: vec![CROSSFADE, CROSSFADE_DURATION_MS],
+                    ..Default::default()
+                }
+                .write_to_bytes()?,
+            )
+            .await?;
+        crossfade_seconds(&GetSettingsResponse::parse_from_bytes(&bytes)?)
+            .ok_or_else(|| Error::unavailable("Spotify did not report its crossfade setting"))
+    }
+
+    /// Set how long songs overlap, for every player of this Spotify account
+    /// that follows its playback settings. Zero turns the overlap off and keeps
+    /// the length that is stored.
+    pub async fn set_crossfade(&self, seconds: u8) -> Result<(), Error> {
+        self.post(
+            "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/WriteUserSettingValue",
+            "application/x-protobuf",
+            crossfade_request(seconds).write_to_bytes()?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Songs that Spotify would add to a playlist with these ones.
+    pub async fn more_like(&self, songs: &[&str], count: usize) -> Result<Value, Error> {
+        let body = json!({"trackIDs": songs, "trackSkipIDs": songs, "numResults": count});
+        let bytes = self
+            .post(
+                "/playlistextender/extendp/",
+                "application/json",
+                serde_json::to_vec(&body)?,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     async fn post(&self, path: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
@@ -267,7 +321,7 @@ impl Client {
             _ if self.fixture_endpoint.is_some() => RequestAuth {
                 access: "fixture-access".into(),
                 client: None,
-                public: false,
+                source: Source::Catalog,
             },
             Authentication::Catalog(session) => Self::catalog_auth(session).await?,
             Authentication::Soloist(auth) if search || public_profile(url) => {
@@ -298,13 +352,11 @@ impl Client {
                 &credentials,
             )
             .await;
-        if (search || public_profile(url))
-            && credentials.public
-            && matches!(&result, Err(error) if error.kind == ErrorKind::Unauthenticated)
+        // A 401 refuses the login before anything happens, so writes are safe too.
+        if matches!(&result, Err(error) if error.kind == ErrorKind::Unauthenticated)
             && let Authentication::Soloist(auth) = &self.auth
+            && let Some(refreshed) = auth.replace(self, &credentials).await?
         {
-            auth.invalidate_public(&credentials.access).await;
-            let refreshed = auth.public(self).await?;
             result = self
                 .send_authenticated(
                     method.clone(),
@@ -334,8 +386,13 @@ impl Client {
     async fn catalog_auth(session: &Session) -> Result<RequestAuth, Error> {
         Ok(RequestAuth {
             access: session.login5().auth_token().await?.access_token,
-            client: session.spclient().client_token().await.ok(),
-            public: false,
+            client: session
+                .spclient()
+                .client_token()
+                .await
+                .inspect_err(|error| log::debug!("Spotify client token: {error}"))
+                .ok(),
+            source: Source::Catalog,
         })
     }
 
@@ -378,7 +435,7 @@ impl Client {
             request = request
                 .header(
                     "app-platform",
-                    if auth.public {
+                    if auth.source == Source::Public {
                         "WebPlayer"
                     } else {
                         "Win32_x86_64"
@@ -411,12 +468,14 @@ impl Client {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Error> {
         self.check_cooldown().await?;
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
         let response = request
             .send()
             .await
             .map_err(|error| Error::unavailable(error.without_url()))?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
             let delay = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -448,6 +507,50 @@ impl Client {
     }
 }
 
+// Numbers from Spotify's own list of playback settings.
+const CROSSFADE: i32 = 10;
+const CROSSFADE_DURATION_MS: i32 = 11;
+
+fn crossfade_seconds(settings: &GetSettingsResponse) -> Option<u8> {
+    let value = |id| {
+        let field = settings.user_settings.iter().find(|field| field.id == id)?;
+        field.value.value.as_ref()
+    };
+    let Some(field_value::Value::BoolValue(enabled)) = value(CROSSFADE) else {
+        return None;
+    };
+    if !enabled {
+        return Some(0);
+    }
+    match value(CROSSFADE_DURATION_MS) {
+        Some(field_value::Value::IntValue(ms)) => u8::try_from(ms.saturating_add(999) / 1000).ok(),
+        _ => None,
+    }
+}
+
+fn crossfade_request(seconds: u8) -> WriteUserSettingValueRequest {
+    let field = |id, value| Field {
+        id,
+        value: Some(FieldValue {
+            value: Some(value),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let mut user_settings = vec![field(CROSSFADE, field_value::Value::BoolValue(seconds > 0))];
+    if seconds > 0 {
+        user_settings.push(field(
+            CROSSFADE_DURATION_MS,
+            field_value::Value::IntValue(i32::from(seconds) * 1000),
+        ));
+    }
+    WriteUserSettingValueRequest {
+        user_settings,
+        ..Default::default()
+    }
+}
+
 pub(super) fn confidential(value: &str) -> Result<reqwest::header::HeaderValue, Error> {
     let mut header = reqwest::header::HeaderValue::from_str(value)
         .map_err(|_| Error::invalid_argument("Invalid Spotify authentication header"))?;
@@ -466,7 +569,11 @@ pub(super) async fn read_body(
         return Err(Error::data_loss("Spotify response exceeds its size limit"));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::unavailable)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::unavailable(error.without_url()))?
+    {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(Error::data_loss("Spotify response exceeds its size limit"));
         }
@@ -484,7 +591,7 @@ fn following_list(url: &str) -> bool {
         .is_some_and(|path| path.ends_with("/following") || path.ends_with("/followers"))
 }
 
-fn retry_after(header: &str) -> Option<Duration> {
+pub(super) fn retry_after(header: &str) -> Option<Duration> {
     if let Ok(seconds) = header.parse() {
         return Some(Duration::from_secs(seconds));
     }
@@ -589,6 +696,18 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::DataLoss);
     }
 
+    #[tokio::test]
+    async fn chunked_responses_respect_the_same_body_limit() {
+        let (url, server) = response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        )
+        .await;
+        let reply = super::super::http().get(url).send().await.unwrap();
+        let error = read_body(reply, 4).await.unwrap_err();
+        server.await.unwrap();
+        assert_eq!(error.kind, ErrorKind::DataLoss);
+    }
+
     #[test]
     fn retry_after_accepts_seconds_and_http_dates() {
         assert_eq!(retry_after("172800"), Some(Duration::from_secs(172800)));
@@ -687,6 +806,43 @@ mod tests {
         );
         let profile = super::super::people::profile(&client, &client.username()).await?;
         anyhow::ensure!(profile["uri"].is_string(), "public profile returned no URI");
+        Ok(())
+    }
+
+    #[test]
+    fn crossfade_requests_use_spotify_s_field_numbers() {
+        assert_eq!(
+            crossfade_request(6).write_to_bytes().unwrap(),
+            [
+                10, 6, 8, 10, 18, 2, 16, 1, 10, 7, 8, 11, 18, 3, 24, 0xf0, 0x2e
+            ]
+        );
+        let mut settings = GetSettingsResponse::default();
+        assert_eq!(crossfade_seconds(&settings), None);
+        settings.user_settings = crossfade_request(6).user_settings;
+        assert_eq!(crossfade_seconds(&settings), Some(6));
+        settings.user_settings = crossfade_request(0).user_settings;
+        assert_eq!(crossfade_seconds(&settings), Some(0));
+        // "Off" is written as a value; a missing one would change nothing.
+        assert_eq!(
+            crossfade_request(0).write_to_bytes().unwrap(),
+            [10, 6, 8, 10, 18, 2, 16, 0]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "changes the crossfade of the whole Spotify account to RSPC_TEST_CROSSFADE seconds"]
+    async fn live_crossfade() -> anyhow::Result<()> {
+        let seconds = std::env::var("RSPC_TEST_CROSSFADE")?.parse()?;
+        let auth = SoloistAuth::load()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Soloist needs pairing"))?;
+        let client = Client::paired(auth);
+        client.set_crossfade(seconds).await?;
+        anyhow::ensure!(
+            client.crossfade().await? == seconds,
+            "the setting was not kept"
+        );
         Ok(())
     }
 

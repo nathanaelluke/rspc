@@ -6,8 +6,8 @@ use crate::config::{
     defaults,
     theme::{
         properties::{
-            Property, PropertyFile, PropertyKind, PropertyKindFile, PropertyKindFileOrText,
-            SongPropertyFile, StatusPropertyFile, WidgetPropertyFile,
+            Property, PropertyFile, PropertyKind, PropertyKindFile, SongPropertyFile,
+            StatusPropertyFile, WidgetPropertyFile,
         },
         style::{Modifiers, StyleFile},
     },
@@ -44,16 +44,20 @@ impl Default for HeaderConfigFile {
                 HeaderConfigRowFile {
                     left: vec![
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Text("[".to_string()),
                             style: Some(StyleFile {
                                 fg: Some("yellow".to_string()),
-                                bg: None,
                                 modifiers: Some(Modifiers::Bold),
+                                ..Default::default()
                             }),
-                            default: None,
+                            ..PropertyFile::text("[")
                         },
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Status(
+                            style: Some(StyleFile {
+                                fg: Some("yellow".to_string()),
+                                modifiers: Some(Modifiers::Bold),
+                                ..Default::default()
+                            }),
+                            ..PropertyFile::property(PropertyKindFile::Status(
                                 StatusPropertyFile::StateV2 {
                                     playing_label: defaults::default_playing_label(),
                                     paused_label: defaults::default_paused_label(),
@@ -62,165 +66,112 @@ impl Default for HeaderConfigFile {
                                     paused_style: None,
                                     stopped_style: None,
                                 },
-                            )),
-                            style: Some(StyleFile {
-                                fg: Some("yellow".to_string()),
-                                bg: None,
-                                modifiers: Some(Modifiers::Bold),
-                            }),
-                            default: None,
+                            ))
                         },
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Text("]".to_string()),
                             style: Some(StyleFile {
                                 fg: Some("yellow".to_string()),
-                                bg: None,
                                 modifiers: Some(Modifiers::Bold),
+                                ..Default::default()
                             }),
-                            default: None,
+                            ..PropertyFile::text("]")
                         },
                     ],
                     center: vec![PropertyFile {
-                        kind: PropertyKindFileOrText::Property(PropertyKindFile::Song(
-                            SongPropertyFile::Title,
-                        )),
                         default: Some(Box::new(PropertyFile {
-                            kind: PropertyKindFileOrText::Text("No Song".to_string()),
                             style: Some(StyleFile {
-                                fg: None,
-                                bg: None,
                                 modifiers: Some(Modifiers::Bold),
+                                ..Default::default()
                             }),
-                            default: None,
+                            ..PropertyFile::text("No Song")
                         })),
                         style: Some(StyleFile {
-                            fg: None,
-                            bg: None,
                             modifiers: Some(Modifiers::Bold),
+                            ..Default::default()
                         }),
+                        ..PropertyFile::property(PropertyKindFile::Song(SongPropertyFile::Title))
                     }],
                     right: vec![
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Widget(
-                                WidgetPropertyFile::ScanStatus,
-                            )),
                             style: Some(StyleFile {
                                 fg: Some("blue".to_string()),
-                                bg: None,
-                                modifiers: None,
+                                ..Default::default()
                             }),
-                            default: None,
+                            ..PropertyFile::property(PropertyKindFile::Widget(
+                                WidgetPropertyFile::ScanStatus,
+                            ))
                         },
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Widget(
-                                WidgetPropertyFile::Volume,
-                            )),
                             style: Some(StyleFile {
                                 fg: Some("blue".to_string()),
-                                bg: None,
-                                modifiers: None,
+                                ..Default::default()
                             }),
-                            default: None,
+                            ..PropertyFile::property(PropertyKindFile::Widget(
+                                WidgetPropertyFile::Volume,
+                            ))
                         },
                     ],
                 },
                 HeaderConfigRowFile {
                     left: vec![
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Status(
-                                StatusPropertyFile::Elapsed,
-                            )),
-                            default: None,
-                            style: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Text(" / ".to_string()),
-                            default: None,
-                            style: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Status(
-                                StatusPropertyFile::Duration,
-                            )),
-                            default: None,
-                            style: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Text(" (".to_string()),
-                            default: None,
-                            style: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Status(
-                                StatusPropertyFile::Bitrate,
-                            )),
-                            default: None,
-                            style: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Text(" kbps)".to_string()),
-                            default: None,
-                            style: None,
-                        },
+                        PropertyFile::property(PropertyKindFile::Status(
+                            StatusPropertyFile::Elapsed,
+                        )),
+                        PropertyFile::text(" / "),
+                        PropertyFile::property(PropertyKindFile::Status(
+                            StatusPropertyFile::Duration,
+                        )),
+                        PropertyFile::text(" ("),
+                        PropertyFile::property(PropertyKindFile::Status(
+                            StatusPropertyFile::Bitrate,
+                        )),
+                        PropertyFile::text(" kbps)"),
                     ],
                     center: vec![
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Song(
-                                SongPropertyFile::Artist,
-                            )),
                             default: Some(Box::new(PropertyFile {
-                                kind: PropertyKindFileOrText::Text("Unknown".to_string()),
                                 style: Some(StyleFile {
                                     fg: Some("yellow".to_string()),
-                                    bg: None,
                                     modifiers: Some(Modifiers::Bold),
+                                    ..Default::default()
                                 }),
-                                default: None,
+                                ..PropertyFile::text("Unknown")
                             })),
                             style: Some(StyleFile {
                                 fg: Some("yellow".to_string()),
-                                bg: None,
                                 modifiers: Some(Modifiers::Bold),
+                                ..Default::default()
                             }),
+                            ..PropertyFile::property(PropertyKindFile::Song(
+                                SongPropertyFile::Artist,
+                            ))
                         },
+                        PropertyFile::text(" - "),
                         PropertyFile {
-                            kind: PropertyKindFileOrText::Text(" - ".to_string()),
-                            style: None,
-                            default: None,
-                        },
-                        PropertyFile {
-                            kind: PropertyKindFileOrText::Property(PropertyKindFile::Song(
+                            default: Some(Box::new(PropertyFile::text("Unknown Album"))),
+                            ..PropertyFile::property(PropertyKindFile::Song(
                                 SongPropertyFile::Album,
-                            )),
-                            default: Some(Box::new(PropertyFile {
-                                kind: PropertyKindFileOrText::Text("Unknown Album".to_string()),
-                                style: None,
-                                default: None,
-                            })),
-                            style: None,
+                            ))
                         },
                     ],
                     right: vec![PropertyFile {
-                        kind: PropertyKindFileOrText::Property(PropertyKindFile::Widget(
+                        style: Some(StyleFile {
+                            fg: Some("dark_gray".to_string()),
+                            ..Default::default()
+                        }),
+                        ..PropertyFile::property(PropertyKindFile::Widget(
                             WidgetPropertyFile::States {
                                 active_style: Some(StyleFile {
                                     fg: Some("white".to_string()),
-                                    bg: None,
                                     modifiers: Some(Modifiers::Bold),
+                                    ..Default::default()
                                 }),
                                 separator_style: Some(StyleFile {
                                     fg: Some("white".to_string()),
-                                    bg: None,
-                                    modifiers: None,
+                                    ..Default::default()
                                 }),
                             },
-                        )),
-                        style: Some(StyleFile {
-                            fg: Some("dark_gray".to_string()),
-                            bg: None,
-                            modifiers: None,
-                        }),
-                        default: None,
+                        ))
                     }],
                 },
             ],
@@ -232,30 +183,20 @@ impl TryFrom<HeaderConfigFile> for HeaderConfig {
     type Error = anyhow::Error;
 
     fn try_from(value: HeaderConfigFile) -> Result<Self, Self::Error> {
-        let rows: Vec<_> = value
+        let convert = |properties: Vec<PropertyFile<PropertyKindFile>>| {
+            properties
+                .into_iter()
+                .map(Property::try_from)
+                .collect::<Result<Vec<_>>>()
+        };
+        let rows = value
             .rows
             .into_iter()
             .map(|row| -> Result<_> {
-                let left = row
-                    .left
-                    .into_iter()
-                    .map(TryInto::<Property<PropertyKind>>::try_into)
-                    .collect::<Result<Vec<_>>>()?;
-                let center = row
-                    .center
-                    .into_iter()
-                    .map(TryInto::<Property<PropertyKind>>::try_into)
-                    .collect::<Result<Vec<_>>>()?;
-                let right = row
-                    .right
-                    .into_iter()
-                    .map(TryInto::<Property<PropertyKind>>::try_into)
-                    .collect::<Result<Vec<_>>>()?;
-
                 Ok(HeaderConfigRow {
-                    left,
-                    center,
-                    right,
+                    left: convert(row.left)?,
+                    center: convert(row.center)?,
+                    right: convert(row.right)?,
                 })
             })
             .try_collect()?;

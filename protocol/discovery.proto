@@ -1,5 +1,5 @@
-// The fields rspc reads from Spotify's track descriptors, related artists and
-// listening numbers.
+// The fields rspc reads from Spotify's track descriptors, related artists,
+// tempo and listening numbers.
 
 syntax = "proto3";
 

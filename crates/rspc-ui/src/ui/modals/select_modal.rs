@@ -58,7 +58,8 @@ impl<'a, V: Display, Callback: FnOnce(&Ctx, V, usize) -> Result<()>> SelectModal
         confirm_label: Option<&'a str>,
     ) -> Self {
         let mut scrolling_state = DirState::default();
-        scrolling_state.select(Some(0), 0);
+        scrolling_state.set_content_len(Some(options.len()));
+        scrolling_state.first();
 
         let mut button_group_state = ButtonGroupState::default();
         let buttons = vec![
@@ -88,6 +89,19 @@ impl<'a, V: Display, Callback: FnOnce(&Ctx, V, usize) -> Result<()>> SelectModal
             callback: Some(on_confirm),
             title: title.unwrap_or_default(),
         }
+    }
+}
+
+impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()>>
+    SelectModal<'_, V, Callback>
+{
+    fn confirm(&mut self, ctx: &Ctx) -> Result<()> {
+        if let Some(idx) = self.scrolling_state.get_selected()
+            && let Some(callback) = self.callback.take()
+        {
+            (callback)(ctx, self.options.remove(idx), idx)?;
+        }
+        self.hide(ctx)
     }
 }
 
@@ -128,7 +142,7 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
         self.scrolling_state
             .set_content_and_viewport_len(self.options.len(), self.options_area.height.into());
 
-        let playlists = List::new(options)
+        let list = List::new(options)
             .style(ctx.config.as_text_style())
             .highlight_style(match self.focused {
                 FocusedComponent::Buttons => Style::default().reversed(),
@@ -145,11 +159,7 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
             .padding(ratatui::widgets::Padding::new(0, 0, 1, 0))
             .inner(list_area);
 
-        frame.render_stateful_widget(
-            playlists,
-            list_area,
-            self.scrolling_state.as_render_state_ref(),
-        );
+        frame.render_stateful_widget(list, list_area, self.scrolling_state.as_render_state_ref());
         if let Some(scrollbar) = ctx.config.as_styled_scrollbar() {
             frame.render_stateful_widget(
                 scrollbar,
@@ -174,7 +184,7 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
                             if self
                                 .scrolling_state
                                 .get_selected()
-                                .is_some_and(|s| s == self.options.len() - 1)
+                                .is_none_or(|selected| selected + 1 == self.options.len())
                             {
                                 self.focused = FocusedComponent::Buttons;
                                 self.button_group_state.first();
@@ -199,7 +209,7 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
                 CommonAction::Up => {
                     match self.focused {
                         FocusedComponent::List => {
-                            if self.scrolling_state.get_selected().is_some_and(|s| s == 0) {
+                            if self.scrolling_state.get_selected().is_none_or(|s| s == 0) {
                                 self.focused = FocusedComponent::Buttons;
                                 self.button_group_state.last();
                             } else {
@@ -226,24 +236,14 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
                         ctx.render()?;
                     }
                     FocusedComponent::Buttons if self.button_group_state.selected == 0 => {
-                        if let Some(idx) = self.scrolling_state.get_selected()
-                            && let Some(callback) = self.callback.take()
-                        {
-                            (callback)(ctx, self.options.remove(idx), idx)?;
-                        }
-                        self.hide(ctx)?;
-                        ctx.render()?;
+                        self.confirm(ctx)?;
                     }
                     FocusedComponent::Buttons => {
-                        self.button_group_state = ButtonGroupState::default();
                         self.hide(ctx)?;
-                        ctx.render()?;
                     }
                 },
                 CommonAction::Close => {
-                    self.button_group_state = ButtonGroupState::default();
                     self.hide(ctx)?;
-                    ctx.render()?;
                 }
                 _ => {}
             }
@@ -256,7 +256,6 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
         match event.kind {
             MouseEventKind::LeftClick if self.options_area.contains(event.into()) => {
                 let y: usize = event.y.saturating_sub(self.options_area.y).into();
-                let y = y.saturating_sub(1); // Subtract one to account for the header
                 if let Some(idx) = self.scrolling_state.get_at_rendered_row(y) {
                     self.focused = FocusedComponent::List;
                     self.scrolling_state.select(Some(idx), ctx.config.scrolloff);
@@ -273,13 +272,7 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
             MouseEventKind::DoubleClick => {
                 match self.button_group.get_button_idx_at(event.into()) {
                     Some(0) => {
-                        if let Some(idx) = self.scrolling_state.get_selected()
-                            && let Some(callback) = self.callback.take()
-                        {
-                            (callback)(ctx, self.options.remove(idx), idx)?;
-                        }
-                        self.hide(ctx)?;
-                        ctx.render()?;
+                        self.confirm(ctx)?;
                     }
                     Some(_) => {
                         self.hide(ctx)?;
@@ -322,5 +315,64 @@ impl<V: Display + std::fmt::Debug, Callback: FnOnce(&Ctx, V, usize) -> Result<()
             } => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ratatui::{Terminal, backend::TestBackend};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::tests::fixtures::ctx;
+
+    fn draw<C: FnOnce(&Ctx, u8, usize) -> Result<()>>(
+        modal: &mut SelectModal<'_, u8, C>,
+        ctx: &mut Ctx,
+    ) {
+        Terminal::new(TestBackend::new(40, 15))
+            .expect("terminal")
+            .draw(|frame| modal.render(frame, ctx).expect("render"))
+            .expect("draw");
+    }
+
+    #[rstest]
+    fn a_click_selects_the_row_under_the_pointer(mut ctx: Ctx) {
+        let mut modal = SelectModal::builder()
+            .ctx(&ctx)
+            .options(vec![1, 2, 3])
+            .on_confirm(|_, _, _| Ok(()))
+            .build();
+        draw(&mut modal, &mut ctx);
+        for row in 0..3 {
+            let event = MouseEvent {
+                x: modal.options_area.x,
+                y: modal.options_area.y + row,
+                kind: MouseEventKind::LeftClick,
+            };
+            modal.handle_mouse_event(event, &mut ctx).expect("click");
+            assert_eq!(modal.scrolling_state.get_selected(), Some(row.into()));
+        }
+    }
+
+    #[rstest]
+    fn an_empty_list_can_be_navigated_and_confirmed(mut ctx: Ctx) {
+        let mut modal = SelectModal::builder()
+            .ctx(&ctx)
+            .options(Vec::<u8>::new())
+            .on_confirm(|_, _, _| panic!("nothing was selected"))
+            .build();
+        draw(&mut modal, &mut ctx);
+        for action in [
+            CommonAction::Down,
+            CommonAction::Up,
+            CommonAction::Down,
+            CommonAction::Confirm,
+        ] {
+            let mut event = ActionEvent::from(Arc::new(vec![action.into()]));
+            modal.handle_key(&mut event, &mut ctx).expect("key");
+        }
     }
 }

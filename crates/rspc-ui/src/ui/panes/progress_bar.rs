@@ -10,10 +10,7 @@ use crate::{
         commands::State,
         mpd_client::{MpdClient, ValueChange},
     },
-    shared::{
-        keys::ActionEvent,
-        mouse_event::{MouseEvent, MouseEventKind},
-    },
+    shared::mouse_event::{MouseEvent, MouseEventKind},
     ui::widgets::progress_bar::ProgressBar,
 };
 
@@ -57,7 +54,7 @@ impl Pane for ProgressBarPane {
                     .thumb_char(&bar_cfg.symbols[2])
                     .track_char(&bar_cfg.symbols[3])
                     .end_char(&bar_cfg.symbols[4])
-                    .use_track_when_empty(ctx.config.theme.progress_bar.use_track_when_empty)
+                    .use_track_when_empty(bar_cfg.use_track_when_empty)
                     .value(value)
                     .build();
 
@@ -65,10 +62,6 @@ impl Pane for ProgressBarPane {
             }
         }
 
-        Ok(())
-    }
-
-    fn before_show(&mut self, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
 
@@ -98,10 +91,6 @@ impl Pane for ProgressBarPane {
             _ => {}
         }
 
-        Ok(())
-    }
-
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
         Ok(())
     }
 }

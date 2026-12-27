@@ -2,19 +2,12 @@ use std::borrow::Cow;
 
 use anyhow::Result;
 use bon::bon;
-use itertools::Itertools;
 use ratatui::{
     Frame,
-    layout::Alignment,
-    macros::constraint,
-    prelude::{Constraint, Layout},
-    style::Style,
-    symbols::border,
-    text::Line,
-    widgets::{Block, Borders, Clear},
+    widgets::{Block, Borders},
 };
 
-use super::{BUTTON_GROUP_SYMBOLS, Modal};
+use super::{BUTTON_GROUP_SYMBOLS, Modal, render_message_box};
 use crate::{
     config::{Size, keys::CommonAction},
     ctx::Ctx,
@@ -34,27 +27,23 @@ pub struct InfoModal<'a> {
     button_group: ButtonGroup<'a>,
     replacement_id: Option<Cow<'static, str>>,
     size: Option<Size>,
-    percent_width: f32,
+    percent_width: u16,
     title: Option<Cow<'a, str>>,
 }
 
-#[allow(dead_code)]
 #[bon]
 impl<'a> InfoModal<'a> {
     #[builder]
-    #[builder(on(Size, into))]
-    #[builder(on(f32, into))]
     pub fn new(
         ctx: &Ctx,
         size: Option<Size>,
-        confirm_label: Option<&'a str>,
-        percent_width: Option<f32>,
+        percent_width: Option<u16>,
         message: Vec<String>,
         replacement_id: Option<impl Into<Cow<'static, str>>>,
         title: Option<impl Into<Cow<'a, str>>>,
     ) -> Self {
         let mut button_group_state = ButtonGroupState::default();
-        let buttons = vec![Button::default().label(confirm_label.unwrap_or("Ok"))];
+        let buttons = vec![Button::default().label("Ok")];
         button_group_state.set_button_count(buttons.len());
         let button_group = ButtonGroup::default()
             .active_style(ctx.config.theme.current_item_style)
@@ -75,7 +64,7 @@ impl<'a> InfoModal<'a> {
             size,
             title: title.map(|v| v.into()),
             replacement_id: replacement_id.map(|i| i.into()),
-            percent_width: percent_width.unwrap_or(50.0),
+            percent_width: percent_width.unwrap_or(50),
         }
     }
 }
@@ -88,62 +77,17 @@ impl Modal for InfoModal<'_> {
     fn render(&mut self, frame: &mut Frame, ctx: &mut Ctx) -> Result<()> {
         let width = match (frame.area().width, self.size) {
             (fw, Some(Size { width, .. })) => width.min(fw),
-            (fw, None) if fw > 80 => (fw as f32 * (self.percent_width / 100f32)) as u16,
+            (fw, None) if fw > 80 => (u32::from(fw) * u32::from(self.percent_width) / 100) as u16,
             (fw, None) => fw,
         };
 
-        let lines = self
-            .message
-            .iter()
-            .flat_map(|message| message.lines())
-            .flat_map(|line| textwrap::wrap(line, (width as usize).saturating_sub(4)))
-            .collect_vec();
-
-        let needed_height = u16::try_from(lines.len())?.saturating_add(4);
-        let popup_area = frame.area().centered(
-            constraint!(==width),
-            constraint!(==self.size.map_or(needed_height, |size| size.height.max(needed_height))),
-        );
-        frame.render_widget(Clear, popup_area);
-
-        if let Some(bg_color) = ctx.config.theme.modal_background_color {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(bg_color)),
-                popup_area,
-            );
-        }
-
-        let mut block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_set(border::PLAIN)
-            .border_style(ctx.config.as_border_style())
-            .title_alignment(Alignment::Left);
-        if let Some(title) = &self.title {
-            block = block.title(title.as_ref());
-        }
-
-        let [content_area, buttons_area] =
-            Layout::vertical([Constraint::Min(2), Constraint::Length(3)]).areas(popup_area);
-
-        let areas = Layout::vertical((0..lines.len()).map(|_| Constraint::Length(1)))
-            .split(block.inner(content_area));
-        frame.render_widget(&block, content_area);
-
-        for (idx, message) in lines.iter().enumerate() {
-            let paragraph = Line::from(message.as_ref())
-                .style(ctx.config.as_text_style())
-                .left_aligned();
-
-            let Some(area) = areas.get(idx) else {
-                continue;
-            };
-            frame.render_widget(paragraph, *area);
-        }
-
-        frame.render_stateful_widget(
+        render_message_box(
+            frame,
+            ctx,
+            self.title.as_deref().unwrap_or_default(),
+            &self.message,
+            (width, self.size.map_or(0, |size| size.height)),
             &mut self.button_group,
-            buttons_area,
             &mut self.button_group_state,
         );
         Ok(())

@@ -2,6 +2,7 @@
 pub(crate) mod discovery;
 mod process;
 use crate::{
+    config::{Normalization, PlayerSettings},
     model::{ArtistRef, TrackInfo},
     playback::{AudioEvent, AudioUpdate},
 };
@@ -26,6 +27,12 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// A player that does nothing for this long has dropped the song it was asked
+/// for.
+const DROPPED: Duration = Duration::from_secs(2);
+/// Spotify puts back the volume it remembers shortly after a player becomes
+/// active. Later changes come from someone who wants them.
+const VOLUME_REPLACED: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct State {
     logged_in: bool,
@@ -44,10 +51,43 @@ struct State {
     finishing: bool,
     manual_pause: bool,
     volume: Option<u8>,
+    /// The volume that the player became active with, and until when.
+    start_volume: Option<(u8, Instant)>,
     received_auth: bool,
     awaiting_play: bool,
+    /// The song was asked for a second time.
+    repeated: bool,
+    /// What Spotify would play after this song. Nobody chose these.
+    recommended: Vec<String>,
+    /// How long before its end a song starts to make way for the next one.
+    fade: u64,
+    /// The song handed over early, so that Spotify can fade into it. Soloist
+    /// cannot take it back, so it stays here until it has been played.
+    ahead: Option<String>,
+    /// Soloist has shown that song in its queue.
+    ahead_listed: bool,
+    /// Something else waits in Spotify's own queue, for example from a phone.
+    others_queued: bool,
+    /// Soloist moved on to the song handed over early and is playing it.
+    arrived: Option<String>,
+    /// The player was not paused when the current request was made.
+    audible: bool,
 }
 impl State {
+    /// The volume to set once more because Spotify replaced it with its own.
+    fn replaced_volume(&mut self, event: &Value) -> Option<u8> {
+        let (wanted, until) = self.start_volume?;
+        if Instant::now() >= until {
+            self.start_volume = None;
+            return None;
+        }
+        if event["type"] != "volume_changed" || event["volume"] == wanted {
+            return None;
+        }
+        self.start_volume = None;
+        Some(wanted)
+    }
+
     fn volume_event(&mut self, snapshot: &Value) -> Option<AudioEvent> {
         let value = snapshot["volume"].as_u64()?.min(100) as u8;
         self.volume = Some(value);
@@ -63,6 +103,10 @@ impl State {
         }))
     }
     fn reserve(&mut self, uri: &str, request: u64) {
+        self.audible = match self.status.as_str() {
+            "loading" => self.audible,
+            status => matches!(status, "playing" | "buffering"),
+        };
         self.request = request;
         self.requested = uri.into();
         self.confirmed = false;
@@ -73,6 +117,48 @@ impl State {
         self.at = Some(Instant::now());
         self.speed = 0.0;
         self.status = "loading".into();
+        self.repeated = false;
+        if self.arrived.is_none() {
+            self.recommended.clear();
+        }
+    }
+    /// A song ended because Soloist went on by itself.
+    fn hand_over(&mut self, out: &mut Vec<AudioEvent>) {
+        self.ended = true;
+        self.finishing = true;
+        out.push(AudioEvent::Ended {
+            request: self.request,
+        });
+    }
+    /// Keep track of the song handed over early.
+    fn queue_event(&mut self, upcoming: &[Value], out: &mut Vec<AudioEvent>) {
+        let uris = |source: &'static str| {
+            upcoming
+                .iter()
+                .filter(move |next| next["source"] == source)
+                .filter_map(|next| next["item"]["uri"].as_str())
+        };
+        self.recommended = uris("autoplay").map(str::to_owned).collect();
+        let listed = uris("queue").any(|uri| self.ahead.as_deref() == Some(uri));
+        self.others_queued = uris("queue").count() > usize::from(listed);
+        if listed {
+            self.ahead_listed = true;
+        } else if std::mem::take(&mut self.ahead_listed) {
+            let started = self.ahead.take();
+            // A song that follows itself changes nothing but the queue.
+            if self.confirmed && !self.ended && started.as_ref() == Some(&self.uri) {
+                self.arrived = started;
+                self.hand_over(out);
+            }
+        }
+    }
+    /// The player stopped instead of loading the song. This happens when its
+    /// last song ends at the same moment.
+    fn dropped(&self) -> bool {
+        self.request != 0
+            && !(self.confirmed || self.ended || self.awaiting_play || self.manual_pause)
+            && matches!(self.status.as_str(), "idle" | "paused")
+            && self.at.is_some_and(|at| at.elapsed() >= DROPPED)
     }
     fn set_active(&mut self, active: bool) {
         self.active = active;
@@ -97,17 +183,13 @@ impl State {
             }
             return out;
         }
-        if kind == "error" {
-            out.push(AudioEvent::Error(
-                v["message"]
-                    .as_str()
-                    .unwrap_or("Soloist command failed")
-                    .into(),
-            ));
-            return out;
-        }
         if kind == "volume_changed" {
             out.extend(self.volume_event(v));
+            return out;
+        }
+        if kind == "queue_changed" {
+            let upcoming = v["upcoming"].as_array().map_or(&[][..], Vec::as_slice);
+            self.queue_event(upcoming, &mut out);
             return out;
         }
         if (kind == "device_changed" || kind == "playback_state")
@@ -139,16 +221,28 @@ impl State {
                 return out;
             }
             track_changed = uri != self.uri;
-            if uri != self.uri && self.confirmed && !self.ended && self.request != 0 {
-                self.ended = true;
-                if old_duration > 0
-                    && old_position.saturating_add((old_duration / 10).min(2000)) >= old_duration
-                {
-                    self.finishing = true;
-                    out.push(AudioEvent::Ended {
-                        request: self.request,
-                    });
+            let handed_over = track_changed && self.ahead.as_deref() == Some(uri);
+            if track_changed {
+                self.arrived = None;
+            }
+            if handed_over {
+                self.ahead = None;
+                self.ahead_listed = false;
+            }
+            if track_changed && self.confirmed && !self.ended && self.request != 0 {
+                // The position may be out of date, for example after seeking.
+                let margin = (old_duration / 10)
+                    .min(2000)
+                    .max(self.fade.saturating_add(2000 * u64::from(self.fade > 0)));
+                let near_end =
+                    old_duration > 0 && old_position.saturating_add(margin) >= old_duration;
+                if handed_over {
+                    self.arrived = Some(uri.to_owned());
+                }
+                if handed_over || near_end || self.recommended.iter().any(|next| next == uri) {
+                    self.hand_over(&mut out);
                 } else {
+                    self.ended = true;
                     self.follow_external();
                 }
             } else if track_changed && self.ended && !self.finishing {
@@ -202,17 +296,19 @@ impl State {
                 // Playback resumed from Spotify after an MPD stop.
                 self.follow_external();
             }
+            // Only an end makes the player idle. It may come early after a seek.
+            let close = match status {
+                "idle" => (old_duration / 10).clamp(250, 10_000),
+                "paused" if !self.manual_pause => 250,
+                _ => 0,
+            };
             if self.confirmed
                 && !self.ended
-                && (status == "idle" || (status == "paused" && !self.manual_pause))
+                && close > 0
                 && old_duration > 0
-                && old_position.saturating_add(250) >= old_duration
+                && old_position.saturating_add(close) >= old_duration
             {
-                self.ended = true;
-                self.finishing = true;
-                out.push(AudioEvent::Ended {
-                    request: self.request,
-                });
+                self.hand_over(&mut out);
             }
             if v.get("position").is_none() {
                 if !track_changed {
@@ -276,6 +372,7 @@ impl State {
         self.ended = false;
         self.finishing = false;
         self.manual_pause = false;
+        self.arrived = None;
     }
 }
 fn track_from_entity(entity: &Value) -> Option<TrackInfo> {
@@ -305,7 +402,6 @@ fn track_from_entity(entity: &Value) -> Option<TrackInfo> {
         .collect();
     Some(TrackInfo {
         uri: Some(uri.into()),
-        genres: Vec::new(),
         id: uri.strip_prefix("spotify:track:").map(str::to_owned),
         name: d["identity"]["name"].as_str().unwrap_or(uri).into(),
         artists: artist_refs.iter().map(|a| a.name.clone()).collect(),
@@ -339,16 +435,14 @@ fn track_from_entity(entity: &Value) -> Option<TrackInfo> {
             })
             .and_then(|cover| cover["url"].as_str())
             .map(str::to_owned),
-        is_playable: true,
-        is_local: false,
-        track_number: 0,
-        disc_number: 0,
         explicit: d["playback"]["content_ratings"]
             .as_array()
             .is_some_and(|ratings| ratings.iter().any(|r| r == "explicit")),
-        release_date: None,
-        added_at: None,
+        ..TrackInfo::default()
     })
+}
+fn frame(value: &Value) -> Message {
+    Message::Text(value.to_string().into())
 }
 struct Request {
     value: Value,
@@ -470,19 +564,50 @@ async fn store_key(executable: &Path, data: &Path, key: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn key_file() -> PathBuf {
+fn key_file() -> PathBuf {
     crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/soloist-api-key")
 }
 pub(crate) fn api_key() -> Result<String> {
-    let key = std::env::var("RSPC_SOLOIST_API_KEY")
-        .ok()
-        .or_else(|| std::fs::read_to_string(key_file()).ok())
-        .context("Soloist API key missing; run rspc login to add it")?;
+    let key = match std::env::var("RSPC_SOLOIST_API_KEY") {
+        Ok(key) => key,
+        Err(_) => read_key(&key_file())?,
+    };
     ensure!(
         !key.trim().is_empty(),
         "Soloist API key is empty; run rspc login to add it"
     );
     Ok(key.trim().into())
+}
+/// The choices from the config, the way Soloist takes them.
+fn arguments(options: &PlayerSettings) -> Vec<String> {
+    let mut list = vec!["-n".into(), options.device_name.clone()];
+    list.extend(["-z".into(), options.cache_size_mb.to_string()]);
+    if let Some(device) = &options.audio_device {
+        list.extend(["-d".into(), device.clone()]);
+    }
+    if options.exclusive_output {
+        list.push("-e".into());
+    }
+    if let Some(level) = options.normalization {
+        let level = match level {
+            Normalization::Off => "off",
+            Normalization::Quiet => "quiet",
+            Normalization::Normal => "normal",
+            Normalization::Loud => "loud",
+        };
+        list.extend(["--volume-normalization".into(), level.into()]);
+    }
+    list
+}
+fn read_key(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Soloist API key missing; run rspc login to add it")
+        }
+        key => {
+            key.with_context(|| format!("Cannot read the Soloist API key in {}", path.display()))
+        }
+    }
 }
 /// Reject text that cannot be a key. Spotify checks the key itself at login.
 pub(crate) fn check_api_key(key: &str) -> Result<()> {
@@ -526,7 +651,11 @@ impl Soloist {
         Ok(())
     }
 
-    pub async fn connect(epoch: u64, tx: mpsc::UnboundedSender<AudioUpdate>) -> Result<Self> {
+    pub async fn connect(
+        epoch: u64,
+        options: &PlayerSettings,
+        tx: mpsc::UnboundedSender<AudioUpdate>,
+    ) -> Result<Self> {
         let executable = binary();
         ensure!(
             executable.is_file(),
@@ -550,29 +679,28 @@ impl Soloist {
             );
         }
         use std::os::unix::fs::OpenOptionsExt;
+        let log_path = crate::paths::state().join("soloist.log");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(crate::paths::state().join("soloist.log"))?;
+            .open(&log_path)?;
         let mut command = Command::new(executable);
-        command.args(["-n", "rspc"]);
+        command.args(arguments(options));
         if !private_key {
             command.arg("-k").arg(key);
         }
-        process::die_with_daemon(&mut command);
-        let mut child = command
+        command
             .arg("-D")
             .arg(&data)
             .arg("-C")
             .arg(cache)
-            .args(["-z", "256", "-w", "127.0.0.1:0"])
+            .args(["-w", "127.0.0.1:0"])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .context("starting Soloist")?;
+            .kill_on_drop(true);
+        let mut child = process::start(command).await.context("starting Soloist")?;
         let id = child.id().context("Soloist has no process id")?;
         if let Err(error) = process::record(&data, id) {
             log::warn!("could not record the player's process: {error:#}");
@@ -581,8 +709,14 @@ impl Soloist {
         let start = Instant::now();
         let (endpoint, socket) = loop {
             if let Some(status) = child.try_wait()? {
+                if status.code() == Some(10) {
+                    bail!(
+                        "This Soloist build has expired. Update spotify-soloist and restart rspc. Your key and pairing can stay."
+                    );
+                }
                 bail!(
-                    "Soloist exited with {status}; check ~/.local/state/rspc/soloist.log (exit 10 means update required)"
+                    "Soloist exited with {status}; check {} (exit 10 means update required)",
+                    log_path.display()
                 );
             }
             let owner = tokio::fs::read_to_string(data.join("soloist.pid"))
@@ -685,10 +819,14 @@ impl Soloist {
                         let _ = request.done.send(Err(anyhow::anyhow!("Soloist command expired before dispatch")));
                         continue;
                     }
-                    let message = Message::Text(request.value.to_string().into());
-                    match tokio::time::timeout_at(request.deadline.into(), socket.send(message)).await {
+                    match tokio::time::timeout_at(request.deadline.into(), socket.send(frame(&request.value))).await {
                         Ok(Ok(())) => {
-                            pending.push_back(request);
+                            // Its answer is a snapshot instead of a result.
+                            if request.value["command"] == "get_state" {
+                                let _ = request.done.send(Ok(()));
+                            } else {
+                                pending.push_back(request);
+                            }
                             None
                         }
                         _ => {
@@ -721,9 +859,20 @@ impl Soloist {
                                 _ => {
                                     let refresh = (value["type"] == "auth_state" && value["logged_in"] == true)
                                         || (value["type"] == "device_changed" && value["is_active"] == true);
-                                    let updates = state.lock().unwrap().event(&value);
+                                    let (updates, replaced) = {
+                                        let mut state = state.lock().unwrap();
+                                        match state.replaced_volume(&value) {
+                                            Some(volume) => (Vec::new(), Some(volume)),
+                                            None => (state.event(&value), None),
+                                        }
+                                    };
                                     for update in updates {
                                         let _ = events.send(AudioUpdate::spotify(epoch, update));
+                                    }
+                                    if let Some(volume) = replaced
+                                        && Self::write(&mut socket, "set_volume", json!({"volume":volume})).await.is_err()
+                                    {
+                                        failure = Some("Soloist volume could not be restored");
                                     }
                                     // Granular login/device events may omit track metadata.
                                     if refresh && Self::request_state(&mut socket).await.is_err() {
@@ -787,12 +936,13 @@ impl Soloist {
     }
 
     async fn request_state(socket: &mut Socket) -> Result<()> {
-        let message = Message::Text(
-            json!({"type":"command", "command":"get_state"})
-                .to_string()
-                .into(),
-        );
-        tokio::time::timeout(COMMAND_TIMEOUT, socket.send(message)).await??;
+        Self::write(socket, "get_state", json!({})).await
+    }
+    /// Send a command from the reader itself, without waiting for its result.
+    async fn write(socket: &mut Socket, command: &str, mut fields: Value) -> Result<()> {
+        fields["type"] = json!("command");
+        fields["command"] = json!(command);
+        tokio::time::timeout(COMMAND_TIMEOUT, socket.send(frame(&fields))).await??;
         Ok(())
     }
 
@@ -816,7 +966,7 @@ impl Soloist {
         if let Some(mut child) = child
             && let Some(pid) = child.id()
         {
-            // This PID comes from our owned child handle.
+            // SAFETY: The child has not been waited for, so its PID is still its own.
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
@@ -880,11 +1030,10 @@ impl Soloist {
         .context("Soloist did not acknowledge command")?
     }
     pub async fn load(&self, uri: &str, volume: Option<u8>) -> Result<()> {
-        let (request, duration) = {
+        let (request, duration, active) = {
             let state = self.state.lock().unwrap();
-            (state.request, state.duration)
+            (state.request, state.duration, state.active)
         };
-        let active = self.state.lock().unwrap().active;
         if !active {
             self.send("activate", json!({})).await?;
         }
@@ -906,13 +1055,102 @@ impl Soloist {
             && (!active || self.state.lock().unwrap().volume != Some(volume))
         {
             self.volume(volume).await?;
+            if !active {
+                self.state.lock().unwrap().start_volume =
+                    Some((volume, Instant::now() + VOLUME_REPLACED));
+            }
         }
-        {
+        let (arrived, ahead, playing) = {
             let mut state = self.state.lock().unwrap();
             state.reserve(uri, request);
+            let arrived = state.arrived.take();
             state.duration = duration;
             state.awaiting_play = false;
+            let arrived = arrived.as_deref() == Some(uri) && state.uri == uri;
+            (
+                arrived && state.active && state.audible,
+                state.ahead.clone(),
+                state.audible,
+            )
+        };
+        if arrived && self.adopt().await {
+            return Ok(());
         }
+        self.state.lock().unwrap().recommended.clear();
+        if let Some(ahead) = ahead {
+            // It would still play after this song. Going on to it takes it off
+            // Spotify's queue, and is also the quickest way to start it.
+            self.skip(false).await?;
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.ahead.as_ref() == Some(&ahead) {
+                    state.ahead = None;
+                    state.ahead_listed = false;
+                }
+            }
+            if playing && ahead == uri {
+                return Ok(());
+            }
+        }
+        self.send("play", json!({"uri":uri})).await
+    }
+    /// Take over a song that Soloist started by itself, without interrupting it.
+    async fn adopt(&self) -> bool {
+        if self.send("get_state", json!({})).await.is_err() {
+            return false;
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(1) {
+            if self.state.lock().unwrap().confirmed {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        log::warn!("Soloist left the song that it had faded into; starting it again");
+        false
+    }
+    /// How long songs overlap at the moment.
+    pub fn set_fade(&self, ms: u64) {
+        self.state.lock().unwrap().fade = ms;
+    }
+    /// Whether this song can be the next one in Spotify's own queue.
+    pub fn can_queue(&self, uri: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.others_queued && state.ahead.as_deref().is_none_or(|ahead| ahead == uri)
+    }
+    /// Hand over the song that follows `request`, so that Spotify can fade
+    /// into it.
+    pub async fn queue_next(&self, request: u64, uri: &str) -> Result<()> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.request != request || !state.confirmed || state.ended || state.ahead.is_some()
+            {
+                return Ok(());
+            }
+            state.ahead = Some(uri.to_owned());
+            state.ahead_listed = false;
+        }
+        let result = self.send("add_to_queue", json!({"uri":uri})).await;
+        if result.is_err() {
+            let mut state = self.state.lock().unwrap();
+            if !state.ahead_listed {
+                state.ahead = None;
+            }
+        }
+        result
+    }
+    /// Ask once more for a song that the player dropped.
+    pub async fn ask_again(&self) -> Result<()> {
+        let uri = {
+            let mut state = self.state.lock().unwrap();
+            if state.repeated || !state.dropped() {
+                return Ok(());
+            }
+            state.repeated = true;
+            state.status = "loading".into();
+            state.requested.clone()
+        };
+        log::info!("asking Soloist for the same song again");
         self.send("play", json!({"uri":uri})).await
     }
     pub async fn play(&self) -> Result<()> {
@@ -940,23 +1178,24 @@ impl Soloist {
         result
     }
     pub async fn stop(&self) {
-        {
+        let active = {
             let mut state = self.state.lock().unwrap();
             state.ended = true;
+            state.arrived = None;
             state.awaiting_play = false;
-        }
-        let active = {
-            let state = self.state.lock().unwrap();
             state.logged_in && state.active
         };
-        if active {
-            let _ = self.pause().await;
+        if active && let Err(error) = self.pause().await {
+            log::warn!("stopping Soloist: {error:#}");
         }
     }
     pub async fn suspend(&self) -> Result<()> {
         {
             let mut state = self.state.lock().unwrap();
             state.ended = true;
+            state.arrived = None;
+            // A play request that was given up would hide the pause below.
+            state.awaiting_play = false;
             if !state.logged_in
                 || !state.active
                 || matches!(state.status.as_str(), "paused" | "idle")
@@ -1006,6 +1245,7 @@ impl Soloist {
             .await
     }
     pub async fn volume(&self, value: u8) -> Result<()> {
+        self.state.lock().unwrap().start_volume = None;
         self.send("set_volume", json!({"volume":value})).await
     }
     pub fn diagnostics(&self) -> String {

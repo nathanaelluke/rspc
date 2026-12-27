@@ -7,20 +7,14 @@ pub struct ScanStatus {
     update_start: Option<Instant>,
 }
 
-#[allow(dead_code)]
 impl ScanStatus {
     pub fn new(update_start: Option<Instant>) -> Self {
         Self { update_start }
     }
 
-    /// get updating symbol, this symbol rotates in set interval if the db is
-    /// scanning
-    pub fn get_str(&mut self) -> Option<&str> {
-        let start = self.update_start?;
-        let elapsed_secs = start.elapsed().as_millis() as usize / 250;
-        let t = DEFAULT_LOADING_CHARS
-            .get(elapsed_secs % DEFAULT_LOADING_CHARS.len())
-            .unwrap_or(&"");
-        Some(t)
+    /// The current frame of the spinner, or nothing when no scan is running.
+    pub fn get_str(&self) -> Option<&'static str> {
+        let frame = self.update_start?.elapsed().as_millis() as usize / 250;
+        Some(DEFAULT_LOADING_CHARS[frame % DEFAULT_LOADING_CHARS.len()])
     }
 }

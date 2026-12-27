@@ -18,13 +18,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
-pub use edit::{add_items, create, edit, unlist};
+pub use edit::{create, edit, unlist};
 #[derive(Default)]
 pub struct PlaylistCache {
-    root: RwLock<Option<(Instant, Arc<SelectedListContent>)>>,
-    refresh: Mutex<()>,
+    root: Mutex<Option<(Instant, Arc<SelectedListContent>)>>,
     edits: Mutex<()>,
 }
 #[derive(Clone, Copy)]
@@ -35,11 +34,7 @@ enum Target<'a> {
 impl Target<'_> {
     fn path(self, client: &Client) -> anyhow::Result<String> {
         match self {
-            Self::Root => {
-                let username: String =
-                    url::form_urlencoded::byte_serialize(client.username().as_bytes()).collect();
-                Ok(format!("/playlist/v2/user/{username}/rootlist"))
-            }
+            Self::Root => Ok(client.rootlist_path()),
             Self::Playlist(id) => Ok(format!(
                 "/playlist/v2/playlist/{}",
                 SpotifyId::from_base62(id)?.to_base62()?
@@ -111,39 +106,20 @@ async fn complete(client: &Client, target: Target<'_>) -> anyhow::Result<Selecte
     Ok(all)
 }
 async fn root(client: &Client, fresh: bool) -> anyhow::Result<Arc<SelectedListContent>> {
+    let mut cached = client.playlists.root.lock().await;
     if !fresh
-        && let Some((_, value)) = client
-            .playlists
-            .root
-            .read()
-            .await
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
-    {
-        return Ok(Arc::clone(value));
-    }
-    let _refresh = client.playlists.refresh.lock().await;
-    if !fresh
-        && let Some((_, value)) = client
-            .playlists
-            .root
-            .read()
-            .await
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+        && let Some((at, value)) = cached.as_ref()
+        && at.elapsed() < Duration::from_secs(30)
     {
         return Ok(Arc::clone(value));
     }
     let value = Arc::new(complete(client, Target::Root).await?);
-    *client.playlists.root.write().await = Some((Instant::now(), Arc::clone(&value)));
+    *cached = Some((Instant::now(), Arc::clone(&value)));
     Ok(value)
 }
-fn decoded(text: &str, spaces: bool) -> String {
-    let input = if spaces {
-        text.replace('+', " ")
-    } else {
-        text.to_owned()
-    };
+/// Names of folders and local files are form-encoded: a space is a "+".
+fn decoded(text: &str) -> String {
+    let input = text.replace('+', " ");
     let bytes = input.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut pos = 0;
@@ -169,10 +145,10 @@ fn visible(list: &SelectedListContent, rules: &crate::config::PlaylistExclusions
         match row.uri().strip_prefix("spotify:start-group:") {
             Some(folder) => {
                 let (id, label) = folder.split_once(':').unwrap_or((folder, ""));
-                let label = decoded(label, false);
+                let label = decoded(label);
                 let path = stack
                     .last()
-                    .map_or(label.clone(), |(parent, _)| format!("{parent}/{label}"));
+                    .map_or_else(|| label.clone(), |(parent, _)| format!("{parent}/{label}"));
                 let excluded = stack.last().is_some_and(|(_, hidden)| *hidden)
                     || rules.folder(id, &label, &path);
                 stack.push((path, excluded));
@@ -270,11 +246,7 @@ pub async fn user_playlists(
     Ok(records::value(Page::new(rows, window, indices.len())))
 }
 fn local(uri: &str) -> Value {
-    let fields: Vec<_> = uri
-        .splitn(6, ':')
-        .skip(2)
-        .map(|s| decoded(s, true))
-        .collect();
+    let fields: Vec<_> = uri.splitn(6, ':').skip(2).map(decoded).collect();
     let field = |index| fields.get(index).map(String::as_str).unwrap_or_default();
     let duration = field(3)
         .parse::<u64>()

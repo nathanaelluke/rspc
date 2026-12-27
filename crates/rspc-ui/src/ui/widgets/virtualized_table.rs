@@ -8,9 +8,8 @@ use ratatui::{
 
 use crate::ui::dirstack::DirState;
 
-/// A simple wrapper around ratatui's Table widget which virtualizes the rows
-/// iterator to only materialize the rows necessary for rendering. This is why
-/// this table only takes Iterator and not `IntoIterator`.
+/// A wrapper around ratatui's Table that only creates the rows that are
+/// visible.
 #[derive(Debug)]
 pub struct VirtualizedTable<'a, 'song, T, F>
 where
@@ -68,10 +67,7 @@ where
 {
     type State = DirState<TableState>;
 
-    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State)
-    where
-        Self: Sized,
-    {
+    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
         let Some(viewport_len) = state.viewport_len() else {
             return;
         };

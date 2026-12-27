@@ -1,0 +1,71 @@
+---
+title: GX
+description: Find new music with the GX tab
+sidebar:
+    order: 1
+---
+
+GX is a map of songs, both from your library and ones you have never played. Songs that are alike are close together. You can pick songs from the map or describe what you want to hear, and GX adds them to your queue.
+
+![GX tab with the text boxes on the left and the galaxy on the right](../assets/gx.png)
+
+## The galaxy
+
+The galaxy is on the right if your terminal is wide enough. It turns while music plays. When it stands still you can see the names of its regions.
+
+Click a name to add it to `Vibe`, click it again to remove it. Click a star to play a random song from that part of the galaxy. It replaces the song that is playing, the rest of your queue stays as it is.
+
+Press `m` or `d` to arrange the galaxy by something else, and `M` to go back. It can be arranged by `Genre`, `Released`, `Song plays` or `Artist listeners`. This is the `Map` row on the left.
+
+How it is arranged at first and how fast it turns can be set with `view` and `rotation_speed` in [`gx`](/rspc/configuration/#gx).
+
+The song that is playing is marked on the map. It is a solid dot with a halo, and the other songs that were added with it have dim rings.
+
+## Adding songs
+
+Fill in what you care about on the left and leave the rest empty, then select `Add to queue`. With `Endless` turned on, GX keeps adding songs as the queue plays.
+
+| Field | Default | Examples |
+| --- | --- | --- |
+| `Vibe` | `<Any>` | `shoegaze`, `sad jazz from the 80s but not vocal`, `songs like Slowdive`, `-rap` |
+| `Released` | `<Any>` | `1990-2005`, `1990-`, `-2005`, `80s`, `late 90s`, `1994`, `recent` |
+| `Song plays` | `<Any>` | `10k-1m`, `100k` (up to 100k), `1m-`, `niche`, `hits`. Spotify only counts from 1,000 plays. |
+| `Artist listeners` | `<Any>` | `10k-200k`, `50k`, `under 1m`, `niche`, `medium`, `hits` |
+| `Song heard` | `<Half>` | `none`, `all`, `25%`, `most`, `some`. How many of the songs you have heard before. |
+| `Artist heard` | `<Most>` | `none`, `all`, `50%`. How many of the songs are by artists you have heard before. |
+| `Songs` | `<5>` | `1` to `500`. The default can be changed with [`gx.songs`](/rspc/configuration/#gx). |
+
+`Reset` empties all of them. Your queue, the map and `Endless` stay as they are. You can also press `D` outside of a text box.
+
+### Writing in `Vibe`
+
+Separate things with commas or semicolons, like `indie, dream pop`. If a name has a comma in it, put it in quotes: `"Now, Now"`. You do not need them for well known ones like `Tyler, The Creator`.
+
+To leave something out, use `no`, `without`, `but not`, `except` or a `-` in front of it. For example `rock, no metal` or `jazz without vocals`.
+
+You can also write a whole sentence. `obscure 80s jazz I've never heard` sets the genre, the years, how known the artists are and that the songs should be new to you.
+
+## Listening history
+
+GX remembers what you have played, so that `Song heard` and `Artist heard` know what is new to you. This is only stored on your computer. Skipping a song does not count against it. If you do not want rspc to write it down, set [`gx.listening_history`](/rspc/configuration/#gx) to `false`.
+
+It also looks at your `On Repeat`, `Repeat Rewind` and yearly `Top Songs` playlists on Spotify, to know about songs you played somewhere else. You can import the rest of your history from Spotify:
+
+1. Ask Spotify for your account data or your extended streaming history.
+2. Run `rspc history` with the `.zip` or the folder you got:
+    ```sh
+    rspc history ~/Downloads/my_spotify_data.zip
+    ```
+
+## GX tab is missing
+
+rspc does not change a `config.ron` that you have edited, so you have to add the tab yourself. Put this in `tabs`:
+
+```ron
+(
+    name: "GX",
+    pane: Split(direction: Vertical, panes: [
+        (size: "100%", pane: Pane(GX)),
+    ]),
+),
+```

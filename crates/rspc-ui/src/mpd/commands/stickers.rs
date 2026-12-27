@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, anyhow};
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 use serde::Serialize;
 
 use crate::mpd::{FromMpd, LineHandled, errors::MpdError};
 
-#[derive(Debug, Default, Serialize, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Default, Serialize, IntoIterator)]
 pub struct Stickers(pub HashMap<String, String>);
 
-#[derive(Debug, Default, Serialize, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Default, Serialize, IntoIterator)]
 pub struct StickersWithFile(pub Vec<StickerWithFile>);
 
 #[derive(Debug, Serialize, Default, PartialEq, Eq, Clone)]
@@ -25,10 +25,10 @@ pub struct StickerWithFile {
     pub value: String,
 }
 
-impl From<Vec<StickerWithFile>> for StickersWithFile {
-    fn from(value: Vec<StickerWithFile>) -> Self {
-        StickersWithFile(value)
-    }
+fn split_sticker(sticker: &str) -> Result<(&str, &str), MpdError> {
+    sticker
+        .split_once('=')
+        .ok_or_else(|| MpdError::Parse(format!("Invalid sticker value: {sticker}")))
 }
 
 impl FromMpd for Stickers {
@@ -37,9 +37,7 @@ impl FromMpd for Stickers {
             return Ok(LineHandled::No { value });
         }
 
-        let Some((key, value)) = value.split_once('=') else {
-            return Err(MpdError::Parse(format!("Invalid sticker value: {value}")));
-        };
+        let (key, value) = split_sticker(&value)?;
         self.0.insert(key.to_string(), value.to_string());
         Ok(LineHandled::Yes)
     }
@@ -49,9 +47,7 @@ impl FromMpd for Sticker {
     fn next_internal(&mut self, key: &str, value: String) -> Result<LineHandled, MpdError> {
         match key {
             "sticker" => {
-                let Some((name, value)) = value.split_once('=') else {
-                    return Err(MpdError::Parse(format!("Invalid sticker value: {value}")));
-                };
+                let (name, value) = split_sticker(&value)?;
                 name.clone_into(&mut self.key);
                 value.clone_into(&mut self.value);
             }
@@ -83,9 +79,7 @@ impl FromMpd for StickerWithFile {
                 self.file = value;
             }
             "sticker" => {
-                let Some((name, value)) = value.split_once('=') else {
-                    return Err(MpdError::Parse(format!("Invalid sticker value: {value}")));
-                };
+                let (name, value) = split_sticker(&value)?;
                 name.clone_into(&mut self.key);
                 value.clone_into(&mut self.value);
             }

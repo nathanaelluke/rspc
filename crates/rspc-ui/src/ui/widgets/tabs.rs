@@ -26,54 +26,36 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     prelude::Alignment,
-    style::{Style, Styled},
+    style::Style,
     symbols,
     text::{Line, Span},
-    widgets::{Block, Widget},
+    widgets::Widget,
 };
 
 use super::get_line_offset;
 
-/// A widget to display available tabs in a multiple panels context.
-///
-/// # Examples
-///
-/// ```
-/// # use ratatui::widgets::{Block, Borders, Tabs};
-/// # use ratatui::style::{Style, Color};
-/// # use ratatui::text::{Line};
-/// # use ratatui::symbols::{DOT};
-/// let titles = ["Tab1", "Tab2", "Tab3", "Tab4"].iter().cloned().map(Line::from).collect();
-/// Tabs::new(titles)
-///     .block(Block::default().title("Tabs").borders(Borders::ALL))
-///     .style(Style::default().fg(Color::White))
-///     .highlight_style(Style::default().fg(Color::Yellow))
-///     .divider(DOT);
-/// ```
+/// A row of tabs that scrolls to the selected one when space runs out.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Tabs<'a> {
-    /// A block to wrap this widget in if necessary
-    pub block: Option<Block<'a>>,
     /// One title for each tab
-    pub titles: Vec<Line<'a>>,
-    /// The index of the selected tabs
+    titles: Vec<Line<'a>>,
+    /// The index of the selected tab
     selected: usize,
     /// The style used to draw the text
-    pub style: Style,
+    style: Style,
     /// Style to apply to the selected item
-    pub highlight_style: Style,
+    highlight_style: Style,
     /// Tab divider
-    pub divider: Span<'a>,
+    divider: Span<'a>,
     /// Alignment of the tabs
     pub alignment: Alignment,
     /// Distribute unused space across tab cells, including their backgrounds.
-    pub fill: bool,
+    fill: bool,
     first_visible: usize,
     /// Vec of areas that tabs were last rendered in
     pub areas: Vec<Rect>,
 }
 
-#[allow(unused)]
 impl<'a> Tabs<'a> {
     pub fn new<T>(titles: Vec<T>) -> Tabs<'a>
     where
@@ -81,7 +63,6 @@ impl<'a> Tabs<'a> {
     {
         let titles: Vec<_> = titles.into_iter().map(Into::into).collect();
         Tabs {
-            block: None,
             selected: 0,
             style: Style::default(),
             highlight_style: Style::default(),
@@ -94,11 +75,6 @@ impl<'a> Tabs<'a> {
         }
     }
 
-    pub fn block(mut self, block: Block<'a>) -> Tabs<'a> {
-        self.block = Some(block);
-        self
-    }
-
     pub fn select(&mut self, selected: usize) -> &mut Self {
         self.selected = selected;
         self
@@ -106,12 +82,6 @@ impl<'a> Tabs<'a> {
 
     pub fn style(mut self, style: Style) -> Tabs<'a> {
         self.style = style;
-        self
-    }
-
-    pub fn titles(&mut self, titles: Vec<impl Into<Line<'a>>>) -> &mut Tabs<'a> {
-        let titles: Vec<_> = titles.into_iter().map(Into::into).collect();
-        self.titles = titles;
         self
     }
 
@@ -193,44 +163,19 @@ impl<'a> Tabs<'a> {
     }
 }
 
-impl<'a> Styled for Tabs<'a> {
-    type Item = Tabs<'a>;
-
-    fn style(&self) -> Style {
-        self.style
-    }
-
-    fn set_style<S: Into<Style>>(self, style: S) -> Self::Item {
-        self.style(style.into())
-    }
-}
-
 impl Widget for &mut Tabs<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         buf.set_style(area, self.style);
-        let tabs_area = match &self.block {
-            Some(b) => {
-                let inner_area = b.inner(area);
-                b.render(area, buf);
-                inner_area
-            }
-            None => area,
-        };
-
-        if tabs_area.height < 1 {
+        if area.height < 1 {
             return;
         }
 
         self.areas.fill(Rect::default());
-        let gap = if self.fill {
-            0
-        } else {
-            self.divider.width() + 1
-        };
+        let gap = if self.fill { 0 } else { self.divider.width() };
         let total_width = self.titles.iter().map(Line::width).sum::<usize>()
             + gap * self.titles.len().saturating_sub(1);
         let mut first = 0;
-        if total_width > usize::from(tabs_area.width) {
+        if total_width > usize::from(area.width) {
             let selected = self.selected.min(self.titles.len().saturating_sub(1));
             first = self.first_visible.min(selected);
             let mut width = self.titles[first..=selected]
@@ -238,7 +183,7 @@ impl Widget for &mut Tabs<'_> {
                 .map(Line::width)
                 .sum::<usize>()
                 + gap * (selected - first);
-            while first < selected && width > usize::from(tabs_area.width) {
+            while first < selected && width > usize::from(area.width) {
                 width -= self.titles[first].width() + gap;
                 first += 1;
             }
@@ -246,76 +191,37 @@ impl Widget for &mut Tabs<'_> {
         self.first_visible = first;
 
         if self.fill {
-            self.render_filled(first, tabs_area, buf);
+            self.render_filled(first, area, buf);
             return;
         }
 
-        let mut x = get_line_offset(
-            self.titles
-                .iter()
-                .skip(first)
-                .map(|t| t.width() as u16)
-                .sum(),
-            tabs_area.width,
-            self.alignment,
-        ) + area.x;
+        let visible_width = self.titles[first..].iter().map(Line::width).sum::<usize>()
+            + gap * self.titles[first..].len().saturating_sub(1);
+        let mut x = area.x + get_line_offset(visible_width as u16, area.width, self.alignment);
 
-        let titles_length = self.titles.len();
         for (i, title) in self.titles.iter().enumerate().skip(first) {
-            let last_title = titles_length.saturating_sub(1) == i;
-            let remaining_width = tabs_area.right().saturating_sub(x);
+            if i > first {
+                let remaining_width = area.right().saturating_sub(x);
+                (x, _) = buf.set_span(x, area.top(), &self.divider, remaining_width);
+            }
+            let remaining_width = area.right().saturating_sub(x);
             if remaining_width == 0 {
-                // make the rest of the areas empty since we ran out of space
-                self.areas[i..]
-                    .iter_mut()
-                    .for_each(|a| *a = Rect::default());
                 break;
             }
-            let pos = buf.set_line(x, tabs_area.top(), title, remaining_width);
-            self.areas[i] = Rect {
-                x,
-                y: tabs_area.top(),
-                width: pos.0.saturating_sub(x),
-                height: 1,
-            };
-
+            let (end, _) = buf.set_line(x, area.top(), title, remaining_width);
+            let cell = Rect::new(x, area.top(), end - x, 1);
             if i == self.selected {
-                buf.set_style(
-                    Rect {
-                        x,
-                        y: tabs_area.top(),
-                        width: pos.0.saturating_sub(x),
-                        height: 1,
-                    },
-                    self.highlight_style,
-                );
+                buf.set_style(cell, self.highlight_style);
             }
-            x = pos.0.saturating_add(1);
-            let remaining_width = tabs_area.right().saturating_sub(x);
-            if remaining_width == 0 || last_title {
-                if i < self.areas.len().saturating_sub(2) {
-                    // make the rest of the areas empty since we ran out of
-                    // space
-                    self.areas[i + 1..]
-                        .iter_mut()
-                        .for_each(|a| *a = Rect::default());
-                }
-                break;
-            }
-            let pos = buf.set_span(
-                x.saturating_sub(1),
-                tabs_area.top(),
-                &self.divider,
-                self.divider.width() as u16,
-            );
-            x = pos.0;
+            self.areas[i] = cell;
+            x = end;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::{Color, Modifier, Stylize};
+    use ratatui::style::Color;
 
     use super::*;
 
@@ -493,19 +399,18 @@ mod tests {
     }
 
     #[test]
-    fn can_be_stylized() {
-        assert_eq!(
-            Tabs::new(vec![""])
-                .black()
-                .on_white()
-                .bold()
-                .not_italic()
-                .style,
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-                .remove_modifier(Modifier::ITALIC)
-        );
+    fn tabs_that_fit_exactly_are_all_drawn_and_centred_with_their_dividers() {
+        let mut tabs = Tabs::new(vec!["ab", "cd", "ef"])
+            .divider("|")
+            .alignment(Alignment::Center);
+        tabs.select(2);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+        tabs.render(buffer.area, &mut buffer);
+        assert_eq!(buffer, Buffer::with_lines(["ab|cd|ef"]));
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
+        tabs.render(buffer.area, &mut buffer);
+        assert_eq!(buffer, Buffer::with_lines(["  ab|cd|ef  "]));
+        assert_eq!(tabs.areas[2], Rect::new(8, 0, 2, 1));
     }
 }

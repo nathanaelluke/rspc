@@ -1,0 +1,98 @@
+---
+import Search from "@astrojs/starlight/components/Search.astro";
+import SiteTitle from "@astrojs/starlight/components/SiteTitle.astro";
+import ThemeSelect from "@astrojs/starlight/components/ThemeSelect.astro";
+import GitHubLink from "./GitHubLink.astro";
+
+const section = Astro.url.pathname.replace("/rspc/", "").replace(/\/.*/, "");
+const tabs = [
+    { text: "Docs", link: "/rspc/overview/" },
+    { text: "Configuration", link: "/rspc/configuration/" },
+    { text: "GX", link: "/rspc/guides/gx/" },
+    { text: "FAQ", link: "/rspc/faq/" },
+    { text: "Releases", link: "https://github.com/nathanaelluke/rspc/releases" },
+];
+const current =
+    section === ""
+        ? undefined
+        : Astro.url.pathname.startsWith("/rspc/guides/gx")
+          ? "GX"
+          : section.startsWith("404")
+            ? undefined
+            : ({ configuration: "Configuration", faq: "FAQ" }[section] ?? "Docs");
+---
+
+{/* The app's top two lines: a status bar and the tabs. */}
+<div class="bar">
+    <SiteTitle {...Astro.props} />
+    <div class="tools">
+        <Search {...Astro.props} />
+        <span class="wide"><GitHubLink /></span>
+        <span class="wide"><ThemeSelect {...Astro.props} /></span>
+    </div>
+</div>
+<nav class="tabs" aria-label="Sections">
+    {
+        tabs.map(({ text, link }) => (
+            <a href={link} class:list={{ active: text === current }}>
+                {text}
+            </a>
+        ))
+    }
+</nav>
+
+<style>
+    .bar,
+    .tabs {
+        display: flex;
+        align-items: center;
+        height: 2.25rem;
+    }
+    .bar {
+        justify-content: space-between;
+        padding-inline: var(--sl-nav-pad-x);
+        background: var(--sl-color-gray-7);
+    }
+    .tools {
+        display: flex;
+        align-items: center;
+        gap: 1.5rem;
+        /* Room for the menu button on phones. */
+        padding-inline-end: 4rem;
+    }
+    .wide {
+        display: none;
+    }
+    .tabs {
+        justify-content: center;
+        background: var(--sl-color-black);
+        border-bottom: 1px solid var(--sl-color-gray-5);
+    }
+    .tabs a {
+        padding: 0.1rem 1ch;
+        color: var(--sl-color-gray-3);
+        text-decoration: none;
+    }
+    .tabs a:hover {
+        color: var(--sl-color-white);
+    }
+    .tabs .active {
+        background: var(--sl-color-gray-5);
+        color: var(--sl-color-white);
+        font-weight: 700;
+    }
+    @media (max-width: 30rem) {
+        .tabs a {
+            padding-inline: 0.6ch;
+            font-size: 0.8125rem;
+        }
+    }
+    @media (min-width: 50rem) {
+        .tools {
+            padding-inline-end: 0;
+        }
+        .wide {
+            display: block;
+        }
+    }
+</style>

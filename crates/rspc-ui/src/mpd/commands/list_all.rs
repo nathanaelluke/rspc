@@ -1,8 +1,8 @@
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 
 use crate::mpd::{FromMpd, LineHandled, errors::MpdError};
 
-#[derive(Debug, Default, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Default, IntoIterator)]
 pub struct ListAll(pub Vec<ListAllEntry>);
 
 impl ListAll {

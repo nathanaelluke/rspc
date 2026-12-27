@@ -43,7 +43,7 @@ impl Catalog {
             });
         };
         let epoch = self.artist_view_epoch.load(Ordering::Relaxed);
-        let page = self
+        let mut page = self
             .get(
                 &format!("artists/{id}/albums"),
                 &[
@@ -62,7 +62,7 @@ impl Catalog {
         {
             return Ok(view.page.clone());
         }
-        let albums = page["items"].as_array().context("missing artist albums")?;
+        let albums = take_items(&mut page).context("missing artist albums")?;
         let total = page["total"]
             .as_u64()
             .and_then(|value| usize::try_from(value).ok());
@@ -74,11 +74,11 @@ impl Catalog {
         let mut known = self.albums.lock().await;
         let mut result = Vec::new();
         for album in albums {
-            let Some(id) = album["id"].as_str() else {
+            let Some(id) = album["id"].as_str().map(str::to_owned) else {
                 continue;
             };
-            known.insert(id.to_owned(), album.clone());
-            result.push(album_summary(name, id, album));
+            result.push(album_summary(name, &id, &album));
+            known.insert(id, known_album(&album));
         }
         drop(known);
         let page = ArtistAlbumPage {
@@ -149,18 +149,28 @@ impl Catalog {
                 .filter(|track| track.artists.iter().any(|artist| artist == name))
             {
                 let date = track.release_date.clone().unwrap_or_default();
+                let original_date = track
+                    .tag("OriginalDate")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let key = (track.album.clone(), date.clone(), original_date.clone());
+                let std::collections::btree_map::Entry::Vacant(album) = local_albums.entry(key)
+                else {
+                    continue;
+                };
                 let mut uri = url::Url::parse("rspc://artist-album/local")?;
                 uri.query_pairs_mut()
                     .append_pair("artist", name)
                     .append_pair("album", &track.album)
-                    .append_pair("date", &date);
-                local_albums
-                    .entry((track.album.clone(), date.clone()))
-                    .or_insert(ArtistAlbum {
-                        uri: uri.into(),
-                        name: track.album.clone(),
-                        date,
-                    });
+                    .append_pair("date", &date)
+                    .append_pair("original", &original_date);
+                album.insert(ArtistAlbum {
+                    uri: uri.into(),
+                    name: track.album.clone(),
+                    date,
+                    original_date,
+                });
             }
         }
         let mut page = match spotify {
@@ -171,7 +181,9 @@ impl Catalog {
             }
             Err(error) => return Err(error),
         };
-        page.total = page.total.map(|total| total + local_albums.len());
+        page.total = page
+            .total
+            .map(|total| total.saturating_add(local_albums.len()));
         page.albums.extend(local_albums.into_values());
         Ok(page)
     }
@@ -192,6 +204,7 @@ impl Catalog {
                 .get("date")
                 .map(|date| date.as_ref())
                 .unwrap_or_default();
+            let original = query.get("original").map(|date| date.as_ref());
             self.local
                 .all()
                 .await?
@@ -199,6 +212,9 @@ impl Catalog {
                 .filter(|track| {
                     track.album == album.as_ref()
                         && track.release_date.as_deref().unwrap_or_default() == date
+                        && original.is_none_or(|original| {
+                            track.tag("OriginalDate").next().unwrap_or_default() == original
+                        })
                 })
                 .cloned()
                 .collect()
@@ -224,5 +240,6 @@ fn album_summary(artist: &str, id: &str, album: &Value) -> ArtistAlbum {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        original_date: String::new(),
     }
 }

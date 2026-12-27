@@ -99,6 +99,7 @@ fn opening_search_prepares_library_tabs_and_the_hidden_queue_cover(
     });
     ctx.status.songid = Some(1);
     ctx.status.state = crate::mpd::commands::State::Play;
+    ctx.supported_commands.insert("rspc_identity".into());
     let mut ui = Ui::new(&ctx).expect("UI");
     ui.before_show(Rect::new(0, 0, 120, 35), &mut ctx)
         .expect("prepare UI");

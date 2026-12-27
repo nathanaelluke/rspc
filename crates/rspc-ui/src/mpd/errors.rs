@@ -140,7 +140,7 @@ impl std::str::FromStr for ErrorCode {
 #[derive(Debug, PartialEq)]
 pub struct MpdFailureResponse {
     pub code: ErrorCode,
-    pub command_list_index: u8,
+    pub command_list_index: usize,
     pub command: String,
     pub message: String,
 }
@@ -202,39 +202,35 @@ impl std::str::FromStr for MpdFailureResponse {
     type Err = MpdError;
 
     fn from_str(s: &str) -> Result<Self, MpdError> {
-        if let Some(rest) = s.strip_prefix("ACK [") {
-            if let Some((error_code, rest)) = rest.split_once('@') {
-                let error_code: ErrorCode = error_code.parse()?;
+        let rest = s.strip_prefix("ACK [").ok_or(ParseError::NoAck)?;
+        let (code, rest) = rest.split_once('@').ok_or(ParseError::NoCode)?;
+        let code = code.parse()?;
+        let (index, rest) = rest.split_once(']').ok_or(ParseError::NoCommandIndex)?;
+        let command_list_index = index.parse().map_err(|_| ParseError::InvalidCommandIndex)?;
+        let (command, message) = rest
+            .strip_prefix(" {")
+            .and_then(|rest| rest.split_once("} "))
+            .ok_or(ParseError::NoCurrentCommand)?;
 
-                if let Some((command_idx, rest)) = rest.split_once(']') {
-                    if let Ok(command_idx) = command_idx.parse() {
-                        if let Some(rest) = rest.strip_prefix(" {") {
-                            if let Some((command, rest)) = rest.split_once("} ") {
-                                let message = rest.trim();
+        Ok(Self {
+            code,
+            command_list_index,
+            command: command.to_owned(),
+            message: message.trim().to_owned(),
+        })
+    }
+}
 
-                                Ok(Self {
-                                    code: error_code,
-                                    command_list_index: command_idx,
-                                    command: command.to_owned(),
-                                    message: message.to_owned(),
-                                })
-                            } else {
-                                Err(ParseError::NoCurrentCommand.into())
-                            }
-                        } else {
-                            Err(ParseError::NoCurrentCommand.into())
-                        }
-                    } else {
-                        Err(ParseError::InvalidCommandIndex.into())
-                    }
-                } else {
-                    Err(ParseError::NoCommandIndex.into())
-                }
-            } else {
-                Err(ParseError::NoCode.into())
-            }
-        } else {
-            Err(ParseError::NoAck.into())
-        }
+#[cfg(test)]
+mod tests {
+    use super::MpdFailureResponse;
+
+    #[test]
+    fn errors_can_refer_to_commands_beyond_the_first_256() {
+        let failure: MpdFailureResponse = "ACK [50@300] {add} missing song"
+            .parse()
+            .expect("valid ACK");
+        assert_eq!(failure.command_list_index, 300);
+        assert_eq!(failure.message, "missing song");
     }
 }

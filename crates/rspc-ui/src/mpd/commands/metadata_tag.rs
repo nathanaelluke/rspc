@@ -2,11 +2,11 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 
-#[derive(Debug, Serialize, PartialEq, Eq, Clone, Ord, PartialOrd)]
-#[serde(untagged)]
 /// Either a single or multiple tags. Extra care must be taken to never
 /// construct the [`MetadataTag::Multiple`] variant with no items as that would
-/// make [last] and [`last_mut`] panic.
+/// make most methods panic.
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Ord, PartialOrd)]
+#[serde(untagged)]
 pub enum MetadataTag {
     Single(String),
     Multiple(Vec<String>),
@@ -28,12 +28,6 @@ impl From<&str> for MetadataTag {
     fn from(value: &str) -> Self {
         MetadataTag::Single(value.to_owned())
     }
-}
-
-#[allow(unused)]
-pub trait MetadataTagExt<'s> {
-    fn last(&self) -> Option<&str>;
-    fn join(&'s self, separator: &str) -> Option<Cow<'s, str>>;
 }
 
 impl MetadataTag {
@@ -60,22 +54,9 @@ impl MetadataTag {
     pub fn nth(&self, idx: usize) -> &str {
         match self {
             MetadataTag::Single(v) => v.as_str(),
-            MetadataTag::Multiple(items) => if idx >= items.len() {
-                items.last()
-            } else {
-                items.get(idx)
+            MetadataTag::Multiple(items) => {
+                items.get(idx).map_or_else(|| self.last(), String::as_str)
             }
-            .map(|s| s.as_str())
-            .expect("Multiple tags to contain at least one value"),
-        }
-    }
-
-    pub fn last_mut(&mut self) -> &mut String {
-        match self {
-            MetadataTag::Single(v) => v,
-            MetadataTag::Multiple(items) => items
-                .last_mut()
-                .expect("Multiple tags to contain at least one value"),
         }
     }
 
@@ -87,14 +68,7 @@ impl MetadataTag {
     }
 
     pub fn for_each(&self, mut cb: impl FnMut(&str)) {
-        match self {
-            MetadataTag::Single(item) => (cb)(item),
-            MetadataTag::Multiple(items) => {
-                for item in items {
-                    (cb)(item);
-                }
-            }
-        }
+        self.iter().for_each(&mut cb);
     }
 
     pub fn iter(&self) -> MetadataTagIterator<'_> {
@@ -121,15 +95,5 @@ impl<'a> Iterator for MetadataTagIterator<'a> {
         };
         self.current += 1;
         res
-    }
-}
-
-impl<'s> MetadataTagExt<'s> for Option<&'s MetadataTag> {
-    fn last(&self) -> Option<&str> {
-        self.map(|s| s.last())
-    }
-
-    fn join(&'s self, separator: &str) -> Option<Cow<'s, str>> {
-        self.map(|s| s.join(separator))
     }
 }

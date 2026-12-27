@@ -1,0 +1,58 @@
+---
+title: Local music and streams
+description: Playing local files and radio streams through MPD alongside Spotify
+sidebar:
+    order: 2
+---
+
+Local files and HTTP/HTTPS streams are played by [MPD](https://www.musicpd.org/) and go in the same queue as your Spotify tracks. You need MPD `0.24` or newer.
+
+## Connecting to MPD
+
+rspc looks for the address and password of MPD in this order:
+
+1. `RSPC_MPD_ADDRESS` and `RSPC_MPD_PASSWORD`
+2. [`mpd`](/rspc/configuration/#mpd) in `~/.config/rspc/config.ron`
+3. The top-level `address` and `password` in the file you pass with `--config`, or in `~/.config/rmpc/config.ron` if you leave out `--config`
+4. `127.0.0.1:6600` without a password
+
+```ron
+mpd: (
+    address: "~/.local/share/mpd/socket",
+),
+```
+
+If you change the address, set the password for the new server alongside it. rspc never sends a password saved for a different address. Run `rspc stop` after changing the connection settings.
+
+rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. It takes an enabled output from the `default` partition. Set `mpd.output` to the name of an output if it takes the wrong one.
+
+There is a short gap when the queue moves between Spotify and MPD.
+
+## Finding your music
+
+Your files are under `Local Files` in the Directories tab and your MPD playlists are under `Local Playlists` in the Playlists tab. They also show up in Search, Albums and Artists. If a song is both on Spotify and on your disk, the local one is used.
+
+You can add files and streams from the command line as well:
+
+```sh
+rspc -- add /path/to/song.flac
+rspc -- add https://example.org/stream
+```
+
+MPD can only play files from outside its `music_directory` if you connect to it with a Unix socket and not an IP address.
+
+## Without Spotify
+
+With `--local`, rspc connects directly to your normal MPD queue. It uses `~/.config/rmpc/config.ron` if you have one, and `~/.config/rspc/config.ron` otherwise. Pass `--config` to choose another file. In this mode, use the top-level `address` and `password`.
+
+`MPD_HOST` overrides the configured address. It accepts a hostname, a Unix socket path or a Linux abstract socket such as `@mpd`. For a hostname, `MPD_PORT` sets the port and defaults to `6600`. The command-line `--address` takes precedence over both.
+
+```sh
+rspc --local
+```
+
+Arguments for `rspc-ui` go after `--`:
+
+```sh
+rspc --local -- --address localhost:6601
+```

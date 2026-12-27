@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::HashMap};
+use std::collections::HashMap;
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -9,17 +9,16 @@ use ratatui::{
 };
 
 use crate::{
-    config::theme::properties::{Property, PropertyKindOrText, SongProperty},
+    config::theme::properties::PropertyKindOrText,
     ctx::Ctx,
     mpd::{commands::Song, mpd_client::MpdCommand, proto_client::ProtoClient},
     shared::{
         cmp::StringCompare,
-        keys::ActionEvent,
         mouse_event::{MouseEvent, MouseEventKind},
     },
     ui::{
         UiEvent,
-        panes::{Pane, queue::QueuePane},
+        panes::{Pane, queue::column_widths},
     },
 };
 
@@ -27,17 +26,14 @@ use crate::{
 pub struct QueueHeaderPane {
     area: Rect,
     column_widths: Vec<Constraint>,
-    column_formats: Vec<Property<SongProperty>>,
     song: Song,
 }
 
 impl QueueHeaderPane {
     pub fn new(ctx: &Ctx) -> Self {
-        let (column_widths, column_formats) = QueuePane::init(ctx);
         Self {
             area: Rect::default(),
-            column_widths,
-            column_formats,
+            column_widths: column_widths(ctx),
             song: Song::default(),
         }
     }
@@ -47,12 +43,8 @@ impl QueueHeaderPane {
         ctx: &Ctx,
     ) -> Result<Vec<(usize, usize)>> {
         let cmp = StringCompare::builder().fold_case(true).build();
-        let is_non_decreasing = desired.is_sorted_by(|(_, a), (_, b)| {
-            matches!(
-                cmp.compare(a.as_ref(), b.as_ref()),
-                Ordering::Less | Ordering::Equal
-            )
-        });
+        let is_non_decreasing =
+            desired.is_sorted_by(|(_, a), (_, b)| cmp.compare(a.as_ref(), b.as_ref()).is_le());
 
         if is_non_decreasing {
             desired.sort_by(|(_, a), (_, b)| cmp.compare(a.as_ref(), b.as_ref()).reverse());
@@ -87,17 +79,15 @@ impl QueueHeaderPane {
         Ok(swaps)
     }
 
-    pub fn sort_by_column(
-        column_formats: &[Property<SongProperty>],
-        idx: usize,
-        ctx: &Ctx,
-    ) -> Result<()> {
-        let swaps = match column_formats.get(idx).as_ref().map(|v| &v.kind) {
-            Some(PropertyKindOrText::Text(_)) => {
-                // Do nothing, everything is a constant text
-                Vec::new()
-            }
-            Some(PropertyKindOrText::Sticker(sticker_name)) => {
+    pub fn sort_by_column(idx: usize, ctx: &Ctx) -> Result<()> {
+        let Some(column) = ctx.config.theme.song_table_format.get(idx) else {
+            log::warn!("Tried to sort by non-existing column index {idx}");
+            return Ok(());
+        };
+        let swaps = match &column.prop.kind {
+            // The same text in every row leaves nothing to sort.
+            PropertyKindOrText::Text(_) => Vec::new(),
+            PropertyKindOrText::Sticker(sticker_name) => {
                 let evald = ctx
                     .queue
                     .iter()
@@ -114,16 +104,17 @@ impl QueueHeaderPane {
 
                 Self::calculate_swaps(evald, ctx)?
             }
-            Some(PropertyKindOrText::Property(_))
-            | Some(PropertyKindOrText::Group(_))
-            | Some(PropertyKindOrText::Transform(_)) => {
+            PropertyKindOrText::Property(_)
+            | PropertyKindOrText::Group(_)
+            | PropertyKindOrText::Transform(_) => {
                 let evald = ctx
                     .queue
                     .iter()
                     .map(|song| {
                         (
                             song.id,
-                            column_formats[idx]
+                            column
+                                .prop
                                 .as_string(
                                     Some(song),
                                     "",
@@ -137,13 +128,11 @@ impl QueueHeaderPane {
 
                 Self::calculate_swaps(evald, ctx)?
             }
-            None => {
-                // Should not really ever happen. But no reason to handle this as a hard error.
-                log::warn!("Tried to sort by non-existing column index {idx}");
-                Vec::new()
-            }
         };
 
+        if swaps.is_empty() {
+            return Ok(());
+        }
         ctx.command(move |client| {
             client.send_start_cmd_list()?;
             for swap in swaps {
@@ -199,10 +188,6 @@ impl Pane for QueueHeaderPane {
         Ok(())
     }
 
-    fn handle_action(&mut self, _event: &mut ActionEvent, _ctx: &mut Ctx) -> Result<()> {
-        Ok(())
-    }
-
     fn handle_mouse_event(&mut self, event: MouseEvent, ctx: &Ctx) -> Result<()> {
         let position = event.into();
 
@@ -210,24 +195,18 @@ impl Pane for QueueHeaderPane {
             return Ok(());
         }
 
-        match event.kind {
-            MouseEventKind::LeftClick | MouseEventKind::DoubleClick => {
-                if self.area.contains(event.into()) {
-                    let widths = Layout::horizontal(self.column_widths.as_slice())
-                        .flex(Flex::Start)
-                        .spacing(ctx.config.theme.song_table_column_spacing)
-                        .split(self.area);
-                    if let Some(header_idx) = widths.iter().position(|w| w.contains(position)) {
-                        Self::sort_by_column(self.column_formats.as_slice(), header_idx, ctx)?;
-                    }
-                    ctx.render()?;
-                }
+        if matches!(
+            event.kind,
+            MouseEventKind::LeftClick | MouseEventKind::DoubleClick
+        ) {
+            let widths = Layout::horizontal(self.column_widths.as_slice())
+                .flex(Flex::Start)
+                .spacing(ctx.config.theme.song_table_column_spacing)
+                .split(self.area);
+            if let Some(header_idx) = widths.iter().position(|w| w.contains(position)) {
+                Self::sort_by_column(header_idx, ctx)?;
+                ctx.render()?;
             }
-            MouseEventKind::MiddleClick => {}
-            MouseEventKind::RightClick => {}
-            MouseEventKind::ScrollDown => {}
-            MouseEventKind::ScrollUp => {}
-            MouseEventKind::Drag { .. } => {}
         }
 
         Ok(())
@@ -236,9 +215,7 @@ impl Pane for QueueHeaderPane {
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::ConfigChanged => {
-                let (column_widths, column_formats) = QueuePane::init(ctx);
-                self.column_formats = column_formats;
-                self.column_widths = column_widths;
+                self.column_widths = column_widths(ctx);
             }
             _ => {}
         }

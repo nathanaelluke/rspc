@@ -4,9 +4,7 @@ use std::{
     str::FromStr,
 };
 
-use anyhow::Result;
 use itertools::Itertools;
-use rustix::path::Arg;
 use walkdir::WalkDir;
 
 use crate::shared::ytdlp::error::YtDlpParseError;
@@ -63,36 +61,33 @@ impl YtDlpItem {
     }
 
     pub fn get_cached(&self, cache_dir: &Path) -> Option<PathBuf> {
-        WalkDir::new(self.cache_subdir(cache_dir))
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .find(|e| {
-                e.path()
-                    .file_stem()
-                    .is_some_and(|stem| stem == OsStr::new(&self.filename))
+        self.cached_files(cache_dir)
+            // An interrupted download can leave just its thumbnail behind
+            .find(|path| {
+                !path.extension().is_some_and(|ext| {
+                    ["jpg", "jpeg", "png", "webp"]
+                        .iter()
+                        .any(|image| ext == *image)
+                })
             })
-            .map(|entry| entry.into_path())
     }
 
-    pub fn delete_cached(&self, cache_dir: &Path) -> Result<()> {
-        let files = WalkDir::new(self.cache_subdir(cache_dir))
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| {
-                e.path()
-                    .file_stem()
-                    .is_some_and(|stem| stem == OsStr::new(&self.filename))
-            })
-            .map(|entry| entry.into_path());
-
-        for file in files {
-            log::debug!(file:? = file.as_str(); "Deleting cached file");
+    pub fn delete_cached(&self, cache_dir: &Path) -> std::io::Result<()> {
+        for file in self.cached_files(cache_dir) {
+            log::debug!(file:?; "Deleting cached file");
             std::fs::remove_file(file)?;
         }
 
         Ok(())
+    }
+
+    fn cached_files(&self, cache_dir: &Path) -> impl Iterator<Item = PathBuf> {
+        WalkDir::new(self.cache_subdir(cache_dir))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .filter(|path| path.file_stem() == Some(OsStr::new(&self.filename)))
     }
 }
 
@@ -109,16 +104,10 @@ impl YtDlpHost {
         match self {
             Self::Youtube => format!("https://www.youtube.com/watch?v={id}"),
             Self::NicoVideo => format!("https://www.nicovideo.jp/watch/{id}"),
-            Self::Soundcloud => {
-                if id.contains('/') {
-                    format!("https://soundcloud.com/{id}")
-                } else if id.chars().all(|c| c.is_ascii_digit()) {
-                    format!("https://api.soundcloud.com/tracks/{id}")
-                } else {
-                    // fallback to web
-                    format!("https://soundcloud.com/{id}")
-                }
+            Self::Soundcloud if id.bytes().all(|c| c.is_ascii_digit()) => {
+                format!("https://api.soundcloud.com/tracks/{id}")
             }
+            Self::Soundcloud => format!("https://soundcloud.com/{id}"),
         }
     }
 
@@ -308,6 +297,26 @@ mod tests {
         ] {
             assert_eq!(id(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_leftover_thumbnail_is_not_a_cached_song() {
+        let cache = tempfile::tempdir().expect("temporary directory");
+        let item = YtDlpItem {
+            id: "abc".to_owned(),
+            filename: "abc".to_owned(),
+            kind: YtDlpHost::Youtube,
+        };
+        let dir = item.cache_subdir(cache.path());
+        std::fs::create_dir_all(&dir).expect("cache directory");
+        std::fs::write(dir.join("abc.webp"), "").expect("thumbnail");
+        assert_eq!(item.get_cached(cache.path()), None);
+
+        std::fs::write(dir.join("abc.opus"), "").expect("song");
+        assert_eq!(item.get_cached(cache.path()), Some(dir.join("abc.opus")));
+
+        item.delete_cached(cache.path()).expect("delete");
+        assert_eq!(std::fs::read_dir(dir).expect("cache directory").count(), 0);
     }
 
     #[test]

@@ -1,0 +1,251 @@
+---
+title: General configuration
+description: Every option in config.ron and the environment variables of rspc
+sidebar:
+    order: 1
+---
+
+rspc is configured with [RON](https://github.com/ron-rs/ron) files. The first time you run it, it writes the default config and theme to:
+
+- `~/.config/rspc/config.ron`
+- `~/.config/rspc/themes/default.ron`
+
+If you have `$XDG_CONFIG_HOME` set, they go there instead of `~/.config`. Use `--config <PATH>` or `-c <PATH>` for a config file somewhere else.
+
+You only need to write down what you want to change. Everything you leave out keeps the default from this page.
+
+Leave the three `#![enable(...)]` lines at the top of the files as they are. The examples on these pages need them.
+
+As long as you have not edited `config.ron`, rspc replaces it when a new version has a new default and keeps the old one as `config.ron.old`. Edited files and symlinks are never overwritten.
+
+## Printing the config
+
+```sh
+rspc -- config            # an example with the defaults
+rspc -- config --current  # the config you are using
+```
+
+The example has `theme: None`, which gives you the built-in blue and yellow. The config that rspc installs has `theme: Some("default")`, which is the grey one.
+
+## Applying changes
+
+rspc watches the config and the theme and applies changes right away. Set `enable_config_hot_reload: false` to turn off reloading in the interface. The daemon still checks playlist exclusions, crossfade, GX batch size and listening history. If a file cannot be parsed, the part of rspc reading it keeps its previous settings.
+
+These need `rspc stop` and a new start: `mpd`, and in `spotify` the options for [Spotify's player](/rspc/configuration/spotify/#player).
+
+## Sections with their own page
+
+| Option | Info |
+| --- | --- |
+| `spotify` | [Hidden playlists, crossfade and the player](/rspc/configuration/spotify/) |
+| `keybinds` | [Keybinds](/rspc/configuration/keybinds/) |
+| `tabs` | [Tabs and the panes in them](/rspc/configuration/layout/) |
+| `theme` | Name or path of a [theme](/rspc/configuration/theme/) |
+| `album_art`, `cava` and the lyrics options | [Album art, lyrics and visualizer](/rspc/configuration/media/) |
+
+## Local music
+
+### `mpd`
+
+How to reach the [MPD](/rspc/guides/local-music/) that plays your local music.
+
+```ron
+mpd: (
+    address: "~/.local/share/mpd/socket",
+    password: "secret",
+    output: "Speakers",
+),
+```
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `address` | `None` | `host:port` or the path of a Unix socket |
+| `password` | `None` | Password for MPD |
+| `output` | `None` | Exact name of the MPD output to play on. Without it, rspc takes the first one that is enabled. |
+
+Without an address rspc [looks for one itself](/rspc/guides/local-music/#connecting-to-mpd).
+
+### `cache_dir`
+
+Where songs from [YouTube](/rspc/guides/youtube/) are downloaded to. `None` by default, which turns YouTube off.
+
+### `auto_open_downloads`
+
+Opens the downloads window when a download starts. `true` by default.
+
+## GX
+
+### `gx`
+
+Options for the [GX tab](/rspc/guides/gx/).
+
+```ron
+gx: (
+    songs: 5,
+    view: Genre,
+    rotation_speed: 1.0,
+    listening_history: true,
+),
+```
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `songs` | `5` | How many songs are added at once while `Songs` is empty, from `1` to `500` |
+| `view` | `Genre` | How the galaxy is arranged at first: `Genre`, `Released`, `Plays` or `Listeners` |
+| `rotation_speed` | `1.0` | How fast the galaxy turns, from `0` to `10`. `0` keeps it still, which also uses the least CPU. |
+| `listening_history` | `true` | Whether rspc writes down what you play, so that GX knows what is new to you. What is already there is kept. |
+
+## Playback
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `volume_step` | `5` | How much `VolumeUp`, `VolumeDown` and the mouse wheel change the volume |
+| `rewind_to_start_sec` | `None` | With `Some(5)`, `PreviousTrack` goes to the start of the song if more than 5 seconds have played |
+| `keep_state_on_song_change` | `true` | Stay paused when you change the song while paused |
+| `reflect_changes_to_playlist` | `false` | If the queue was loaded from a playlist, save changes in the queue to that playlist too. Only with [`rspc --local`](/rspc/guides/local-music/#without-spotify). |
+
+## Lists
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `scrolloff` | `0` | How many rows to keep visible above and below the cursor |
+| `wrap_navigation` | `false` | Go to the other end of a list after the last row |
+| `select_current_song_on_change` | `false` | Move the cursor in the queue to the new song when the song changes |
+| `center_current_song_on_change` | `false` | Scroll so that the song is in the middle too. Needs `select_current_song_on_change`. |
+| `browser_song_sort` | `[Disc, Track, Artist, Title]` | How songs are sorted in Albums and Artists. Takes any [song property](/rspc/configuration/layout/#song). |
+| `directories_sort` | `SortFormat(group_by_type: true, reverse: false)` | How Directories is sorted, see below |
+| `show_playlists_in_browser` | `NonRoot` | Whether Directories shows playlists: `All`, `NonRoot` or `None` |
+| `ignore_leading_the` | `false` | Sort `The Beatles` under B |
+| `duration_format` | `"%m:%S"` | How the song details next to a list show the duration, see below |
+
+You can also sort playlists, albums and Liked Songs while you use rspc, see [Keybinds](/rspc/configuration/keybinds/#navigation-1).
+
+`directories_sort` is one of these. `group_by_type` puts directories first and `reverse` turns the order around.
+
+- `SortFormat(...)` uses `browser_song_sort`
+- `Format(...)` uses what `browser_song_format` in the theme shows
+- `ModifiedTime(...)` uses the time the file was changed
+
+`duration_format` takes `%d` days, `%h` hours, `%m` minutes, `%s` seconds and `%t` for the whole duration in seconds. `%D`, `%H`, `%M` and `%S` are the same with a leading zero. `%%` is a percent sign. The biggest one you use also counts everything above it, so `%m:%S` shows an hour as `60:00`.
+
+## Artists
+
+```ron
+artists: (
+    album_display_mode: SplitByDate,
+    album_sort_by: Date,
+    album_date_tags: [Date],
+),
+```
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `album_display_mode` | `SplitByDate` | `SplitByDate` shows albums with the same name but another date separately. `NameOnly` puts them together. |
+| `album_sort_by` | `Date` | `Date` or `Name` |
+| `album_date_tags` | `[Date]` | Which tags to take the date from, in this order: `Date`, `OriginalDate` |
+
+## Search
+
+```ron
+search: (
+    case_sensitive: false,
+    ignore_diacritics: false,
+    search_button: false,
+    mode: Contains,
+    tags: [
+        (value: "any", label: "Any Tag"),
+        (value: "artist", label: "Artist"),
+        (value: "album", label: "Album"),
+        (value: "title", label: "Title"),
+    ],
+),
+```
+
+If you write a `search` section it needs `case_sensitive`, `mode` and `tags`.
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `case_sensitive` | `false` | Tell upper and lower case apart |
+| `ignore_diacritics` | `false` | Find `Björk` with `bjork`. Does not apply to regular expressions. Cannot be used together with `case_sensitive`. |
+| `search_button` | `false` | Only search when you press a button, instead of while you type |
+| `custom_query` | `false` | Add a box for a filter in [MPD's syntax](https://mpd.readthedocs.io/en/stable/protocol.html#filters). With the rspc daemon, combine tag comparisons with `AND`. The daemon does not support `OR` or `NOT` groups. |
+| `mode` | `Contains` | `Contains`, `StartsWith`, `Exact`, `NotExact`, `Regex` or `NotRegex` |
+| `tags` | see below | The boxes to show and their names |
+
+By default there are boxes for `any`, `artist`, `album`, `albumartist`, `title`, `filename` and `genre`. Only local files have a genre, Spotify does not give one for a song.
+
+## Interface
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `max_fps` | `30` | Frames per second at most |
+| `enable_mouse` | `true` | [Mouse support](/rspc/configuration/keybinds/#mouse) |
+| `scroll_amount` | `1` | How many rows one step of the mouse wheel scrolls |
+| `song_info_max_aspect_ratio` | `Some(2.0)` | How wide the Song info window can get, compared to its height. `None` for no limit. |
+| `modal_max_aspect_ratio` | `Some(2.0)` | The same for the Selection info, Keybinds and Decoder plugins windows |
+| `normal_timeout_ms`, `insert_timeout_ms` | `1000` | How long to wait for the next key of a keybind like `gg`, outside of and in a text box |
+| `enable_config_hot_reload` | `true` | Apply changes to the config and theme without a restart |
+
+## Running your own commands
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `on_song_change` | `None` | Command to run when the song changes |
+| `exec_on_song_change_at_start` | `false` | Run it once when the interface opens too, if there is a current song |
+| `on_resize` | `None` | Command to run when the size of the terminal changes |
+
+The command is a list with the program and its arguments, `~` works:
+
+```ron
+on_song_change: ["~/.config/rspc/notify.sh"],
+```
+
+They only run while the interface is open. They get these environment variables, and so do commands from [`ExternalCommand`](/rspc/configuration/keybinds/#running-commands):
+
+| Variable | Info |
+| --- | --- |
+| `CURRENT_SONG`, `FILE` | URI of the current song: `spotify:track:...`, or `mpd:` and the path in your music directory for a local file |
+| `TITLE`, `ARTIST`, `ALBUM`, ... | All tags of the current song, in upper case |
+| `DURATION` | Its duration, like `3:45` |
+| `STATE` | `Playing`, `Paused` or `Stopped` |
+| `HAS_LRC`, `LRC_FILE` | Whether it has lyrics, and where its `.lrc` file is or should go |
+| `SELECTED_SONGS` | Songs that are marked or under the cursor, one per line. Only for `ExternalCommand`. |
+| `COLS`, `ROWS` | Size of the terminal. Only for `on_resize`. |
+| `PID` | Process ID of the interface, for `rspc -- remote --pid` |
+| `VERSION` | Version of the interface |
+
+For example a notification with `notify-send`:
+
+```sh
+#!/bin/sh
+notify-send "$TITLE" "$ARTIST - $ALBUM"
+```
+
+## Connection to the daemon
+
+You should not need to change these. They are for the connection between the interface and the rspc daemon.
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `status_update_interval_ms` | `Some(1000)` | How often the status is requested while music plays, at least `100`. `None` to never do it. |
+| `mpd_read_timeout_ms` | `10000` | How long to wait for an answer |
+| `mpd_write_timeout_ms` | `5000` | How long to wait until a command is sent |
+| `mpd_idle_read_timeout_ms` | `None` | How long to wait for news before connecting again |
+| `address`, `password` | `"127.0.0.1:6600"`, `None` | Connection for [`rspc --local`](/rspc/guides/local-music/#without-spotify). Also used as a [fallback for local playback](/rspc/guides/local-music/#connecting-to-mpd) in an explicit `--config` file. |
+
+## Environment variables
+
+These come before what is in the config.
+
+| Variable | Info |
+| --- | --- |
+| `RSPC_MPD_ADDRESS` | Address or Unix socket of MPD |
+| `RSPC_MPD_PASSWORD` | Password for MPD |
+| `RSPC_MPD_OUTPUT` | Name of the MPD output that rspc should use |
+| `RSPC_SOLOIST_PATH` | Path to `soloist` |
+| `RSPC_SOLOIST_API_KEY` | Soloist API key, used instead of `~/.config/rspc/soloist-api-key` |
+| `RSPC_STREAMING_PROXY`, `https_proxy`, `http_proxy` | An `http://` proxy for loading your library, playlists and searches from Spotify |
+
+The daemon reads them when it starts, so run `rspc stop` after you change them.
+
+The [FAQ](/rspc/faq/#where-does-rspc-keep-its-files) has a list of the other places where rspc keeps its files.

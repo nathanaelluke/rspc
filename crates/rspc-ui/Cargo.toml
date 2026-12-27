@@ -21,7 +21,7 @@ strum = { workspace = true }
 flate2 = { version = "1.1.5" }
 itertools = "0.14.0"
 ron = "0.12.0"
-derive_more = { version = "2.1.1", features = ["into_iterator", "into", "as_ref", "display", "deref", "debug"] }
+derive_more = { version = "2.1.1", features = ["into_iterator", "into", "display", "deref", "debug"] }
 rustix = { version = "1.1.3", features = ["termios", "fs", "stdio", "process"] }
 bitflags = { version = "2.10.0", features = ["serde"] }
 log = { version = "0.4.29", features = ["kv"] }
@@ -33,7 +33,6 @@ either = "1.15.0"
 walkdir = "2.5.0"
 which = "8.0.0"
 url = "2.5.7"
-sysinfo = "0.37.2"
 color_quant = "1.1.0"
 enum-map = "2.7.3"
 textwrap = "0.16.2"
@@ -86,5 +85,4 @@ cast_lossless = "allow"
 cast_sign_loss = "allow"
 
 [lints.rust]
-unused_macros = "allow"
 deprecated = "allow"

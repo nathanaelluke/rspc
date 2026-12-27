@@ -2,12 +2,13 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Position, Rect},
+    style::Style,
     widgets::Widget,
 };
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    look::{Look, put, rule},
+    look::{Look, fit, put, rule},
     map::View,
 };
 use crate::{
@@ -22,28 +23,42 @@ use crate::{
     },
 };
 
+/// The most songs that the player adds at once.
+const MAX_SONGS: usize = 500;
+/// The row to begin with.
+const FIRST_BOX: usize = 2;
+
 #[derive(Debug)]
 pub struct Field {
     /// Its name in the protocol.
     pub name: &'static str,
     label: &'static str,
-    /// What happens while the box is empty.
+    buffer: BufferId,
+    /// What happens while it is empty. The number of songs is in the config.
     empty: &'static str,
-    pub buffer: BufferId,
+}
+
+impl Field {
+    /// What the player gets to know.
+    pub fn value(&self, ctx: &Ctx) -> String {
+        ctx.input.value(self.buffer).trim().to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Start or stop.
-    Toggle,
-    Next,
+    /// Add songs to the queue.
+    Add,
+    /// Never let the queue end, or let it.
+    Endless,
     Reset,
 }
 
 #[derive(Debug)]
 pub enum Row {
-    Field(Field),
+    /// What the galaxy shows.
     View,
+    Field(Field),
     Button(Action),
     Rule,
 }
@@ -60,37 +75,34 @@ impl Form {
     pub fn new(ctx: &Ctx) -> Self {
         let field = |name, label, empty| {
             let buffer = BufferId::new();
-            ctx.input.create_buffer(buffer, None);
+            ctx.input.create_buffer(buffer, "");
             Row::Field(Field {
                 name,
                 label,
-                empty,
                 buffer,
+                empty,
             })
         };
         let rows = vec![
-            field("sound", "Genre or mood", "<Any>"),
-            field("artists", "Artists", "<Any>"),
-            field("avoid", "Avoid", "<Nothing>"),
+            Row::View,
             Row::Rule,
-            field("heard", "Heard before", "<Half>"),
-            field("known", "Known artists", "<Half>"),
-            field("batch", "Batch size", "<5>"),
-            Row::Rule,
-            field("listened", "Listened", "<Any time>"),
-            field("released", "Released", "<Any year>"),
+            field("sound", "Vibe", "<Any>"),
+            field("released", "Released", "<Any>"),
             field("plays", "Song plays", "<Any>"),
             field("listeners", "Artist listeners", "<Any>"),
             Row::Rule,
-            Row::View,
+            field("heard", "Song heard", "<Half>"),
+            field("known", "Artist heard", "<Most>"),
             Row::Rule,
-            Row::Button(Action::Toggle),
-            Row::Button(Action::Next),
+            field("songs", "Songs", ""),
+            Row::Button(Action::Add),
+            Row::Rule,
+            Row::Button(Action::Endless),
             Row::Button(Action::Reset),
         ];
         Self {
             rows,
-            focused: 0,
+            focused: FIRST_BOX,
             offset: 0,
             area: Rect::default(),
         }
@@ -103,17 +115,19 @@ impl Form {
         })
     }
 
+    pub fn owns(&self, id: BufferId) -> bool {
+        self.fields().any(|field| field.buffer == id)
+    }
+
     pub fn focused(&self) -> &Row {
         &self.rows[self.focused]
     }
 
-    pub fn focus(&mut self, name: &str) {
-        if let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| matches!(row, Row::Field(field) if field.name == name))
-        {
-            self.focused = index;
+    /// The box that typing goes to.
+    pub fn buffer(&self) -> Option<BufferId> {
+        match self.focused() {
+            Row::Field(field) => Some(field.buffer),
+            _ => None,
         }
     }
 
@@ -161,8 +175,11 @@ impl Form {
     /// Show what the player knows, except where the user is typing.
     pub fn fill(&self, ctx: &Ctx, session: &GxSession) {
         for field in self.fields() {
+            if ctx.input.is_active(field.buffer) {
+                continue;
+            }
             let value = session.inputs.get(field.name).map_or("", String::as_str);
-            if !ctx.input.is_active(field.buffer) && ctx.input.value(field.buffer) != value {
+            if ctx.input.value(field.buffer) != value {
                 ctx.input.set_buffer(value.to_owned(), field.buffer);
             }
         }
@@ -186,6 +203,8 @@ impl Form {
         self.offset = self
             .offset
             .min(self.focused)
+            // A taller window shows the first rows again.
+            .min(self.rows.len() - count)
             .max((self.focused + 1).saturating_sub(count));
         let label_width = self
             .fields()
@@ -193,59 +212,85 @@ impl Form {
             .max()
             .unwrap_or(0)
             .min(usize::from(area.width.saturating_sub(11)));
+        // The label, a colon and two spaces.
+        let start = (area.x + label_width as u16 + 3).min(area.right());
+        let values = area.right() - start;
 
         for (index, y) in (self.offset..self.rows.len()).zip(0..rows) {
             let focused = index == self.focused;
             let line = Rect::new(area.x, area.y + y, area.width, 1);
             let style = if focused { look.selected } else { look.text };
+            let place = |x: u16, width: u16| Rect {
+                x: x.min(area.right()),
+                width: width.min(area.right().saturating_sub(x)),
+                ..line
+            };
             match &self.rows[index] {
                 Row::Rule => rule(buf, line, 0, look.line),
+                Row::View => {
+                    let label = aligned_label("Map", label_width);
+                    button(&format!("{label}  {}", view.name()), line, buf, style);
+                }
                 Row::Field(field) => {
                     let label = aligned_label(field.label, label_width);
                     let typing = ctx.input.is_active(field.buffer);
-                    Input::builder()
-                        .ctx(ctx)
-                        .buffer_id(field.buffer)
-                        .borderless(true)
-                        .label(&label)
-                        .placeholder(field.empty)
-                        .focused(typing)
-                        .label_style(if typing { look.active } else { style })
-                        .input_style(if typing { look.text } else { style })
-                        .build()
-                        .render(line, buf);
+                    let head = if typing { look.active } else { style };
+                    let head_area = place(line.x, start - line.x);
+                    buf.set_style(head_area, head);
+                    put(buf, head_area, 0, &label, head);
+                    render_box(field, place(start, values), buf, ctx, style, look);
                     if session.problems.contains_key(field.name) && !typing && line.width > 1 {
-                        let mark = Rect {
-                            x: line.right() - 1,
-                            width: 1,
-                            ..line
-                        };
-                        put(buf, mark, 0, "!", look.selected);
+                        put(buf, place(line.right() - 1, 1), 0, "!", look.selected);
                     }
                 }
-                Row::View => {
-                    let label = aligned_label("View", label_width);
-                    Input::new_static()
-                        .ctx(ctx)
-                        .text(view.title())
-                        .borderless(true)
-                        .label(&label)
-                        .label_style(style)
-                        .input_style(style)
-                        .call()
-                        .render(line, buf);
+                Row::Button(Action::Endless) => {
+                    let label = aligned_label("Endless", label_width);
+                    let state = if session.endless { "On" } else { "Off" };
+                    let text = format!("{label}  {state}");
+                    button(&text, line, buf, style);
                 }
-                Row::Button(action) => Button::default()
-                    .label(match action {
-                        Action::Toggle if session.on => "Stop",
-                        Action::Toggle => "Start",
-                        Action::Next => "New batch",
-                        Action::Reset => "Reset",
-                    })
-                    .label_alignment(Alignment::Left)
-                    .style(style)
-                    .render(line, buf),
+                Row::Button(Action::Add) => button("Add to queue", line, buf, style),
+                Row::Button(Action::Reset) => button("Reset", line, buf, style),
             }
         }
     }
+}
+
+fn button(label: &str, area: Rect, buf: &mut Buffer, style: Style) {
+    Button::default()
+        .label(label)
+        .label_alignment(Alignment::Left)
+        .style(style)
+        .render(area, buf);
+}
+
+fn render_box(field: &Field, area: Rect, buf: &mut Buffer, ctx: &Ctx, style: Style, look: &Look) {
+    let typing = ctx.input.is_active(field.buffer);
+    let style = if typing { look.text } else { style };
+    if area.is_empty() {
+        return;
+    }
+    buf.set_style(area, style);
+    let text = ctx.input.value(field.buffer);
+    if !typing && !text.is_empty() {
+        // The beginning says more than the end, where the cursor was.
+        put(buf, area, 0, &fit(&text, area.width.into()), style);
+        return;
+    }
+    let songs = format!("<{}>", ctx.config.gx.songs.clamp(1, MAX_SONGS));
+    let empty = if field.name == "songs" {
+        &songs
+    } else {
+        field.empty
+    };
+    Input::builder()
+        .ctx(ctx)
+        .buffer_id(field.buffer)
+        .borderless(true)
+        .label("")
+        .placeholder(empty)
+        .focused(typing)
+        .input_style(style)
+        .build()
+        .render(area, buf);
 }

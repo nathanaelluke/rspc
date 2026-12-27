@@ -13,16 +13,10 @@ pub trait ToConfigOr {
     ) -> Result<ratatui::style::Style>;
 }
 
-pub(super) struct StringColor(pub Option<String>);
-impl StringColor {
-    pub fn to_color(&self) -> Result<Option<RColor>> {
-        let fg: Option<ConfigColor> = self
-            .0
-            .as_ref()
-            .map(|v| v.as_bytes().try_into())
-            .transpose()?;
-        Ok(fg.map(std::convert::Into::into))
-    }
+pub(crate) fn parse_color(color: Option<&str>) -> Result<Option<RColor>> {
+    color
+        .map(|color| ConfigColor::try_from(color.as_bytes()).map(RColor::from))
+        .transpose()
 }
 
 #[skip_serializing_none]
@@ -33,50 +27,6 @@ pub struct StyleFile {
     pub modifiers: Option<Modifiers>,
 }
 
-impl std::fmt::Display for Modifiers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.contains(Modifiers::Bold) {
-            write!(f, "b")?;
-        }
-        if self.contains(Modifiers::Dim) {
-            write!(f, "d")?;
-        }
-        if self.contains(Modifiers::Italic) {
-            write!(f, "i")?;
-        }
-        if self.contains(Modifiers::Underlined) {
-            write!(f, "u")?;
-        }
-        if self.contains(Modifiers::Reversed) {
-            write!(f, "r")?;
-        }
-        if self.contains(Modifiers::CrossedOut) {
-            write!(f, "c")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::fmt::Display for StyleFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Style({},{},{})",
-            match self.fg {
-                Some(ref fg) => fg.to_owned(),
-                None => "none".to_string(),
-            },
-            match self.bg {
-                Some(ref bg) => bg.to_owned(),
-                None => "none".to_string(),
-            },
-            self.modifiers
-                .as_ref()
-                .map_or_else(|| "none".to_string(), ToString::to_string)
-        )
-    }
-}
-
 #[allow(clippy::similar_names)]
 impl ToConfigOr for StyleFile {
     fn to_config_or(
@@ -84,34 +34,14 @@ impl ToConfigOr for StyleFile {
         default_fg: Option<RColor>,
         default_bg: Option<RColor>,
     ) -> Result<ratatui::style::Style> {
-        let fg: Option<ConfigColor> = self
-            .fg
-            .as_ref()
-            .map(|s| s.as_bytes().try_into())
-            .transpose()?;
-        let fg: Option<RColor> = fg.map(Into::into).or(default_fg);
-
-        let bg: Option<ConfigColor> = self
-            .bg
-            .as_ref()
-            .map(|s| s.as_bytes().try_into())
-            .transpose()?;
-        let bg: Option<RColor> = bg.map(Into::into).or(default_bg);
-
-        let modifiers = self
-            .modifiers
-            .as_ref()
-            .map_or(ratatui::style::Modifier::empty(), Into::into);
-
-        let mut result = ratatui::style::Style::default();
-        if let Some(fg) = fg {
-            result = result.fg(fg);
-        }
-        if let Some(bg) = bg {
-            result = result.bg(bg);
-        }
-
-        Ok(result.add_modifier(modifiers))
+        Ok(ratatui::style::Style {
+            fg: parse_color(self.fg.as_deref())?.or(default_fg),
+            bg: parse_color(self.bg.as_deref())?.or(default_bg),
+            add_modifier: self
+                .modifiers
+                .map_or(ratatui::style::Modifier::empty(), Into::into),
+            ..Default::default()
+        })
     }
 }
 
@@ -122,43 +52,9 @@ impl ToConfigOr for Option<StyleFile> {
         default_fg: Option<RColor>,
         default_bg: Option<RColor>,
     ) -> Result<ratatui::style::Style> {
-        if let Some(val) = self {
-            let fg: Option<ConfigColor> = val
-                .fg
-                .as_ref()
-                .map(|s| s.as_bytes().try_into())
-                .transpose()?;
-            let fg: Option<RColor> = fg.map(Into::into).or(default_fg);
-
-            let bg: Option<ConfigColor> = val
-                .bg
-                .as_ref()
-                .map(|s| s.as_bytes().try_into())
-                .transpose()?;
-            let bg: Option<RColor> = bg.map(Into::into).or(default_bg);
-
-            let modifiers = val
-                .modifiers
-                .as_ref()
-                .map_or(ratatui::style::Modifier::empty(), Into::into);
-
-            let mut result = ratatui::style::Style::default();
-            if let Some(fg) = fg {
-                result = result.fg(fg);
-            }
-            if let Some(bg) = bg {
-                result = result.bg(bg);
-            }
-            Ok(result.add_modifier(modifiers))
-        } else {
-            let mut result = ratatui::style::Style::default();
-            if let Some(fg) = default_fg {
-                result = result.fg(fg);
-            }
-            if let Some(bg) = default_bg {
-                result = result.bg(bg);
-            }
-            Ok(result)
+        match self {
+            Some(style) => style.to_config_or(default_fg, default_bg),
+            None => StyleFile::default().to_config_or(default_fg, default_bg),
         }
     }
 }
@@ -186,49 +82,24 @@ impl TryFrom<&[u8]> for crate::config::ConfigColor {
             b"light_magenta" => Ok(Self::LightMagenta),
             b"light_cyan" => Ok(Self::LightCyan),
             b"white" => Ok(Self::White),
-            s if input.len() == 7 && input.first().is_some_and(|v| v == &b'#') => {
-                let res = std::str::from_utf8(s.strip_prefix(b"#").context("")?)?;
-                let res = u32::from_str_radix(res, 16).context("")?;
-                Ok(Self::Hex(res))
+            s if s.len() == 7 && s.starts_with(b"#") => {
+                let hex = std::str::from_utf8(&s[1..])?;
+                let color = u32::from_str_radix(hex, 16)
+                    .with_context(|| format!("Invalid hex color '#{hex}'"))?;
+                Ok(Self::Hex(color))
             }
             s if s.starts_with(b"rgb(") => {
-                let mut colors = std::str::from_utf8(
-                    s.strip_prefix(b"rgb(")
-                        .context("")?
-                        .strip_suffix(b")")
-                        .context("")?,
-                )?
-                .splitn(3, ',');
-                let r = colors
-                    .next()
-                    .with_context(|| {
-                        format!("No red color present in {}", String::from_utf8_lossy(s))
-                    })?
-                    .trim()
-                    .parse::<u8>()
-                    .with_context(|| {
-                        format!("Failed to parse RGB color: {}", String::from_utf8_lossy(s))
-                    })?;
-                let g = colors
-                    .next()
-                    .with_context(|| {
-                        format!("No green color present in {}", String::from_utf8_lossy(s))
-                    })?
-                    .trim()
-                    .parse::<u8>()
-                    .with_context(|| {
-                        format!("Failed to parse RGB color: {}", String::from_utf8_lossy(s))
-                    })?;
-                let b = colors
-                    .next()
-                    .with_context(|| {
-                        format!("No blue color present in {}", String::from_utf8_lossy(s))
-                    })?
-                    .trim()
-                    .parse::<u8>()
-                    .with_context(|| {
-                        format!("Failed to parse RGB color: {}", String::from_utf8_lossy(s))
-                    })?;
+                let s = std::str::from_utf8(s)?;
+                let [r, g, b] = s
+                    .strip_prefix("rgb(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| {
+                        s.split(',')
+                            .map(|component| component.trim().parse::<u8>().ok())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .and_then(|components| <[u8; 3]>::try_from(components).ok())
+                    .with_context(|| format!("Failed to parse RGB color: {s}"))?;
                 Ok(Self::Rgb(r, g, b))
             }
             s => {
@@ -260,12 +131,6 @@ bitflags! {
 
 impl From<Modifiers> for ratatui::style::Modifier {
     fn from(value: Modifiers) -> Self {
-        (&value).into()
-    }
-}
-
-impl From<&Modifiers> for ratatui::style::Modifier {
-    fn from(value: &Modifiers) -> Self {
         Self::from_bits_retain(value.bits())
     }
 }

@@ -26,6 +26,12 @@ const PRIVATE_NAMES: &[&str] = &[
     "queue.json",
     "demo-queue.json",
     "recent.json",
+    "plays.jsonl",
+    "gx.json",
+    "queue.gx.json",
+    "queue.gx-queue.json",
+    "spotify-app.json",
+    "mpd-output-lease.json",
     "catalog-versions.json",
     "spotify-public-session.json",
     "soloist-refresh-recovery.json",
@@ -61,11 +67,12 @@ fn finding(path: &Path, reason: &'static str) -> Vec<Finding> {
     }]
 }
 
-pub fn check_file(path: &Path, data: &[u8]) -> Vec<Finding> {
+fn check_file(path: &Path, data: &[u8]) -> Vec<Finding> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let extension = path.extension().unwrap_or_default().to_string_lossy();
     if PRIVATE_NAMES.contains(&name.as_ref())
         || name.starts_with("soloist-api-key.")
+        || name.ends_with(".log.old")
         || ["log", "sock", "pid", "pem", "key"].contains(&extension.as_ref())
         || path.components().any(|part| {
             PRIVATE_DIRS.contains(&part.as_os_str().to_string_lossy().as_ref())
@@ -89,6 +96,20 @@ pub fn check_file(path: &Path, data: &[u8]) -> Vec<Finding> {
                     | "a56009a368f2aa44bcd245a25f5d071c02253e7d67f5d3c56bcaea0d9f413d03"
                     | "db7c4cbfc4497d4ce805d97ab417c18db2bd87bb835dfb425618fdc2f5fe4a17"
                     | "b892072acdeeb5dfc65a039f3afac80e67a19d1a48ad59df834ccf3fe17897dd"
+            ),
+            // Demos without an account, and a smaller assets/screenshot.png.
+            Some(
+                "website/src/content/docs/assets/gx.png"
+                | "website/src/content/docs/assets/home.mp4"
+                | "website/src/content/docs/assets/home.png"
+                | "website/src/content/docs/assets/queue.png",
+            ) => matches!(
+                format!("{:x}", Sha256::digest(data)).as_str(),
+                "65cdf49a4bc42b5ab7c4b43a69606cec7dd9e045230ea7fdad67a0f6d5f5f13f"
+                    | "ded67582843aed59a30c6e65e6a5faf2f5b551dfbc5abad2e97ac4530a7f6418"
+                    | "2acf87dcc827a965754779251344b21fb39745f166ff07b93557b4b4f625599d"
+                    | "309731f616d2164e7dd277ba782471a465bf43fc79ecd18b5f648ae021b62634"
+                    | "1718324af9026df8d6994671075a920fef010d4cf13fa3a6aa3e2956d2a5432c"
             ),
             _ => false,
         };
@@ -172,7 +193,7 @@ fn check_link(root: &Path, path: &Path, target: &Path) -> Vec<Finding> {
     }
 }
 
-pub fn worktree(root: &Path) -> Result<Vec<Finding>> {
+fn worktree(root: &Path) -> Result<Vec<Finding>> {
     let paths = git(
         root,
         &[
@@ -263,7 +284,7 @@ fn blobs(root: &Path, entries: &[(String, PathBuf, bool)]) -> Result<Vec<Finding
     Ok(findings)
 }
 
-pub fn index(root: &Path) -> Result<Vec<Finding>> {
+fn index(root: &Path) -> Result<Vec<Finding>> {
     let data = git(root, &["ls-files", "--stage", "-z"])?;
     let mut entries = Vec::new();
     let mut findings = Vec::new();
@@ -289,8 +310,20 @@ pub fn index(root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-pub fn history(root: &Path) -> Result<Vec<Finding>> {
-    let data = git(root, &["rev-list", "--objects", "--all"])?;
+/// Everything a push can publish. Other refs, such as an editor's checkpoints
+/// or the stash, stay on this computer.
+fn history(root: &Path) -> Result<Vec<Finding>> {
+    let data = git(
+        root,
+        &[
+            "rev-list",
+            "--objects",
+            "HEAD",
+            "--branches",
+            "--tags",
+            "--remotes",
+        ],
+    )?;
     let entries: Vec<_> = std::str::from_utf8(&data)?
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -334,6 +367,13 @@ mod tests {
             "credentials.json",
             "config/soloist-api-key",
             "logs/player.log",
+            "logs/daemon.log.old",
+            "state/spotify-app.json",
+            "plays.jsonl",
+            "cache/gx.json",
+            "queue.gx.json",
+            "queue.gx-queue.json",
+            "mpd-output-lease.json",
             ".env",
             "cache/catalog-v2/page.json",
             "catalog-versions.json",
@@ -418,6 +458,29 @@ mod tests {
                 .iter()
                 .any(|f| f.path == Path::new("history:credentials.json"))
         );
+    }
+    #[test]
+    fn history_covers_every_ref_that_is_published_and_no_local_checkpoint() {
+        let tmp = repository();
+        let root = tmp.path();
+        git(root, &["commit", "-qm", "clean", "--allow-empty"]).unwrap();
+        git(root, &["checkout", "-q", "--detach"]).unwrap();
+        fs::write(root.join("credentials.json"), "{}").unwrap();
+        git(root, &["add", "credentials.json"]).unwrap();
+        git(root, &["commit", "-qm", "fixture"]).unwrap();
+        let commit = git(root, &["rev-parse", "HEAD"]).unwrap();
+        let commit = std::str::from_utf8(&commit).unwrap().trim();
+        git(root, &["checkout", "-q", "-"]).unwrap();
+        for (name, published) in [
+            ("refs/t3/checkpoint", false),
+            ("refs/heads/other", true),
+            ("refs/tags/v1", true),
+            ("refs/remotes/origin/main", true),
+        ] {
+            git(root, &["update-ref", name, commit]).unwrap();
+            assert_eq!(!history(root).unwrap().is_empty(), published, "{name}");
+            git(root, &["update-ref", "-d", name]).unwrap();
+        }
     }
     #[test]
     fn staged_secrets_survive_worktree_edits_or_deletion() {

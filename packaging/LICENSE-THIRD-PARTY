@@ -1,7 +1,7 @@
 rspc third-party licenses
 Generated with cargo-about 0.9.0
-Inputs SHA256: b7401be909265192cb380f14afe848c699a4bd26381450d4f411bf7323af8443
-Text SHA256: d17b6d01e356dc8ee72e1b27d99d4b07e4c437ea321204b21989c7b1793e786f
+Inputs SHA256: 5daffdf5c8f75a291c1ad2c740e3a0b5c0756876be930691c72bbeee03dc44ae
+Text SHA256: 1c3a9b05be9cb65d52ff59bb87217d24c629ab5581b30ad6ac59ff4512d5ce95
 
 These notices cover Rust dependencies for all three supported release targets,
 including build tools. rspc's own licenses are distributed separately.
@@ -9,8 +9,8 @@ including build tools. rspc's own licenses are distributed separately.
 Corresponding source and rebuilding
 ===================================
 The complete application and vendored Cargo dependency sources are provided in
-rspc-0.1.2-source.tar.gz alongside the binaries at:
-https://github.com/nathanaelluke/rspc/releases/tag/v0.1.2
+rspc-0.2.0-source.tar.gz alongside the binaries at:
+https://github.com/nathanaelluke/rspc/releases/tag/v0.2.0
 
 You may modify and relink the LGPL-covered dependency under the terms below.
 To do so, extract the source archive, copy the dependency out of vendor/, and
@@ -28,7 +28,7 @@ Original upstream notices
   image-webp 0.2.4
   miniz_oxide 0.8.9 (authors: Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com)
   miniz_oxide 0.9.1 (authors: Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com)
-  pin-project-lite 0.2.16
+  pin-project-lite 0.2.19
   portable-atomic 1.13.0
   sync_wrapper 1.0.2 (authors: Actyx AG <developer@actyx.io>)
   time 0.3.47 (authors: Jacob Pratt <open-source@jhpratt.dev>, Time contributors)
@@ -4244,9 +4244,9 @@ Original upstream notices
   rustversion 1.0.22 (authors: David Tolnay <dtolnay@gmail.com>)
   ryu 1.0.22 (authors: David Tolnay <dtolnay@gmail.com>)
   semver 1.0.27 (authors: David Tolnay <dtolnay@gmail.com>)
-  serde 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_core 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_derive 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_core 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_derive 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_json 1.0.157
   serde_path_to_error 0.1.20 (authors: David Tolnay <dtolnay@gmail.com>)
   serde_urlencoded 0.7.1 (authors: Anthony Ramine <n.oxyde@gmail.com>)
@@ -7225,7 +7225,7 @@ Original upstream notices
   aes 0.8.4 (authors: RustCrypto Developers)
   base64ct 1.8.3 (authors: RustCrypto Developers)
   block-buffer 0.10.4 (authors: RustCrypto Developers)
-  chacha20 0.10.1 (authors: RustCrypto Developers)
+  chacha20 0.10.2 (authors: RustCrypto Developers)
   cipher 0.4.4 (authors: RustCrypto Developers)
   const-oid 0.9.6 (authors: RustCrypto Developers)
   cpufeatures 0.2.17 (authors: RustCrypto Developers)
@@ -12650,7 +12650,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 MIT / Original upstream notices
-  chacha20 0.10.1 (authors: RustCrypto Developers)
+  chacha20 0.10.2 (authors: RustCrypto Developers)
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
 
@@ -15417,7 +15417,7 @@ MIT / Original upstream notices
   linux-raw-sys 0.12.1 (authors: Dan Gohman <dev@sunfishcode.online>)
   linux-raw-sys 0.4.15 (authors: Dan Gohman <dev@sunfishcode.online>)
   once_cell 1.21.3 (authors: Aleksey Kladov <aleksey.kladov@gmail.com>)
-  pin-project-lite 0.2.16
+  pin-project-lite 0.2.19
   portable-atomic 1.13.0
   prettyplease 0.2.37 (authors: David Tolnay <dtolnay@gmail.com>)
   proc-macro2 1.0.106 (authors: David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>)
@@ -15427,9 +15427,9 @@ MIT / Original upstream notices
   rustix 1.1.6 (authors: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>)
   rustversion 1.0.22 (authors: David Tolnay <dtolnay@gmail.com>)
   semver 1.0.27 (authors: David Tolnay <dtolnay@gmail.com>)
-  serde 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_core 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
-  serde_derive 1.0.229 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_core 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
+  serde_derive 1.0.230 (authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>)
   serde_json 1.0.157
   serde_path_to_error 0.1.20 (authors: David Tolnay <dtolnay@gmail.com>)
   syn 2.0.114 (authors: David Tolnay <dtolnay@gmail.com>)
@@ -15833,7 +15833,7 @@ SOFTWARE.
 
 ==============================================================================
 MIT / Original upstream notices
-  spin 0.9.8 (authors: Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>)
+  spin 0.9.9 (authors: Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>)
 
 The MIT License (MIT)
 
@@ -16022,7 +16022,6 @@ SOFTWARE.
 ==============================================================================
 MIT / Original upstream notices
   sysinfo 0.36.1 (authors: Guillaume Gomez <guillaume1.gomez@gmail.com>)
-  sysinfo 0.37.2 (authors: Guillaume Gomez <guillaume1.gomez@gmail.com>)
 
 The MIT License (MIT)
 

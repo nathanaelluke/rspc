@@ -7,6 +7,28 @@
     theme: None,
     cache_dir: None,
     on_song_change: None,
+    // Uncomment what you want to change. The crossfade is the seconds that two
+    // Spotify songs overlap, from 0 to 12. It changes the setting of your
+    // Spotify account, which Spotify's own apps can use too.
+    // spotify: (
+    //     exclude_folders: ["archive"],
+    //     exclude_playlists: ["Old Mix"],
+    //     crossfade: 6,
+    //     // These need `rspc stop` to take effect.
+    //     device_name: "rspc",
+    //     audio_device: "name or ID of a PipeWire output",
+    //     exclusive_output: false,
+    //     normalization: Normal, // Off, Quiet, Normal or Loud
+    //     cache_size_mb: 256, // 0 for no limit
+    // ),
+    // How to reach MPD for local music. Needs `rspc stop` too.
+    // mpd: (address: "127.0.0.1:6600", password: "secret", output: "Speakers"),
+    // gx: (
+    //     songs: 5, // Added at once while the box is empty
+    //     view: Genre, // Or Released, Plays, Listeners
+    //     rotation_speed: 1.0, // 0 keeps the galaxy still
+    //     listening_history: true,
+    // ),
     volume_step: 5,
     max_fps: 30,
     // Visual width / height limit for song info; None disables the limit.
@@ -137,6 +159,12 @@
             "C":          JumpToCurrent,
             "X":          Shuffle,
         },
+        gx: {
+            "m":          NextView,
+            "M":          PreviousView,
+            "d":          NextView,
+            "D":          Reset,
+        },
     ),
     search: (
         case_sensitive: false,
@@ -232,6 +260,16 @@
                     ),
                 ],
             ),
+        ),
+        (
+            name: "GX",
+            borders: "ALL",
+            border_symbols: Rounded,
+            pane: Split(
+                size: "100%",
+                direction: Vertical,
+                panes: [(pane: Pane(GX), size: "100%", borders: "ALL", border_symbols: Rounded)],
+            )
         ),
         (
             name: "Artists",

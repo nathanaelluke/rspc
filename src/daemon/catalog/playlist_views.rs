@@ -13,6 +13,45 @@ pub(super) struct PlaylistView {
 }
 
 impl Catalog {
+    /// Search already loaded lists without taking another network slot. Give
+    /// likes priority and keep the result order stable across keystrokes.
+    pub(super) async fn cached_matches(
+        &self,
+        filters: &[filter::Predicate],
+    ) -> Result<Vec<TrackInfo>> {
+        let lists: BTreeMap<_, _> = self
+            .playlist_views
+            .lock()
+            .await
+            .iter()
+            .map(|(path, view)| (path.clone(), Arc::clone(&view.tracks)))
+            .collect();
+        let filters = filters.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut seen = std::collections::HashSet::new();
+            let mut matches = Vec::new();
+            for tracks in lists.values() {
+                for track in tracks.iter() {
+                    let Some(uri) = track.uri.as_deref() else {
+                        continue;
+                    };
+                    if track.is_playable
+                        && uri.starts_with("spotify:track:")
+                        && seen.insert(uri)
+                        && filter::matches(track, &filters, true)
+                    {
+                        matches.push(track.clone());
+                        if matches.len() == 50 {
+                            return Ok(matches);
+                        }
+                    }
+                }
+            }
+            Ok(matches)
+        })
+        .await?
+    }
+
     pub(super) async fn invalidate_playlist_view(&self, path: &str) {
         self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
         self.playlist_views.lock().await.remove(path);

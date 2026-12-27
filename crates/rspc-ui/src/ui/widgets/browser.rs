@@ -37,6 +37,7 @@ impl<T: std::fmt::Debug + DirStackItem + Clone + Send> Browser<T> {
         }
     }
 }
+
 #[derive(Debug)]
 struct FilePreview {
     song: Song,
@@ -79,8 +80,8 @@ where
 {
     pub fn render(
         &mut self,
-        area: ratatui::prelude::Rect,
-        buf: &mut ratatui::prelude::Buffer,
+        area: Rect,
+        buf: &mut Buffer,
         state: &mut DirStack<T, ListState>,
         ctx: &Ctx,
     ) {
@@ -93,21 +94,12 @@ where
                     horizontal: scrollbar_track.is_empty().into(),
                 }
             }
-            Some(_) | None => Margin {
-                vertical: 0,
-                horizontal: 0,
-            },
+            Some(_) | None => Margin::default(),
         };
         let column_right_padding = 1;
 
-        let [previous_area, current_area, preview_area] = *Layout::horizontal([
-            Constraint::Percentage(config.theme.column_widths[0]),
-            Constraint::Percentage(config.theme.column_widths[1]),
-            Constraint::Percentage(config.theme.column_widths[2]),
-        ])
-        .split(area) else {
-            return;
-        };
+        let [previous_area, current_area, preview_area] =
+            Layout::horizontal(config.theme.column_widths.map(Constraint::Percentage)).areas(area);
 
         let preview_area = preview_area.inner(Margin {
             horizontal: 1,
@@ -179,11 +171,11 @@ where
             let inner_block = block.inner(previous_area);
             self.areas[BrowserArea::Previous] = inner_block;
             render_directory(previous, inner_block, buf, ctx);
-            ratatui::widgets::Widget::render(block, previous_area, buf);
+            Widget::render(block, previous_area, buf);
             if let Some(scrollbar) = config.as_styled_scrollbar()
                 && previous.state.content_len().is_some_and(|l| l > 0)
             {
-                ratatui::widgets::StatefulWidget::render(
+                StatefulWidget::render(
                     scrollbar,
                     previous_area.inner(scrollbar_margin),
                     buf,
@@ -214,9 +206,9 @@ where
             self.areas[BrowserArea::Current] = inner_block;
             let scrollbar_area = current_area.inner(scrollbar_margin);
             self.areas[BrowserArea::Scrollbar] = scrollbar_area;
-            ratatui::widgets::Widget::render(block, current_area, buf);
+            Widget::render(block, current_area, buf);
             if let Some(scrollbar) = config.as_styled_scrollbar() {
-                ratatui::widgets::StatefulWidget::render(
+                StatefulWidget::render(
                     scrollbar,
                     scrollbar_area,
                     buf,
@@ -336,7 +328,7 @@ mod tests {
         dir.state.select(Some(selected), ctx.config.scrolloff);
         dir.state.marked.insert(selected);
         if filtered {
-            ctx.input.create_buffer(dir.filter_buffer_id, Some("5"));
+            ctx.input.create_buffer(dir.filter_buffer_id, "5");
             dir.set_filter_active(true);
             dir.recalculate_matched_items(ctx.config.theme.browser_song_format.0.as_slice(), &ctx);
         }
@@ -346,9 +338,13 @@ mod tests {
         let mut expected = Buffer::empty(*actual.area());
         let mut state = dir.state.inner;
         StatefulWidget::render(
-            List::new(dir.to_list_items(ctx.config.theme.browser_song_format.0.as_slice(), &ctx))
-                .style(ctx.config.as_text_style())
-                .highlight_style(ctx.config.theme.current_item_style),
+            List::new(dir.to_list_items_range(
+                0..dir.len(),
+                ctx.config.theme.browser_song_format.0.as_slice(),
+                &ctx,
+            ))
+            .style(ctx.config.as_text_style())
+            .highlight_style(ctx.config.theme.current_item_style),
             area,
             &mut expected,
             &mut state,

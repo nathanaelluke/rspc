@@ -24,7 +24,7 @@ fn folder_rules_apply_to_decoded_paths_and_descendants() {
         ..Default::default()
     });
     let rules = crate::config::PlaylistExclusions {
-        exclude_folders: vec!["A/B+&=".into()],
+        exclude_folders: vec!["A/B &=".into()],
         ..Default::default()
     };
     assert_eq!(visible(&list, &rules), [0, 7]);

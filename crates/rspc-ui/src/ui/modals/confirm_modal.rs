@@ -2,23 +2,14 @@ use std::borrow::Cow;
 
 use anyhow::Result;
 use bon::bon;
-use itertools::Itertools;
 use ratatui::{
     Frame,
-    macros::constraint,
-    prelude::{Constraint, Layout},
-    style::Style,
-    symbols::border,
-    text::Line,
-    widgets::{Block, Borders, Clear},
+    widgets::{Block, Borders},
 };
 
-use super::{BUTTON_GROUP_SYMBOLS, Modal};
+use super::{BUTTON_GROUP_SYMBOLS, Modal, render_message_box};
 use crate::{
-    config::{
-        Size,
-        keys::{CommonAction, GlobalAction},
-    },
+    config::keys::{CommonAction, GlobalAction},
     ctx::Ctx,
     shared::{
         id::{self, Id},
@@ -33,8 +24,9 @@ pub struct ConfirmModal<'a> {
     message: Vec<Cow<'a, str>>,
     button_group_state: ButtonGroupState,
     button_group: ButtonGroup<'a>,
-    size: Option<Size>,
-    action: Action<'a>,
+    size: Option<(u16, u16)>,
+    /// What each button does. `None` only closes the modal.
+    callbacks: Vec<Option<Callback<'a>>>,
 }
 
 impl std::fmt::Debug for ConfirmModal<'_> {
@@ -60,49 +52,43 @@ pub enum Action<'a> {
     },
 }
 
-impl Default for Action<'_> {
-    fn default() -> Self {
-        Self::CustomButtons {
-            buttons: Vec::default(),
-        }
-    }
-}
-
-#[allow(dead_code)]
 #[bon]
 impl<'a> ConfirmModal<'a> {
     #[builder]
-    #[builder(on(Size, into))]
     pub fn new(
         ctx: &Ctx,
-        size: Option<Size>,
+        size: Option<(u16, u16)>,
         message: Vec<impl Into<Cow<'a, str>>>,
         action: Action<'a>,
     ) -> Self {
-        let mut button_group_state = ButtonGroupState::default();
-
-        let buttons = match &action {
+        let (labels, callbacks): (Vec<_>, Vec<_>) = match action {
             Action::Single {
                 confirm_label,
                 cancel_label,
-                on_confirm: _,
-            } => {
-                vec![
-                    Button::default().label(confirm_label.unwrap_or("Confirm")),
-                    Button::default().label(cancel_label.unwrap_or("Cancel")),
-                ]
-            }
+                on_confirm,
+            } => vec![
+                (confirm_label.unwrap_or("Confirm"), Some(on_confirm)),
+                (cancel_label.unwrap_or("Cancel"), None),
+            ],
             Action::CustomButtons { buttons } => buttons
-                .iter()
-                .map(|b| Button::default().label(b.0))
+                .into_iter()
+                .map(|(label, callback)| (label, Some(callback)))
                 .collect(),
-        };
+        }
+        .into_iter()
+        .unzip();
 
-        button_group_state.set_button_count(buttons.len());
+        let mut button_group_state = ButtonGroupState::default();
+        button_group_state.set_button_count(labels.len());
         let button_group = ButtonGroup::default()
             .active_style(ctx.config.theme.current_item_style)
             .inactive_style(ctx.config.as_text_style())
-            .buttons(buttons)
+            .buttons(
+                labels
+                    .into_iter()
+                    .map(|label| Button::default().label(label))
+                    .collect(),
+            )
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -115,9 +101,18 @@ impl<'a> ConfirmModal<'a> {
             message: message.into_iter().map(|line| line.into()).collect(),
             button_group_state,
             button_group,
-            action,
+            callbacks,
             size,
         }
+    }
+}
+
+impl ConfirmModal<'_> {
+    fn press(&mut self, button: usize, ctx: &Ctx) -> Result<()> {
+        if let Some(callback) = self.callbacks.get_mut(button).and_then(Option::take) {
+            callback(ctx)?;
+        }
+        self.hide(ctx)
     }
 }
 
@@ -128,61 +123,18 @@ impl Modal for ConfirmModal<'_> {
 
     fn render(&mut self, frame: &mut Frame, ctx: &mut Ctx) -> Result<()> {
         let width = match (frame.area().width, self.size) {
-            (fw, Some(Size { width, .. })) => width.min(fw),
+            (fw, Some((width, _))) => width.min(fw),
             (fw, None) if fw > 120 => fw / 2,
             (fw, None) => fw,
         };
 
-        let lines = self
-            .message
-            .iter()
-            .flat_map(|message| message.lines())
-            .flat_map(|line| textwrap::wrap(line, (width as usize).saturating_sub(4)))
-            .collect_vec();
-
-        let needed_height = u16::try_from(lines.len())?.saturating_add(4);
-        let popup_area = frame.area().centered(
-            constraint!(==width),
-            constraint!(==self.size.map_or(needed_height, |size| size.height.max(needed_height))),
-        );
-        frame.render_widget(Clear, popup_area);
-
-        if let Some(bg_color) = ctx.config.theme.modal_background_color {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(bg_color)),
-                popup_area,
-            );
-        }
-
-        let block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_set(border::PLAIN)
-            .border_style(ctx.config.as_border_style())
-            .title_alignment(ratatui::prelude::Alignment::Center);
-
-        let [content_area, buttons_area] =
-            Layout::vertical([Constraint::Min(2), Constraint::Length(3)]).areas(popup_area);
-
-        let areas = Layout::vertical((0..lines.len()).map(|_| Constraint::Length(1)))
-            .split(block.inner(content_area));
-        frame.render_widget(&block, content_area);
-
-        for (idx, message) in lines.iter().enumerate() {
-            // TODO centered default
-            let paragraph = Line::from(message.as_ref())
-                .style(ctx.config.as_text_style())
-                .left_aligned();
-
-            let Some(area) = areas.get(idx) else {
-                continue;
-            };
-            frame.render_widget(paragraph, *area);
-        }
-
-        frame.render_stateful_widget(
+        render_message_box(
+            frame,
+            ctx,
+            "",
+            &self.message,
+            (width, self.size.map_or(0, |(_, height)| height)),
             &mut self.button_group,
-            buttons_area,
             &mut self.button_group_state,
         );
         Ok(())
@@ -203,18 +155,7 @@ impl Modal for ConfirmModal<'_> {
                     self.hide(ctx)?;
                 }
                 CommonAction::Confirm => {
-                    match std::mem::take(&mut self.action) {
-                        Action::Single { on_confirm, .. } => {
-                            if self.button_group_state.selected == 0 {
-                                (on_confirm)(ctx)?;
-                            }
-                        }
-                        Action::CustomButtons { mut buttons } => {
-                            (buttons.remove(self.button_group_state.selected).1)(ctx)?;
-                        }
-                    }
-
-                    self.hide(ctx)?;
+                    self.press(self.button_group_state.selected, ctx)?;
                 }
                 _ => {}
             }
@@ -244,21 +185,10 @@ impl Modal for ConfirmModal<'_> {
                 }
             }
             MouseEventKind::DoubleClick => {
-                match std::mem::take(&mut self.action) {
-                    Action::Single { on_confirm, .. } => {
-                        match self.button_group.get_button_idx_at(event.into()) {
-                            Some(0) => {
-                                (on_confirm)(ctx)?;
-                            }
-                            Some(_) => {}
-                            None => {}
-                        }
-                    }
-                    Action::CustomButtons { mut buttons } => {
-                        (buttons.remove(self.button_group_state.selected).1)(ctx)?;
-                    }
+                match self.button_group.get_button_idx_at(event.into()) {
+                    Some(idx) => self.press(idx, ctx)?,
+                    None => self.hide(ctx)?,
                 }
-                self.hide(ctx)?;
             }
             MouseEventKind::MiddleClick => {}
             MouseEventKind::RightClick => {}
@@ -284,10 +214,50 @@ impl Modal for ConfirmModal<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use ratatui::{Terminal, backend::TestBackend, layout::Position};
+    use rstest::rstest;
+
     use super::*;
     use crate::tests::fixtures::ctx;
-    use ratatui::{Terminal, backend::TestBackend};
-    use rstest::rstest;
+
+    #[rstest]
+    fn only_a_pressed_button_runs_and_only_once(mut ctx: Ctx) {
+        let pressed = Arc::new(AtomicUsize::new(0));
+        let counter = pressed.clone();
+        let mut modal = ConfirmModal::builder()
+            .ctx(&ctx)
+            .message(vec!["Really?"])
+            .action(Action::CustomButtons {
+                buttons: vec![(
+                    "Yes",
+                    Box::new(move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }),
+                )],
+            })
+            .build();
+        Terminal::new(TestBackend::new(40, 5))
+            .expect("terminal")
+            .draw(|frame| modal.render(frame, &mut ctx).expect("render"))
+            .expect("draw");
+        let mut double_click = |Position { x, y }| {
+            let kind = MouseEventKind::DoubleClick;
+            modal
+                .handle_mouse_event(MouseEvent { x, y, kind }, &mut ctx)
+                .expect("double click");
+            pressed.load(Ordering::Relaxed)
+        };
+
+        assert_eq!(double_click(Position::new(3, 1)), 0);
+        assert_eq!(double_click(Position::new(3, 3)), 1);
+        assert_eq!(double_click(Position::new(3, 3)), 1);
+    }
 
     #[rstest]
     fn wrapped_confirmation_text_is_not_hidden_by_the_buttons(mut ctx: Ctx) {
@@ -298,7 +268,9 @@ mod tests {
                 "This action cannot be undone.",
             ])
             .size((45, 6))
-            .action(Action::default())
+            .action(Action::CustomButtons {
+                buttons: Vec::new(),
+            })
             .build();
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
         terminal

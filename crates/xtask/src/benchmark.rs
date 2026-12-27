@@ -8,9 +8,11 @@ use std::{
 };
 
 pub fn measure(socket: Option<PathBuf>, artist: Option<String>, samples: usize) -> Result<()> {
+    ensure!(samples > 0, "At least one sample is required");
     let socket = socket.unwrap_or_else(|| {
         std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .unwrap_or_else(|| rspc::paths::state().join("run"))
             .join("rspc/mpd.sock")
     });
@@ -52,11 +54,18 @@ pub fn measure(socket: Option<PathBuf>, artist: Option<String>, samples: usize) 
         let measurements = (0..samples)
             .map(|_| request())
             .collect::<Result<Vec<_>>>()?;
-        let mut times: Vec<_> = measurements.iter().map(|(time, _)| *time).collect();
+        let bytes = measurements.last().context("No measurements")?.1;
+        let mut times: Vec<_> = measurements.into_iter().map(|(time, _)| time).collect();
         times.sort_by(f64::total_cmp);
+        let middle = samples / 2;
+        let median = (times[(samples - 1) / 2] + times[middle]) / 2.0;
+        let p95 = times[(samples * 95).div_ceil(100) - 1];
         println!(
             "{}",
-            json!({"command":label,"samples":samples,"first_ms":cold,"median_ms":times[times.len()/2],"p95_ms":times[(times.len()*95/100).min(times.len()-1)],"response_bytes":measurements.last().context("No measurements")?.1})
+            json!({
+                "command": label, "samples": samples, "first_ms": cold,
+                "median_ms": median, "p95_ms": p95, "response_bytes": bytes,
+            })
         );
     }
     Ok(())

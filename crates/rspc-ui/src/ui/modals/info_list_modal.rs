@@ -365,7 +365,7 @@ impl Modal for InfoListModal {
             );
         }
 
-        return Ok(());
+        Ok(())
     }
 
     fn on_query_finished(
@@ -550,25 +550,13 @@ impl From<&Song> for KeyValues {
             });
         }
 
-        if let Some(title) = song.metadata.get("title") {
-            result.extend(title.iter().map(|item| KeyValue {
-                key: "Title".to_owned(),
-                value: item.to_owned(),
-            }));
-        }
-
-        if let Some(artist) = song.metadata.get("artist") {
-            result.extend(artist.iter().map(|item| KeyValue {
-                key: "Artist".to_owned(),
-                value: item.to_owned(),
-            }));
-        }
-
-        if let Some(album) = song.metadata.get("album") {
-            result.extend(album.iter().map(|item| KeyValue {
-                key: "Album".to_owned(),
-                value: item.to_owned(),
-            }));
+        for (tag, key) in [("title", "Title"), ("artist", "Artist"), ("album", "Album")] {
+            if let Some(values) = song.metadata.get(tag) {
+                result.extend(values.iter().map(|value| KeyValue {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                }));
+            }
         }
 
         let duration = song
@@ -589,6 +577,7 @@ impl From<&Song> for KeyValues {
                 .filter(|(key, _)| {
                     !["title", "album", "artist", "duration"].contains(&(*key).as_str())
                 })
+                .sorted_by_key(|(key, _)| *key)
                 .flat_map(|(k, v)| {
                     v.iter().map(|item| KeyValue {
                         key: k.to_owned(),
@@ -616,6 +605,22 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use rstest::rstest;
     use std::sync::Arc;
+
+    #[test]
+    fn other_tags_are_listed_in_a_stable_order() {
+        let song = Song {
+            metadata: ["track", "genre", "title", "date", "composer"]
+                .map(|tag| (tag.to_owned(), "value".into()))
+                .into(),
+            ..Default::default()
+        };
+        let keys = KeyValues::from(&song)
+            .entries
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect_vec();
+        assert!(keys.ends_with(&["composer", "date", "genre", "track"].map(String::from)));
+    }
 
     fn song_info_fixture() -> InfoListModal {
         InfoListModal::builder()

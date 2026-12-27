@@ -1,11 +1,10 @@
 //! Build revision-checked playlist transactions. Writes are sent once.
 use super::super::super::{PlaylistChange, request};
-use super::{Client, Item, ListAttributes, Target, complete, revision, root, summary};
+use super::{Client, Item, ListAttributes, Target, complete, root};
 use anyhow::{Context, Result, ensure};
 use librespot_core::SpotifyId;
 use librespot_protocol::playlist4_external::{self as wire, op::Kind};
 use protobuf::MessageField;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 fn stamped(uri: String, now: i64, public: Option<bool>) -> Item {
@@ -61,10 +60,9 @@ fn deletion(at: usize, items: Vec<Item>) -> Result<wire::Op> {
         ..Default::default()
     })
 }
-fn rename(name: &str, description: Option<&str>) -> wire::Op {
+fn rename(name: &str) -> wire::Op {
     let values = ListAttributes {
         name: Some(name.to_owned()),
-        description: description.map(str::to_owned),
         ..Default::default()
     };
     let update = wire::UpdateListAttributes {
@@ -116,11 +114,10 @@ fn selected(rows: &[Item], entries: Vec<(usize, String)>) -> Result<BTreeMap<usi
 fn removals(chosen: &BTreeMap<usize, Item>) -> Result<Vec<wire::Op>> {
     let mut groups: Vec<(usize, Vec<Item>)> = Vec::new();
     for (&position, item) in chosen {
-        if let Some((start, items)) = groups
+        if let Some((_, items)) = groups
             .last_mut()
             .filter(|(start, items)| *start + items.len() == position)
         {
-            let _ = start;
             items.push(item.clone());
         } else {
             groups.push((position, vec![item.clone()]));
@@ -134,7 +131,7 @@ fn removals(chosen: &BTreeMap<usize, Item>) -> Result<Vec<wire::Op>> {
 }
 fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Result<Vec<wire::Op>> {
     match change {
-        PlaylistChange::Rename(name) => Ok(vec![rename(&name, None)]),
+        PlaylistChange::Rename(name) => Ok(vec![rename(&name)]),
         PlaylistChange::Clear => {
             if rows.is_empty() {
                 Ok(Vec::new())
@@ -180,18 +177,18 @@ fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Resul
         }
     }
 }
-async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) -> Result<Value> {
-    *client.playlists.root.write().await = None;
-    let reply = match target {
+async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) -> Result<()> {
+    let result = match target {
         Target::Root => client.rootlist_changes(changes).await,
         Target::Playlist(id) => {
             client
                 .playlist_changes(&SpotifyId::from_base62(id)?, changes)
                 .await
         }
-    }
-    .map_err(request::upstream)?;
-    Ok(json!({"snapshot_id":revision(reply.revision())}))
+    };
+    // A read started during the edit may have cached the previous revision.
+    *client.playlists.root.lock().await = None;
+    result.map(|_| ()).map_err(request::upstream)
 }
 pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
     let _edit = client.playlists.edits.lock().await;
@@ -203,7 +200,7 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
         super::fetch(
             client,
             target,
-            crate::spotify::request::Window {
+            request::Window {
                 offset: 0,
                 limit: 1,
             },
@@ -229,44 +226,13 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
     }
     Ok(())
 }
-pub async fn add_items(client: &Client, id: &str, body: Option<&Value>) -> Result<Value> {
-    let uris = body
-        .and_then(|value| value["uris"].as_array())
-        .context("Missing playlist items")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .context("Invalid playlist item")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(!uris.is_empty(), "No playlist items were supplied");
-    edit(
-        client,
-        id,
-        PlaylistChange::Add {
-            uris,
-            position: None,
-        },
-    )
-    .await?;
-    Ok(Value::Null)
-}
-pub async fn create(client: &Client, body: Option<&Value>) -> Result<Value> {
+pub async fn create(client: &Client, name: &str) -> Result<String> {
     let _edit = client.playlists.edits.lock().await;
-    let name = body
-        .and_then(|body| body["name"].as_str())
-        .unwrap_or("New Playlist");
-    let description = body.and_then(|body| body["description"].as_str());
-    let public = body
-        .and_then(|body| body["public"].as_bool())
-        .unwrap_or(true);
     let id = SpotifyId::from_raw(uuid::Uuid::new_v4().as_bytes())?.to_base62()?;
     let now = chrono::Utc::now().timestamp_millis();
     let changes = envelope(
         b"\x00\x00\x00\x00root",
-        vec![rename(name, description)],
+        vec![rename(name)],
         client.username(),
         now,
     );
@@ -275,20 +241,12 @@ pub async fn create(client: &Client, body: Option<&Value>) -> Result<Value> {
     let current = root(client, true).await?;
     let changes = envelope(
         current.revision(),
-        vec![insertion(
-            vec![stamped(uri.clone(), now, Some(public))],
-            Some(0),
-        )?],
+        vec![insertion(vec![stamped(uri, now, Some(false))], Some(0))?],
         client.username(),
         now,
     );
     send(client, Target::Root, &changes).await?;
-    let attributes = ListAttributes {
-        name: Some(name.into()),
-        description: description.map(str::to_owned),
-        ..Default::default()
-    };
-    Ok(summary(&uri, &attributes, 0, &client.username(), &[]))
+    Ok(id)
 }
 pub async fn unlist(client: &Client, uri: &str) -> Result<()> {
     let _edit = client.playlists.edits.lock().await;

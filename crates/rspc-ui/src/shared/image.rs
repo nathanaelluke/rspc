@@ -37,53 +37,39 @@ pub fn create_aligned_area(
     halign: HorizontalAlign,
     valign: VerticalAlign,
 ) -> AlignedArea {
-    // Validate areas, sizes
+    let without_cells = |size_px| AlignedArea {
+        area: available_area_cells,
+        size_px,
+        cell_width_px: 0.0,
+        cell_height_px: 0.0,
+    };
+
     if image_size_px.0 == 0 || image_size_px.1 == 0 {
         log::warn!(available_area_cells:?, max_size_px:?; "Invalid image size");
-        return AlignedArea {
-            area: available_area_cells,
-            size_px: Size {
-                width: 0,
-                height: 0,
-            },
-            cell_width_px: 0.0,
-            cell_height_px: 0.0,
-        };
+        return without_cells(Size {
+            width: 0,
+            height: 0,
+        });
     }
     if max_size_px.width == 0 || max_size_px.height == 0 {
         log::warn!(available_area_cells:?, max_size_px:?; "Max size is zero, cannot render image");
-        return AlignedArea {
-            area: available_area_cells,
-            size_px: Size {
-                width: 0,
-                height: 0,
-            },
-            cell_width_px: 0.0,
-            cell_height_px: 0.0,
-        };
+        return without_cells(Size {
+            width: 0,
+            height: 0,
+        });
     }
     if available_area_cells.width == 0 || available_area_cells.height == 0 {
         log::warn!(available_area_cells:?, max_size_px:?; "Available area is empty, cannot render image");
-        return AlignedArea {
-            area: available_area_cells,
-            size_px: Size {
-                width: 0,
-                height: 0,
-            },
-            cell_width_px: 0.0,
-            cell_height_px: 0.0,
-        };
+        return without_cells(Size {
+            width: 0,
+            height: 0,
+        });
     }
 
     // Query terminal size and calculate cell size in pixels
     let Ok(window_size) = crossterm::terminal::window_size() else {
         log::warn!(available_area_cells:?, max_size_px:?; "Failed to query terminal size");
-        return AlignedArea {
-            area: available_area_cells,
-            size_px: max_size_px,
-            cell_width_px: 0.0,
-            cell_height_px: 0.0,
-        };
+        return without_cells(max_size_px);
     };
 
     if window_size.width == 0
@@ -92,12 +78,7 @@ pub fn create_aligned_area(
         || window_size.columns == 0
     {
         log::warn!(available_area_cells:?, max_size_px:?; "Terminal returned invalid size");
-        return AlignedArea {
-            area: available_area_cells,
-            size_px: max_size_px,
-            cell_width_px: 0.0,
-            cell_height_px: 0.0,
-        };
+        return without_cells(max_size_px);
     }
 
     let cell_width = window_size.width as f64 / window_size.columns as f64;

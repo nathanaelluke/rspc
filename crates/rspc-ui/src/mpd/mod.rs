@@ -28,14 +28,12 @@ where
 }
 
 pub fn split_line(mut line: String) -> Result<(String, String), MpdError> {
-    let delim_idx = match line.find(':') {
-        Some(val) => val,
-        None => return Err(MpdError::ValueExpected(line)),
+    let Some(delimiter) = line.find(':') else {
+        return Err(MpdError::ValueExpected(line));
     };
-    let value = line.split_off(delim_idx);
-    let value = &value[':'.len_utf8()..];
-    let value = value.strip_prefix(' ').unwrap_or(value).to_owned();
-
+    let start = delimiter + 1;
+    let value = line.split_off(start + usize::from(line[start..].starts_with(' ')));
+    line.truncate(delimiter);
     Ok((line, value))
 }
 
@@ -48,34 +46,51 @@ pub trait ParseErrorExt {
     fn logerr(self, key: &str, value: &str) -> Self;
 }
 
-impl<T: std::str::FromStr> ParseErrorExt for Result<T, anyhow::Error> {
+impl<T, E> ParseErrorExt for Result<T, E> {
     fn logerr(self, key: &str, value: &str) -> Self {
-        if self.is_err() {
-            log::error!(key, value; "Failed to parse value");
-        }
-        self
+        self.inspect_err(|_| log::error!(key, value; "Failed to parse value"))
     }
 }
-impl<T: std::str::FromStr> ParseErrorExt for Result<T, std::num::ParseFloatError> {
-    fn logerr(self, key: &str, value: &str) -> Self {
-        if self.is_err() {
-            log::error!(key, value; "Failed to parse value");
-        }
-        self
-    }
+
+fn parse_duration(key: &str, value: &str) -> Result<std::time::Duration, MpdError> {
+    let seconds = value.parse().logerr(key, value)?;
+    std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|err| MpdError::Parse(format!("{key}: {err}")))
 }
-impl<T: std::str::FromStr> ParseErrorExt for Result<T, std::num::ParseIntError> {
-    fn logerr(self, key: &str, value: &str) -> Self {
-        if self.is_err() {
-            log::error!(key, value; "Failed to parse value");
-        }
-        self
-    }
+
+/// One number of an audio format, `samplerate:bits:channels`.
+fn audio_field(format: &str, index: usize) -> Option<u32> {
+    format.split(':').nth(index)?.parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_line;
+    use super::{
+        FromMpd,
+        commands::{Song, Status},
+        split_line,
+    };
+
+    #[test]
+    fn invalid_playback_times_return_parse_errors() {
+        for seconds in ["NaN", "-1", "inf", "1e30"] {
+            assert!(
+                Song::default()
+                    .next(format!("duration: {seconds}"))
+                    .is_err()
+            );
+            assert!(
+                Status::default()
+                    .next(format!("duration: {seconds}"))
+                    .is_err()
+            );
+            assert!(
+                Status::default()
+                    .next(format!("elapsed: {seconds}"))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn malformed_lines_never_panic() {

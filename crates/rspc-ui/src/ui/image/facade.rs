@@ -1,16 +1,14 @@
-use std::{io::Write, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::Result;
 use crossbeam::channel::Sender;
 use ratatui::{layout::Rect, prelude::IntoCrossterm};
 
 use super::{
-    Backend,
-    block::Block,
-    iterm2::Iterm2,
+    block, clear_area, iterm2,
     kitty::{self, Kitty},
-    sixel::Sixel,
-    ueberzug::{Layer, Ueberzug},
+    sixel,
+    ueberzug::{self, Layer, Ueberzug},
 };
 use crate::{
     config::album_art::ImageMethod,
@@ -58,47 +56,20 @@ struct ImageRequest {
 
 impl ImageRequest {
     fn encode(&self) -> Result<EncodeData> {
-        let Self {
-            data,
-            area,
-            max_size,
-            horizontal_align,
-            vertical_align,
-            method,
-            ..
-        } = self;
-        Ok(match *method {
-            ImageMethod::Kitty => EncodeData::Kitty(Kitty::create_data(
-                data,
-                *area,
-                *max_size,
-                *horizontal_align,
-                *vertical_align,
-            )?),
-            ImageMethod::Iterm2 => EncodeData::Iterm2(Iterm2::create_data(
-                data,
-                *area,
-                *max_size,
-                *horizontal_align,
-                *vertical_align,
-            )?),
-            ImageMethod::Sixel => EncodeData::Sixel(Sixel::create_data(
-                data,
-                *area,
-                *max_size,
-                *horizontal_align,
-                *vertical_align,
-            )?),
-            ImageMethod::Block => EncodeData::Block(Block::create_data(
-                data,
-                *area,
-                *max_size,
-                *horizontal_align,
-                *vertical_align,
-            )?),
-            ImageMethod::UeberzugWayland | ImageMethod::UeberzugX11 => EncodeData::Ueberzug(
-                Ueberzug::create_data(data, *area, *max_size, *horizontal_align, *vertical_align)?,
-            ),
+        let data = self.data.as_slice();
+        let area = self.area;
+        let max = self.max_size;
+        let (h, v) = (self.horizontal_align, self.vertical_align);
+        Ok(match self.method {
+            ImageMethod::Kitty => {
+                EncodeData::Kitty(Arc::new(kitty::Data::new(data, area, max, h, v)?))
+            }
+            ImageMethod::Iterm2 => EncodeData::Iterm2(iterm2::Data::new(data, area, max, h, v)?),
+            ImageMethod::Sixel => EncodeData::Sixel(sixel::Data::new(data, area, max, h, v)?),
+            ImageMethod::Block => EncodeData::Block(block::Data::new(data, area, max, h, v)?),
+            ImageMethod::UeberzugWayland | ImageMethod::UeberzugX11 => {
+                EncodeData::Ueberzug(ueberzug::Data::new(data, area)?)
+            }
             ImageMethod::None => EncodeData::Empty,
         })
     }
@@ -108,20 +79,20 @@ impl ImageRequest {
 enum ImageBackend {
     Kitty(Kitty),
     Ueberzug(Ueberzug),
-    Iterm2(Iterm2),
-    Sixel(Sixel),
-    Block(Block),
+    Iterm2,
+    Sixel,
+    Block,
     #[default]
     None,
 }
 
 #[derive(Debug, Default)]
 pub enum EncodeData {
-    Kitty(<Kitty as Backend>::EncodedData),
-    Ueberzug(<Ueberzug as Backend>::EncodedData),
-    Iterm2(<Iterm2 as Backend>::EncodedData),
-    Sixel(<Sixel as Backend>::EncodedData),
-    Block(<Block as Backend>::EncodedData),
+    Kitty(Arc<kitty::Data>),
+    Ueberzug(ueberzug::Data),
+    Iterm2(iterm2::Data),
+    Sixel(sixel::Data),
+    Block(block::Data),
     #[default]
     Empty,
 }
@@ -133,9 +104,9 @@ impl AlbumArtFacade {
             ImageMethod::Kitty => ImageBackend::Kitty(Kitty::default()),
             ImageMethod::UeberzugWayland => ImageBackend::Ueberzug(Ueberzug::new(Layer::Wayland)),
             ImageMethod::UeberzugX11 => ImageBackend::Ueberzug(Ueberzug::new(Layer::X11)),
-            ImageMethod::Iterm2 => ImageBackend::Iterm2(Iterm2),
-            ImageMethod::Sixel => ImageBackend::Sixel(Sixel),
-            ImageMethod::Block => ImageBackend::Block(Block),
+            ImageMethod::Iterm2 => ImageBackend::Iterm2,
+            ImageMethod::Sixel => ImageBackend::Sixel,
+            ImageMethod::Block => ImageBackend::Block,
             ImageMethod::None => ImageBackend::None,
         };
 
@@ -167,20 +138,19 @@ impl AlbumArtFacade {
     }
 
     pub fn prepare_current(&mut self, ctx: &Ctx) -> Result<()> {
-        if let Some(data) = self.current_album_art.as_ref().map(Arc::clone) {
+        if let Some(data) = self.current_album_art.clone() {
             self.prepare(data, ctx)?;
         }
         Ok(())
     }
 
     pub fn show_current(&mut self, ctx: &Ctx) -> Result<()> {
-        let Some(current_album_art) = self.current_album_art.as_ref().map(Arc::clone) else {
+        let Some(current_album_art) = self.current_album_art.clone() else {
             log::warn!("Tried to display current album art but none was present");
             return Ok(());
         };
 
-        self.show(current_album_art, ctx)?;
-        return Ok(());
+        self.show(current_album_art, ctx)
     }
 
     pub fn has_current(&self) -> bool {
@@ -188,8 +158,11 @@ impl AlbumArtFacade {
     }
 
     pub fn supports_overlay(&self) -> bool {
-        matches!(&self.image_backend, ImageBackend::Block(_))
-            || matches!(&self.image_backend, ImageBackend::Kitty(backend) if backend.uses_placeholders())
+        match &self.image_backend {
+            ImageBackend::Block => true,
+            ImageBackend::Kitty(backend) => backend.uses_placeholders(),
+            _ => false,
+        }
     }
 
     pub fn set_modal_open(&mut self, open: bool, ctx: &Ctx) -> Result<()> {
@@ -255,9 +228,9 @@ impl AlbumArtFacade {
         }
         match self.image_backend {
             ImageBackend::Kitty(_) => ImageMethod::Kitty,
-            ImageBackend::Iterm2(_) => ImageMethod::Iterm2,
-            ImageBackend::Sixel(_) => ImageMethod::Sixel,
-            ImageBackend::Block(_) => ImageMethod::Block,
+            ImageBackend::Iterm2 => ImageMethod::Iterm2,
+            ImageBackend::Sixel => ImageMethod::Sixel,
+            ImageBackend::Block => ImageMethod::Block,
             ImageBackend::Ueberzug(_) => ImageMethod::UeberzugWayland,
             ImageBackend::None => ImageMethod::None,
         }
@@ -347,18 +320,18 @@ impl AlbumArtFacade {
             .background_color
             .map(|color| color.into_crossterm());
         match &mut self.image_backend {
-            ImageBackend::Kitty(backend) => backend.hide(writer.by_ref(), area, background)?,
-            ImageBackend::Iterm2(backend) => backend.hide(writer.by_ref(), area, background)?,
-            ImageBackend::Sixel(backend) => backend.hide(writer.by_ref(), area, background)?,
-            ImageBackend::Block(backend) => backend.hide(writer.by_ref(), area, background)?,
-            ImageBackend::Ueberzug(backend) => backend.hide(writer.by_ref(), area, background)?,
+            ImageBackend::Kitty(backend) => backend.hide(&mut *writer, area, background)?,
+            ImageBackend::Iterm2 | ImageBackend::Sixel | ImageBackend::Block => {
+                clear_area(&mut *writer, background, area)?;
+            }
+            ImageBackend::Ueberzug(backend) => backend.hide()?,
             ImageBackend::None => {}
         }
         Ok(Some(area))
     }
 
     /// Paint prepared graphics after Ratatui, before the frame is presented.
-    pub fn finish_frame(&mut self, ctx: &Ctx) -> Result<()> {
+    pub fn finish_frame(&mut self) -> Result<()> {
         if !self.is_showing || !self.display_pending {
             return Ok(());
         }
@@ -370,27 +343,18 @@ impl AlbumArtFacade {
         else {
             return Ok(());
         };
-        if matches!(data, EncodeData::Block(_)) {
-            return Ok(());
-        }
         let writer = TERMINAL.writer();
         let mut writer = writer.lock();
         match (&mut self.image_backend, data) {
             (ImageBackend::Kitty(backend), EncodeData::Kitty(data)) => {
-                backend.display(writer.by_ref(), data, ctx)?;
-            }
-            (ImageBackend::Iterm2(backend), EncodeData::Iterm2(data)) => {
-                backend.display(writer.by_ref(), data, ctx)?;
-            }
-            (ImageBackend::Sixel(backend), EncodeData::Sixel(data)) => {
-                backend.display(writer.by_ref(), data, ctx)?;
-            }
-            (ImageBackend::Block(backend), EncodeData::Block(data)) => {
-                backend.display(writer.by_ref(), data, ctx)?;
+                backend.display(&mut *writer, data)?;
             }
             (ImageBackend::Ueberzug(backend), EncodeData::Ueberzug(data)) => {
-                backend.display(writer.by_ref(), data, ctx)?;
+                backend.display(data)?;
             }
+            (ImageBackend::Iterm2, EncodeData::Iterm2(data)) => data.display(&mut *writer)?,
+            (ImageBackend::Sixel, EncodeData::Sixel(data)) => data.display(&mut *writer)?,
+            // Cell art is part of Ratatui's own frame.
             _ => return Ok(()),
         }
         self.displayed_area = Some(request.area);
@@ -398,31 +362,27 @@ impl AlbumArtFacade {
     }
 
     pub fn render(&self, buffer: &mut ratatui::buffer::Buffer, ctx: &Ctx) {
-        if self.is_showing
-            && let Some((_, EncodeData::Block(data))) = self
-                .prepared
-                .as_ref()
-                .filter(|(key, _)| self.desired.as_ref() == Some(key))
-        {
-            Block::render(buffer, data);
+        if !self.is_showing {
             return;
         }
-        if self.is_showing
-            && let ImageBackend::Kitty(backend) = &self.image_backend
+        let ready = self
+            .prepared
+            .as_ref()
+            .filter(|(key, _)| self.desired.as_ref() == Some(key))
+            .map(|(_, data)| data);
+        if let Some(EncodeData::Block(data)) = ready {
+            data.render(buffer);
+            return;
+        }
+        if let ImageBackend::Kitty(backend) = &self.image_backend
             && backend.uses_placeholders()
         {
-            if let Some((_, EncodeData::Kitty(data))) = self
-                .prepared
-                .as_ref()
-                .filter(|(key, _)| self.desired.as_ref() == Some(key))
-            {
+            if let Some(EncodeData::Kitty(data)) = ready {
                 backend.render(buffer, data, ctx.config.theme.background_color);
             }
             return;
         }
-        if self.is_showing
-            && let Some(area) = self.displayed_area
-        {
+        if let Some(area) = self.displayed_area {
             for position in area.intersection(*buffer.area()).positions() {
                 buffer[position].set_diff_option(ratatui::buffer::CellDiffOption::Skip);
             }
@@ -432,16 +392,12 @@ impl AlbumArtFacade {
     pub fn cleanup(&mut self, ctx: &Ctx) -> Result<()> {
         self.hide_pending = true;
         self.prepare_frame(ctx)?;
-        let state = std::mem::take(&mut self.image_backend);
         self.is_showing = false;
-        match state {
-            ImageBackend::Kitty(backend) => Box::new(backend).cleanup(self.last_size),
-            ImageBackend::Iterm2(backend) => Box::new(backend).cleanup(self.last_size),
-            ImageBackend::Sixel(backend) => Box::new(backend).cleanup(self.last_size),
-            ImageBackend::Block(backend) => Box::new(backend).cleanup(self.last_size),
-            ImageBackend::Ueberzug(backend) => Box::new(backend).cleanup(self.last_size),
-            ImageBackend::None => Ok(()),
+        self.prepared = None;
+        if let ImageBackend::Kitty(_) = std::mem::take(&mut self.image_backend) {
+            Kitty::cleanup(&mut *TERMINAL.writer().lock())?;
         }
+        Ok(())
     }
 
     pub fn set_size(&mut self, area: Rect) {

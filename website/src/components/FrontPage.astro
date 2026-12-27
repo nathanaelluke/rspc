@@ -1,0 +1,125 @@
+---
+import { getImage } from "astro:assets";
+
+interface Props {
+    title: string;
+    text: string;
+    image: ImageMetadata;
+    /** Address of a video that starts with `image`. */
+    video: string;
+    alt: string;
+    rows: { text: string; note: string; link: string }[];
+}
+const { title, text, image, video, alt, rows } = Astro.props;
+const poster = await getImage({ src: image });
+---
+
+{/* Two panes with a line between them, like the app's tabs. */}
+<div class="front not-content">
+    <div class="menu">
+        <h1 id="_top">{title}</h1>
+        <p>{text}</p>
+        <ul>
+            {
+                rows.map((row) => (
+                    <li>
+                        <a href={row.link}>
+                            <span>{row.text}</span>
+                            <span class="note">{row.note}</span>
+                        </a>
+                    </li>
+                ))
+            }
+        </ul>
+    </div>
+    <div class="screen">
+        <button type="button" title="Pause or play" aria-label={`${alt}. Pause or play`}>
+            <video
+                src={video}
+                poster={poster.src}
+                width={image.width}
+                height={image.height}
+                preload="none"
+                muted
+                loop
+                playsinline
+            />
+        </button>
+    </div>
+</div>
+
+<script>
+    const video = document.querySelector<HTMLVideoElement>(".front video");
+    // A browser may refuse to start it, then the picture stays.
+    const play = () => video?.play().catch(() => {});
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) play();
+    video?.closest("button")?.addEventListener("click", () => {
+        if (video.paused) play();
+        else video.pause();
+    });
+</script>
+
+<style>
+    .front {
+        display: grid;
+    }
+    .menu {
+        padding-block: 1rem;
+    }
+    h1 {
+        font-size: 1.25rem;
+        color: var(--sl-color-white);
+    }
+    p {
+        margin-block: 0.5rem 1rem;
+    }
+    ul {
+        list-style: none;
+        padding: 0.75rem 0 0;
+        border-top: 1px solid var(--sl-color-gray-5);
+    }
+    a {
+        display: grid;
+        padding: 0.2rem 0.5rem;
+        margin-inline: -0.5rem;
+        color: var(--sl-color-gray-2);
+        text-decoration: none;
+    }
+    .note {
+        color: var(--sl-color-gray-3);
+    }
+    a:hover,
+    a:focus-visible {
+        background: var(--sl-color-gray-5);
+        color: var(--sl-color-white);
+    }
+    a:hover .note,
+    a:focus-visible .note {
+        color: var(--sl-color-gray-1);
+    }
+    button {
+        display: block;
+        width: 100%;
+        padding: 0;
+        border: 0;
+        background: none;
+        cursor: pointer;
+    }
+    video {
+        display: block;
+        width: 100%;
+        height: auto;
+    }
+    @media (min-width: 60rem) {
+        .front {
+            grid-template-columns: 22rem 1fr;
+        }
+        .menu {
+            padding-inline-end: 1.5rem;
+            border-inline-end: 1px solid var(--sl-color-gray-5);
+        }
+        .screen {
+            padding: 1rem 0 1rem 1.5rem;
+        }
+    }
+</style>

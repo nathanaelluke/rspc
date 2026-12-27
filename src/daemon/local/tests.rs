@@ -1,5 +1,22 @@
 use super::*;
 
+#[tokio::test]
+async fn response_limit_covers_unterminated_lines_and_binary_data() {
+    for data in [b"an unterminated line".as_slice(), b"binary: 3\nabc\n"] {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(data).await.unwrap();
+        drop(peer);
+        let mut wire = Wire::new(Box::new(client));
+        let error = wire.read_response(13).await.unwrap_err();
+        assert_eq!(error.to_string(), "MPD response is too large");
+    }
+
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"binary: 3\nabc\nOK\n").await.unwrap();
+    let mut wire = Wire::new(Box::new(client));
+    assert_eq!(wire.read_response(14).await.unwrap(), b"binary: 3\nabc\n");
+}
+
 fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Player {
     let (client, server) = UnixStream::pair().unwrap();
     drop(server);
@@ -18,11 +35,18 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
             ended: !active,
         }),
         generation: AtomicU64::new(1),
+        format: std::sync::Mutex::default(),
         closed: AtomicBool::new(false),
         tx: mpsc::unbounded_channel().0,
         done: watch::channel(false).0,
         lease_path,
     }
+}
+
+/// A player that has lost its connection and finds no MPD to connect to.
+pub(in crate::daemon) fn unreachable_player(directory: &Path) -> Arc<Player> {
+    let lease = directory.join("lease.json");
+    Arc::new(expired_player(Settings::unconfigured(), lease, false))
 }
 
 fn scripted_peer(
@@ -54,7 +78,7 @@ async fn released_local_player_does_not_block_spotify_when_mpd_is_gone() {
                 .join("missing.sock")
                 .to_string_lossy()
                 .into_owned(),
-            password: None,
+            ..Settings::default()
         },
         directory.path().join("lease.json"),
         false,
@@ -89,7 +113,7 @@ async fn handoff_reconnects_and_restores_output_after_an_idle_disconnect() {
     let player = expired_player(
         Settings {
             address: address.to_string_lossy().into_owned(),
-            password: None,
+            ..Settings::default()
         },
         directory.path().join("lease.json"),
         true,
@@ -121,7 +145,7 @@ async fn controls_reconnect_in_the_owned_partition_before_mutating_playback() {
     let player = expired_player(
         Settings {
             address: address.to_string_lossy().into_owned(),
-            password: None,
+            ..Settings::default()
         },
         directory.path().join("lease.json"),
         true,
@@ -140,7 +164,7 @@ async fn library_reads_reconnect_but_uncertain_writes_are_never_replayed() {
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
     let library = Library::with_settings(Settings {
         address: address.to_string_lossy().into_owned(),
-        password: None,
+        ..Settings::default()
     });
     let (client, server) = UnixStream::pair().unwrap();
     drop(server);
@@ -198,13 +222,85 @@ async fn library_reads_reconnect_but_uncertain_writes_are_never_replayed() {
 }
 
 #[tokio::test]
+async fn a_refused_library_request_keeps_the_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = directory.path().join("mpd.sock");
+    let listener = tokio::net::UnixListener::bind(&address).unwrap();
+    let library = Library::with_settings(Settings {
+        address: address.to_string_lossy().into_owned(),
+        ..Settings::default()
+    });
+    // The peer accepts only one connection.
+    let server = scripted_peer(
+        listener,
+        vec![
+            (
+                "albumart \"plain.flac\" 0",
+                "ACK [50@0] {albumart} No file exists\n",
+            ),
+            ("status", "volume: 40\nOK\n"),
+        ],
+    );
+    let artwork = library.artwork("albumart", "plain.flac", 0, DEFAULT_BINARY_LIMIT);
+    assert!(artwork.await.unwrap_err().is::<CommandFailure>());
+    assert!(library.wire.lock().await.is_some());
+    assert_eq!(library.volume().await, Some(40));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn only_changed_files_drop_the_listing() {
+    for (reply, files_changed) in [
+        ("changed: database\nOK\n", true),
+        ("changed: update\nOK\n", true),
+        ("changed: stored_playlist\nOK\n", false),
+        ("changed: stored_playlist\nchanged: database\nOK\n", true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let address = directory.path().join("mpd.sock");
+        let listener = tokio::net::UnixListener::bind(&address).unwrap();
+        let library = Arc::new(Library::with_settings(Settings {
+            address: address.to_string_lossy().into_owned(),
+            ..Settings::default()
+        }));
+        *library.cached.lock().await = Some((Instant::now(), Arc::default()));
+        let idle = "idle database stored_playlist update";
+        let server = scripted_peer(listener, vec![(idle, reply)]);
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        library.watch(tx);
+        let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AudioEvent::LibraryChanged { files } = update.event else {
+            panic!("expected a library change");
+        };
+        assert_eq!(files, files_changed, "{reply}");
+        // The old listing is gone before the change is announced.
+        assert_eq!(library.cached.lock().await.is_none(), files_changed);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::with_settings(Settings::unconfigured());
+    let path = directory.path().join("one\nTitle: two.flac");
+    std::fs::write(&path, b"").unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let error = library.resolve(url.as_str()).await.unwrap_err();
+    assert_eq!(error.to_string(), "invalid MPD argument");
+}
+
+#[tokio::test]
 async fn interrupted_artwork_reads_restart_the_chunk_on_a_new_connection() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
     let library = Library::with_settings(Settings {
         address: address.to_string_lossy().into_owned(),
-        password: None,
+        ..Settings::default()
     });
     let (client, peer) = UnixStream::pair().unwrap();
     *library.wire.lock().await = Some(Wire::new(Box::new(client)));
@@ -264,7 +360,7 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
     let player = expired_player(
         Settings {
             address: address.to_string_lossy().into_owned(),
-            password: None,
+            ..Settings::default()
         },
         directory.path().join("lease.json"),
         false,
@@ -365,7 +461,7 @@ async fn reconnecting_a_load_is_atomic_with_respect_to_the_idle_observer() {
     let player = Arc::new(expired_player(
         Settings {
             address: address.to_string_lossy().into_owned(),
-            password: None,
+            ..Settings::default()
         },
         directory.path().join("lease.json"),
         true,
@@ -691,7 +787,7 @@ async fn check_load_volume(
     let (done, _) = watch::channel(false);
     let directory = tempfile::tempdir().unwrap();
     let player = Player {
-        settings: Settings::default(),
+        settings: Settings::unconfigured(),
         state: Mutex::new(PlayerState {
             wire: Wire::new(Box::new(client)),
             lease: Some(Lease {
@@ -705,6 +801,7 @@ async fn check_load_volume(
             ended: false,
         }),
         generation: AtomicU64::new(1),
+        format: std::sync::Mutex::default(),
         closed: AtomicBool::new(false),
         tx,
         done,
@@ -761,7 +858,7 @@ fn local_genres_survive_parsing_filtering_and_protocol_roundtrips() {
     let tracks = tracks(b"file: jazz.flac\nTitle: Fixture\nGenre: Jazz\nGenre: Fusion\n");
     assert_eq!(tracks[0].genres, ["Jazz", "Fusion"]);
     let filters = crate::daemon::filter::parse("(Genre == 'Fusion')").unwrap();
-    assert!(crate::daemon::filter::matches(&tracks[0], &filters, false).unwrap());
+    assert!(crate::daemon::filter::matches(&tracks[0], &filters, false));
     let entry = crate::daemon::queue::Entry {
         id: 1,
         track: tracks[0].clone(),
@@ -853,7 +950,7 @@ fn connected_player(
             server.flush().await.unwrap();
         }
     });
-    let mut player = expired_player(Settings::default(), lease_path, true);
+    let mut player = expired_player(Settings::unconfigured(), lease_path, true);
     player.state.get_mut().wire = Wire::new(Box::new(client));
     (player, task)
 }
@@ -924,4 +1021,70 @@ async fn a_failed_output_move_keeps_the_lease_for_another_attempt() {
     assert!(player.stop().await.is_err());
     server.await.unwrap();
     assert!(player.state.lock().await.lease.is_some());
+}
+
+#[test]
+fn the_rspc_config_overrides_the_mpd_server_that_was_found() {
+    let mut settings: Settings =
+        ron::from_str("(address:\"/tmp/mpd.sock\",password:Some(\"fixture\"))").unwrap();
+    settings.apply(&MpdSettings::default());
+    assert_eq!(settings.address, "/tmp/mpd.sock");
+    assert_eq!(settings.password.as_deref(), Some("fixture"));
+    settings.apply(&MpdSettings {
+        address: Some("music:6600".into()),
+        output: Some("Speakers".into()),
+        ..Default::default()
+    });
+    assert_eq!(settings.address, "music:6600");
+    assert_eq!(settings.password, None);
+    assert_eq!(settings.output.as_deref(), Some("Speakers"));
+    settings.apply(&MpdSettings {
+        address: Some("other:6600".into()),
+        password: Some("other-secret".into()),
+        ..Default::default()
+    });
+    assert_eq!(settings.password.as_deref(), Some("other-secret"));
+    settings.apply(&MpdSettings {
+        address: Some("other:6600".into()),
+        ..Default::default()
+    });
+    assert_eq!(settings.password.as_deref(), Some("other-secret"));
+    settings.apply(&MpdSettings {
+        password: Some("replacement".into()),
+        ..Default::default()
+    });
+    assert_eq!(settings.password.as_deref(), Some("replacement"));
+}
+
+#[test]
+fn everything_mpd_knows_about_a_file_reaches_the_interface() {
+    let tracks = tracks(
+        b"file: a.flac\nLast-Modified: 2020-01-02T03:04:05Z\nFormat: 44100:16:2\nTitle: A\n\
+        OriginalDate: 1970\nComposer: One\nComposer: Two\nduration: 3.5\nPos: 4\nId: 9\n",
+    );
+    let track = &tracks[0];
+    assert_eq!(track.tag("originaldate").collect::<Vec<_>>(), ["1970"]);
+    let entry = crate::daemon::queue::Entry {
+        id: 1,
+        track: track.clone(),
+    };
+    let reply = crate::daemon::protocol::song(&entry, None);
+    for line in [
+        "Last-Modified: 2020-01-02T03:04:05Z",
+        "Format: 44100:16:2",
+        "OriginalDate: 1970",
+        "Composer: One",
+        "Composer: Two",
+    ] {
+        assert!(reply.lines().any(|found| found == line), "{reply}");
+    }
+    // What is not known is left out, so that a theme can show something else.
+    for field in ["Album:", "Date:", "Track:", "Pos:", "Id:"] {
+        assert!(!reply.contains(&format!("\n{field}")), "{reply}");
+    }
+    let found = |query| {
+        crate::daemon::filter::matches(track, &crate::daemon::filter::parse(query).unwrap(), false)
+    };
+    assert!(found("(composer == 'Two')") && found("(originaldate == '1970')"));
+    assert!(!found("(composer == 'Three')"));
 }

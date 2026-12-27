@@ -1,0 +1,297 @@
+---
+title: Theme
+description: Every option of a theme, from the colors to the columns in the queue
+sidebar:
+    order: 5
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+The theme sets the colors, the borders, the progress bar, the columns in the queue and what is shown around the tabs. It is a [RON](https://github.com/ron-rs/ron) file of its own.
+
+`theme: Some("<name>")` in `config.ron` is looked up in this order:
+
+1. `<config dir>/themes/<name>.ron`
+2. `<config dir>/themes/<name>`
+3. `<config dir>/<name>.ron`
+4. `<config dir>/<name>`
+5. `<name>` as a path, `~` works
+
+You can also pass a file with `rspc -- --theme <FILE>`.
+
+## Default theme
+
+rspc installs its theme to `~/.config/rspc/themes/default.ron`. It only uses greys:
+
+| Color | Used for |
+| --- | --- |
+| `#101010` | Background |
+| `#191919` | Top and bottom bar |
+| `#d4d4d4` | Text |
+| `#ffffff` on `#3a3a3a` | Selected row and tab |
+
+With `theme: None` you get the built-in one, which is blue and yellow. Everything you leave out of your own theme comes from there too, and it is what the defaults on this page are.
+
+## Making your own
+
+<Steps>
+
+1. Copy the default theme:
+    ```sh
+    cp ~/.config/rspc/themes/default.ron ~/.config/rspc/themes/custom.ron
+    ```
+2. Use it in `~/.config/rspc/config.ron`:
+    ```ron
+    theme: Some("custom"),
+    ```
+3. Edit `custom.ron`. Changes show up when you save the file.
+
+</Steps>
+
+```sh
+rspc -- theme            # print the built-in theme
+rspc -- theme --current  # print the theme you are using
+```
+
+To try a theme without changing the config, use `rspc -- remote set theme <FILE>` while rspc is open.
+
+## Colors and styles
+
+A color is a string:
+
+| Color | Info |
+| --- | --- |
+| `"#d4d4d4"` | Hex |
+| `"rgb(212, 212, 212)"` | RGB |
+| `"0"` to `"255"` | A color from the 256 color palette |
+| `"black"`, `"red"`, `"green"`, `"yellow"`, `"blue"`, `"magenta"`, `"cyan"`, `"gray"`, `"dark_gray"`, `"white"` | A color from your terminal |
+| `"light_red"`, `"light_green"`, `"light_yellow"`, `"light_blue"`, `"light_magenta"`, `"light_cyan"` | The bright ones |
+| `"default"` or `"reset"` | Whatever your terminal uses |
+
+A style has a color for the text, one for the background and modifiers. You can leave out any of them:
+
+```ron
+current_item_style: (fg: "#ffffff", bg: "#3a3a3a", modifiers: "Bold | Italic"),
+```
+
+The modifiers are `Bold`, `Dim`, `Italic`, `Underlined`, `Reversed` and `CrossedOut`.
+
+## General
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `background_color` | `None` | Background of the window. `None` shows the background of your terminal. |
+| `header_background_color` | `None` | Older themes can set the header background and the fallback background of inactive tabs here. `None` uses `background_color`. |
+| `text_color` | `None` | Text without a color of its own |
+| `modal_background_color` | `None` | Background of windows that open on top. `None` uses `background_color`. |
+| `modal_backdrop` | `false` | Dim everything behind these windows |
+| `highlighted_item_style` | bold blue | The song that is playing |
+| `current_item_style` | bold black on blue | The row under the cursor |
+| `preview_label_style` | yellow | Names like `Title` in the song details |
+| `preview_metadata_group_style` | bold yellow | Headings in the song details |
+| `default_album_art_path` | `None` | Image to show when a song has no cover |
+
+## Borders
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `draw_borders` | `true` | Draw lines between the columns in tabs like Artists and Playlists. The scrollbar is on top of them if there is one. |
+| `join_borders` | `false` | Draw `┬`, `┴` or `┼` where a vertical border meets a horizontal one |
+| `borders_style` | blue | Style of borders |
+| `highlight_border_style` | blue | Style of the border around what has the focus |
+| `border_symbol_sets` | `{}` | [Your own borders](/rspc/configuration/layout/#borders) with a name |
+
+## Symbols
+
+```ron
+symbols: (
+    song: "S",
+    dir: "D",
+    playlist: "P",
+    marker: "M ",
+    ellipsis: "...",
+    song_style: (fg: "#707070"),
+    dir_style: None,
+    playlist_style: None,
+),
+```
+
+`song`, `dir` and `playlist` are in front of the rows in lists, `marker` is in front of rows you have marked and `ellipsis` is at the end of text in the queue that does not fit. If you write `symbols`, it needs at least `song`, `dir` and `marker`.
+
+## Queue
+
+### `song_table_format`
+
+The columns in the queue. Artist, Title, Album and Duration by default.
+
+```ron
+song_table_format: [
+    (
+        prop: (kind: Property(Title), default: (kind: Text("Unknown"))),
+        width: "70%",
+    ),
+    (
+        prop: (kind: Property(Duration), default: (kind: Text("-"))),
+        label_prop: (kind: Text("Time")),
+        width: "30%",
+        alignment: Right,
+    ),
+],
+```
+
+| Field | Default | Info |
+| --- | --- | --- |
+| `prop` | | A [property](/rspc/configuration/layout/#properties) of the song. Needed. |
+| `label_prop` | name of the property | What `QueueHeader()` shows above the column. For plain text, use `label: "Time"`. If you set both, `label_prop` wins. |
+| `width` | | Set a percentage like `"30%"` or a number of columns like `"8"`. Each column needs a width. |
+| `width_percent` | | If you leave out `width`, you can write `width_percent: 30` for 30%. |
+| `alignment` | `Left` | `Left`, `Center` or `Right` |
+
+The old `show_song_table_header` setting has no effect. To show column labels, put `Pane(QueueHeader())` above `Pane(Queue)` in the [layout](/rspc/configuration/layout/).
+
+### Other queue options
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `song_table_column_spacing` | `1` | Space between the columns |
+| `song_table_album_separator` | `None` | `Underline` draws a line after the last song of an album |
+
+## Browser
+
+This is for Artists, Albums, Playlists, Liked Songs, Directories and Search.
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `browser_column_widths` | `[20, 38, 42]` | Widths of the three columns in percent. `0` hides one. |
+| `browser_song_format` | `Track Artist - Title` | How a song is written, a list of [properties](/rspc/configuration/layout/#properties) |
+
+```ron
+browser_song_format: [
+    (kind: Group([(kind: Property(Track)), (kind: Text(" "))])),
+    (kind: Property(Title), default: (kind: Property(Filename))),
+],
+```
+
+## Several artists or genres
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `format_tag_separator` | `" \| "` | What to write between them |
+| `multiple_tag_resolution_strategy` | `All` | `All`, `First`, `Last` or `Nth(1)` to only show one of them. `Nth` counts from `0`. |
+
+## Tab bar
+
+```ron
+tab_bar: (
+    active_style: (fg: "#ffffff", bg: "#3a3a3a", modifiers: "Bold"),
+    inactive_style: (fg: "#858585"),
+    padding: 1,
+    min_width: 0,
+    alignment: Center,
+    fill: false,
+),
+```
+
+| Field | Default | Info |
+| --- | --- | --- |
+| `active_style`, `inactive_style` | bold black on blue, none | The current tab and the others |
+| `padding` | `2` | Space on both sides of a name |
+| `min_width` | `9` | Smallest width of a tab |
+| `alignment` | `Center` | `Left`, `Center` or `Right` |
+| `fill` | `false` | Share the whole width between the tabs |
+
+## Progress bar
+
+```ron
+progress_bar: (
+    symbols: ["━", "━", "╸", "─", "━"],
+    track_style: (fg: "#404040"),
+    elapsed_style: (fg: "#b0b0b0"),
+    thumb_style: (fg: "#b0b0b0"),
+    use_track_when_empty: true,
+),
+```
+
+The symbols are for the start, the part that has played, the current position, the rest and the end. You can also give only the three in the middle.
+
+With `use_track_when_empty` the whole bar uses the fourth symbol and `track_style` until the song has started.
+
+## Scrollbar
+
+```ron
+scrollbar: (
+    symbols: ["│", "█", "▲", "▼"],
+    track_style: (fg: "#404040"),
+    ends_style: (fg: "#404040"),
+    thumb_style: (fg: "#b0b0b0"),
+),
+```
+
+The symbols are for the track, the thumb and the two ends. An empty string hides one of them. `scrollbar: None` hides all of it.
+
+## Messages
+
+`level_styles` has the colors of messages in the status bar and of the states in the downloads window:
+
+```ron
+level_styles: (
+    info: (fg: "#b0b0b0", bg: "#252525"),
+    warn: (fg: "#eeeeee", bg: "#252525"),
+    error: (fg: "#eeeeee", bg: "#252525"),
+    debug: (fg: "#b0b0b0", bg: "#252525"),
+    trace: (fg: "#909090", bg: "#252525"),
+),
+```
+
+## Lyrics
+
+`lyrics: (timestamp: true)` shows the time in front of every line of the [lyrics](/rspc/configuration/media/#lyrics). It is `false` by default.
+
+## Cava
+
+Looks of the [visualizer](/rspc/configuration/media/#visualizer):
+
+```ron
+cava: (
+    bar_color: Gradient({0: "#404040", 100: "#d4d4d4"}),
+    bar_width: 2,
+    bar_spacing: 1,
+    orientation: Bottom,
+),
+```
+
+| Field | Default | Info |
+| --- | --- | --- |
+| `bar_color` | `Single("blue")` | See below |
+| `bg_color` | `None` | `None` uses `background_color` |
+| `bar_width` | `1` | Width of a bar |
+| `bar_spacing` | `1` | Space between bars |
+| `orientation` | `Bottom` | Where the bars start: `Bottom`, `Top` or `Horizontal` for both ways from the middle |
+| `bar_symbols` | `['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']` | Symbols for the height, from low to high |
+| `inverted_bar_symbols` | | The same for bars that grow down |
+
+`bar_color` is one of:
+
+- `Single("#b0b0b0")` for one color
+- `Rows(["#d4d4d4", "#909090", "#505050"])` for one color per row, starting where the bar starts
+- `Gradient({0: "#404040", 100: "#d4d4d4"})` for a gradient. The numbers are percent, you need at least two of them, and only hex and RGB colors work.
+
+## Layout
+
+`layout` says what is around the tabs and `components` gives names to parts of it. They are on the page about the [layout](/rspc/configuration/layout/).
+
+The `Header` pane has its own options, `header` and `header_column_widths` (`[30, 40, 30]` by default). `header` is a list of rows with properties for the left, center and right:
+
+```ron
+header: (
+    rows: [
+        (
+            left: [(kind: Property(Status(State)))],
+            center: [(kind: Property(Song(Title)), default: (kind: Text("Nothing playing")))],
+            right: [(kind: Property(Status(Volume))), (kind: Text("%"))],
+        ),
+    ],
+),
+```
+
+The default layout does not use this pane.

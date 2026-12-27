@@ -1,29 +1,28 @@
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-    time::Duration,
-};
+use std::{collections::HashMap, io::Write, os::unix::net::UnixStream, time::Duration};
 
 pub const IPC_RESPONSE_SUCCESS: &str = "ok";
-pub const IPC_RESPONSE_ERROR: &str = "error";
+pub const IPC_RESPONSE_ERROR: &str = "error: ";
 
-/// Wrapper around a [`UnixStream`] that handles IPC communication on the
-/// "server" side. Automatically writes a well formed IPC response when dropped.
+/// Dropping a stream sends no reply, so whoever holds it must call
+/// [`Self::success`] or [`Self::error`].
 #[derive(Debug)]
 pub(crate) struct IpcStream {
     inner: UnixStream,
     response: HashMap<String, serde_json::Value>,
-    error: Option<String>,
 }
 
 impl IpcStream {
-    /// Consumes the stream as an error, meaning a [`IPC_RESPONSE_ERROR`]
-    /// followed by an error messarge will be sent. If no error is reported, a
-    /// [`Self::response`] followed by [`IPC_RESPONSE_SUCCESS`] will be sent
-    /// instead.
-    pub fn error(mut self, error: String) {
-        self.error = Some(error);
+    pub fn error(mut self, error: &str) -> std::io::Result<()> {
+        self.inner.set_write_timeout(Some(Duration::from_secs(1)))?;
+        writeln!(self.inner, "{IPC_RESPONSE_ERROR}{error}")
+    }
+
+    pub fn success(mut self) -> std::io::Result<()> {
+        self.inner.set_write_timeout(Some(Duration::from_secs(1)))?;
+        if !self.response.is_empty() {
+            writeln!(self.inner, "{}", serde_json::to_string(&self.response)?)?;
+        }
+        writeln!(self.inner, "{IPC_RESPONSE_SUCCESS}")
     }
 
     pub fn insert_response(
@@ -40,79 +39,6 @@ impl From<UnixStream> for IpcStream {
         IpcStream {
             inner: stream,
             response: HashMap::new(),
-            error: None,
-        }
-    }
-}
-
-impl Write for IpcStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl Read for IpcStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
-    }
-}
-
-impl Drop for IpcStream {
-    fn drop(&mut self) {
-        if let Err(err) = self.inner.set_write_timeout(Some(Duration::from_secs(1))) {
-            log::error!(err:?; "Failed to set write timeout on IPC stream");
-            return;
-        }
-
-        if let Some(err) = &self.error {
-            if let Err(err) = self.inner.write_all(b"error: ") {
-                log::error!(err:?; "Failed to write error response start to IPC stream on drop");
-                return;
-            }
-            if let Err(err) = self.inner.write_all(err.as_bytes()) {
-                log::error!(err:?; "Failed to write error response to IPC stream on drop");
-                return;
-            }
-        } else {
-            if !self.response.is_empty() {
-                match serde_json::to_string(&self.response) {
-                    Ok(serialized) => {
-                        if let Err(err) = self.inner.write_all(serialized.as_bytes()) {
-                            log::error!(err:?; "Failed to write response to IPC stream on drop");
-                            return;
-                        }
-                        if let Err(err) = self.inner.write_all(b"\n") {
-                            log::error!(err:?; "Failed to write newline to IPC stream on drop");
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        log::error!(err:?; "Failed to serialize response to IPC stream. This should not ever happen, please report this.");
-
-                        if let Err(err) = self.inner.write_all(b"error: ") {
-                            log::error!(err:?; "Failed to write error response start to IPC stream on drop");
-                            return;
-                        }
-                        if let Err(err) = self.inner.write_all(err.to_string().as_bytes()) {
-                            log::error!(err:?; "Failed to write error response to IPC stream on drop");
-                            return;
-                        }
-                    }
-                }
-            }
-            if let Err(err) = self.inner.write_all(IPC_RESPONSE_SUCCESS.as_bytes()) {
-                log::error!(err:?; "Failed to write response finisher to IPC stream on drop");
-                return;
-            }
-        }
-
-        if let Err(err) = self.inner.write_all(b"\n") {
-            log::error!(err:?; "Failed to write newline to IPC stream on drop");
-            return;
         }
     }
 }
@@ -131,11 +57,11 @@ mod test {
     use crate::shared::ipc::ipc_stream::{IPC_RESPONSE_SUCCESS, IpcStream};
 
     #[test]
-    fn prints_ok_on_drop() {
+    fn prints_ok() {
         let mut stream = UnixStream::pair().expect("Failed to create UnixStream pair");
         let ipc_stream = IpcStream::from(stream.0);
 
-        drop(ipc_stream);
+        ipc_stream.success().unwrap();
         let mut buf = String::new();
         stream.1.read_to_string(&mut buf).unwrap();
 
@@ -143,14 +69,14 @@ mod test {
     }
 
     #[test]
-    fn prints_success_responses_on_drop() {
+    fn prints_success_responses() {
         let stream = UnixStream::pair().expect("Failed to create UnixStream pair");
         let mut ipc_stream = IpcStream::from(stream.0);
 
         ipc_stream.insert_response("hi", "Hello");
         ipc_stream.insert_response("bye", "World");
 
-        drop(ipc_stream);
+        ipc_stream.success().unwrap();
 
         let mut buf = String::new();
         let mut reader = BufReader::new(stream.1);
@@ -171,13 +97,13 @@ mod test {
     }
 
     #[test]
-    fn prints_error_on_drop() {
+    fn prints_error() {
         let stream = UnixStream::pair().expect("Failed to create UnixStream pair");
         let mut ipc_stream = IpcStream::from(stream.0);
 
         ipc_stream.insert_response("hi", "Hello");
         ipc_stream.insert_response("bye", "World");
-        ipc_stream.error("An error occurred".to_string());
+        ipc_stream.error("An error occurred").unwrap();
 
         let mut buf = String::new();
         let mut reader = BufReader::new(stream.1);
@@ -187,11 +113,11 @@ mod test {
     }
 
     #[test]
-    fn prints_error_on_drop_when_no_success_messages() {
+    fn prints_error_without_data() {
         let stream = UnixStream::pair().expect("Failed to create UnixStream pair");
         let ipc_stream = IpcStream::from(stream.0);
 
-        ipc_stream.error("An error occurred".to_string());
+        ipc_stream.error("An error occurred").unwrap();
 
         let mut buf = String::new();
         let mut reader = BufReader::new(stream.1);

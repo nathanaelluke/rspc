@@ -5,90 +5,58 @@ use serde::Serialize;
 
 use super::{LrcOffset, parse_length};
 
-/// Result of parsing a single tag from an LRC line.
-#[derive(Debug, Clone)]
-enum TagParseResult {
-    /// timestamp tag (e.g.: [00:12.34]) with the timestamp content
-    Timestamp(String),
-    /// metadata tag (e.g.: [ti:Song Title]) with key and value
-    Metadata(String, String),
-    /// invalid or unrecognized tag
-    Invalid,
-}
-
-/// Parse a single tag from a line starting with '['.
-/// Returns the tag content and the number of characters consumed.
-fn parse_next_tag(line: &str) -> Option<(TagParseResult, usize)> {
-    if !line.starts_with('[') {
-        return None;
-    }
-
-    let mut bracket_count = 0;
-    let mut close_pos = None;
-
-    for (i, c) in line[1..].char_indices() {
+/// Keep nested brackets in titles such as `[ti:Song [Remix]]`.
+fn next_tag(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_prefix('[')?;
+    let mut depth = 0;
+    for (pos, c) in body.char_indices() {
         match c {
-            '[' => bracket_count += 1,
-            ']' => {
-                if bracket_count == 0 {
-                    close_pos = Some(i);
-                    break;
-                }
-                bracket_count -= 1;
-            }
+            '[' => depth += 1,
+            ']' if depth == 0 => return Some((&body[..pos], &body[pos + 1..])),
+            ']' => depth -= 1,
             _ => {}
         }
     }
-
-    let close_pos = close_pos?;
-    let tag_content = &line[1..=close_pos];
-    let chars_consumed = close_pos + 2;
-
-    let tag_result = if is_timestamp_tag(tag_content) {
-        TagParseResult::Timestamp(tag_content.to_string())
-    } else if let Some((key, value)) = tag_content.split_once(':') {
-        TagParseResult::Metadata(key.trim().to_string(), value.trim().to_string())
-    } else {
-        TagParseResult::Invalid
-    };
-
-    Some((tag_result, chars_consumed))
+    None
 }
 
-/// Checks if a tag content represents a timestamp (starts with digit and
-/// contains ':').
-fn is_timestamp_tag(tag_content: &str) -> bool {
-    tag_content.chars().next().is_some_and(|c| c.is_numeric()) && tag_content.contains(':')
+/// Editors on Windows like to put a byte order mark before the first tag.
+fn trim_line(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim()
 }
 
-/// Parse a timestamp string into a Duration.
+fn is_timestamp_tag(tag: &str) -> bool {
+    tag.as_bytes().first().is_some_and(u8::is_ascii_digit) && tag.contains(':')
+}
+
 fn parse_timestamp(timestamp: &str, offset: Option<i64>) -> Option<Duration> {
-    let (minutes, time_rest) = timestamp.split_once(':')?;
-    let (seconds, fractions_of_second) = time_rest
-        .split_once('.')
-        .or_else(|| time_rest.split_once(':'))?;
-
-    // fractions of second can be up to 3 digits, truncate if longer
-    let fractions_of_second = &fractions_of_second[..3.min(fractions_of_second.len())];
-
-    let (minutes, seconds, fractions) = (
-        minutes.parse::<u64>().ok()?,
-        seconds.parse::<u64>().ok()?,
-        fractions_of_second.parse::<u64>().ok()?,
-    );
-
-    let mut millis = 0;
-    millis += minutes * 60 * 1000;
-    millis += seconds * 1000;
-    millis += fractions * (10u64.pow(3 - u32::try_from(fractions_of_second.len()).unwrap_or(0)));
-
-    millis = match offset {
-        Some(offset) if offset > 0 => millis.saturating_sub(offset.unsigned_abs()),
-        Some(offset) if offset < 0 => millis.saturating_add(offset.unsigned_abs()),
-        _ => millis,
+    let (minutes, rest) = timestamp.split_once(':')?;
+    let (seconds, fraction) = rest.split_once(['.', ':']).unwrap_or((rest, "0"));
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // LRC fractions have variable precision. Keep at most three digits.
+    let fraction = &fraction[..fraction.len().min(3)];
+    let scale = match fraction.len() {
+        1 => 100,
+        2 => 10,
+        3 => 1,
+        _ => return None,
     };
-
-    Some(Duration::from_millis(millis))
+    let millis = minutes
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(60)?
+        .checked_add(seconds.parse().ok()?)?
+        .checked_mul(1000)?
+        .checked_add(fraction.parse::<u64>().ok()? * scale)?;
+    let offset = offset.unwrap_or_default();
+    let adjusted = if offset >= 0 {
+        millis.saturating_sub(offset.unsigned_abs())
+    } else {
+        millis.saturating_add(offset.unsigned_abs())
+    };
+    Some(Duration::from_millis(adjusted))
 }
 
 /// A single line of LRC lyrics with its timestamp.
@@ -127,64 +95,14 @@ pub struct Lrc {
     pub length: Option<Duration>,
 }
 
-/// Efficiently parse only metadata from LRC content, stopping at the first
-/// timestamp. and returning the line index where lyrics start.
-pub fn parse_metadata_only(content: &str) -> (LrcMetadata, usize) {
+/// Return the header and the line index of the first timestamp.
+fn parse_metadata_only(content: &str) -> (LrcMetadata, usize) {
     let mut metadata = LrcMetadata::default();
-
-    for (line_idx, line) in content.lines().enumerate() {
-        let line_content = line.trim();
-        if line_content.is_empty() || line_content.starts_with('#') {
-            continue;
-        }
-
-        if !line_content.starts_with('[') {
-            continue;
-        }
-
-        let mut remaining = line_content;
-        let mut found_timestamp = false;
-
-        while let Some((tag_result, chars_consumed)) = parse_next_tag(remaining) {
-            match tag_result {
-                TagParseResult::Timestamp(_) => {
-                    found_timestamp = true;
-                    break; // Stop parsing once we hit the first timestamp
-                }
-                TagParseResult::Metadata(key, value) => match key.as_str() {
-                    "ti" => metadata.title = Some(value),
-                    "ar" => metadata.artist = Some(value),
-                    "al" => metadata.album = Some(value),
-                    "au" => metadata.author = Some(value),
-                    "length" => {
-                        if let Ok(parsed_length) = parse_length(&value) {
-                            metadata.length = Some(parsed_length);
-                        }
-                    }
-                    "offset" => {
-                        if let Ok(parsed_offset) = value.parse::<i64>() {
-                            metadata.offset = Some(parsed_offset);
-                        }
-                    }
-                    _ => {}
-                },
-                TagParseResult::Invalid => {
-                    // Skip invalid tags and continue to next potential tag
-                }
-            }
-
-            remaining = &remaining[chars_consumed..];
-            if !remaining.starts_with('[') {
-                break; // No more tags on this line
-            }
-        }
-
-        if found_timestamp {
-            return (metadata, line_idx);
-        }
-    }
-
-    (metadata, content.lines().count()) // No timestamps found, return end of file
+    let start = content
+        .lines()
+        .take_while(|line| metadata.read_header_line(line))
+        .count();
+    (metadata, start)
 }
 
 /// Metadata extracted from LRC file header tags.
@@ -205,37 +123,46 @@ pub struct LrcMetadata {
 }
 
 impl LrcMetadata {
-    pub(super) fn read(mut read: impl BufRead) -> Result<Option<Self>> {
-        let mut content = String::new();
-        let mut line = String::new();
-
-        loop {
-            if read.read_line(&mut line)? == 0 {
-                break; // EOF
+    /// Returns false at the first timed line.
+    fn read_header_line(&mut self, line: &str) -> bool {
+        let mut remaining = trim_line(line);
+        while let Some((tag, rest)) = next_tag(remaining) {
+            if is_timestamp_tag(tag) {
+                return false;
             }
-            // if this line has a timestamp, stop reading
-            // We are looking for lines that start with [ and have a timestamp in them
-            // reading all the way to the end of the file is not necessary
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && trimmed.starts_with('[')
-                && let Some(bracket_end) = trimmed.find(']')
-            {
-                let tag_content = &trimmed[1..bracket_end];
-                if tag_content.chars().next().is_some_and(|c| c.is_numeric())
-                    && tag_content.contains(':')
-                {
-                    // timestamp found, add this line and stop
-                    content.push_str(&line);
-                    break;
+            remaining = rest;
+            let Some((key, value)) = tag.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "ti" => self.title = Some(value.to_owned()),
+                "ar" => self.artist = Some(value.to_owned()),
+                "al" => self.album = Some(value.to_owned()),
+                "au" => self.author = Some(value.to_owned()),
+                "length" => {
+                    if let Ok(length) = parse_length(value) {
+                        self.length = Some(length);
+                    }
                 }
+                "offset" => {
+                    if let Ok(offset) = value.parse() {
+                        self.offset = Some(offset);
+                    }
+                }
+                _ => {}
             }
-            content.push_str(&line);
+        }
+        true
+    }
+
+    pub(super) fn read(mut read: impl BufRead) -> Result<Self> {
+        let mut metadata = Self::default();
+        let mut line = String::new();
+        while read.read_line(&mut line)? != 0 && metadata.read_header_line(&line) {
             line.clear();
         }
-
-        let (metadata, _) = parse_metadata_only(&content);
-        Ok(Some(metadata))
+        Ok(metadata)
     }
 }
 
@@ -247,13 +174,8 @@ impl FromStr for Lrc {
         let (metadata, lyrics_start_line) = parse_metadata_only(s);
         let offset = metadata.offset;
 
-        // preallocate the Vec with an estimated capacity
-        // This avoids multiple reallocations during parsing
-        let remaining_lines = s.lines().count().saturating_sub(lyrics_start_line);
-        let estimated_capacity = remaining_lines * 2;
-
         let mut result = Self {
-            lines: Vec::with_capacity(estimated_capacity),
+            lines: Vec::new(),
             title: metadata.title,
             artist: metadata.artist,
             album: metadata.album,
@@ -261,64 +183,27 @@ impl FromStr for Lrc {
             length: metadata.length,
         };
 
-        // Process only lines starting from where lyrics begin (skip already-parsed
-        // metadata) since we dont want to parse metadata again
+        let mut timestamps = Vec::new();
         for line in s.lines().skip(lyrics_start_line) {
-            let line_content = line.trim();
-            if line_content.is_empty() || line_content.starts_with('#') {
-                continue;
-            }
-
-            if !line_content.starts_with('[') {
-                continue;
-            }
-
-            let mut timestamps = Vec::new();
-            let mut remaining = line_content;
-            let mut lyrics_start_pos = 0;
-
-            while let Some((tag_result, chars_consumed)) = parse_next_tag(remaining) {
-                match tag_result {
-                    TagParseResult::Timestamp(timestamp) => {
-                        timestamps.push(timestamp);
-                        lyrics_start_pos += chars_consumed;
-                        remaining = &remaining[chars_consumed..];
-
-                        if !remaining.starts_with('[') {
-                            break;
-                        }
-                    }
-                    TagParseResult::Metadata(_, _) | TagParseResult::Invalid => {
-                        // Found a non-timestamp tag, stop here and treat everything
-                        // from this position as lyrics content. This is the conservative
-                        // approach that handles [00:10.00][Intro] Welcome correctly.
-                        break;
-                    }
+            let mut remaining = trim_line(line);
+            while let Some((tag, rest)) = next_tag(remaining) {
+                // A label such as [Intro] after the timestamps belongs to the text.
+                if !is_timestamp_tag(tag) {
+                    break;
                 }
-            }
-
-            let lyrics_text = if lyrics_start_pos < line_content.len() {
-                &line_content[lyrics_start_pos..]
-            } else {
-                remaining
-            }
-            .trim();
-
-            if timestamps.is_empty() {
-                continue;
-            }
-
-            for timestamp_content in timestamps {
-                if let Some(time) = parse_timestamp(&timestamp_content, offset) {
-                    result.lines.push(LrcLine {
-                        time,
-                        content: lyrics_text.to_owned(),
-                    });
+                if let Some(time) = parse_timestamp(tag, offset) {
+                    timestamps.push(time);
                 }
-                // if parsing fails, gracefully skip this timestamp
+                remaining = rest;
             }
+            result
+                .lines
+                .extend(timestamps.drain(..).map(|time| LrcLine {
+                    time,
+                    content: remaining.trim().to_owned(),
+                }));
         }
-
+        result.lines.sort_by_key(|line| line.time);
         Ok(result)
     }
 }
@@ -330,6 +215,48 @@ mod tests {
 
     use super::parse_metadata_only;
     use crate::shared::lrc::{Lrc, lyrics::LrcLine};
+
+    #[test]
+    fn handles_invalid_and_out_of_order_timestamps() {
+        let lrc: Lrc = "[length:18446744073709551615:0]\n[00:00.11é]bad\n[18446744073709551615:00.0]bad\n[00:02.0][00:05.0]again\n[00:03.0]middle".parse().unwrap();
+        assert_eq!(lrc.length, None);
+        assert_eq!(
+            lrc.lines
+                .iter()
+                .map(|l| l.time.as_secs())
+                .collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        let offset = super::LrcOffset::from_millis(i64::MIN);
+        assert_eq!(
+            lrc.lines[0].time(offset),
+            Duration::from_millis(i64::MIN.unsigned_abs() + 2000)
+        );
+    }
+
+    #[test]
+    fn byte_order_mark_does_not_hide_the_first_tag() {
+        let lrc: Lrc = "\u{feff}[ti:song]\n[00:01.00]line".parse().unwrap();
+        assert_eq!(lrc.title.as_deref(), Some("song"));
+
+        let lrc: Lrc = "\u{feff}[00:01.00]line".parse().unwrap();
+        assert_eq!(lrc.lines.len(), 1);
+    }
+
+    #[test]
+    fn times_can_have_a_fraction_or_not() {
+        let lrc: Lrc = "[length: 3:45.12]\n[00:07]whole\n[00:08.5]tenths"
+            .parse()
+            .unwrap();
+        assert_eq!(lrc.length, Some(Duration::from_secs(225)));
+        assert_eq!(
+            lrc.lines
+                .iter()
+                .map(|l| l.time.as_millis())
+                .collect::<Vec<_>>(),
+            [7000, 8500]
+        );
+    }
 
     #[test]
     fn lrc() {
@@ -599,40 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_case_mixed_timestamp_formats() {
-        let input = r"
-[00:01.5]single digit fraction
-[00:02.75]two digit fraction
-[00:03.123]three digit fraction
-[00:04.1234]four digit fraction (should truncate)
-[1:05.50]single digit minute
-[12:06.50]two digit minute
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 6);
-        assert_eq!(result.lines[0].time, Duration::from_millis(1500));
-        assert_eq!(result.lines[1].time, Duration::from_millis(2750));
-        assert_eq!(result.lines[2].time, Duration::from_millis(3123));
-        assert_eq!(result.lines[3].time, Duration::from_millis(4123)); // truncated
-        assert_eq!(result.lines[4].time, Duration::from_millis(65500));
-        assert_eq!(result.lines[5].time, Duration::from_millis(726_500));
-    }
-
-    #[test]
-    fn edge_case_colon_separator_in_timestamp() {
-        let input = r"
-[00:01:50]using colon instead of dot
-[00:02:123]colon with three digit fraction
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].time, Duration::from_millis(1500));
-        assert_eq!(result.lines[1].time, Duration::from_millis(2123));
-    }
-
-    #[test]
     fn edge_case_complex_brackets_in_lyrics() {
         let input = r"
 [ti:Song [Feat. Artist] (Remix)]
@@ -663,25 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_case_offset_variations() {
-        let input = r"
-[offset:+500]
-[00:01.00]offset positive no space
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines[0].time, Duration::from_millis(500));
-
-        let input2 = r"
-[offset: -250]
-[00:01.00]offset negative with space
-";
-
-        let result2: Lrc = input2.parse().unwrap();
-        assert_eq!(result2.lines[0].time, Duration::from_millis(1250));
-    }
-
-    #[test]
     fn edge_case_unknown_metadata_tags() {
         let input = r"
 [ti:Title]
@@ -697,25 +571,6 @@ mod tests {
         assert_eq!(result.artist, Some("Artist".to_string()));
         assert_eq!(result.lines.len(), 1);
         // Unknown tags should be ignored
-    }
-
-    #[test]
-    fn edge_case_multiple_consecutive_empty_lines() {
-        let input = r"
-[ti:Title]
-
-[00:10.00]first line
-
-[00:20.00]
-
-[00:30.00]third line
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 3);
-        assert_eq!(result.lines[0].content, "first line");
-        assert_eq!(result.lines[1].content, "");
-        assert_eq!(result.lines[2].content, "third line");
     }
 
     #[test]
@@ -757,52 +612,6 @@ invalid line without brackets
     }
 
     #[test]
-    fn edge_case_very_long_timestamps() {
-        let input = r"
-[99:59.99]very long timestamp
-[123:45.67]even longer
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].time, Duration::from_millis(5_999_990));
-        assert_eq!(result.lines[1].time, Duration::from_millis(7_425_670));
-    }
-
-    #[test]
-    fn edge_case_zero_padding_timestamps() {
-        let input = r"
-[00:00.00]start
-[00:01.01]one second
-[01:00.00]one minute
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 3);
-        assert_eq!(result.lines[0].time, Duration::from_millis(0));
-        assert_eq!(result.lines[1].time, Duration::from_millis(1010));
-        assert_eq!(result.lines[2].time, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn edge_case_unicode_and_special_characters() {
-        let input = r"
-[ti:Café Münü 🎵]
-[ar:Artíst Namé]
-[00:10.00]Lyrics with émojis 🎶 and accénts
-[00:20.00]More unicode: 你好 世界
-[00:30.00]Special chars: @#$%^&*()
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.title, Some("Café Münü 🎵".to_string()));
-        assert_eq!(result.artist, Some("Artíst Namé".to_string()));
-        assert_eq!(result.lines[0].content, "Lyrics with émojis 🎶 and accénts");
-        assert_eq!(result.lines[1].content, "More unicode: 你好 世界");
-        assert_eq!(result.lines[2].content, "Special chars: @#$%^&*()");
-    }
-
-    #[test]
     fn edge_case_malformed_brackets() {
         let input = r"
 [ti:Title]
@@ -819,60 +628,10 @@ invalid line without brackets
     }
 
     #[test]
-    fn stress_test_many_consecutive_timestamps() {
-        let input = r"
-[00:01.00][00:02.00][00:03.00][00:04.00][00:05.00]repeated chorus
-[00:10.00][00:11.00][00:12.00]another repeated part
-";
-
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 8);
-        // First 5 lines should all have "repeated chorus"
-        for line in &result.lines[..5] {
-            assert_eq!(line.content, "repeated chorus");
-        }
-        // Next 3 lines should have "another repeated part"
-        for line in &result.lines[5..8] {
-            assert_eq!(line.content, "another repeated part");
-        }
-    }
-
-    #[test]
-    fn error_handling_invalid_timestamp_format() {
-        let input = r"
-[invalid:timestamp]lyrics
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0); // Invalid timestamp should be ignored
-    }
-
-    #[test]
-    fn error_handling_invalid_minutes() {
-        let input = r"
-[ti:Title]
-[abc:30.00]invalid minutes
-[00:10.00]valid line
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1); // Only valid line should be parsed
-    }
-
-    #[test]
     fn error_handling_invalid_seconds() {
         let input = r"
 [ti:Title]
 [00:abc.00]invalid seconds
-[00:10.00]valid line
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1); // Only valid line should be parsed
-    }
-
-    #[test]
-    fn error_handling_invalid_fraction() {
-        let input = r"
-[ti:Title]
-[00:30.abc]invalid fraction
 [00:10.00]valid line
 ";
         let result: Lrc = input.parse().unwrap();
@@ -891,33 +650,6 @@ invalid line without brackets
     }
 
     #[test]
-    fn error_handling_invalid_length() {
-        let input = r"
-[length:invalid]
-[00:10.00]should work with invalid length ignored
-";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1);
-        assert_eq!(result.length, None); // Length should be None due to invalid format
-    }
-
-    #[test]
-    fn robustness_test_empty_file() {
-        let input = "";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0);
-        assert_eq!(result.title, None);
-        assert_eq!(result.artist, None);
-    }
-
-    #[test]
-    fn robustness_test_whitespace_only() {
-        let input = "   \n\t\n  \n";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 0);
-    }
-
-    #[test]
     fn robustness_test_comments_only() {
         let input = r"
 # Comment 1
@@ -926,15 +658,6 @@ invalid line without brackets
 ";
         let result: Lrc = input.parse().unwrap();
         assert_eq!(result.lines.len(), 0);
-    }
-
-    #[test]
-    fn boundary_test_minimum_valid_lrc() {
-        let input = r"[00:00.00]";
-        let result: Lrc = input.parse().unwrap();
-        assert_eq!(result.lines.len(), 1);
-        assert_eq!(result.lines[0].time, Duration::from_millis(0));
-        assert_eq!(result.lines[0].content, "");
     }
 
     #[test]

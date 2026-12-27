@@ -1,9 +1,10 @@
 use ratatui::{
     layout::{Position, Rect},
-    prelude::{Alignment, Constraint, Direction, Layout},
+    prelude::{Alignment, Constraint, Layout},
     style::Style,
     widgets::{Block, StatefulWidget, Widget},
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::get_line_offset;
 
@@ -26,7 +27,6 @@ impl Default for Button<'_> {
     }
 }
 
-#[allow(dead_code)]
 impl<'a> Button<'a> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
@@ -46,10 +46,6 @@ impl<'a> Button<'a> {
     pub fn label_alignment(mut self, alignment: Alignment) -> Self {
         self.label_alignment = alignment;
         self
-    }
-
-    pub fn set_style(&mut self, style: Style) {
-        self.style = style;
     }
 }
 
@@ -71,15 +67,16 @@ impl Widget for &mut Button<'_> {
             None => area,
         };
 
-        if area.height == 0 {
+        if area.is_empty() {
             return;
         }
 
-        buf.set_string(
-            area.left()
-                + get_line_offset(self.label.len() as u16, area.width, self.label_alignment),
+        let label_width = self.label.width() as u16;
+        buf.set_stringn(
+            area.left() + get_line_offset(label_width, area.width, self.label_alignment),
             area.top(),
             self.label,
+            area.width.into(),
             self.style,
         );
     }
@@ -93,12 +90,11 @@ pub struct ButtonGroupState {
 
 #[derive(Debug)]
 pub struct ButtonGroup<'a> {
-    pub buttons: Vec<Button<'a>>,
+    buttons: Vec<Button<'a>>,
     block: Option<Block<'a>>,
     active_style: Style,
     inactive_style: Style,
-    direction: Direction,
-    pub areas: Vec<Rect>,
+    areas: Vec<Rect>,
     spacing: u16,
 }
 
@@ -109,7 +105,6 @@ impl Default for ButtonGroup<'_> {
             block: None,
             active_style: Style::default().reversed(),
             inactive_style: Style::default(),
-            direction: Direction::Horizontal,
             areas: Vec::default(),
             spacing: 0,
         }
@@ -125,7 +120,6 @@ impl StatefulWidget for &mut ButtonGroup<'_> {
         buf: &mut ratatui::prelude::Buffer,
         state: &mut Self::State,
     ) {
-        // buf.set_style(area, self.inactive_style);
         let area = match &self.block {
             Some(b) => {
                 let inner_area = b.inner(area);
@@ -136,45 +130,32 @@ impl StatefulWidget for &mut ButtonGroup<'_> {
         };
 
         let button_count = self.buttons.len();
-        let portion_per_button = (100.0 / button_count as f32).floor() as usize;
-        let constraints: Vec<Constraint> = (0..button_count)
-            .map(|_| Constraint::Percentage(portion_per_button as u16))
-            .collect();
-
-        let chunks = Layout::default()
-            .direction(self.direction)
-            .constraints(constraints)
+        let chunks = Layout::horizontal((0..button_count).map(|_| Constraint::Fill(1)))
             .spacing(self.spacing)
             .split(area);
 
         state.button_count = button_count;
-        self.buttons
-            .iter_mut()
-            .enumerate()
-            .for_each(|(idx, button)| {
-                if idx == state.selected {
-                    button.set_style(self.active_style);
-                } else {
-                    button.set_style(self.inactive_style);
-                }
-                self.areas[idx] = chunks[idx];
-                button.render(chunks[idx], buf);
-            });
+        self.areas.clear();
+        self.areas.extend_from_slice(&chunks);
+        for (idx, (button, area)) in self.buttons.iter_mut().zip(chunks.iter()).enumerate() {
+            button.style = if idx == state.selected {
+                self.active_style
+            } else {
+                self.inactive_style
+            };
+            button.render(*area, buf);
+        }
     }
 }
 
-#[allow(dead_code)]
 impl<'a> ButtonGroup<'a> {
     pub fn buttons(mut self, buttons: Vec<Button<'a>>) -> Self {
-        self.areas = vec![Rect::default(); buttons.len()];
         self.buttons = buttons;
         self
     }
 
-    pub fn add_button(mut self, button: Button<'a>) -> Self {
+    pub fn add_button(&mut self, button: Button<'a>) {
         self.buttons.push(button);
-        self.areas.push(Rect::default());
-        self
     }
 
     pub fn spacing(mut self, spacing: u16) -> Self {
@@ -184,11 +165,6 @@ impl<'a> ButtonGroup<'a> {
 
     pub fn block(mut self, block: Block<'a>) -> Self {
         self.block = Some(block);
-        self
-    }
-
-    pub fn direction(mut self, direction: Direction) -> Self {
-        self.direction = direction;
         self
     }
 
@@ -207,44 +183,35 @@ impl<'a> ButtonGroup<'a> {
     }
 
     pub fn get_button_idx_at(&self, position: Position) -> Option<usize> {
-        self.areas
-            .iter()
-            .enumerate()
-            .find(|(_, area)| area.contains(position))
-            .map(|v| v.0)
+        self.areas.iter().position(|area| area.contains(position))
     }
 }
 
 impl ButtonGroupState {
-    pub fn button_count(&mut self) -> usize {
+    pub fn button_count(&self) -> usize {
         self.button_count
     }
 
-    pub fn set_button_count(&mut self, count: usize) -> &Self {
+    pub fn set_button_count(&mut self, count: usize) {
         self.button_count = count;
-        self
     }
 
     pub fn select(&mut self, value: usize) {
-        self.selected = value.min(self.button_count);
+        self.selected = value.min(self.button_count.saturating_sub(1));
     }
 
     pub fn next(&mut self) {
-        if self.button_count == 0 {
-            return;
-        }
-        self.selected = self.selected.saturating_add(1);
-        if self.selected > self.button_count - 1 {
+        self.selected += 1;
+        if self.selected >= self.button_count {
             self.selected = 0;
         }
     }
 
     pub fn prev(&mut self) {
-        if self.selected == 0 {
-            self.selected = self.button_count.saturating_sub(1);
-        } else {
-            self.selected = self.selected.saturating_sub(1);
-        }
+        self.selected = self
+            .selected
+            .checked_sub(1)
+            .unwrap_or(self.button_count.saturating_sub(1));
     }
 
     pub fn first(&mut self) {
@@ -253,5 +220,29 @@ impl ButtonGroupState {
 
     pub fn last(&mut self) {
         self.selected = self.button_count.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::buffer::Buffer;
+
+    use super::*;
+
+    #[test]
+    fn labels_are_centred_by_width_and_stay_inside_their_button() {
+        let mut group = ButtonGroup::default().buttons(vec![
+            Button::default().label("Größe"),
+            Button::default().label("too long"),
+        ]);
+        let area = Rect::new(0, 0, 14, 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 16, 1));
+        group.render(area, &mut buf, &mut ButtonGroupState::default());
+
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(text, " Größe too lon  ");
+        assert_eq!(group.get_button_idx_at(Position::new(6, 0)), Some(0));
+        assert_eq!(group.get_button_idx_at(Position::new(7, 0)), Some(1));
+        assert_eq!(group.get_button_idx_at(Position::new(14, 0)), None);
     }
 }

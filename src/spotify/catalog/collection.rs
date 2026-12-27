@@ -39,19 +39,12 @@ pub(crate) enum CollectionEdit {
     Toggle,
 }
 
-pub async fn add_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
-    let (added, _) = update_items(client, uris, CollectionKind::Track, CollectionEdit::Add).await?;
-    Ok(added)
-}
-
-pub async fn remove_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize> {
-    let (_, removed) =
-        update_items(client, uris, CollectionKind::Track, CollectionEdit::Remove).await?;
-    Ok(removed)
-}
-
-pub async fn toggle_tracks(client: &Client, uris: &[String]) -> anyhow::Result<(usize, usize)> {
-    update_items(client, uris, CollectionKind::Track, CollectionEdit::Toggle).await
+pub async fn edit_tracks(
+    client: &Client,
+    uris: &[String],
+    edit: CollectionEdit,
+) -> anyhow::Result<(usize, usize)> {
+    update_items(client, uris, CollectionKind::Track, edit).await
 }
 
 pub async fn update_saved(client: &Client, uri: &str, remove: bool) -> anyhow::Result<usize> {
@@ -94,23 +87,32 @@ impl CollectionKind {
     }
 }
 
-async fn update_items(
-    client: &Client,
-    uris: &[String],
-    kind: CollectionKind,
-    edit: CollectionEdit,
-) -> anyhow::Result<(usize, usize)> {
-    let prefix = format!("spotify:{}:", kind.name());
+/// The different items among `uris`, which must all be of this kind.
+pub(in crate::spotify) fn distinct<'a>(
+    uris: &'a [String],
+    kind: &str,
+) -> anyhow::Result<HashSet<&'a str>> {
+    let prefix = format!("spotify:{kind}:");
     let mut unique = HashSet::new();
     for uri in uris {
         let id = uri
             .strip_prefix(&prefix)
             .ok_or_else(|| anyhow::anyhow!("Liked Songs accepts Spotify tracks only"))?;
         librespot_core::SpotifyId::from_base62(id)
-            .with_context(|| format!("Invalid Spotify {} ID", kind.name()))?;
+            .with_context(|| format!("Invalid Spotify {kind} ID"))?;
         unique.insert(uri.as_str());
     }
     anyhow::ensure!(!unique.is_empty(), "No songs selected");
+    Ok(unique)
+}
+
+async fn update_items(
+    client: &Client,
+    uris: &[String],
+    kind: CollectionKind,
+    edit: CollectionEdit,
+) -> anyhow::Result<(usize, usize)> {
+    let mut unique = distinct(uris, kind.name())?;
 
     let _write = client.collections.writes.lock().await;
     let existing = load(client, kind.set()).await?;
@@ -170,7 +172,7 @@ async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<Col
     let mut latest = HashMap::new();
     loop {
         anyhow::ensure!(
-            seen.len() < 200 && seen.insert(token.clone()),
+            seen.len() < 400 && seen.insert(token.clone()),
             "Collection pagination did not terminate"
         );
         let page = request::read(|| client.collection_page(name, &token, 300))

@@ -1,11 +1,11 @@
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
-use derive_more::{AsMut, AsRef, Into, IntoIterator};
+use derive_more::IntoIterator;
 
 use super::Song;
 use crate::mpd::{FromMpd, LineHandled, ParseErrorExt, errors::MpdError};
 
-#[derive(Debug, Default, IntoIterator, AsRef, AsMut, Into)]
+#[derive(Debug, Default, IntoIterator)]
 pub struct LsInfo(pub Vec<LsInfoEntry>);
 
 impl LsInfo {

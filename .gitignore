@@ -21,6 +21,7 @@ __pycache__/
 !.env.example
 *.local.ron
 *.log
+*.log.old
 *.sock
 *.pid
 credentials.json
@@ -29,6 +30,12 @@ soloist-api-key.*
 queue.json
 demo-queue.json
 recent.json
+plays.jsonl
+gx.json
+queue.gx.json
+queue.gx-queue.json
+spotify-app.json
+mpd-output-lease.json
 catalog-versions.json
 spotify-public-session.json
 soloist-refresh-recovery.json

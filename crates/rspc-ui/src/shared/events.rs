@@ -8,7 +8,7 @@ use super::{
     ipc::ipc_stream::IpcStream,
     lrc::LrcIndex,
     mouse_event::MouseEvent,
-    mpd_query::{MpdCommand, MpdQuery, MpdQueryResult, MpdQuerySync},
+    mpd_query::{Continuation, MpdCommand, MpdQuery, MpdQueryResult, MpdQueryThen},
 };
 use crate::{
     config::{
@@ -22,6 +22,7 @@ use crate::{
     shared::{
         keys::ActionEvent,
         lrc::LrcMetadata,
+        mpd_client_ext::QueuePlace,
         ytdlp::{
             DownloadId, YtDlpDownloadError, YtDlpDownloadResult, YtDlpHost, YtDlpItem,
             YtDlpPlaylist, YtDlpSearchItem,
@@ -31,14 +32,12 @@ use crate::{
 };
 
 #[derive(Debug)]
-#[allow(unused)]
 pub(crate) enum ClientRequest {
     Query(MpdQuery),
-    QuerySync(MpdQuerySync),
+    QueryThen(MpdQueryThen),
     Command(MpdCommand),
 }
 
-#[allow(unused)]
 pub(crate) enum WorkRequest {
     IndexLyrics {
         lyrics_dir: String,
@@ -60,6 +59,7 @@ pub(crate) enum WorkRequest {
     },
     YtDlpResolvePlaylist {
         playlist: YtDlpPlaylist,
+        place: QueuePlace,
     },
     Command(Command),
     ResizeImage(Box<dyn FnOnce() -> Result<EncodeData> + Send + Sync>),
@@ -80,6 +80,7 @@ pub(crate) enum WorkDone {
         target: Option<PaneType>,
         data: MpdQueryResult,
     },
+    Continue(Continuation),
     ImageResized {
         data: Result<EncodeData>,
     },
@@ -90,6 +91,7 @@ pub(crate) enum WorkDone {
     },
     YtDlpPlaylistResolved {
         urls: Vec<YtDlpItem>,
+        place: QueuePlace,
     },
     YtDlpDownloaded {
         id: DownloadId,
@@ -115,6 +117,7 @@ pub(crate) enum AppEvent {
         size: Option<Size>,
         replacement_id: Option<String>,
     },
+    #[cfg(debug_assertions)]
     Log(Vec<u8>),
     IdleEvent(IdleEvent),
     RequestRender,
@@ -153,7 +156,6 @@ pub(crate) enum AppEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Copy, Eq, Hash, PartialEq)]
-#[allow(dead_code)]
 pub enum Level {
     Trace,
     Debug,

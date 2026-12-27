@@ -12,6 +12,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
+const APP_PAGE: &str = "https://developer.spotify.com/dashboard/create";
 const KEY_LIMIT: u64 = 8192;
 
 /// The user chose to use rspc without Spotify; do not ask again on launch.
@@ -39,6 +40,19 @@ fn pending(player: bool, audio: bool, catalog: bool, key: bool, declined: bool) 
 /// Collect whatever is missing. Returns false if the user continues without
 /// Spotify, which is offered only when `optional`.
 pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
+    if !player_key(replace_key, optional)? {
+        return Ok(false);
+    }
+    if !spotify::login::catalog_available()? {
+        catalog().await.context(
+            "Browser login failed. For playback, run rspc pair and select rspc in Spotify's device menu",
+        )?;
+    }
+    Ok(true)
+}
+
+/// Phone pairing needs only the player's key, even on a new installation.
+pub fn player_key(replace_key: bool, optional: bool) -> Result<bool> {
     ensure!(
         soloist::binary().is_file(),
         "Soloist is missing; install spotify-soloist-bin (AUR), spotify-soloist (Homebrew cask), or use the rspc Nix package. See README.md for source installs."
@@ -56,9 +70,6 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
         soloist::save_api_key(&key)?;
         println!("Key saved on this computer.\n");
     }
-    if !spotify::login::catalog_available()? {
-        catalog().await?;
-    }
     let _ = std::fs::remove_file(declined());
     Ok(true)
 }
@@ -66,14 +77,9 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
 /// Approve rspc in the browser and save the resulting login.
 pub async fn catalog() -> Result<()> {
     let login = spotify::login::begin_login().await?;
-    let opened = open_browser(login.url());
     println!(
         "{} to approve rspc:\n  {}",
-        if opened {
-            "Use the page that just opened in your browser"
-        } else {
-            "Open this page"
-        },
+        open_page(login.url(), "Use the page that just opened in your browser"),
         login.url()
     );
     println!("If it asks for a code, enter {}", login.code());
@@ -84,6 +90,104 @@ pub async fn catalog() -> Result<()> {
         .map_err(anyhow::Error::from)?;
     println!("Spotify login saved on this computer.");
     Ok(())
+}
+
+/// Connect the user's own Spotify app, so that the library and search use
+/// Spotify's official API. Needs no change to the player's sign-in.
+pub async fn official() -> Result<()> {
+    use spotify::official::login;
+    let client_id = match login::client_id() {
+        // Approvals end after six months. The app itself stays.
+        Some(client_id) => client_id,
+        None => ask_for_client_id()?,
+    };
+    let approval = login::begin(&client_id).await?;
+    println!(
+        "{} to approve your app:\n  {}",
+        open_page(
+            approval.url(),
+            "Use the page that just opened in your browser"
+        ),
+        approval.url()
+    );
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
+        println!(
+            "If the browser runs on another computer, it ends on a page that does not load. Paste its address here."
+        );
+    }
+    println!("Waiting for your approval...");
+    let (send, pasted) = tokio::sync::oneshot::channel();
+    if terminal {
+        // A thread instead of a task, so that waiting for input cannot keep
+        // the program open once the browser has answered.
+        std::thread::spawn(move || {
+            if let Some(line) = std::io::stdin()
+                .lock()
+                .lines()
+                .map_while(Result::ok)
+                .find(|line| !line.trim().is_empty())
+            {
+                let _ = send.send(line);
+            }
+        });
+    } else {
+        drop(send);
+    }
+    let pasted = async move {
+        match pasted.await {
+            Ok(address) => address,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let user = tokio::time::timeout(std::time::Duration::from_secs(600), approval.finish(pasted))
+        .await
+        .context("No approval arrived within ten minutes; run the command again")??;
+    println!("Approved as {user} and saved on this computer.");
+    println!("Your library, playlists and search now use Spotify's official API.");
+    Ok(())
+}
+
+/// Stop using the official API.
+pub fn unofficial() -> Result<()> {
+    if spotify::official::login::forget()? {
+        println!("rspc uses only the unofficial API again. Remove your app's access at");
+        println!("  https://www.spotify.com/account/apps/");
+    } else {
+        println!("The official API was not set up.");
+    }
+    Ok(())
+}
+
+fn ask_for_client_id() -> Result<String> {
+    use spotify::official::login;
+    let input = std::io::stdin();
+    let terminal = input.is_terminal();
+    if terminal {
+        let invitation = open_page(APP_PAGE, "Sign in on the page that just opened");
+        println!("Spotify's official API needs an app of your own. It is free with Premium.");
+        println!("{invitation} and create an app:\n  {APP_PAGE}");
+        println!("  Name and description: anything, for example rspc");
+        println!("  Redirect URI:         {}", login::REDIRECT);
+        println!("  API to use:           Web API");
+    }
+    loop {
+        if terminal {
+            print!("Paste the app's Client ID here: ");
+            std::io::stdout().flush()?;
+        }
+        let mut line = String::new();
+        let count = input.lock().take(KEY_LIMIT).read_line(&mut line)?;
+        let client_id = clean(&line);
+        if login::is_client_id(&client_id) {
+            return Ok(client_id.to_string());
+        }
+        ensure!(
+            terminal && count > 0 && !client_id.is_empty(),
+            "No Client ID entered; nothing was changed"
+        );
+        println!("A Client ID has 32 letters and digits.");
+    }
 }
 
 fn ask_for_key(optional: bool) -> Result<Option<Zeroizing<String>>> {
@@ -99,16 +203,9 @@ fn ask_for_key(optional: bool) -> Result<Option<Zeroizing<String>>> {
         );
         return Ok(Some(key));
     }
-    let opened = open_browser(KEY_PAGE);
+    let invitation = open_page(KEY_PAGE, "Sign in on the page that just opened");
     println!("Spotify needs a personal Soloist key from your own Premium account.");
-    println!(
-        "{}, create a key and copy it:\n  {KEY_PAGE}",
-        if opened {
-            "Sign in on the page that just opened"
-        } else {
-            "Open this page"
-        }
-    );
+    println!("{invitation}, create a key and copy it:\n  {KEY_PAGE}");
     loop {
         print!(
             "Paste the key here (it stays hidden){}: ",
@@ -198,6 +295,15 @@ fn edit_line(input: &mut impl BufRead, text: &mut Vec<u8>) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// How to invite the user to a page: `opened` if the browser could show it.
+fn open_page(url: &str, opened: &'static str) -> &'static str {
+    if open_browser(url) {
+        opened
+    } else {
+        "Open this page"
+    }
 }
 
 /// Best effort; the address is always printed as well.

@@ -1,27 +1,22 @@
 use std::{
-    fmt::Display,
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, bail};
 use ratatui::layout::Rect;
-use rustix::path::Arg;
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde::Serialize;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-use super::Backend;
-use crate::{
-    config::{
-        Size,
-        album_art::{HorizontalAlign, VerticalAlign},
-    },
-    ctx::Ctx,
-    shared::{macros::try_skip, tmux},
+use crate::shared::{
+    macros::try_skip,
+    paths::{create_runtime_dir, runtime_dir},
+    tmux,
 };
 
 #[derive(Debug)]
@@ -32,17 +27,12 @@ pub struct Ueberzug {
 #[derive(Debug)]
 struct UeberzugDaemon {
     pid: Option<Pid>,
-    pid_file: String,
+    pid_file: PathBuf,
     ueberzug_process: Option<Child>,
     layer: Layer,
 }
 
-const IDENTIFIER: &str = "rspc-albumart";
 const PID_FILE_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn album_art_path() -> PathBuf {
-    crate::shared::paths::runtime_dir().join(format!("albumart-{}", std::process::id()))
-}
 
 #[derive(Debug)]
 pub enum Layer {
@@ -50,10 +40,49 @@ pub enum Layer {
     X11,
 }
 
-#[derive(derive_more::Debug)]
+/// The image as a file for ueberzugpp. Every image has its own file, because
+/// the one before it can be shown again while this one is being prepared.
+#[derive(Debug)]
 pub struct Data {
     area: Rect,
     path: PathBuf,
+}
+
+impl Data {
+    pub fn new(image_data: &[u8], area: Rect) -> Result<Self> {
+        create_runtime_dir()?;
+        Self::in_dir(&runtime_dir(), image_data, area)
+    }
+
+    fn in_dir(dir: &Path, image_data: &[u8], area: Rect) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let path = dir.join(format!(
+            "albumart-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        // Exists before the write so that a failed one leaves no file behind
+        let data = Self { area, path };
+        file.write_all(image_data)?;
+
+        Ok(data)
+    }
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        try_skip!(
+            std::fs::remove_file(&self.path),
+            "Failed to remove an album art file"
+        );
+    }
 }
 
 impl Layer {
@@ -65,20 +94,24 @@ impl Layer {
     }
 }
 
-impl Backend for Ueberzug {
-    type EncodedData = Data;
-
-    fn hide(
-        &mut self,
-        _w: &mut impl Write,
-        _: Rect,
-        _bg_color: Option<crossterm::style::Color>,
-    ) -> Result<()> {
-        self.daemon.remove_image()?;
-        Ok(())
+impl Ueberzug {
+    pub fn new(layer: Layer) -> Self {
+        let pid_file = runtime_dir().join(format!("ueberzug-{}.pid", std::process::id()));
+        Self {
+            daemon: UeberzugDaemon {
+                pid: None,
+                pid_file,
+                ueberzug_process: None,
+                layer,
+            },
+        }
     }
 
-    fn display(&mut self, _w: &mut impl Write, data: &Self::EncodedData, _ctx: &Ctx) -> Result<()> {
+    pub fn hide(&self) -> Result<()> {
+        self.daemon.remove_image()
+    }
+
+    pub fn display(&mut self, data: &Data) -> Result<()> {
         if tmux::is_in_tmux_and_hidden()? {
             // We should not command ueberzugpp to rerender when rspc is inside
             // TMUX session without any attached clients or the pane which rspc
@@ -93,215 +126,165 @@ impl Backend for Ueberzug {
             height,
         } = data.area;
 
-        self.daemon.spawn_daemon_if_needed()?;
-        self.daemon
-            .show_image(&data.path.to_string_lossy(), x, y, width, height)?;
-        Ok(())
-    }
-
-    fn create_data(
-        image_data: &[u8],
-        area: Rect,
-        _max_size: Size,
-        _halign: HorizontalAlign,
-        _valign: VerticalAlign,
-    ) -> Result<Self::EncodedData> {
-        crate::shared::paths::create_runtime_dir()?;
-        let path = album_art_path();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-
-        file.write_all(image_data)?;
-
-        Ok(Data { area, path })
+        let pid = self.daemon.running_pid()?;
+        UeberzugSocket::connect(pid)?.add_image(
+            pid,
+            CreateData {
+                path: &data.path.to_string_lossy(),
+                width,
+                height,
+                x,
+                y,
+            },
+        )
     }
 }
 
-impl Ueberzug {
-    pub fn new(layer: Layer) -> Self {
-        let pid_file_path = crate::shared::paths::runtime_dir()
-            .join(format!("ueberzug-{}.pid", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        let daemon = UeberzugDaemon {
-            pid: None,
-            pid_file: pid_file_path,
-            ueberzug_process: None,
-            layer,
-        };
-
-        Self { daemon }
-    }
-}
-
-impl std::ops::Drop for UeberzugDaemon {
+impl Drop for UeberzugDaemon {
     fn drop(&mut self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
         try_skip!(
             self.remove_image(),
             "Failed to send remove request to ueberzugpp"
         );
 
-        if let Some(pid) = self.pid
-            && self.ueberzug_process.as_ref().map(Child::id) != Some(pid.0 as u32)
-            && let Some(pid) = rustix::process::Pid::from_raw(pid.0)
-        {
+        if self.ueberzug_process.as_ref().map(Pid::from_child) != Some(pid) {
             try_skip!(
-                rustix::process::kill_process(pid, rustix::process::Signal::TERM),
+                kill_process(pid, Signal::TERM),
                 "Failed to send SIGTERM to ueberzugpp pid file"
             );
         }
-
-        if let Some(ref mut proc) = self.ueberzug_process {
-            try_skip!(proc.kill(), "Failed to kill ueberzugpp process");
-            try_skip!(proc.wait(), "Ueberzugpp process failed to die");
+        if let Some(mut child) = self.ueberzug_process.take() {
+            stop(&mut child);
         }
 
         try_skip!(
             std::fs::remove_file(&self.pid_file),
             "Failed to remove ueberzugpp's pid file"
         );
-        let _ = std::fs::remove_file(album_art_path());
     }
 }
 
+fn stop(child: &mut Child) {
+    try_skip!(child.kill(), "Failed to kill ueberzugpp process");
+    try_skip!(child.wait(), "Ueberzugpp process failed to die");
+}
+
 impl UeberzugDaemon {
-    fn show_image(&self, path: &str, x: u16, y: u16, width: u16, height: u16) -> Result<()> {
-        let Some(pid) = self.pid else {
-            return Ok(());
-        };
-
-        let mut socket = UeberzugSocket::connect(pid)?;
-
-        socket.add_image(
-            pid,
-            CreateData {
-                path,
-                width,
-                height,
-                x,
-                y,
-            },
-        )?;
-
-        Ok(())
-    }
-
     fn remove_image(&self) -> Result<()> {
         let Some(pid) = self.pid else {
             return Ok(());
         };
 
-        let mut socket = UeberzugSocket::connect(pid)?;
-        socket.remove_image(pid)
-    }
-
-    fn is_daemon_running(pid: Pid) -> bool {
-        let mut system = System::new();
-        let infopid = sysinfo::Pid::from_u32(pid.0 as u32);
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[infopid]),
-            true,
-            ProcessRefreshKind::everything(),
-        );
-
-        system.process(infopid).is_some()
+        UeberzugSocket::connect(pid)?.remove_image(pid)
     }
 
     fn spawn_daemon(&self) -> Result<(Pid, Child)> {
-        crate::shared::paths::create_runtime_dir()?;
-        let mut cmd = Command::new("ueberzugpp");
+        create_runtime_dir()?;
         if let Err(err) = std::fs::remove_file(&self.pid_file)
             && err.kind() != ErrorKind::NotFound
         {
             log::warn!(err:?; "Failed to delete pid file");
         }
-        cmd.args([
-            "layer",
-            "-so",
-            self.layer.as_str(),
-            "--no-stdin",
-            "--pid-file",
-            &self.pid_file,
-        ]);
-
-        let mut child = cmd
+        let mut child = Command::new("ueberzugpp")
+            .args([
+                "layer",
+                "-so",
+                self.layer.as_str(),
+                "--no-stdin",
+                "--pid-file",
+            ])
+            .arg(&self.pid_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .context("Failed to start ueberzugpp")?;
 
-        let pid = match self.read_pid() {
-            Ok(pid) => pid,
+        match read_pid(&self.pid_file, &mut child, PID_FILE_TIMEOUT) {
+            Ok(pid) => Ok((pid, child)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
+                stop(&mut child);
+                Err(error)
             }
-        };
-
-        Ok((pid, child))
+        }
     }
 
-    fn spawn_daemon_if_needed(&mut self) -> Result<Pid> {
-        let Some(pid) = self.pid else {
-            let (pid, child) = self.spawn_daemon()?;
-            self.ueberzug_process = Some(child);
-            self.pid = Some(pid);
+    /// The process ID of the daemon, which is started if it is not running.
+    fn running_pid(&mut self) -> Result<Pid> {
+        if let Some(child) = &mut self.ueberzug_process {
+            // A dead child looks alive until somebody waits for it.
+            child.try_wait()?;
+        }
+        if let Some(pid) = self.pid
+            && test_kill_process(pid).is_ok()
+        {
             return Ok(pid);
-        };
-        if Self::is_daemon_running(pid) {
-            Ok(pid)
-        } else {
-            if let Some(mut child) = self.ueberzug_process.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            let (pid, child) = self.spawn_daemon()?;
-            self.ueberzug_process = Some(child);
-            self.pid = Some(pid);
-            Ok(pid)
         }
-    }
-
-    fn read_pid(&self) -> Result<Pid> {
-        let start = std::time::Instant::now();
-
-        while let Err(err) = std::fs::read_to_string(&self.pid_file) {
-            if err.kind() == ErrorKind::NotFound && start.elapsed() < PID_FILE_TIMEOUT {
-                std::thread::sleep(Duration::from_millis(100));
-            } else {
-                return Err(err.into());
-            }
+        self.pid = None;
+        if let Some(mut child) = self.ueberzug_process.take() {
+            stop(&mut child);
         }
-
-        let pid = std::fs::read_to_string(&self.pid_file)?.trim().parse()?;
-        if pid <= 0 {
-            return Err(anyhow!("ueberzugpp returned an invalid process ID"));
-        }
-        Ok(Pid(pid))
+        let (pid, child) = self.spawn_daemon()?;
+        self.ueberzug_process = Some(child);
+        self.pid = Some(pid);
+        Ok(pid)
     }
 }
 
+/// Wait for the daemon to write its process ID. The file exists for a moment
+/// before it has any content.
+fn read_pid(pid_file: &Path, child: &mut Child, timeout: Duration) -> Result<Pid> {
+    let start = Instant::now();
+    loop {
+        match std::fs::read_to_string(pid_file) {
+            Ok(content) if content.trim().is_empty() => {}
+            Ok(content) => {
+                return content
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|pid| *pid > 0)
+                    .and_then(Pid::from_raw)
+                    .context("ueberzugpp returned an invalid process ID");
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if let Some(status) = child.try_wait()?
+            && !status.success()
+        {
+            bail!("ueberzugpp failed to start: {status}");
+        }
+        if start.elapsed() >= timeout {
+            bail!("ueberzugpp did not write its process ID in time");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn identifier(pid: Pid) -> String {
+    format!("rspc-albumart-{}", pid.as_raw_pid())
+}
+
 struct UeberzugSocket(UnixStream);
+
 impl UeberzugSocket {
     fn connect(pid: Pid) -> Result<UeberzugSocket> {
-        Ok(Self(UnixStream::connect(pid.as_socket_path()).context(
-            anyhow!(
-                "Cannot connect to ueberzug socket: '{}'",
-                pid.as_socket_path()
-            ),
-        )?))
+        let path = format!("/tmp/ueberzugpp-{}.socket", pid.as_raw_pid());
+        let stream = UnixStream::connect(&path)
+            .with_context(|| format!("Cannot connect to ueberzug socket: '{path}'"))?;
+        Ok(Self(stream))
     }
 
     fn remove_image(&mut self, pid: Pid) -> Result<()> {
-        self.0.write_all(
-            format!(r#"{{"action":"remove","identifier":"{IDENTIFIER}-{pid}"}}"#).as_bytes(),
+        let identifier = identifier(pid);
+        writeln!(
+            self.0,
+            r#"{{"action":"remove","identifier":"{identifier}"}}"#
         )?;
-        self.0.write_all(b"\n")?;
         Ok(())
     }
 
@@ -317,7 +300,7 @@ impl UeberzugSocket {
             &mut self.0,
             &AddImage {
                 action: "add",
-                identifier: format!("{IDENTIFIER}-{pid}"),
+                identifier: identifier(pid),
                 data,
             },
         )?;
@@ -326,7 +309,7 @@ impl UeberzugSocket {
     }
 }
 
-#[derive(Default, Debug, Serialize, Clone, Copy)]
+#[derive(Serialize)]
 struct CreateData<'a> {
     path: &'a str,
     #[serde(rename = "max_width")]
@@ -335,21 +318,6 @@ struct CreateData<'a> {
     height: u16,
     x: u16,
     y: u16,
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-pub struct Pid(i32);
-
-impl Pid {
-    fn as_socket_path(self) -> String {
-        format!("/tmp/ueberzugpp-{}.socket", self.0)
-    }
-}
-
-impl Display for Pid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
 }
 
 #[cfg(test)]
@@ -364,7 +332,7 @@ mod tests {
         let path = "art/album \"cover\".png";
         socket
             .add_image(
-                Pid(42),
+                Pid::from_raw(42).expect("pid"),
                 CreateData {
                     path,
                     x: 2,
@@ -383,5 +351,45 @@ mod tests {
         assert_eq!(value["max_width"], 24);
         assert_eq!(value["max_height"], 12);
         assert_eq!(value["identifier"], "rspc-albumart-42");
+    }
+
+    #[test]
+    fn an_older_image_keeps_its_content_while_the_next_one_is_prepared() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let first = Data::in_dir(dir.path(), b"first", Rect::default()).expect("first image");
+        let second = Data::in_dir(dir.path(), b"second", Rect::default()).expect("second image");
+        assert_eq!(std::fs::read(&first.path).expect("first file"), b"first");
+        assert_eq!(std::fs::read(&second.path).expect("second file"), b"second");
+
+        drop((first, second));
+        assert_eq!(dir.path().read_dir().expect("directory").count(), 0);
+    }
+
+    #[test]
+    fn waits_until_the_pid_file_has_content() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let pid_file = dir.path().join("pid");
+        std::fs::write(&pid_file, "").expect("empty pid file");
+        let mut child = Command::new("sleep").arg("5").spawn().expect("child");
+
+        let pid = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::write(&pid_file, "42\n").expect("pid file");
+            });
+            read_pid(&pid_file, &mut child, Duration::from_secs(5))
+        });
+        stop(&mut child);
+
+        assert_eq!(pid.expect("pid").as_raw_pid(), 42);
+    }
+
+    #[test]
+    fn does_not_wait_for_a_daemon_that_failed() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut child = Command::new("false").spawn().expect("child");
+        let error = read_pid(&dir.path().join("pid"), &mut child, Duration::from_secs(60))
+            .expect_err("the daemon failed");
+        assert!(error.to_string().contains("failed to start"), "{error}");
     }
 }

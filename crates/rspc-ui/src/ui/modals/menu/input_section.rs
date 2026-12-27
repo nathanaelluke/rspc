@@ -16,11 +16,11 @@ use crate::{
 
 #[derive(derive_more::Debug)]
 pub struct InputSection<'a> {
-    pub label: Cow<'a, str>,
-    pub area: Rect,
-    pub is_current: bool,
+    label: Cow<'a, str>,
+    area: Rect,
+    is_current: bool,
     #[debug(skip)]
-    pub action: Option<Box<dyn FnOnce(&Ctx, String) + Send + Sync + 'static>>,
+    action: Option<Box<dyn FnOnce(&Ctx, String) + Send + Sync + 'static>>,
     pub buffer_id: BufferId,
 }
 
@@ -35,21 +35,8 @@ impl<'a> InputSection<'a> {
         }
     }
 
-    pub fn add_action(
-        &mut self,
-        action: impl FnOnce(&Ctx, String) + Send + Sync + 'static,
-    ) -> &mut Self {
-        self.action = Some(Box::new(action));
-        self
-    }
-
     pub fn action(mut self, action: impl FnOnce(&Ctx, String) + Send + Sync + 'static) -> Self {
         self.action = Some(Box::new(action));
-        self
-    }
-
-    pub fn add_initial_value(&mut self, value: impl Into<String>, ctx: &Ctx) -> &mut Self {
-        ctx.input.create_buffer(self.buffer_id, Some(&value.into()));
         self
     }
 }
@@ -80,9 +67,7 @@ impl Section for InputSection<'_> {
     }
 
     fn unselect(&mut self, ctx: &Ctx) {
-        if ctx.input.is_active(self.buffer_id) {
-            ctx.input.normal_mode();
-        }
+        self.unfocus(ctx);
         self.is_current = false;
     }
 
@@ -99,9 +84,8 @@ impl Section for InputSection<'_> {
         }
     }
 
-    fn on_close(&mut self, ctx: &Ctx) -> Result<()> {
+    fn on_close(&mut self, ctx: &Ctx) {
         ctx.input.destroy_buffer(self.buffer_id);
-        Ok(())
     }
 
     fn len(&self) -> usize {
@@ -151,7 +135,7 @@ impl Section for InputSection<'_> {
         self.is_current = true;
         ctx.input.insert_mode(self.buffer_id);
 
-        Ok(true)
+        Ok(false)
     }
 
     fn item_labels_iter(&self) -> Box<dyn Iterator<Item = &str> + '_> {

@@ -6,6 +6,15 @@ fn an_oversized_position_returns_an_error_instead_of_wrapping() {
 }
 
 #[test]
+fn batches_preserve_unicode_and_neutralize_embedded_protocol_lines() {
+    for value in ["", "𝄞 Björk", "\r\nOK\0", "東京\0🎧\r\n", "a\nb\r"] {
+        let mut reply = String::from("preceding\n");
+        append_field(&mut reply, "Artist: ", value);
+        assert_eq!(reply, format!("preceding\nArtist: {}\n", clean(value)));
+    }
+}
+
+#[test]
 fn addition_dates_are_sent_as_standard_mpd_metadata() {
     let mut track = super::super::catalog::demo_tracks().remove(0);
     track.added_at = Some("2026-11-01T10:00:00Z".parse().unwrap());
@@ -53,10 +62,11 @@ fn command_lists_limit_total_bytes_as_well_as_command_count() {
         commands: Vec::new(),
     };
     for _ in 0..MAX_COMMAND_LIST_BYTES / MAX_COMMAND_BYTES {
-        list.push(vec!["ping".into()], MAX_COMMAND_BYTES).unwrap();
+        list.push(Ok(vec!["ping".into()]), MAX_COMMAND_BYTES)
+            .unwrap();
     }
     assert!(list.commands.len() < MAX_COMMAND_LIST_LENGTH);
-    assert!(list.push(vec!["ping".into()], 1).is_err());
+    assert!(list.push(Ok(vec!["ping".into()]), 1).is_err());
     assert_eq!(list.bytes, MAX_COMMAND_LIST_BYTES);
 }
 
@@ -224,8 +234,9 @@ async fn binary_limits_are_per_client_and_preserve_artwork_offsets_and_framing()
     let socket = dir.path().join("artwork.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let catalog = Arc::get_mut(&mut Arc::get_mut(&mut engine).unwrap().catalog).unwrap();
-    Arc::get_mut(&mut catalog.local).unwrap().settings.address =
-        socket.to_string_lossy().into_owned();
+    catalog
+        .local
+        .set_address(socket.to_string_lossy().into_owned());
     let data: Vec<u8> = (0..20000).map(|i| i as u8).collect();
     let artwork = data.clone();
     let peer = tokio::spawn(async move {
@@ -410,6 +421,72 @@ async fn command_list_argument_failure_prevents_a_queued_close_and_keeps_the_str
     assert_eq!(framing_reply(&mut read).await, b"OK\n");
     write.write_all(b"close\n").await.unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_unparsable_line_in_a_command_list_gets_one_reply_and_ends_the_list() {
+    let (_dir, engine) = fixture().await;
+    let (mut read, mut write, task) = framing_client(Arc::clone(&engine)).await;
+    write
+        .write_all(b"command_list_ok_begin\nping\nadd \"open\nclear\ncommand_list_end\nping\n")
+        .await
+        .unwrap();
+    let reply = framing_reply(&mut read).await;
+    assert!(reply.starts_with(b"list_OK\nACK [2@1] {} "));
+    assert_eq!(framing_reply(&mut read).await, b"OK\n");
+    assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
+    write.write_all(b"add \"open\nclose\n").await.unwrap();
+    assert!(framing_reply(&mut read).await.starts_with(b"ACK [2@0] {} "));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_command_cut_off_by_a_disconnect_does_not_run() {
+    for start in [b"".as_slice(), b"idle player\n"] {
+        let (_dir, engine) = fixture().await;
+        let (read, mut write, task) = framing_client(Arc::clone(&engine)).await;
+        write.write_all(start).await.unwrap();
+        write.write_all(b"delete 1").await.unwrap();
+        drop((read, write));
+        task.await.unwrap().unwrap();
+        assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn invalid_arguments_are_told_apart_from_missing_songs_and_failures() {
+    let (_dir, engine) = fixture().await;
+    for (command, code) in [
+        ("pause maybe", 2),
+        ("repeat 2", 2),
+        ("delete", 2),
+        ("shuffle 2:1", 2),
+        ("swap 0 3", 2),
+        ("listplaylistinfo \"Demo Mix\" 0:9", 2),
+        ("playlistid 99", 50),
+        ("partition other", 52),
+    ] {
+        let error = execute(&engine, &words(command).unwrap())
+            .await
+            .unwrap_err();
+        let reply = failure("command", 0, &error);
+        assert!(
+            reply.starts_with(&format!("ACK [{code}@0]")),
+            "{command}: {reply}"
+        );
+    }
+    let song = execute(&engine, &words("playlistid 2").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8(song)
+            .unwrap()
+            .ends_with("Pos: 1\nId: 2\n")
+    );
+    let songs = execute(&engine, &words("playlistinfo 1:9").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(songs).unwrap().matches("Id: ").count(), 2);
 }
 
 #[tokio::test]
@@ -1038,5 +1115,32 @@ async fn playlist_save_rejects_invalid_modes_and_missing_targets_without_mutatio
             queue
         );
         assert!(!events.has_changed().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn string_normalization_belongs_to_the_client() {
+    let (_dir, engine) = fixture().await;
+    let mut client = ClientState::new();
+    const LIST: &str = "stringnormalization: strip_diacritics\n";
+    for (command, reply) in [
+        ("stringnormalization", ""),
+        ("stringnormalization available", LIST),
+        ("stringnormalization enable strip_diacritics", ""),
+        ("stringnormalization", LIST),
+        ("stringnormalization disable strip_diacritics", ""),
+        ("stringnormalization", ""),
+        ("stringnormalization all", ""),
+        ("stringnormalization", LIST),
+        ("stringnormalization clear", ""),
+        ("stringnormalization", ""),
+    ] {
+        let answer = client.execute(&engine, &words(command).unwrap()).await;
+        assert_eq!(answer.unwrap(), reply.as_bytes(), "{command}");
+    }
+    for command in ["enable", "enable other", "other"] {
+        let command = format!("stringnormalization {command}");
+        let answer = client.execute(&engine, &words(&command).unwrap()).await;
+        assert!(answer.is_err(), "{command}");
     }
 }

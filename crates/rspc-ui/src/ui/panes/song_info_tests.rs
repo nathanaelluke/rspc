@@ -63,7 +63,7 @@ fn oi_works_for_songs_in_every_browser(
     ctx.app_event_sender = app_event_channel.0.clone();
     let events = &app_event_channel.1;
     assert_info(DirectoriesPane::new(&ctx), &mut ctx, events);
-    assert_info(AlbumsPane::new(&ctx), &mut ctx, events);
+    assert_info(AlbumsPane::new(), &mut ctx, events);
     assert_info(
         TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, &ctx),
         &mut ctx,
@@ -74,7 +74,7 @@ fn oi_works_for_songs_in_every_browser(
         &mut ctx,
         events,
     );
-    assert_info(PlaylistsPane::new(&ctx), &mut ctx, events);
+    assert_info(PlaylistsPane::new(), &mut ctx, events);
     assert_info(
         CatalogModal::new("rspc://catalog/release/fixture".into(), "Album".into()),
         &mut ctx,
@@ -107,8 +107,8 @@ fn assert_empty_preview_is_cached(mut pane: impl BrowserPane<DirOrSong>, ctx: &m
 #[rstest]
 fn completed_empty_folders_do_not_refetch_on_every_render_or_info_action(mut ctx: Ctx) {
     assert_empty_preview_is_cached(DirectoriesPane::new(&ctx), &mut ctx);
-    assert_empty_preview_is_cached(AlbumsPane::new(&ctx), &mut ctx);
-    assert_empty_preview_is_cached(PlaylistsPane::new(&ctx), &mut ctx);
+    assert_empty_preview_is_cached(AlbumsPane::new(), &mut ctx);
+    assert_empty_preview_is_cached(PlaylistsPane::new(), &mut ctx);
     assert_empty_preview_is_cached(
         TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, &ctx),
         &mut ctx,
@@ -172,7 +172,7 @@ fn cached_folder_info_works_in_every_browser(
     ctx.app_event_sender = app_event_channel.0.clone();
     let events = &app_event_channel.1;
     assert_folder_info(DirectoriesPane::new(&ctx), &mut ctx, events);
-    assert_folder_info(AlbumsPane::new(&ctx), &mut ctx, events);
+    assert_folder_info(AlbumsPane::new(), &mut ctx, events);
     assert_folder_info(
         TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, &ctx),
         &mut ctx,
@@ -183,7 +183,7 @@ fn cached_folder_info_works_in_every_browser(
         &mut ctx,
         events,
     );
-    assert_folder_info(PlaylistsPane::new(&ctx), &mut ctx, events);
+    assert_folder_info(PlaylistsPane::new(), &mut ctx, events);
     assert_folder_info(
         CatalogModal::new(
             "rspc://catalog/artist/fixture/Artist".into(),
