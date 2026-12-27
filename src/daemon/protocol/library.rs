@@ -37,7 +37,7 @@ pub async fn tags(engine: &Engine, args: &[String]) -> Result<String> {
 
 pub async fn update(engine: &Engine, command: &str) -> String {
     engine.catalog.invalidate().await;
-    if let Err(error) = engine.catalog.local.request(command).await {
+    if let Err(error) = engine.catalog.local.write(command).await {
         log::info!("MPD does not look for new files: {error:#}");
     }
     engine.changed([Subsystem::Database, Subsystem::Update]);

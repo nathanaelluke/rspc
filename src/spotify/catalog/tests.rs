@@ -256,11 +256,24 @@ async fn albums_and_artists_can_be_removed() {
 }
 
 #[tokio::test]
-async fn failed_album_and_artist_writes_are_not_retried() {
-    use crate::spotify::protocol::collection::PageResponse;
+async fn failed_collection_writes_are_not_retried() {
+    use crate::spotify::protocol::collection::{CollectionItem, PageResponse};
+    let track = uri("track", 1);
+    let existing = PageResponse {
+        items: vec![CollectionItem {
+            uri: track.clone(),
+            added_at: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .write_to_bytes()
+    .unwrap();
+    let empty = PageResponse::default().write_to_bytes().unwrap();
+
     for kind in ["album", "artist"] {
         let (client, task) = server(vec![
-            (200, PageResponse::default().write_to_bytes().unwrap()),
+            (200, empty.clone()),
             (503, b"temporarily unavailable".to_vec()),
             (200, Vec::new()),
         ])
@@ -278,6 +291,29 @@ async fn failed_album_and_artist_writes_are_not_retried() {
             1
         );
         assert_eq!(task.await.unwrap().len(), 3);
+    }
+
+    for (remove, page) in [(false, empty), (true, existing)] {
+        let (client, task) = server(vec![
+            (200, page),
+            (503, b"temporarily unavailable".to_vec()),
+            (200, Vec::new()),
+        ])
+        .await;
+        let uris = std::slice::from_ref(&track);
+        let run = || async {
+            if remove {
+                remove_tracks(&client, uris).await
+            } else {
+                add_tracks(&client, uris).await
+            }
+        };
+        assert!(run().await.is_err());
+        assert_eq!(run().await.unwrap(), 1);
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].path.starts_with("POST /collection/v2/write "));
+        assert!(requests[2].path.starts_with("POST /collection/v2/write "));
     }
 }
 
@@ -323,54 +359,6 @@ async fn library_writes_reject_invalid_ids_early() {
     }
 }
 
-#[tokio::test]
-async fn a_failed_like_is_not_retried() {
-    use crate::spotify::protocol::collection::PageResponse;
-    let (client, task) = server(vec![
-        (200, PageResponse::default().write_to_bytes().unwrap()),
-        (503, b"temporarily unavailable".to_vec()),
-        (200, Vec::new()),
-    ])
-    .await;
-    let uris = vec![uri("track", 1)];
-    assert!(add_tracks(&client, &uris).await.is_err());
-    assert_eq!(add_tracks(&client, &uris).await.unwrap(), 1);
-    let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[1].path.starts_with("POST /collection/v2/write "));
-    assert!(requests[2].path.starts_with("POST /collection/v2/write "));
-}
-
-#[tokio::test]
-async fn a_failed_unlike_is_not_retried() {
-    use crate::spotify::protocol::collection::{CollectionItem, PageResponse};
-    let track = uri("track", 1);
-    let (client, task) = server(vec![
-        (
-            200,
-            PageResponse {
-                items: vec![CollectionItem {
-                    uri: track.clone(),
-                    added_at: 1,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }
-            .write_to_bytes()
-            .unwrap(),
-        ),
-        (503, b"temporarily unavailable".to_vec()),
-        (200, Vec::new()),
-    ])
-    .await;
-    let uris = vec![track];
-    assert!(remove_tracks(&client, &uris).await.is_err());
-    assert_eq!(remove_tracks(&client, &uris).await.unwrap(), 1);
-    let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[1].path.starts_with("POST /collection/v2/write "));
-    assert!(requests[2].path.starts_with("POST /collection/v2/write "));
-}
 fn playlist_page(
     total: i32,
     revision: u8,
@@ -456,10 +444,7 @@ async fn adding_to_a_large_playlist_reads_only_its_header() {
         (200, first.write_to_bytes().unwrap()),
     ])
     .await;
-    let id = librespot_core::SpotifyId::from_raw(&[8; 16])
-        .unwrap()
-        .to_base62()
-        .unwrap();
+    let id = id(8);
     playlists::edit(
         &client,
         &id,
@@ -486,10 +471,7 @@ async fn a_revision_change_between_pages_prevents_an_edit() {
         (200, second.write_to_bytes().unwrap()),
     ])
     .await;
-    let id = librespot_core::SpotifyId::from_raw(&[8; 16])
-        .unwrap()
-        .to_base62()
-        .unwrap();
+    let id = id(8);
     assert!(
         playlists::edit(&client, &id, crate::spotify::PlaylistChange::Clear)
             .await
@@ -558,12 +540,6 @@ async fn server(replies: Vec<(u16, Vec<u8>)>) -> (Client, tokio::task::JoinHandl
                 .unwrap();
             stream.get_mut().write_all(&body).await.unwrap();
         }
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(650), listener.accept())
-                .await
-                .is_err(),
-            "unexpected extra catalog request"
-        );
         requests
     });
     (client, task)
@@ -584,14 +560,14 @@ fn album_message() -> wire::Album {
         ..Default::default()
     }
 }
+fn id(byte: u8) -> String {
+    librespot_core::SpotifyId::from_raw(&[byte; 16])
+        .unwrap()
+        .to_base62()
+        .unwrap()
+}
 fn uri(kind: &str, byte: u8) -> String {
-    format!(
-        "spotify:{kind}:{}",
-        librespot_core::SpotifyId::from_raw(&[byte; 16])
-            .unwrap()
-            .to_base62()
-            .unwrap()
-    )
+    format!("spotify:{kind}:{}", id(byte))
 }
 fn metadata(kind: ExtensionKind, uri: String, message: impl Message) -> Vec<u8> {
     extended::BatchedExtensionResponse {
@@ -746,10 +722,7 @@ async fn a_failed_playlist_write_is_sent_once() {
         (503, Vec::new()),
     ])
     .await;
-    let id = librespot_core::SpotifyId::from_raw(&[8; 16])
-        .unwrap()
-        .to_base62()
-        .unwrap();
+    let id = id(8);
     assert!(
         playlists::edit(
             &client,

@@ -18,18 +18,21 @@ fn stamped(uri: String, now: i64, public: Option<bool>) -> Item {
         ..Default::default()
     }
 }
+fn validate_uri(uri: &str) -> Result<()> {
+    let parsed = librespot_core::SpotifyUri::from_uri(uri)?;
+    ensure!(
+        matches!(
+            parsed,
+            librespot_core::SpotifyUri::Track { .. } | librespot_core::SpotifyUri::Episode { .. }
+        ),
+        "Only songs and episodes from Spotify can be added to its playlists"
+    );
+    Ok(())
+}
 fn new_items(uris: Vec<String>, now: i64) -> Result<Vec<Item>> {
     uris.into_iter()
         .map(|uri| {
-            let parsed = librespot_core::SpotifyUri::from_uri(&uri)?;
-            ensure!(
-                matches!(
-                    parsed,
-                    librespot_core::SpotifyUri::Track { .. }
-                        | librespot_core::SpotifyUri::Episode { .. }
-                ),
-                "Only songs and episodes from Spotify can be added to its playlists"
-            );
+            validate_uri(&uri)?;
             Ok(stamped(uri, now, None))
         })
         .collect()
@@ -220,7 +223,7 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
     if !operations.is_empty() {
         send(
             client,
-            Target::Playlist(id),
+            target,
             &envelope(current.revision(), operations, client.username(), now),
         )
         .await?;
@@ -252,7 +255,9 @@ async fn create(client: &Client, name: &str) -> Result<String> {
 /// Create a playlist with these songs, or none at all if they cannot be added.
 pub async fn create_with(client: &Client, name: &str, uris: Vec<String>) -> Result<()> {
     // Do not start with songs that cannot be added.
-    new_items(uris.clone(), 0)?;
+    for uri in &uris {
+        validate_uri(uri)?;
+    }
     let id = create(client, name).await?;
     if uris.is_empty() {
         return Ok(());

@@ -25,28 +25,41 @@ use crate::{
     },
 };
 
-fn assert_info(mut pane: impl BrowserPane<DirOrSong>, ctx: &mut Ctx, events: &Receiver<AppEvent>) {
-    *pane.stack_mut().current_mut() = Dir::new(vec![DirOrSong::Song(Song {
-        file: "outside-queue.flac".into(),
-        metadata: HashMap::from([("title".into(), "Library song".into())]),
-        ..Song::default()
-    })]);
+fn open_info_modal(
+    pane: &mut impl BrowserPane<DirOrSong>,
+    ctx: &mut Ctx,
+    events: &Receiver<AppEvent>,
+) -> String {
     let mut action: ActionEvent = Arc::new(vec![CommonAction::ShowInfo.into()]).into();
     pane.handle_common_action(&mut action, ctx)
-        .expect("oi action");
+        .expect("show info action");
     let mut modal = events
         .try_iter()
         .find_map(|event| match event {
             AppEvent::UiEvent(UiAppEvent::Modal(modal)) => Some(modal),
             _ => None,
         })
-        .expect("song info must open without a server round trip");
+        .expect("info modal must open without a server round trip");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
     terminal
-        .draw(|frame| modal.render(frame, ctx).expect("song info"))
-        .expect("render");
-    let buffer = terminal.backend().buffer();
-    let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        .draw(|frame| modal.render(frame, ctx).expect("render info modal"))
+        .expect("draw info modal");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn assert_info(mut pane: impl BrowserPane<DirOrSong>, ctx: &mut Ctx, events: &Receiver<AppEvent>) {
+    *pane.stack_mut().current_mut() = Dir::new(vec![DirOrSong::Song(Song {
+        file: "outside-queue.flac".into(),
+        metadata: HashMap::from([("title".into(), "Library song".into())]),
+        ..Song::default()
+    })]);
+    let text = open_info_modal(&mut pane, ctx, events);
     // Song info may wrap values to honor its configured aspect ratio.
     assert!(
         text.contains("outside-") && text.contains("queue.flac"),
@@ -137,27 +150,7 @@ fn assert_folder_info(
             ..Song::default()
         })],
     );
-    let mut action: ActionEvent = Arc::new(vec![CommonAction::ShowInfo.into()]).into();
-    pane.handle_common_action(&mut action, ctx)
-        .expect("folder info action");
-    let mut modal = events
-        .try_iter()
-        .find_map(|event| match event {
-            AppEvent::UiEvent(UiAppEvent::Modal(modal)) => Some(modal),
-            _ => None,
-        })
-        .expect("cached folder summary");
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
-    terminal
-        .draw(|frame| modal.render(frame, ctx).expect("render summary"))
-        .expect("draw summary");
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = open_info_modal(&mut pane, ctx, events);
     assert!(text.contains("Selection info"));
     assert!(text.contains("Songs"));
     assert!(text.contains("2:03"), "{text}");
@@ -229,28 +222,7 @@ fn marked_songs_take_precedence_over_the_hovered_song(
     );
     pane.stack_mut().current_mut().state.mark(1);
     pane.stack_mut().current_mut().state.mark(2);
-    let mut action: ActionEvent = Arc::new(vec![CommonAction::ShowInfo.into()]).into();
-    pane.handle_common_action(&mut action, &ctx)
-        .expect("marked info");
-    let mut modal = app_event_channel
-        .1
-        .try_iter()
-        .find_map(|event| match event {
-            AppEvent::UiEvent(UiAppEvent::Modal(modal)) => Some(modal),
-            _ => None,
-        })
-        .expect("marked summary");
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
-    terminal
-        .draw(|frame| modal.render(frame, &mut ctx).expect("summary"))
-        .expect("draw");
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = open_info_modal(&mut pane, &mut ctx, &app_event_channel.1);
     assert!(text.contains("2:00"));
     assert!(!text.contains("song-0"));
 }

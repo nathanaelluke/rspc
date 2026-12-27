@@ -26,8 +26,8 @@ const PULSE_WIDTH: f64 = 0.13;
 /// terminal when things move.
 const BACKGROUND_SHADES: u8 = 12;
 const STAR_SHADES: u8 = 8;
-/// Golden-ratio stride for deterministic star subsampling.
-const SUBSAMPLE_STRIDE: f64 = 0.618;
+/// Plastic-constant stride for deterministic star subsampling, uncorrelated with Z-height.
+const SUBSAMPLE_STRIDE: f64 = 0.754_877_666;
 /// Brightness curves for background glow, halo falloff, depth shading and pulses.
 const GLOW_GAMMA: f64 = 0.7;
 const HALO_FALLOFF: f64 = 1.5;

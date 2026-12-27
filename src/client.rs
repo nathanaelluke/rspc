@@ -20,10 +20,7 @@ impl Reply {
         &self.0
     }
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.lines().find_map(|line| {
-            let (found, value) = line.split_once(": ")?;
-            (found == name).then_some(value)
-        })
+        rspc::fields::parse(&self.0).find_map(|(found, value)| (found == name).then_some(value))
     }
     pub fn is_set(&self, name: &str) -> bool {
         self.get(name) == Some("1")

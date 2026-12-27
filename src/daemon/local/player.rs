@@ -335,9 +335,7 @@ impl Player {
         let song = tracks(&reply).into_iter().next();
         if let Some(track) = song {
             // MPD shortens the path of a file in its music directory.
-            let path = fields(&reply)
-                .get("RealUri")
-                .map(|uri| format!("mpd:{uri}"));
+            let path = track.tag("RealUri").next().map(|uri| format!("mpd:{uri}"));
             if track.uri != p.current && path != p.current {
                 bail!("another MPD client changed what rspc is playing");
             }

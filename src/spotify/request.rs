@@ -74,9 +74,7 @@ impl From<serde_json::Error> for ApiError {
 /// A name as one segment of a path. Form encoding writes a space as "+", which
 /// a path would take literally.
 pub fn segment(name: &str) -> String {
-    url::form_urlencoded::byte_serialize(name.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
+    crate::text::form_encoded(name).replace('+', "%20")
 }
 
 #[derive(Clone, Copy, Debug)]

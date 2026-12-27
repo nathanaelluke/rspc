@@ -16,8 +16,10 @@ impl Shuffle {
     pub fn sync(&mut self, queue: &Queue, repeat: bool) {
         use rand::seq::SliceRandom;
 
+        let mut live: Option<HashSet<u32>> = None;
         if self.queue_version != Some(queue.version) {
-            let live: HashSet<_> = queue.entries.iter().map(|entry| entry.id).collect();
+            let live =
+                live.get_or_insert_with(|| queue.entries.iter().map(|entry| entry.id).collect());
             self.played.retain(|id| live.contains(id));
             self.history.retain(|id| live.contains(id));
             self.played.extend(queue.current);
@@ -36,11 +38,7 @@ impl Shuffle {
         } else if let Some(id) = queue.current
             && self.played.insert(id)
         {
-            if self.remaining.first() == Some(&id) {
-                self.remaining.remove(0);
-            } else {
-                self.remaining.retain(|candidate| *candidate != id);
-            }
+            self.remaining.retain(|candidate| *candidate != id);
         }
         if let Some(id) = queue.current
             && self.history.back() != Some(&id)
@@ -51,7 +49,8 @@ impl Shuffle {
             }
         }
         if repeat && self.remaining.is_empty() {
-            let live: HashSet<_> = queue.entries.iter().map(|entry| entry.id).collect();
+            let live =
+                live.get_or_insert_with(|| queue.entries.iter().map(|entry| entry.id).collect());
             let eligible = |id: &u32| {
                 live.contains(id) && (queue.consume == Mode::Off || Some(*id) != queue.current)
             };

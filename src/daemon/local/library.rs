@@ -106,7 +106,44 @@ impl Library {
         });
     }
     pub async fn request(&self, command: &str) -> Result<Vec<u8>> {
-        self.request_inner(command, None).await
+        self.request_inner(command, None, true).await
+    }
+    /// Send a non-idempotent command to MPD. Probes the cached connection
+    /// first and never replays the command if the socket drops mid-flight.
+    pub async fn write(&self, command: &str) -> Result<Vec<u8>> {
+        self.request_inner(command, None, false).await
+    }
+    /// Send a non-idempotent batch of commands in one MPD `command_list`.
+    pub async fn write_batch(&self, commands: &[String]) -> Result<Vec<u8>> {
+        let mut slot = self.wire.lock().await;
+        if let Some(wire) = slot.as_mut()
+            && let Err(error) = wire.command("ping").await
+        {
+            slot.take();
+            if !disconnected(&error) {
+                return Err(error);
+            }
+        }
+        if slot.is_none() {
+            *slot = Some(
+                Wire::open(&self.settings())
+                    .await
+                    .context("MPD does not answer. Check mpd.address in rspc's config")?,
+            );
+        }
+        let wire = slot.as_mut().unwrap();
+        let result = wire.command_list(commands).await;
+        if let Err(error) = &result {
+            if !wire.synchronized {
+                slot.take();
+            }
+            if disconnected(error) {
+                return Err(anyhow::anyhow!(
+                    "the connection to MPD broke during the change. Check whether it was made before you try again: {error:#}"
+                ));
+            }
+        }
+        result
     }
     /// The volume MPD reports before rspc has taken over its output.
     pub async fn volume(&self) -> Option<u8> {
@@ -122,6 +159,7 @@ impl Library {
         self.request_inner(
             &format!("{command} {} {offset}", quote(file)?),
             Some(limit.clamp(DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK)),
+            true,
         )
         .await
     }
@@ -129,22 +167,9 @@ impl Library {
         &self,
         command: &str,
         binary_limit: Option<usize>,
+        read_only: bool,
     ) -> Result<Vec<u8>> {
         let mut slot = self.wire.lock().await;
-        let read_only = matches!(
-            command.split_ascii_whitespace().next(),
-            Some(
-                "listallinfo"
-                    | "lsinfo"
-                    | "listplaylists"
-                    | "listplaylistinfo"
-                    | "readpicture"
-                    | "albumart"
-                    | "decoders"
-                    | "status"
-                    | "config"
-            )
-        );
         if !read_only && let Some(wire) = slot.as_mut() {
             // Check the cached connection before sending a non-idempotent
             // edit. Reconnecting here cannot duplicate an edit not yet sent.

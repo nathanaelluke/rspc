@@ -4,22 +4,32 @@ import SiteTitle from "@astrojs/starlight/components/SiteTitle.astro";
 import ThemeSelect from "@astrojs/starlight/components/ThemeSelect.astro";
 import GitHubLink from "./GitHubLink.astro";
 
-const section = Astro.url.pathname.replace("/rspc/", "").replace(/\/.*/, "");
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 const tabs = [
-    { text: "Docs", link: "/rspc/overview/" },
-    { text: "Configuration", link: "/rspc/configuration/" },
-    { text: "GX", link: "/rspc/guides/gx/" },
-    { text: "FAQ", link: "/rspc/faq/" },
+    { text: "Docs", link: `${base}overview/` },
+    { text: "Configuration", link: `${base}configuration/` },
+    { text: "GX", link: `${base}guides/gx/` },
+    { text: "FAQ", link: `${base}faq/` },
     { text: "Releases", link: "https://github.com/nathanaelluke/rspc/releases" },
 ];
-const current =
-    section === ""
-        ? undefined
-        : Astro.url.pathname.startsWith("/rspc/guides/gx")
-          ? "GX"
-          : section.startsWith("404")
-            ? undefined
-            : ({ configuration: "Configuration", faq: "FAQ" }[section] ?? "Docs");
+function activeTab(pathname: string): string | undefined {
+    const rest = pathname.startsWith(base) ? pathname.slice(base.length) : pathname.replace(/^\//, "");
+    const section = rest.split("/")[0] ?? "";
+    if (section === "" || section.startsWith("404")) {
+        return undefined;
+    }
+    if (rest.startsWith("guides/gx")) {
+        return "GX";
+    }
+    if (section === "configuration") {
+        return "Configuration";
+    }
+    if (section === "faq") {
+        return "FAQ";
+    }
+    return "Docs";
+}
+const current = activeTab(Astro.url.pathname);
 ---
 
 {/* The app's top two lines: a status bar and the tabs. */}

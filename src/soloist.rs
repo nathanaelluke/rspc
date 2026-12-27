@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -28,6 +28,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Notify, mpsc, oneshot},
 };
+use zeroize::Zeroizing;
 pub const MISSING_MESSAGE: &str = "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is.";
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -153,10 +154,10 @@ pub(crate) async fn version(executable: &Path) -> Result<String> {
         .context("Cannot identify the installed Soloist version")
 }
 fn parse_version(text: &str) -> Option<String> {
-    regex::Regex::new(r"(?i)soloist\s+(\d+(?:\.\d+){2,3})")
-        .expect("valid version pattern")
-        .captures(text)
-        .map(|found| found[1].to_owned())
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)soloist\s+(\d+(?:\.\d+){2,3})").expect("valid version pattern")
+    });
+    PATTERN.captures(text).map(|found| found[1].to_owned())
 }
 /// Soloist 1.4 added a way to receive the key on standard input.
 fn accepts_private_key(version: &str) -> bool {
@@ -195,16 +196,17 @@ async fn store_key(executable: &Path, data: &Path, key: &str) -> Result<()> {
 fn key_file() -> PathBuf {
     crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/soloist-api-key")
 }
-pub(crate) fn api_key() -> Result<String> {
+pub(crate) fn api_key() -> Result<Zeroizing<String>> {
     let key = match std::env::var("RSPC_SOLOIST_API_KEY") {
-        Ok(key) => key,
+        Ok(key) => Zeroizing::new(key),
         Err(_) => read_key(&key_file())?,
     };
+    let trimmed = key.trim();
     ensure!(
-        !key.trim().is_empty(),
+        !trimmed.is_empty(),
         "Soloist API key is empty; run rspc login to add it"
     );
-    Ok(key.trim().into())
+    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 /// Convert the config options to command line arguments.
 fn arguments(options: &PlayerSettings) -> Vec<String> {
@@ -227,14 +229,14 @@ fn arguments(options: &PlayerSettings) -> Vec<String> {
     }
     list
 }
-fn read_key(path: &Path) -> Result<String> {
+fn read_key(path: &Path) -> Result<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             bail!("Soloist API key missing; run rspc login to add it")
         }
-        key => {
-            key.with_context(|| format!("Cannot read the Soloist API key in {}", path.display()))
-        }
+        Ok(key) => Ok(Zeroizing::new(key)),
+        Err(error) => Err(error)
+            .with_context(|| format!("Cannot read the Soloist API key in {}", path.display())),
     }
 }
 /// Reject text that cannot be a key. Spotify checks the key itself at login.
@@ -262,9 +264,18 @@ impl Soloist {
             .as_ref()
             .and_then(Child::id)
             .context("Soloist is not running")?;
-        let port = tokio::task::spawn_blocking(move || discovery::port(pid)).await??;
-        let device =
-            tokio::fs::read_to_string(crate::paths::state().join("soloist/.device_id")).await?;
+        let (port, device) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
+            let port = discovery::port(pid)?;
+            let bytes = crate::paths::read_private_file(
+                &crate::paths::state().join("soloist/.device_id"),
+                1024,
+            )
+            .context("Cannot read Soloist device identifier")?;
+            let device =
+                String::from_utf8(bytes.to_vec()).context("Invalid Soloist device identifier")?;
+            Ok((port, device))
+        })
+        .await??;
         crate::spotify::connect_auth::authorize(session, port, device.trim(), self.logged_in())
             .await?;
         ensure!(
@@ -300,17 +311,12 @@ impl Soloist {
                 "this Soloist only takes its API key on the command line, where other users of this computer can see it; update Soloist to 1.4 or later"
             );
         }
-        use std::os::unix::fs::OpenOptionsExt;
         let log_path = crate::paths::state().join("soloist.log");
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&log_path)?;
+        let log = crate::paths::open_private_log(&log_path)?;
         let mut command = Command::new(executable);
         command.args(arguments(options));
         if !private_key {
-            command.arg("-k").arg(key);
+            command.arg("-k").arg(key.as_str());
         }
         command
             .arg("-D")
@@ -419,12 +425,11 @@ impl Soloist {
     pub async fn shutdown(&self) {
         let child = self.child.lock().take();
         if let Some(mut child) = child
-            && let Some(pid) = child.id()
+            && let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok())
+            && pid > 1
+            && let Some(pid) = rustix::process::Pid::from_raw(pid)
         {
-            // SAFETY: The child has not been waited for, so its PID is still its own.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             if tokio::time::timeout(Duration::from_secs(3), child.wait())
                 .await
                 .is_err()
@@ -449,9 +454,7 @@ impl Soloist {
         self.ensure_logged_in()?;
         let request = self.request.fetch_add(1, Ordering::Relaxed) + 1;
         self.shared.update(|state| {
-            state.reserve(uri, request);
-            state.playback.duration = duration;
-            state.request.phase = Phase::Reserved;
+            state.reserve(uri, request, duration);
         });
         Ok(request)
     }
@@ -461,14 +464,12 @@ impl Soloist {
     }
     async fn send(&self, command: &str, extra: Value) -> Result<()> {
         self.ensure_logged_in()?;
-        let mut fields = extra.as_object().cloned().unwrap_or_default();
-        fields.insert("type".into(), json!("command"));
-        fields.insert("command".into(), json!(command));
-        let value = Value::Object(fields);
+        let value = connection::command_value(command, extra);
         let (done, reply) = oneshot::channel();
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let request = Request {
             value,
+            expects_ack: command != "get_state",
             deadline,
             done,
         };
@@ -514,9 +515,8 @@ impl Soloist {
             }
         }
         let (arrived, ahead, playing) = self.shared.update(|state| {
-            state.reserve(uri, request);
+            state.begin_request(uri, request, duration);
             let arrived = state.queue.arrived.take();
-            state.playback.duration = duration;
             let arrived = arrived.as_deref() == Some(uri) && state.playback.uri == uri;
             (
                 arrived && state.active && state.request.audible,

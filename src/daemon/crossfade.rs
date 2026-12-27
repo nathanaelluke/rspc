@@ -42,11 +42,14 @@ struct Ending {
 }
 
 impl Crossfade {
-    fn account(&self) -> Option<u8> {
-        let known = self.state.lock().account;
-        known
+    fn account_with_time(&self) -> Option<(u8, Instant)> {
+        self.state
+            .lock()
+            .account
             .filter(|(_, at)| at.elapsed() < CHECK_AGAIN)
-            .map(|(seconds, _)| seconds)
+    }
+    fn account(&self) -> Option<u8> {
+        self.account_with_time().map(|(seconds, _)| seconds)
     }
     fn waiting(&self) -> bool {
         let retry_at = self.state.lock().retry_at;
@@ -54,12 +57,11 @@ impl Crossfade {
     }
     /// Read the account's setting, and write it if the user chose another one.
     async fn apply(&self, wanted: Option<u8>) -> Result<u8> {
-        let known = self.account();
-        let mut current = match known {
-            Some(seconds) => seconds,
-            None => crate::spotify::crossfade().await?,
+        let known = self.account_with_time();
+        let (mut current, mut since) = match known {
+            Some((seconds, at)) => (seconds, Some(at)),
+            None => (crate::spotify::crossfade().await?, None),
         };
-        let mut since = known.and_then(|_| self.state.lock().account);
         if let Some(wanted) = wanted.filter(|wanted| *wanted != current) {
             // After a failed write the stored value is unknown.
             self.state.lock().account = None;
@@ -68,8 +70,7 @@ impl Crossfade {
             current = wanted;
             since = None;
         }
-        let since = since.map_or_else(Instant::now, |(_, at)| at);
-        self.state.lock().account = Some((current, since));
+        self.state.lock().account = Some((current, since.unwrap_or_else(Instant::now)));
         Ok(current)
     }
 }
@@ -115,8 +116,7 @@ impl Engine {
         let Some(ending) = self.ending().await.filter(|ending| ending.left <= window) else {
             return;
         };
-        let soloist = self.spotify.player.read().await.clone();
-        let Some(soloist) = soloist.filter(|soloist| !soloist.invalid()) else {
+        let Some(soloist) = self.running_soloist().await else {
             return;
         };
         if self.crossfade.waiting() {

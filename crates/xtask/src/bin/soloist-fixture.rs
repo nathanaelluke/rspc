@@ -127,6 +127,7 @@ async fn serve(stream: TcpStream, state: &mut Player, data: &Path) -> Result<()>
     let auth = json!({"type":"auth_state","logged_in":true,"is_active":state.active});
     send(&mut socket, auth).await?;
     let mut clock = tokio::time::interval(Duration::from_millis(10));
+    let mut last_written: Option<Value> = None;
     loop {
         let request = tokio::select! {
             _ = clock.tick() => None,
@@ -151,10 +152,17 @@ async fn serve(stream: TcpStream, state: &mut Player, data: &Path) -> Result<()>
             state.position = state.duration as f64;
             send(&mut socket, state.snapshot()).await?;
         }
-        write(
-            data.join("fixture-state.json"),
-            json!({"uri":state.uri,"status":state.status,"position":state.position,"active":state.active,"volume":state.volume}),
-        )?;
+        let state_json = json!({
+            "uri": state.uri,
+            "status": state.status,
+            "position": state.position,
+            "active": state.active,
+            "volume": state.volume,
+        });
+        if last_written.as_ref() != Some(&state_json) {
+            write(data.join("fixture-state.json"), state_json.clone())?;
+            last_written = Some(state_json);
+        }
         let Some(request) = request else { continue };
         let Some(name) = request["command"].as_str() else {
             continue;
@@ -201,7 +209,7 @@ async fn main() -> Result<()> {
     );
     std::fs::create_dir_all(&data)?;
     let key = data.join("fixture-key");
-    if args[1] == "setup-api-key" {
+    if args.get(1).map(String::as_str) == Some("setup-api-key") {
         ensure!(!legacy, "Unknown command");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;

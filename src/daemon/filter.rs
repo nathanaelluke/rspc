@@ -11,20 +11,39 @@ enum Op {
     Matches(CaseRegex),
     MatchesNot(CaseRegex),
 }
-/// A regular expression for filters that respect case and for those that do not.
+use std::sync::OnceLock;
+
+/// A regular expression compiled on demand for either case mode.
 #[derive(Debug, Clone)]
 struct CaseRegex {
-    sensitive: regex::Regex,
-    insensitive: regex::Regex,
+    pattern: String,
+    sensitive: OnceLock<regex::Regex>,
+    insensitive: OnceLock<regex::Regex>,
 }
 impl CaseRegex {
     fn new(text: &str) -> Result<Self> {
+        let sensitive = regex::Regex::new(text)?;
+        let cell = OnceLock::new();
+        let _ = cell.set(sensitive);
         Ok(Self {
-            sensitive: regex::Regex::new(text)?,
-            insensitive: regex::RegexBuilder::new(text)
-                .case_insensitive(true)
-                .build()?,
+            pattern: text.to_owned(),
+            sensitive: cell,
+            insensitive: OnceLock::new(),
         })
+    }
+    fn get(&self, insensitive: bool) -> &regex::Regex {
+        if insensitive {
+            self.insensitive.get_or_init(|| {
+                regex::RegexBuilder::new(&self.pattern)
+                    .case_insensitive(true)
+                    .build()
+                    .expect("validated regex pattern")
+            })
+        } else {
+            self.sensitive
+                .get()
+                .expect("case-sensitive regex was validated at parse time")
+        }
     }
 }
 impl Op {
@@ -87,12 +106,23 @@ pub fn parse_pairs(args: &[String], search: bool) -> Result<Vec<Predicate>> {
 pub fn parse(input: &str) -> Result<Vec<Predicate>> {
     let mut c = input.chars().peekable();
     let mut result = Vec::new();
+    let mut depth: usize = 0;
     loop {
-        while c
-            .next_if(|c| c.is_whitespace() || matches!(c, '(' | ')'))
-            .is_some()
-        {}
+        while let Some(&ch) = c.peek() {
+            if ch.is_whitespace() {
+                c.next();
+            } else if ch == '(' {
+                depth += 1;
+                c.next();
+            } else if ch == ')' {
+                depth = depth.checked_sub(1).context("unmatched ')' in filter")?;
+                c.next();
+            } else {
+                break;
+            }
+        }
         if c.peek().is_none() {
+            ensure!(depth == 0, "unclosed '(' in filter");
             return Ok(result);
         }
         let mut tag = String::new();
@@ -161,10 +191,19 @@ fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) {
         "genre" => track.genres.iter().for_each(|value| visit(value)),
         "title" => visit(&track.name),
         "file" | "filename" => visit(track.uri.as_deref().unwrap_or_default()),
-        "originaldate" if track.tag(tag).next().is_some() => track.tag(tag).for_each(visit),
-        "date" | "originaldate" => visit(track.release_date.as_deref().unwrap_or_default()),
-        "disc" => visit(&track.disc_number.to_string()),
-        "track" => visit(&track.track_number.to_string()),
+        "originaldate" => {
+            let mut seen = false;
+            for value in track.tag(tag) {
+                seen = true;
+                visit(value);
+            }
+            if !seen {
+                visit(track.release_date.as_deref().unwrap_or_default());
+            }
+        }
+        "date" => visit(track.release_date.as_deref().unwrap_or_default()),
+        "disc" => visit_u32(track.disc_number, visit),
+        "track" => visit_u32(track.track_number, visit),
         "any" => {
             visit(&track.name);
             visit(&track.album);
@@ -209,12 +248,7 @@ pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> b
                 Op::Contains => candidate.contains(value.as_ref()),
                 Op::StartsWith => candidate.starts_with(value.as_ref()),
                 Op::Matches(regex) | Op::MatchesNot(regex) => {
-                    let regex = if insensitive {
-                        &regex.insensitive
-                    } else {
-                        &regex.sensitive
-                    };
-                    regex.is_match(&candidate)
+                    regex.get(insensitive).is_match(&candidate)
                 }
             };
         });
@@ -224,6 +258,21 @@ pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> b
     }
     true
 }
+fn visit_u32(mut n: u32, mut visit: impl FnMut(&str)) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&buf[i..]).expect("ASCII digits");
+    visit(text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

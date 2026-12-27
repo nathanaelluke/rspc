@@ -53,7 +53,8 @@ const REINIT: &str = "reinit";
 const FETCH_DATA: &str = "fetch_data";
 
 /// The playlists together with the songs of the one that is open.
-struct Refreshed {
+#[derive(Debug)]
+pub(crate) struct Refreshed {
     playlists: Vec<DirOrSong>,
     path: Path,
     songs: Vec<Song>,
@@ -127,12 +128,12 @@ impl PlaylistsPane {
             .target(PaneType::Playlists)
             .query(move |client| {
                 let songs = client.list_playlist_info(&path.to_string(), None)?;
-                Ok(MpdQueryResult::Any(Box::new(Refreshed {
+                Ok(MpdQueryResult::PlaylistsRefreshed(Refreshed {
                     playlists,
                     path,
                     songs,
                     moves,
-                })))
+                }))
             });
     }
 
@@ -155,7 +156,7 @@ impl PlaylistsPane {
                         Err(err) => return Err(err.into()),
                     }
                 }
-                Ok(MpdQueryResult::Any(Box::new(())))
+                Ok(MpdQueryResult::None)
             });
     }
 
@@ -253,18 +254,16 @@ impl Pane for PlaylistsPane {
                 ctx.render()?;
             }
             (REINIT, MpdQueryResult::DirOrSong { data, .. }) => self.refresh(data, None, ctx)?,
-            (REINIT, MpdQueryResult::Any(data)) => {
-                if let Ok(answer) = data.downcast::<Refreshed>() {
-                    let Refreshed {
-                        playlists,
-                        path,
-                        songs,
-                        moves,
-                    } = *answer;
-                    // An older order would make the next move hit another song.
-                    let songs = (moves == self.moves).then_some((path, songs));
-                    self.refresh(playlists, songs, ctx)?;
-                }
+            (REINIT, MpdQueryResult::PlaylistsRefreshed(answer)) => {
+                let Refreshed {
+                    playlists,
+                    path,
+                    songs,
+                    moves,
+                } = answer;
+                // An older order would make the next move hit another song.
+                let songs = (moves == self.moves).then_some((path, songs));
+                self.refresh(playlists, songs, ctx)?;
             }
             _ => {}
         }

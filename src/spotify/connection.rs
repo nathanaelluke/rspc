@@ -52,7 +52,10 @@ impl Manager {
             })
             .map(|(reason, _)| reason)
     }
-    fn publish(&mut self, result: Result<Option<Client>>) -> Result<Arc<Client>, Unavailable> {
+    fn publish(
+        &mut self,
+        result: Result<Option<Client>, OpenError>,
+    ) -> Result<Arc<Client>, Unavailable> {
         self.client = None;
         self.refusal = None;
         match result {
@@ -63,10 +66,12 @@ impl Manager {
             }
             Ok(None) => Err(Unavailable::NoLogin),
             Err(error) => {
-                let reason = if error.is::<PremiumRequired>() {
-                    Unavailable::NotPremium
-                } else {
-                    Unavailable::Offline
+                let (reason, detail) = match error {
+                    OpenError::NotPremium => (
+                        Unavailable::NotPremium,
+                        anyhow::anyhow!("Spotify Premium is required"),
+                    ),
+                    OpenError::Other(error) => (Unavailable::Offline, error),
                 };
                 if reason == Unavailable::NotPremium
                     && let Err(error) = login::forget()
@@ -74,7 +79,7 @@ impl Manager {
                     log::warn!("could not remove the Spotify login: {error}");
                 }
                 self.refusal = Some((reason, Instant::now()));
-                log::warn!("Spotify connection: {error:#}");
+                log::warn!("Spotify connection: {detail:#}");
                 Err(reason)
             }
         }
@@ -84,14 +89,16 @@ fn manager() -> &'static Mutex<Manager> {
     static VALUE: OnceLock<Mutex<Manager>> = OnceLock::new();
     VALUE.get_or_init(|| Mutex::new(Manager::default()))
 }
-#[derive(Debug)]
-struct PremiumRequired;
-impl std::fmt::Display for PremiumRequired {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("Spotify Premium is required")
+
+enum OpenError {
+    NotPremium,
+    Other(anyhow::Error),
+}
+impl From<anyhow::Error> for OpenError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
     }
 }
-impl std::error::Error for PremiumRequired {}
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Let this process use the saved login. Only the daemon does.
@@ -117,20 +124,22 @@ pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
         .publish(open_catalog(credentials).await.map(Some))
         .map(|_| ())
 }
-async fn open_cached() -> Result<Option<Client>> {
+async fn open_cached() -> Result<Option<Client>, OpenError> {
     if let Some(credentials) = login::cache()?.credentials() {
         let paired = super::auth::paired_username().await?;
-        anyhow::ensure!(
-            paired
-                .as_deref()
-                .is_none_or(|user| credentials.username.as_deref() == Some(user)),
-            "The catalog and Soloist belong to different Spotify accounts"
-        );
+        if paired
+            .as_deref()
+            .is_some_and(|user| credentials.username.as_deref() != Some(user))
+        {
+            return Err(OpenError::Other(anyhow::anyhow!(
+                "The catalog and Soloist belong to different Spotify accounts"
+            )));
+        }
         return open_catalog(credentials).await.map(Some);
     }
     Ok(super::auth::SoloistAuth::load().await?.map(Client::paired))
 }
-async fn open_catalog(credentials: Credentials) -> Result<Client> {
+async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
     let native = Session::new(
         SessionConfig {
             proxy: login::proxy(),
@@ -162,11 +171,11 @@ async fn open_catalog(credentials: Credentials) -> Result<Client> {
         Ok(kind) if kind == "premium" => Ok(Client::new(native)),
         Ok(_) => {
             native.shutdown();
-            Err(PremiumRequired.into())
+            Err(OpenError::NotPremium)
         }
         Err(error) => {
             native.shutdown();
-            Err(error)
+            Err(OpenError::Other(error))
         }
     }
 }
@@ -176,7 +185,13 @@ pub(super) async fn catalog_fallback(username: &str) -> Result<Option<Session>> 
         .credentials()
         .filter(|credential| credential.username.as_deref() == Some(username));
     match credential {
-        Some(credential) => Ok(open_catalog(credential).await?.catalog_session()),
+        Some(credential) => Ok(open_catalog(credential)
+            .await
+            .map_err(|error| match error {
+                OpenError::NotPremium => anyhow::anyhow!("Spotify Premium is required"),
+                OpenError::Other(error) => error,
+            })?
+            .catalog_session()),
         None => Ok(None),
     }
 }

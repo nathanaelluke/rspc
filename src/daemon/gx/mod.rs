@@ -429,8 +429,12 @@ impl Gx {
         self.queue_wake.notify_one();
     }
     fn set_working(&self) {
-        self.state().working = true;
-        self.notify();
+        let mut state = self.state();
+        if !state.working {
+            state.working = true;
+            drop(state);
+            self.notify();
+        }
     }
     fn set_problem(&self, text: &str) {
         let mut state = self.state();

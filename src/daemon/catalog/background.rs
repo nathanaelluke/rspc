@@ -64,7 +64,7 @@ pub(super) fn has_budget() -> bool {
         .unwrap_or(true)
 }
 pub(super) fn spend_request() {
-    let _ = REQUESTS_LEFT.try_with(|left| left.set(left.get() - 1));
+    let _ = REQUESTS_LEFT.try_with(|left| left.set(left.get().saturating_sub(1)));
 }
 
 /// Do something that nobody waits for.
@@ -365,7 +365,11 @@ mod tests {
     #[tokio::test]
     async fn one_slot_is_kept_for_the_user() {
         let (_dir, catalog) = offline();
-        let held = catalog.pace.slots.acquire_many(3).await.unwrap();
+        let held = [
+            catalog.pace.permit().await.unwrap(),
+            catalog.pace.permit().await.unwrap(),
+            catalog.pace.permit().await.unwrap(),
+        ];
         let background = Arc::clone(&catalog);
         let mut task = tokio::spawn(run(async move {
             drop(background.pace.permit().await.unwrap());

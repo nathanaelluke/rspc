@@ -76,11 +76,14 @@ pub(super) fn stop_orphan(data: &Path) {
         return;
     }
     log::warn!("stopping a Soloist left behind by an earlier rspc daemon");
-    for (signal, wait) in [(libc::SIGTERM, 3), (libc::SIGKILL, 2)] {
-        // SAFETY: The PID is positive and matches the recorded player identity.
-        unsafe {
-            libc::kill(player_pid, signal);
-        }
+    let Some(pid) = rustix::process::Pid::from_raw(player_pid) else {
+        return;
+    };
+    for (signal, wait) in [
+        (rustix::process::Signal::TERM, 3),
+        (rustix::process::Signal::KILL, 2),
+    ] {
+        let _ = rustix::process::kill_process(pid, signal);
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline {
             if !alive(player) {

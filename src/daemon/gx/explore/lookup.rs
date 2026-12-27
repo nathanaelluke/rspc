@@ -151,9 +151,17 @@ async fn search_for(
     store: &mut Store,
 ) -> Result<Meaning> {
     // A known genre wins over an artist with the same name.
-    let tags = || store.songs.values().flat_map(|song| song.tags.iter());
-    let genre = tags().any(|(tag, _)| contains_words(tag, term));
-    let exactly = tags().any(|(tag, _)| tag == term);
+    let (mut genre, mut exactly) = (false, false);
+    for (tag, _) in store.songs.values().flat_map(|song| song.tags.iter()) {
+        if tag == term {
+            genre = true;
+            exactly = true;
+            break;
+        }
+        if !genre && contains_words(tag, term) {
+            genre = true;
+        }
+    }
     let search = Search {
         text: term.to_owned(),
         kind: if exactly {
@@ -371,65 +379,108 @@ async fn title_called(
     sure: bool,
     store: &mut Store,
 ) -> Result<Option<Title>> {
+    struct SongCandidate {
+        certain: bool,
+        uri: String,
+        name: String,
+        plays: Option<u64>,
+    }
+    struct AlbumCandidate {
+        certain: bool,
+        uri: String,
+        name: String,
+        artist: String,
+        listeners: u64,
+    }
+
     let listed = |uri: &String| lists.iter().any(|songs| songs.contains(uri));
     // Skip albums named after a genre, such as "City Pop".
     let kind = !sure && share_songs(lists);
     // Titles are not unique, so take the best-known song.
-    let songs: Vec<(bool, String, String)> = found
+    let songs: Vec<SongCandidate> = found
         .tracks
         .iter()
         .filter_map(|track| {
             let certain = names_title(term, &track.name, &track.artists)?;
-            Some((certain, track.uri.clone()?, track.name.clone()))
+            Some(SongCandidate {
+                certain,
+                uri: track.uri.clone()?,
+                name: track.name.clone(),
+                plays: None,
+            })
         })
         .collect();
-    let uris = songs.iter().map(|(_, uri, _)| uri.clone());
+    let uris = songs.iter().map(|song| song.uri.clone());
     load_metadata(catalog, store, uris).await?;
     let known = &*store;
     let plays = |uri: &str| known.songs.get(uri).and_then(|song| song.plays);
-    let song = (songs.into_iter().rev()).max_by_key(|(_, uri, _)| plays(uri));
-    let song = song.map(|(certain, uri, name)| (certain, plays(&uri), uri, name));
+    let song = songs
+        .into_iter()
+        .rev()
+        .max_by_key(|song| plays(&song.uri))
+        .map(|song| SongCandidate {
+            plays: plays(&song.uri),
+            ..song
+        });
     // For albums, compare the listeners of their artists.
-    let albums: Vec<(bool, String, String, String)> = found
+    let albums: Vec<AlbumCandidate> = found
         .albums
         .iter()
         .filter_map(|album| {
             let certain = names_title(term, &album.name, &artists_of(album))?;
             let artist = album.artists.first().and_then(|artist| artist.id.as_ref());
             let artist = artist.map_or_else(String::new, |id| format!("spotify:artist:{id}"));
-            Some((certain, album.uri(), album.name.clone(), artist))
+            Some(AlbumCandidate {
+                certain,
+                uri: album.uri(),
+                name: album.name.clone(),
+                artist,
+                listeners: 0,
+            })
         })
         .collect();
-    let artists = albums.iter().map(|(.., artist)| artist.clone());
+    let artists = albums.iter().map(|album| album.artist.clone());
     load_artists(catalog, store, artists.filter(|uri| !uri.is_empty())).await?;
     let listeners = |uri: &str| store.listeners.get(uri).copied().flatten().unwrap_or(0);
-    let album = (albums.into_iter().rev()).max_by_key(|(.., artist)| listeners(artist));
-    let album = album.map(|(certain, uri, name, artist)| (certain, listeners(&artist), uri, name));
+    let album = albums
+        .into_iter()
+        .rev()
+        .max_by_key(|album| listeners(&album.artist))
+        .map(|album| AlbumCandidate {
+            listeners: listeners(&album.artist),
+            ..album
+        });
 
-    let fame = album.as_ref().map_or(0, |(_, listeners, ..)| *listeners);
-    if let Some((certain, plays, uri, name)) = song
-        && plays.unwrap_or(0) >= fame
-        && (certain
+    let fame = album.as_ref().map_or(0, |album| album.listeners);
+    if let Some(song) = song
+        && song.plays.unwrap_or(0) >= fame
+        && (song.certain
             || sure
-            || !kind && plays.is_some_and(|plays| plays >= MIN_PLAYS)
-            || listed(&uri))
+            || !kind && song.plays.is_some_and(|plays| plays >= MIN_PLAYS)
+            || listed(&song.uri))
     {
-        let songs = vec![uri];
-        return Ok(Some(Title { name, songs, plays }));
+        return Ok(Some(Title {
+            name: song.name,
+            songs: vec![song.uri],
+            plays: song.plays,
+        }));
     }
-    let Some((certain, _, uri, name)) =
-        album.filter(|(certain, listeners, ..)| *certain || sure || *listeners >= FAMOUS_LISTENERS)
+    let Some(album) =
+        album.filter(|album| album.certain || sure || album.listeners >= FAMOUS_LISTENERS)
     else {
         return Ok(None);
     };
-    let albums = discover::album_songs(std::slice::from_ref(&uri));
-    let songs = catalog.discover(albums).await?.remove(&uri);
+    let albums = discover::album_songs(std::slice::from_ref(&album.uri));
+    let songs = catalog.discover(albums).await?.remove(&album.uri);
     let songs = songs.unwrap_or_default();
-    if kind && !certain && !songs.iter().any(listed) {
+    if kind && !album.certain && !songs.iter().any(listed) {
         return Ok(None);
     }
-    let plays = None;
-    Ok((!songs.is_empty()).then_some(Title { name, songs, plays }))
+    Ok((!songs.is_empty()).then_some(Title {
+        name: album.name,
+        songs,
+        plays: None,
+    }))
 }
 
 async fn add_title(

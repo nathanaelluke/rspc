@@ -51,10 +51,27 @@ pub fn needed() -> bool {
     .needs_sign_in()
 }
 
+/// Returned when the user cancels a hidden prompt with Ctrl-C or Ctrl-D.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled.")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+/// Options for prompting for the user's Soloist API key.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyPrompt {
+    pub replace: bool,
+    pub optional: bool,
+}
+
 /// Collect whatever is missing. Returns false if the user continues without
-/// Spotify, which is offered only when `optional`.
-pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
-    if !player_key(replace_key, optional)? {
+/// Spotify, which is offered only when `prompt.optional`.
+pub async fn sign_in(prompt: KeyPrompt) -> Result<bool> {
+    if !player_key(prompt)? {
         return Ok(false);
     }
     if !spotify::login::catalog_available()? {
@@ -66,14 +83,19 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
 }
 
 /// Phone pairing needs only the player's key, even on a new installation.
-pub fn player_key(replace_key: bool, optional: bool) -> Result<bool> {
+pub fn ensure_player_key() -> Result<()> {
+    let _ = player_key(KeyPrompt::default())?;
+    Ok(())
+}
+
+pub fn player_key(prompt: KeyPrompt) -> Result<bool> {
     ensure!(soloist::binary().is_file(), soloist::MISSING_MESSAGE);
     ensure!(
-        !replace_key || std::env::var_os("RSPC_SOLOIST_API_KEY").is_none(),
+        !prompt.replace || std::env::var_os("RSPC_SOLOIST_API_KEY").is_none(),
         "RSPC_SOLOIST_API_KEY overrides the saved key; unset it to use --new-key"
     );
-    if replace_key || soloist::api_key().is_err() {
-        let Some(key) = ask_for_key(optional)? else {
+    if prompt.replace || soloist::api_key().is_err() {
+        let Some(key) = ask_for_key(prompt.optional)? else {
             crate::paths::write_private_file_atomic(&declined(), b"")?;
             println!("Continuing without Spotify. Run `rspc login` to add it later.\n");
             return Ok(false);
@@ -179,7 +201,7 @@ fn read_hidden() -> Result<Zeroizing<String>> {
     if !complete {
         // Signal keys are off while typing, so Ctrl-C has to be honoured here.
         println!("\nCancelled.");
-        std::process::exit(130);
+        return Err(Cancelled.into());
     }
     Ok(Zeroizing::new(String::from_utf8_lossy(&text).into_owned()))
 }
@@ -191,6 +213,9 @@ fn edit_line(input: &mut impl BufRead, text: &mut Vec<u8>) -> Result<bool> {
             b'\r' | b'\n' => return Ok(true),
             3 | 4 => return Ok(false),
             8 | 127 => {
+                while text.last().is_some_and(|b| (b & 0xC0) == 0x80) {
+                    text.pop();
+                }
                 text.pop();
             }
             21 => text.clear(),

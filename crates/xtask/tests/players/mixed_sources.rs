@@ -227,9 +227,7 @@ fn selection_info_preserves_default_mpd_queue_outputs_and_state() -> Result<()> 
     let queue = h.mpd("playlistinfo", "default")?;
     let outputs = h.mpd("outputs", "default")?;
     let state = h.mpd("status", "default")?;
-    let reply = h.raw("rspc_selection_info \"path\" \"Local Files\"")?;
-    let info: Vec<(String, String)> =
-        serde_json::from_str(reply.trim().strip_prefix("selection_info: ").unwrap())?;
+    let info = h.selection_info("path", "Local Files")?;
     assert!(info.contains(&("Songs".into(), "3".into())));
     assert_eq!(
         h.raw("listallinfo \"Local Files\"")?
@@ -242,13 +240,7 @@ fn selection_info_preserves_default_mpd_queue_outputs_and_state() -> Result<()> 
         ("path", "Local Playlists", "Playlists"),
         ("playlist", "Local Playlists/Folder Info", "Songs"),
     ] {
-        let reply = h.raw(&format!(
-            "rspc_selection_info {} {}",
-            quote(kind),
-            quote(path)
-        ))?;
-        let info: Vec<(String, String)> =
-            serde_json::from_str(reply.trim().strip_prefix("selection_info: ").unwrap())?;
+        let info = h.selection_info(kind, path)?;
         assert!(info.contains(&(field.into(), "1".into())));
     }
     assert_eq!(h.mpd("playlistinfo", "default")?, queue);

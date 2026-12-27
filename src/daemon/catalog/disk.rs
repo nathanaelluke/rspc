@@ -15,6 +15,7 @@ impl Catalog {
     /// Drop prepared views that are too old to be shown again.
     pub async fn trim_memory(&self) {
         self.views.artists.drop_outdated().await;
+        self.tracks.lock().await.prune_unused();
     }
 
     /// Remove pages nobody has needed for a month, and caches of accounts that

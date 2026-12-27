@@ -60,8 +60,7 @@ impl PublicSession {
         let check_disk = !state.disk_checked;
         state.disk_checked = true;
         if check_disk
-            && let Ok(bytes) = super::store::private_file(&self.cache)
-            && bytes.len() <= RESPONSE_LIMIT
+            && let Ok(bytes) = crate::paths::read_private_file(&self.cache, RESPONSE_LIMIT)
             && let Ok(saved) = serde_json::from_slice::<CachedGrant>(&bytes)
             && let Some(grant) = saved.usable()
         {
@@ -189,15 +188,18 @@ async fn bootstrap(client: &Client) -> Result<CachedGrant, ApiError> {
 }
 
 fn bundle_url(page: &str) -> Option<String> {
-    let pattern = regex::Regex::new(r#"<script[^>]+src="(https://open\.spotifycdn\.com/cdn/build/(?:web-player/web-player|mobile-web-player/mobile-web-player)\.[a-zA-Z0-9]+\.js)""#).ok()?;
-    Some(pattern.captures(page)?.get(1)?.as_str().to_owned())
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<script[^>]+src="(https://open\.spotifycdn\.com/cdn/build/(?:web-player/web-player|mobile-web-player/mobile-web-player)\.[a-zA-Z0-9]+\.js)""#).expect("valid bundle regex")
+    });
+    Some(PATTERN.captures(page)?.get(1)?.as_str().to_owned())
 }
 
 fn challenge(script: &str) -> Result<(Vec<u8>, u32), ApiError> {
-    let pattern =
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"\{secret:("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'),version:(\d+)\}"#)
-            .unwrap();
-    let found = pattern
+            .expect("valid challenge regex")
+    });
+    let found = PATTERN
         .captures(script)
         .ok_or_else(|| ApiError::other("Spotify changed its public catalog challenge"))?;
     let literal = found.get(1).unwrap().as_str();

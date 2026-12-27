@@ -9,23 +9,15 @@ const THEME: &str = include_str!("../config/themes/default.ron");
 /// The hash of the default config that was installed last.
 const INSTALLED: &str = "default-config.sha256";
 /// Versions up to 0.2.0 did not write that file.
-const EARLIER_DEFAULTS: [(&str, &str); 4] = [
-    (
-        "0.1.0",
-        "662e33cf93b53afa8b33acefb876936312b8237cdbcf8ee68e49b17817d91820",
-    ),
-    (
-        "0.1.1",
-        "81e6f8a68bdf561c5429fba02ae5aed6a13a24aeea3efcf5430b585d92369868",
-    ),
-    (
-        "0.1.2",
-        "31ac6d31f98a1438b9fd29dd61b822b9cc74027b137e9b75f81fc6497a36b774",
-    ),
-    (
-        "0.2.0",
-        "6f1b38a6b1a81b65425f7fba0e20ba48984c5216b6f9c8ce2a1bc53b07811a68",
-    ),
+const EARLIER_DEFAULTS: [&str; 4] = [
+    // 0.1.0
+    "662e33cf93b53afa8b33acefb876936312b8237cdbcf8ee68e49b17817d91820",
+    // 0.1.1
+    "81e6f8a68bdf561c5429fba02ae5aed6a13a24aeea3efcf5430b585d92369868",
+    // 0.1.2
+    "31ac6d31f98a1438b9fd29dd61b822b9cc74027b137e9b75f81fc6497a36b774",
+    // 0.2.0
+    "6f1b38a6b1a81b65425f7fba0e20ba48984c5216b6f9c8ce2a1bc53b07811a68",
 ];
 
 pub fn install(config: &Path, themes: &Path, state: &Path) -> Result<()> {
@@ -59,12 +51,14 @@ fn update(config: &Path, content: &str, installed: &Path) -> Result<()> {
     let old = fs::read(config)?;
     let hash = sha256(&old);
     let last = fs::read_to_string(installed).unwrap_or_default();
-    let is_default = last == hash || EARLIER_DEFAULTS.iter().any(|(_, earlier)| *earlier == hash);
+    let is_default = last == hash || EARLIER_DEFAULTS.contains(&hash.as_str());
     if old != content.as_bytes() {
         if !is_default {
             return Ok(());
         }
-        write_private_file_atomic(&config.with_extension("ron.old"), &old)?;
+        let mut backup = config.as_os_str().to_os_string();
+        backup.push(".old");
+        write_private_file_atomic(Path::new(&backup), &old)?;
         write_private_file_atomic(config, content.as_bytes())?;
     }
     let hash = sha256(content.as_bytes());

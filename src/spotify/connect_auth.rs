@@ -106,13 +106,13 @@ pub(crate) async fn authorize(
     let bytes = read_body(response, RESPONSE_LIMIT).await?;
     let receiver: Receiver =
         serde_json::from_slice(&bytes).context("Invalid Soloist receiver response")?;
-    ensure!(
-        receiver.device_id == device_id && receiver.status == 101,
-        "Unexpected Soloist receiver"
-    );
     let username = session.username();
     receiver.check_account(&username)?;
     if authenticated {
+        ensure!(
+            receiver.status == 101 && receiver.device_id == device_id,
+            "Unexpected Soloist receiver"
+        );
         return Ok(());
     }
     let info = receiver.authorization(device_id)?;

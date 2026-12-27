@@ -203,7 +203,11 @@ impl ClientState {
                 gx::Session::new(engine).add(count).await?;
             }
             Command::GxEndless => {
-                let on = arg(args, 1)? == "1";
+                let on = match arg(args, 1)? {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(CommandError::argument("expected 0 or 1").into()),
+                };
                 gx::Session::new(engine).set_endless(on).await;
             }
             Command::GxPlay => {
@@ -298,19 +302,26 @@ fn arg(args: &[String], n: usize) -> Result<&str> {
         .map(String::as_str)
         .context(CommandError::argument("missing command argument"))
 }
-fn range(text: &str, len: usize) -> Result<(usize, usize)> {
+fn open_range(text: &str) -> Result<crate::daemon::catalog::PlaylistRange> {
     if let Some((start, end)) = text.split_once(':') {
-        Ok((
-            start.parse()?,
-            if end.is_empty() { len } else { end.parse()? },
-        ))
+        Ok(crate::daemon::catalog::PlaylistRange {
+            start: start.parse()?,
+            end: (!end.is_empty()).then(|| end.parse()).transpose()?,
+        })
     } else {
         let start: usize = text.parse()?;
         let end = start
             .checked_add(1)
             .context(CommandError::argument("queue position is too large"))?;
-        Ok((start, end))
+        Ok(crate::daemon::catalog::PlaylistRange {
+            start,
+            end: Some(end),
+        })
     }
+}
+fn range(text: &str, len: usize) -> Result<(usize, usize)> {
+    let range = open_range(text)?;
+    Ok((range.start, range.end.unwrap_or(len)))
 }
 
 #[cfg(test)]

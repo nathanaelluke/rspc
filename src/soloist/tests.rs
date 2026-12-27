@@ -81,13 +81,12 @@ async fn recv_json(socket: &mut ServerSocket) -> Option<Value> {
 }
 
 async fn authenticated(soloist: &Soloist) {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !soloist.logged_in() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        soloist
+            .shared
+            .wait_until(Duration::from_secs(1), |state| state.logged_in)
+            .await
+    );
 }
 
 #[tokio::test]
@@ -319,7 +318,7 @@ fn playing() -> State {
         active: true,
         ..State::default()
     };
-    s.reserve("spotify:track:a", 7);
+    s.begin_request("spotify:track:a", 7, 0);
     let e=s.event(&json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a","decorations":{"playback":{"duration_ms":1000}}},"position":{"position_ms":0,"speed":1.0}}));
     assert!(e.iter().any(|e| matches!(
         e,
@@ -368,7 +367,7 @@ fn manual_pause_at_end_does_not_skip() {
 #[test]
 fn stale_track_during_load_is_not_the_new_track() {
     let mut s = playing();
-    s.reserve("spotify:track:b", 8);
+    s.begin_request("spotify:track:b", 8, 0);
     let e = s.event(
         &json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a"}}),
     );
@@ -405,8 +404,7 @@ fn partial_updates_keep_the_duration() {
 #[test]
 fn setup_snapshots_do_not_change_playback() {
     let mut state = playing();
-    state.reserve("spotify:track:a", 8);
-    state.request.phase = Phase::Reserved;
+    state.reserve("spotify:track:a", 8, 0);
     assert!(state.event(&json!({"type":"playback_state","status":"playing","item":{"uri":"spotify:track:a"}})).is_empty());
     assert!(
         state
@@ -533,8 +531,7 @@ fn reactivation_restores_the_same_track() {
 fn inactive_setup_preserves_pending_request() {
     for kind in ["auth_state", "device_changed", "playback_state"] {
         let mut state = playing();
-        state.reserve("spotify:track:b", 8);
-        state.request.phase = Phase::Reserved;
+        state.reserve("spotify:track:b", 8, 0);
         state.event(&json!({"type":kind, "logged_in":true, "is_active":false}));
         assert_eq!(state.request.id, 8);
         assert_eq!(state.request.uri, "spotify:track:b");
@@ -728,7 +725,7 @@ fn early_recommendation_ends_the_song() {
     // The next song has its own recommendations.
     let mut state = playing();
     state.event(&upcoming("autoplay"));
-    state.reserve("spotify:track:b", 8);
+    state.begin_request("spotify:track:b", 8, 0);
     assert!(state.queue.recommended.is_empty());
 }
 
@@ -755,7 +752,7 @@ fn idle_player_near_the_end_counts_as_finished() {
 #[test]
 fn song_is_dropped_only_after_staying_idle() {
     let mut state = playing();
-    state.reserve("spotify:track:b", 8);
+    state.begin_request("spotify:track:b", 8, 0);
     let later = |state: &mut State| state.playback.at = Instant::now().checked_sub(DROPPED);
     later(&mut state);
     assert!(!state.dropped(), "it is still loading");
@@ -797,15 +794,17 @@ async fn dropped_song_is_requested_once_more() {
         panic!("the song was not asked for again");
     })
     .await;
-    let until = async |what: &dyn Fn(&State) -> bool| {
-        while !what(&soloist.shared.state.lock()) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    };
-    until(&|state| state.logged_in).await;
+    authenticated(&soloist).await;
     soloist.reserve("spotify:track:test", 10_000).unwrap();
     soloist.load("spotify:track:test", None).await.unwrap();
-    until(&|state| state.playback.status == Status::Idle).await;
+    assert!(
+        soloist
+            .shared
+            .wait_until(Duration::from_secs(1), |state| {
+                state.playback.status == Status::Idle
+            })
+            .await
+    );
     // Not before the player had its time.
     soloist.request_again().await.unwrap();
     assert!(!soloist.shared.state.lock().request.repeated);
@@ -824,7 +823,7 @@ fn a_finished_queue_accepts_the_next_song() {
     state.playback.position = state.playback.duration;
     state.playback.at = None;
     state.event(&json!({"type":"track_changed","item":{"uri":"spotify:track:recommendation"}}));
-    state.reserve("spotify:track:b", 8);
+    state.begin_request("spotify:track:b", 8, 0);
     let events = state.event(&json!({"type":"playback_state","status":"playing","is_active":true,"item":{"uri":"spotify:track:b"}}));
     assert!(
         events

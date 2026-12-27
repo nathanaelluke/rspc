@@ -155,9 +155,15 @@ impl Demo {
     }
     /// The songs with these IDs. Unknown ones are left out.
     pub(super) fn tracks(&self, ids: &[String]) -> Vec<TrackInfo> {
-        let all = tracks();
-        let find = |id: &String| all.iter().find(|track| track.id.as_ref() == Some(id));
-        ids.iter().filter_map(find).cloned().collect()
+        let known = &self.state.lock().known;
+        ids.iter()
+            .filter_map(|id| {
+                known
+                    .values()
+                    .find(|track| track.id.as_ref() == Some(id))
+                    .cloned()
+            })
+            .collect()
     }
     pub(super) fn people(&self) -> Vec<Profile> {
         vec![Profile {
@@ -200,9 +206,13 @@ impl Demo {
     }
     /// Returns how many entries changed.
     pub(super) fn update_saved(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
-        let remove = edit == CollectionEdit::Remove;
-        fn update<T>(saved: &mut Vec<T>, item: T, remove: bool) -> usize {
+        fn update<T>(saved: &mut Vec<T>, item: T, edit: CollectionEdit) -> usize {
             // There is only one album and one artist.
+            let remove = match edit {
+                CollectionEdit::Add => false,
+                CollectionEdit::Remove => true,
+                CollectionEdit::Toggle => !saved.is_empty(),
+            };
             if saved.is_empty() == remove {
                 return 0;
             }
@@ -214,8 +224,8 @@ impl Demo {
         }
         let mut state = self.state.lock();
         match uri.rsplit_once(':') {
-            Some(("spotify:album", ALBUM)) => Ok(update(&mut state.albums, album(), remove)),
-            Some(("spotify:artist", ARTIST)) => Ok(update(&mut state.artists, artist(), remove)),
+            Some(("spotify:album", ALBUM)) => Ok(update(&mut state.albums, album(), edit)),
+            Some(("spotify:artist", ARTIST)) => Ok(update(&mut state.artists, artist(), edit)),
             _ => bail!("album or artist not found"),
         }
     }
@@ -242,18 +252,37 @@ impl Demo {
         match change {
             PlaylistChange::Add { uris, position } => {
                 let at = position.unwrap_or(songs.len());
+                ensure!(at <= songs.len(), "playlist position out of range");
                 songs.splice(at..at, added_now(known, &uris)?);
             }
             PlaylistChange::Replace { uris } => *songs = added_now(known, &uris)?,
             PlaylistChange::Remove { entries } => {
-                for (position, _) in entries.into_iter().rev() {
+                let mut positions: Vec<usize> = entries.into_iter().map(|(pos, _)| pos).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                ensure!(
+                    positions.last().is_none_or(|&pos| pos < songs.len()),
+                    "playlist position out of range"
+                );
+                for position in positions.into_iter().rev() {
                     songs.remove(position);
                 }
             }
             PlaylistChange::Move { entries, to } => {
-                let first = entries.first().map_or(0, |(position, _)| *position);
-                let moved: Vec<_> = songs.drain(first..first + entries.len()).collect();
-                songs.splice(to..to, moved);
+                let mut positions: Vec<usize> = entries.into_iter().map(|(pos, _)| pos).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                ensure!(
+                    positions.last().is_none_or(|&pos| pos < songs.len()),
+                    "playlist position out of range"
+                );
+                let mut moved = Vec::with_capacity(positions.len());
+                for position in positions.into_iter().rev() {
+                    moved.push(songs.remove(position));
+                }
+                moved.reverse();
+                let at = to.min(songs.len());
+                songs.splice(at..at, moved);
             }
             PlaylistChange::Clear => songs.clear(),
             PlaylistChange::Rename(name) => playlist.name = name,

@@ -13,12 +13,7 @@ use openssl::{
 };
 use protobuf::Message;
 use serde_json::json;
-use std::{
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
-};
+use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::super::protocol::soloist_session::{SessionPayload, Storage};
@@ -67,28 +62,22 @@ fn read_bytes(data: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
 }
 
 pub(super) fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let meta = file.metadata()?;
-    // geteuid has no preconditions and retains no pointers.
-    ensure!(
-        meta.is_file() && meta.uid() == unsafe { libc::geteuid() },
-        "Invalid Soloist session file ownership or type"
-    );
-    ensure!(
-        meta.len() <= MAX_STORE_BYTES as u64,
-        "Soloist session file is too large"
-    );
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take((MAX_STORE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_STORE_BYTES,
-        "Soloist session file is too large"
-    );
-    Ok(bytes)
+    crate::paths::read_private_file(path, MAX_STORE_BYTES)
+}
+
+fn derive_key(device: &str, username: &str) -> Result<Zeroizing<[u8; 24]>> {
+    let mut derived = Zeroizing::new([0u8; 20]);
+    pbkdf2_hmac(
+        &sha1(device.as_bytes()),
+        username.as_bytes(),
+        256,
+        MessageDigest::sha1(),
+        &mut *derived,
+    )?;
+    let mut key = Zeroizing::new([0u8; 24]);
+    key[..20].copy_from_slice(&sha1(&*derived));
+    key[20..].copy_from_slice(&20u32.to_be_bytes());
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -121,17 +110,8 @@ pub(super) fn write_fixture(data: &Path) -> Result<()> {
     for i in 16..clear.len() {
         clear[i] ^= clear[i - 16];
     }
-    let mut derived = [0u8; 20];
-    pbkdf2_hmac(
-        &sha1(device.as_bytes()),
-        username.as_bytes(),
-        256,
-        MessageDigest::sha1(),
-        &mut derived,
-    )?;
-    let mut aes_key = sha1(&derived).to_vec();
-    aes_key.extend(20u32.to_be_bytes());
-    let mut encrypt = Crypter::new(Cipher::aes_192_ecb(), Mode::Encrypt, &aes_key, None)?;
+    let aes_key = derive_key(device, username)?;
+    let mut encrypt = Crypter::new(Cipher::aes_192_ecb(), Mode::Encrypt, &*aes_key, None)?;
     encrypt.pad(false);
     let mut ciphertext = vec![0; clear.len() + 16];
     let used = encrypt.update(&clear, &mut ciphertext)?;
@@ -187,17 +167,7 @@ fn decode(bytes: &[u8], device: &str) -> Result<StoredSession> {
         !ciphertext.is_empty() && ciphertext.len().is_multiple_of(cipher.block_size()),
         "Invalid Soloist session ciphertext"
     );
-    let mut derived = Zeroizing::new([0u8; 20]);
-    pbkdf2_hmac(
-        &sha1(device.as_bytes()),
-        item.username.as_bytes(),
-        256,
-        MessageDigest::sha1(),
-        &mut *derived,
-    )?;
-    let mut key = Zeroizing::new([0u8; 24]);
-    key[..20].copy_from_slice(&sha1(&*derived));
-    key[20..].copy_from_slice(&20u32.to_be_bytes());
+    let key = derive_key(device, &item.username)?;
     let mut decrypt = Crypter::new(cipher, Mode::Decrypt, &*key, None)?;
     decrypt.pad(false);
     let mut clear = Zeroizing::new(vec![0u8; ciphertext.len() + cipher.block_size()]);

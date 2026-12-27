@@ -35,6 +35,15 @@ impl Default for MpdAddress {
 }
 
 impl MpdAddress {
+    /// Stable string key for persisting per-server preferences.
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::IpAndPort(addr) => format!("tcp:{addr}"),
+            Self::SocketPath(path) => format!("unix:{path}"),
+            Self::AbstractSocket(name) => format!("abstract:{name}"),
+        }
+    }
+
     /// The address comes from the command line, the environment or the config,
     /// in this order. A password belongs to the address it was given with, but
     /// one from the command line overrides that of any address.

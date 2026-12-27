@@ -52,6 +52,8 @@ pub(super) struct SpotifyAudio {
 #[derive(Default)]
 struct LocalAudio {
     player: RwLock<Option<Arc<super::local::Player>>>,
+    /// Held while the connection is opened or closed.
+    starting: Mutex<()>,
     /// The number of the last request.
     request: AtomicU64,
 }
@@ -286,16 +288,24 @@ impl Engine {
         {
             return Ok(Arc::clone(player));
         }
-        let mut slot = self.local.player.write().await;
-        if let Some(player) = slot.as_ref().filter(|p| !p.invalid()) {
+        let _guard = self.local.starting.lock().await;
+        if let Some(player) = self
+            .local
+            .player
+            .read()
+            .await
+            .as_ref()
+            .filter(|p| !p.invalid())
+        {
             return Ok(Arc::clone(player));
         }
-        if let Some(old) = slot.take() {
+        let old = self.local.player.write().await.take();
+        if let Some(old) = old {
             old.shutdown().await;
         }
         let player =
             super::local::Player::connect(self.catalog.local.settings(), self.tx.clone()).await?;
-        *slot = Some(Arc::clone(&player));
+        *self.local.player.write().await = Some(Arc::clone(&player));
         Ok(player)
     }
     pub async fn sync_pending(&self) {

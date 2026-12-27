@@ -14,6 +14,33 @@ use crate::{
     tests::fixtures::{client_request_channel, ctx},
 };
 
+fn render_property(
+    pane: &PaneType,
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    ctx: &Ctx,
+) -> anyhow::Result<bool> {
+    let PaneType::Property {
+        content,
+        align,
+        scroll_speed,
+        wrap,
+        vertical_align,
+    } = pane
+    else {
+        return Ok(false);
+    };
+    PropertyPane::new(
+        content,
+        *align,
+        u64::from(*scroll_speed),
+        *wrap,
+        *vertical_align,
+    )
+    .render(frame, area, ctx)?;
+    Ok(true)
+}
+
 #[rstest]
 #[case(40)]
 #[case(80)]
@@ -38,23 +65,7 @@ fn auto_sized_properties_leave_space_for_the_flexible_pane(#[case] width: u16, m
                 .for_each_pane(
                     frame.area(),
                     &mut |pane, area, _, _, _| {
-                        if let PaneType::Property {
-                            content,
-                            align,
-                            scroll_speed,
-                            wrap,
-                            vertical_align,
-                        } = &pane.pane
-                        {
-                            PropertyPane::new(
-                                content,
-                                *align,
-                                u64::from(*scroll_speed),
-                                *wrap,
-                                *vertical_align,
-                            )
-                            .render(frame, area, &ctx)?;
-                        }
+                        render_property(&pane.pane, frame, area, &ctx)?;
                         Ok(())
                     },
                     &ctx,
@@ -142,27 +153,10 @@ fn render_bars(ctx: &Ctx, width: u16) -> (Vec<Rect>, [String; 2]) {
                             return Ok(());
                         }
                         areas.push(area);
-                        match &pane.pane {
-                            PaneType::Property {
-                                content,
-                                align,
-                                scroll_speed,
-                                wrap,
-                                vertical_align,
-                            } => {
-                                PropertyPane::new(
-                                    content,
-                                    *align,
-                                    u64::from(*scroll_speed),
-                                    *wrap,
-                                    *vertical_align,
-                                )
-                                .render(frame, area, ctx)?;
-                            }
-                            PaneType::ProgressBar => {
-                                ProgressBarPane::new().render(frame, area, ctx)?;
-                            }
-                            _ => {}
+                        if !render_property(&pane.pane, frame, area, ctx)?
+                            && matches!(pane.pane, PaneType::ProgressBar)
+                        {
+                            ProgressBarPane::new().render(frame, area, ctx)?;
                         }
                         Ok(())
                     },

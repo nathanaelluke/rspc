@@ -207,6 +207,13 @@ impl Songs {
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
+
+    /// Drop interned album and credit entries that no remembered song points to.
+    pub(super) fn prune_unused(&mut self) {
+        self.albums.retain(|album| Arc::strong_count(album) > 1);
+        self.credits
+            .retain(|credits| Arc::strong_count(credits) > 1);
+    }
 }
 
 #[cfg(test)]

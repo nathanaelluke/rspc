@@ -240,6 +240,9 @@ fn share(text: &str) -> Option<f32> {
             match sides {
                 Some((part, whole)) => {
                     let (part, whole) = (number(part)?, number(whole)?);
+                    if whole <= 0.0 {
+                        return None;
+                    }
                     // "70/30" is a ratio of known to new songs.
                     let both = part + whole;
                     part / if both == 100.0 { both } else { whole } * 100.0
@@ -501,15 +504,27 @@ fn count(text: &str) -> Option<u64> {
     {
         text = text.replace('.', "");
     }
-    // "1,5m" is 1.5 million, but "1,500k" uses a thousands separator.
-    if let Some((whole, rest)) = text.split_once(',')
-        && let digits = rest.chars().take_while(char::is_ascii_digit).count()
-        && (1..=2).contains(&digits)
-        && rest[digits..].len() == 1
-    {
-        text = format!("{whole}.{rest}");
+    // "1,5m" is 1.5 million, "1,500k" uses a thousands separator.
+    if text.contains(',') {
+        let suffix_decimal = text.split_once(',').is_some_and(|(_, rest)| {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            (1..=2).contains(&digits) && rest[digits..].len() == 1
+        });
+        if suffix_decimal {
+            text = text.replacen(',', ".", 1);
+        } else {
+            let core = text.trim_end_matches(['k', 'm', 'b']);
+            let mut groups = core.split(',');
+            let valid_thousands = groups.next().is_some_and(|first| {
+                (1..=3).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_digit())
+            }) && groups
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_thousands {
+                return None;
+            }
+            text = text.replace(',', "");
+        }
     }
-    let text = text.replace(',', "");
     let (number, factor) = match text.strip_suffix(['k', 'm', 'b']) {
         Some(number) => (
             number,

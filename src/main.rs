@@ -5,12 +5,14 @@ mod doctor;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use client::{ensure_same_version, identity, request};
-use rspc::paths::{ensure_private_dir, xdg};
+use rspc::{
+    paths::{ensure_private_dir, open_private_log, xdg},
+    setup::KeyPrompt,
+};
 use std::{
     ffi::OsString,
-    fs,
     io::{IsTerminal, Write},
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, ExitStatus, Stdio},
     time::Duration,
@@ -97,42 +99,59 @@ impl Args {
 }
 
 struct Paths {
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+    cache_dir: PathBuf,
+    runtime_dir: PathBuf,
+    default_config: PathBuf,
     socket: PathBuf,
     config: PathBuf,
     queue: PathBuf,
     log: PathBuf,
 }
 impl Paths {
-    fn new(args: &Args) -> Result<Self> {
+    fn resolve(args: &Args) -> Self {
         let config_dir = xdg("XDG_CONFIG_HOME", ".config").join("rspc");
         let state_dir = rspc::paths::state();
         let cache_dir = rspc::paths::cache();
-        for dir in [&config_dir, &state_dir, &cache_dir] {
-            ensure_private_dir(dir)?;
-        }
-        let themes = config_dir.join("themes");
-        ensure_private_dir(&themes)?;
-        let config = config_dir.join("config.ron");
-        default_config::install(&config, &themes, &state_dir)?;
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| state_dir.join("run"));
-        let runtime = runtime.join(if args.demo { "rspc-demo" } else { "rspc" });
-        ensure_private_dir(&runtime)?;
-        Ok(Self {
+        let runtime_dir = rspc::paths::runtime(args.demo);
+        let default_config = config_dir.join("config.ron");
+        Self {
             socket: args
                 .socket
                 .clone()
-                .unwrap_or_else(|| runtime.join("mpd.sock")),
-            config: args.config.clone().unwrap_or(config),
+                .unwrap_or_else(|| runtime_dir.join("mpd.sock")),
+            config: args
+                .config
+                .clone()
+                .unwrap_or_else(|| default_config.clone()),
             queue: state_dir.join(if args.demo {
                 "demo-queue.json"
             } else {
                 "queue.json"
             }),
             log: state_dir.join(if args.demo { "demo.log" } else { "daemon.log" }),
-        })
+            config_dir,
+            state_dir,
+            cache_dir,
+            runtime_dir,
+            default_config,
+        }
+    }
+
+    fn prepare(&self) -> Result<()> {
+        let themes = self.config_dir.join("themes");
+        for dir in [
+            &self.config_dir,
+            &self.state_dir,
+            &self.cache_dir,
+            &self.runtime_dir,
+            &themes,
+        ] {
+            ensure_private_dir(dir)?;
+        }
+        default_config::install(&self.default_config, &themes, &self.state_dir)?;
+        Ok(())
     }
 }
 /// Whether a daemon is ready. It has to be of the same kind and version.
@@ -153,11 +172,7 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     if daemon_ready(&paths.socket, args.demo).await? {
         return Ok(());
     }
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&paths.log)?;
+    let log = open_private_log(&paths.log)?;
     let mut child = Command::new(std::env::current_exe()?);
     child.args([
         OsString::from("--socket"),
@@ -184,7 +199,8 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         });
     }
     let mut child = child.spawn()?;
-    for _ in 0..100 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
         if daemon_ready(&paths.socket, args.demo).await? {
             return Ok(());
         }
@@ -266,9 +282,10 @@ async fn run(args: Args) -> Result<ExitCode> {
     if args.local {
         return local(&args).await;
     }
-    let paths = Paths::new(&args)?;
-    match args.command {
+    let paths = Paths::resolve(&args);
+    let result = match args.command {
         Some(Commands::Daemon) => {
+            paths.prepare()?;
             rspc::run_daemon(rspc::DaemonOptions {
                 config: args.config,
                 socket: paths.socket,
@@ -277,17 +294,30 @@ async fn run(args: Args) -> Result<ExitCode> {
             })
             .await
         }
-        Some(Commands::Pair) => pair(&args, &paths).await,
+        Some(Commands::Pair) => {
+            paths.prepare()?;
+            pair(&args, &paths).await
+        }
         Some(Commands::Login {
             catalog: false,
             repair,
             new_key,
             ..
         }) => {
+            paths.prepare()?;
             if repair && identity(&paths.socket).await.is_some() {
                 stop(&paths).await?;
             }
-            login(&args, &paths, new_key, false).await.map(|_| ())
+            login(
+                &args,
+                &paths,
+                KeyPrompt {
+                    replace: new_key,
+                    optional: false,
+                },
+            )
+            .await
+            .map(|_| ())
         }
         Some(Commands::Doctor { raw }) => {
             let state = request(&paths.socket, "rspc_diagnostics").await?;
@@ -316,15 +346,24 @@ async fn run(args: Args) -> Result<ExitCode> {
                 identity(&paths.socket).await.is_none(),
                 "Run `rspc stop` first, which also stops the music."
             );
+            paths.prepare()?;
             rspc::setup::catalog().await
         }
         None => {
             let frontend = frontend(&args)?;
-            first_launch(&args, &paths).await?;
+            paths.prepare()?;
+            if let Err(error) = first_launch(&args, &paths).await {
+                if error.is::<rspc::setup::Cancelled>() {
+                    return Ok(ExitCode::from(130));
+                }
+                return Err(error);
+            }
             start_daemon(&args, &paths).await?;
-            let status = tokio::process::Command::new(frontend)
-                .arg("--config")
-                .arg(&paths.config)
+            let mut command = tokio::process::Command::new(frontend);
+            if args.config.is_some() || !chooses_config(&args.frontend_args) {
+                command.arg("--config").arg(&paths.config);
+            }
+            let status = command
                 .arg("--address")
                 .arg(&paths.socket)
                 .args(&args.frontend_args)
@@ -332,8 +371,12 @@ async fn run(args: Args) -> Result<ExitCode> {
                 .await?;
             return frontend_exit(status);
         }
-    }?;
-    Ok(ExitCode::SUCCESS)
+    };
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) if error.is::<rspc::setup::Cancelled>() => Ok(ExitCode::from(130)),
+        Err(error) => Err(error),
+    }
 }
 
 async fn stop(paths: &Paths) -> Result<()> {
@@ -351,12 +394,13 @@ async fn stop(paths: &Paths) -> Result<()> {
 }
 
 async fn pair(args: &Args, paths: &Paths) -> Result<()> {
-    rspc::setup::player_key(false, false)?;
+    rspc::setup::ensure_player_key()?;
     start_daemon(args, paths).await?;
     let reply = request(&paths.socket, "rspc_pair").await?;
     let name = reply.get("device").unwrap_or("rspc");
     println!("Select {name} in Spotify's device menu if it is not paired yet.");
-    for _ in 0..300 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    while tokio::time::Instant::now() < deadline {
         let state = request(&paths.socket, "rspc_diagnostics").await?;
         if state.is_set("logged_in") {
             request(&paths.socket, "rspc_check_spotify").await?;
@@ -375,7 +419,14 @@ async fn first_launch(args: &Args, paths: &Paths) -> Result<()> {
     if args.demo || !args.frontend_args.is_empty() || !interactive || !rspc::setup::needed() {
         return Ok(());
     }
-    if let Err(error) = login(args, paths, false, true).await {
+    let prompt = KeyPrompt {
+        replace: false,
+        optional: true,
+    };
+    if let Err(error) = login(args, paths, prompt).await {
+        if error.is::<rspc::setup::Cancelled>() {
+            return Err(error);
+        }
         // Local music must stay reachable while Spotify is not.
         println!("\nSpotify sign-in did not finish: {error:#}");
         print!("Press Enter to open rspc anyway, or Ctrl-C to quit. ");
@@ -386,15 +437,15 @@ async fn first_launch(args: &Args, paths: &Paths) -> Result<()> {
 }
 
 /// Returns false if the user chose to continue without Spotify.
-async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Result<bool> {
+async fn login(args: &Args, paths: &Paths, prompt: KeyPrompt) -> Result<bool> {
     if let Some(identity) = identity(&paths.socket).await {
         ensure_same_version(&identity)?;
     }
-    if !rspc::setup::sign_in(new_key, optional).await? {
+    if !rspc::setup::sign_in(prompt).await? {
         return Ok(false);
     }
     println!("Connecting the player...");
-    if new_key && identity(&paths.socket).await.is_some() {
+    if prompt.replace && identity(&paths.socket).await.is_some() {
         // The running player keeps the previous key until it restarts.
         stop(paths).await?;
     }

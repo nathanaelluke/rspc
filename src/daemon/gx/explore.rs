@@ -49,13 +49,27 @@ pub async fn load_metadata(
     store: &mut Store,
     uris: impl IntoIterator<Item = String>,
 ) -> Result<()> {
+    let problem = load_song_facts(catalog, &mut store.songs, uris).await.err();
+    let artists: HashSet<String> = store
+        .songs
+        .values()
+        .flat_map(|known| artist_uris(&known.track))
+        .collect();
+    let loaded = load_artists(catalog, store, artists).await;
+    problem.map_or(loaded, Err)
+}
+
+async fn load_song_facts(
+    catalog: &Catalog,
+    songs: &mut HashMap<String, Metadata>,
+    uris: impl IntoIterator<Item = String>,
+) -> Result<()> {
     let missing: Vec<String> = uris
         .into_iter()
         .collect::<HashSet<_>>()
         .into_iter()
         .filter(|uri| {
-            uri.starts_with("spotify:track:")
-                && store.songs.get(uri).is_none_or(|song| song.checked == 0)
+            uri.starts_with("spotify:track:") && songs.get(uri).is_none_or(|song| song.checked == 0)
         })
         .collect();
     let chunks: Vec<Vec<String>> = missing
@@ -77,20 +91,21 @@ pub async fn load_metadata(
                         at: None,
                         checked: super::now(),
                     };
-                    store.songs.insert(uri, known);
+                    songs.insert(uri, known);
                 }
             }
             Err(error) => problem = Some(error),
         }
     }
-    drop(replies);
-    let artists: HashSet<String> = store
-        .songs
-        .values()
-        .flat_map(|known| artist_uris(&known.track))
-        .collect();
-    let loaded = load_artists(catalog, store, artists).await;
-    problem.map_or(loaded, Err)
+    problem.map_or(Ok(()), Err)
+}
+
+/// Borrowed view of the artist-only maps in `Store`, allowing artist search to
+/// run concurrently with song lookups without cloning the maps.
+struct ArtistCache<'a> {
+    listeners: &'a mut HashMap<String, Option<u64>>,
+    related: &'a mut HashMap<String, Vec<String>>,
+    listeners_checked: &'a mut HashMap<String, i64>,
 }
 
 /// Load listener counts and related artists.
@@ -99,9 +114,22 @@ async fn load_artists(
     store: &mut Store,
     artists: impl IntoIterator<Item = String>,
 ) -> Result<()> {
+    let mut cache = ArtistCache {
+        listeners: &mut store.listeners,
+        related: &mut store.related,
+        listeners_checked: &mut store.listeners_checked,
+    };
+    load_artist_cache(catalog, &mut cache, artists).await
+}
+
+async fn load_artist_cache(
+    catalog: &Catalog,
+    cache: &mut ArtistCache<'_>,
+    artists: impl IntoIterator<Item = String>,
+) -> Result<()> {
     let missing: Vec<String> = artists
         .into_iter()
-        .filter(|uri| !store.listeners.contains_key(uri))
+        .filter(|uri| !cache.listeners.contains_key(uri))
         .collect();
     let chunks: Vec<Vec<String>> = missing
         .chunks(discover::BATCH)
@@ -119,9 +147,9 @@ async fn load_artists(
             Ok(mut audiences) => {
                 for artist in chunk {
                     let audience = audiences.remove(&artist).unwrap_or_default();
-                    store.related.insert(artist.clone(), audience.related);
-                    store.listeners_checked.insert(artist.clone(), super::now());
-                    store.listeners.insert(artist, audience.monthly_listeners);
+                    cache.related.insert(artist.clone(), audience.related);
+                    cache.listeners_checked.insert(artist.clone(), super::now());
+                    cache.listeners.insert(artist, audience.monthly_listeners);
                 }
             }
             Err(error) => problem = Some(error),
@@ -251,18 +279,25 @@ fn found_seeds(galaxy: &Galaxy, filter: &Filter, count: usize) -> Vec<SeedReques
         .collect();
     stars.shuffle(&mut rand::rng());
     let around = |lead: &&Star| {
-        let mut near: Vec<&Star> = stars.clone();
-        near.sort_by_cached_key(|star| {
-            // Put the seed itself first.
-            (-1e6 * star.spot.similarity(&lead.spot)) as i64
-        });
+        let mut near: Vec<(i64, &Star)> = stars
+            .iter()
+            .map(|&star| ((-1e6 * star.spot.similarity(&lead.spot)) as i64, star))
+            .collect();
+        let prefix = (SEEDS_PER_REQUEST * 8).min(near.len());
+        if prefix < near.len() {
+            near.select_nth_unstable_by_key(prefix, |(score, _)| *score);
+            near.truncate(prefix);
+        }
+        near.sort_unstable_by_key(|(score, _)| *score);
         let mut artists = HashSet::new();
-        near.retain(|star| artists.insert(&star.artist));
         SeedRequest {
             title: lead.track.name.clone(),
             steps: 2,
-            songs: (near.into_iter().take(SEEDS_PER_REQUEST))
-                .filter_map(|star| streamed(star).cloned())
+            songs: near
+                .into_iter()
+                .filter(|(_, star)| artists.insert(&star.artist))
+                .take(SEEDS_PER_REQUEST)
+                .filter_map(|(_, star)| streamed(star).cloned())
                 .collect(),
         }
     };
@@ -336,7 +371,7 @@ fn sample(mut items: Vec<String>, count: usize) -> Vec<String> {
 async fn recommend(
     catalog: &Catalog,
     questions: Vec<SeedRequest>,
-    store: &mut Store,
+    lists: &mut std::collections::VecDeque<Vec<String>>,
     finds: &mut Found,
 ) -> Vec<Recommendations> {
     let mut replies = stream::iter(questions)
@@ -354,7 +389,10 @@ async fn recommend(
                     steps: question.steps,
                 };
                 finds.add(songs.iter().cloned(), &origin);
-                store.add_list(question.songs.into_iter().chain(songs.clone()).collect());
+                lists.push_back(question.songs.into_iter().chain(songs.clone()).collect());
+                while lists.len() > super::galaxy::MAX_RECOMMENDATIONS {
+                    lists.pop_front();
+                }
                 answers.push(Recommendations {
                     title: Some(question.title),
                     steps: question.steps,
@@ -368,24 +406,50 @@ async fn recommend(
 }
 
 /// Store recommendations. Fails only if none of them could be loaded.
-async fn store_found(catalog: &Catalog, store: &mut Store, mut finds: Found) -> Result<()> {
+async fn store_found(catalog: &Catalog, store: &mut Store, finds: Found) -> Result<()> {
+    let mut artists = ArtistCache {
+        listeners: &mut store.listeners,
+        related: &mut store.related,
+        listeners_checked: &mut store.listeners_checked,
+    };
+    let kept = store_found_songs(catalog, &mut store.songs, &mut store.found, finds).await?;
+    let artist_uris: HashSet<String> = store
+        .songs
+        .values()
+        .flat_map(|known| artist_uris(&known.track))
+        .collect();
+    match load_artist_cache(catalog, &mut artists, artist_uris).await {
+        Err(error) if kept => {
+            log::debug!("GX: some songs are missing details: {error:#}");
+            Ok(())
+        }
+        loaded => loaded,
+    }
+}
+
+async fn store_found_songs(
+    catalog: &Catalog,
+    songs: &mut HashMap<String, Metadata>,
+    found: &mut HashMap<String, Origin>,
+    mut finds: Found,
+) -> Result<bool> {
     if finds.songs.is_empty() {
-        return finds.problem.map_or(Ok(()), Err);
+        return finds.problem.map_or(Ok(false), Err);
     }
     if let Some(error) = finds.problem {
         log::debug!("GX: some searches failed: {error:#}");
     }
-    let learned = load_metadata(catalog, store, finds.songs.keys().cloned()).await;
+    let learned = load_song_facts(catalog, songs, finds.songs.keys().cloned()).await;
     let mut kept = false;
     for (uri, origin) in finds.songs {
-        if !store.songs.contains_key(&uri)
+        if !songs.contains_key(&uri)
             && let Some(track) = finds.tracks.remove(&uri)
             && track.is_playable
             && !track.artists.is_empty()
         {
             // Leave plays, listeners and tags unknown. A later lookup retries
             // these records, and numeric filters still require real counts.
-            store.songs.insert(
+            songs.insert(
                 uri.clone(),
                 Metadata {
                     track: Arc::new(track),
@@ -393,17 +457,18 @@ async fn store_found(catalog: &Catalog, store: &mut Store, mut finds: Found) -> 
                 },
             );
         }
-        if store.songs.contains_key(&uri) {
-            store.found.entry(uri).or_insert(origin);
+        if songs.contains_key(&uri) {
+            found.entry(uri).or_insert(origin);
             kept = true;
         }
     }
     match learned {
         Err(error) if kept => {
             log::debug!("GX: some songs are missing details: {error:#}");
-            Ok(())
+            Ok(true)
         }
-        learned => learned,
+        Ok(()) => Ok(kept),
+        Err(error) => Err(error),
     }
 }
 
@@ -451,32 +516,47 @@ impl<'a> Search<'a> {
         self.step += 1;
         let last = self.step == self.steps;
         let answers = if self.step == 1 {
-            // Songs and artists are independent, so search both at the same time.
-            let mut artists = Store::default();
-            artists.listeners.clone_from(&store.listeners);
-            artists.related.clone_from(&store.related);
-            artists
-                .listeners_checked
-                .clone_from(&store.listeners_checked);
+            // Songs and artists touch disjoint maps of `Store`, so search both
+            // concurrently without cloning the artist caches.
             let (catalog, filter) = (self.catalog, &self.filter);
+            let mut artists = ArtistCache {
+                listeners: &mut store.listeners,
+                related: &mut store.related,
+                listeners_checked: &mut store.listeners_checked,
+            };
             let songs = async {
-                let answers = recommend(catalog, questions, store, &mut finds).await;
+                let answers = recommend(catalog, questions, &mut store.lists, &mut finds).await;
                 let found = std::mem::take(&mut finds);
-                (answers, store_found(catalog, store, found).await)
+                let kept =
+                    store_found_songs(catalog, &mut store.songs, &mut store.found, found).await;
+                (answers, kept)
             };
             let waiting = &mut self.waiting;
             let trail = search_artists(catalog, self.galaxy, filter, &mut artists, waiting, now);
             let ((answers, kept), trail) = tokio::join!(songs, trail);
-            store.listeners.extend(artists.listeners);
-            store.related.extend(artists.related);
-            store.listeners_checked.extend(artists.listeners_checked);
+            let artist_uris: HashSet<String> = store
+                .songs
+                .values()
+                .flat_map(|known| artist_uris(&known.track))
+                .collect();
+            let artists_loaded = load_artist_cache(catalog, &mut artists, artist_uris).await;
             self.waiting.optional(trail);
-            if let Err(error) = kept {
-                self.waiting.problem = Some(error);
+            match kept {
+                Ok(true) => {
+                    if let Err(error) = artists_loaded {
+                        log::debug!("GX: some songs are missing details: {error:#}");
+                    }
+                }
+                Ok(false) => {
+                    if let Err(error) = artists_loaded {
+                        self.waiting.problem = Some(error);
+                    }
+                }
+                Err(error) => self.waiting.problem = Some(error),
             }
             answers
         } else {
-            let answers = recommend(self.catalog, questions, store, &mut finds).await;
+            let answers = recommend(self.catalog, questions, &mut store.lists, &mut finds).await;
             store_found(self.catalog, store, finds).await?;
             answers
         };
@@ -585,7 +665,7 @@ async fn search_artists(
     catalog: &Catalog,
     galaxy: &Galaxy,
     filter: &Filter<'_>,
-    store: &mut Store,
+    artists_cache: &mut ArtistCache<'_>,
     finds: &mut Found,
     now: i64,
 ) -> Result<()> {
@@ -630,9 +710,9 @@ async fn search_artists(
     songs_by(catalog, by_favorites, 10, 4, finds).await;
     for (steps, count) in (1..).zip(RELATED_PER_STEP) {
         let strangers = sample(trail.keys().cloned().collect(), ARTIST_CANDIDATES);
-        load_artists(catalog, store, strangers.iter().cloned()).await?;
+        load_artist_cache(catalog, artists_cache, strangers.iter().cloned()).await?;
         // The second step fills the sizes that the first one rarely reaches.
-        let chosen = choose_artists(strangers, store, filter, count, steps > 1);
+        let chosen = choose_artists(strangers, artists_cache, filter, count, steps > 1);
         for chunk in chosen.chunks(discover::BATCH) {
             let found = catalog.discover(discover::neighbors(chunk)).await?;
             let others = found
@@ -650,11 +730,11 @@ async fn search_artists(
         known.extend(trail.keys().cloned());
         let mut next: HashMap<String, String> = HashMap::new();
         for uri in &chosen {
-            let listeners = store.listeners.get(uri).copied().flatten();
+            let listeners = artists_cache.listeners.get(uri).copied().flatten();
             if !filter.artist_can_seed(listeners) {
                 continue;
             }
-            for other in store.related.get(uri).into_iter().flatten() {
+            for other in artists_cache.related.get(uri).into_iter().flatten() {
                 if !known.contains(other) {
                     next.insert(other.clone(), trail[uri].clone());
                 }
@@ -668,12 +748,12 @@ async fn search_artists(
 /// Artists whose size matches the criteria, or all sizes if none is set.
 fn choose_artists(
     artists: Vec<String>,
-    store: &Store,
+    cache: &ArtistCache<'_>,
     filter: &Filter,
     count: usize,
     onward: bool,
 ) -> Vec<String> {
-    let listeners = |uri: &String| store.listeners.get(uri).copied().flatten();
+    let listeners = |uri: &String| cache.listeners.get(uri).copied().flatten();
     if onward || filter.limits_artist_size() {
         let mut artists = artists;
         artists.retain(|uri| filter.artist_can_seed(listeners(uri)));

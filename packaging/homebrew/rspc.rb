@@ -25,8 +25,7 @@ cask "@NAME@" do
   desc "Terminal music player for Spotify, local files and streams"
   homepage "https://github.com/nathanaelluke/rspc"
 
-  conflicts_with cask: "rspc"
-  depends_on cask: "spotify-soloist"
+@CONFLICTS@  depends_on cask: "spotify-soloist"
 
   binary "rspc-#{version}/bin/rspc"
   binary "rspc-#{version}/bin/rspc-ui"

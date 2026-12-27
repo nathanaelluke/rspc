@@ -30,6 +30,41 @@ impl std::str::FromStr for SaveMode {
     }
 }
 
+/// A half-open song range whose end defaults to the end of the playlist.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaylistRange {
+    pub start: usize,
+    pub end: Option<usize>,
+}
+impl PlaylistRange {
+    pub(crate) fn validate_remove(self, len: usize) -> Result<Range<usize>> {
+        let end = self.end.unwrap_or(len);
+        ensure!(
+            self.start <= end && end <= len,
+            "the playlist has no such songs"
+        );
+        Ok(self.start..end)
+    }
+    pub(crate) fn validate_move(self, to: usize, len: usize) -> Result<(Range<usize>, usize)> {
+        let end = self.end.unwrap_or(len);
+        ensure!(
+            self.start < end && end <= len && to <= len,
+            "the playlist has no such position"
+        );
+        let range = self.start..end;
+        let to = to.min(len - range.len());
+        Ok((range, to))
+    }
+}
+impl From<Range<usize>> for PlaylistRange {
+    fn from(range: Range<usize>) -> Self {
+        Self {
+            start: range.start,
+            end: Some(range.end),
+        }
+    }
+}
+
 /// Positions count the songs that rspc shows.
 #[derive(Clone, Debug)]
 pub enum PlaylistEdit {
@@ -38,9 +73,9 @@ pub enum PlaylistEdit {
         /// Behind the last song if there is none.
         position: Option<usize>,
     },
-    Remove(Range<usize>),
+    Remove(PlaylistRange),
     Move {
-        songs: Range<usize>,
+        songs: PlaylistRange,
         to: usize,
     },
     Clear,
@@ -92,34 +127,9 @@ impl Catalog {
     }
 
     pub async fn edit_playlist(self: &Arc<Self>, name: &str, edit: PlaylistEdit) -> Result<()> {
-        let len = match edit {
-            PlaylistEdit::Remove(_) | PlaylistEdit::Move { .. } => {
-                self.playlist_tracks(name).await?.len()
-            }
-            _ => 0,
-        };
-        let edit = match edit {
-            PlaylistEdit::Remove(songs) => {
-                ensure!(
-                    songs.start <= songs.end && songs.end <= len,
-                    "the playlist has no such songs"
-                );
-                PlaylistEdit::Remove(songs)
-            }
-            PlaylistEdit::Move { songs, to } => {
-                ensure!(
-                    songs.start < songs.end && songs.end <= len && to <= len,
-                    "the playlist has no such position"
-                );
-                let to = to.min(len - songs.len());
-                PlaylistEdit::Move { songs, to }
-            }
-            PlaylistEdit::Rename(new) => {
-                ensure!(!new.is_empty(), "empty playlist name");
-                PlaylistEdit::Rename(new)
-            }
-            edit => edit,
-        };
+        if let PlaylistEdit::Rename(new) = &edit {
+            ensure!(!new.is_empty(), "empty playlist name");
+        }
         match name.strip_prefix(local::PLAYLISTS) {
             Some(name) => self.local.edit_playlist(name, edit).await,
             None => self.edit_on_spotify(name, edit).await,
@@ -149,15 +159,15 @@ impl Catalog {
             }
             PlaylistEdit::Remove(songs) => {
                 let rows = self.rows(&id).await?;
-                let songs = rows.get(songs).context("the playlist has no such songs")?;
+                let songs = songs.validate_remove(rows.len())?;
                 PlaylistChange::Remove {
-                    entries: entries(songs),
+                    entries: entries(&rows[songs]),
                 }
             }
             PlaylistEdit::Move { songs, to } => {
                 let mut rows = self.rows(&id).await?;
+                let (songs, to) = songs.validate_move(to, rows.len())?;
                 let end = end(&rows);
-                ensure!(songs.end <= rows.len(), "the playlist has no such songs");
                 let moved: Vec<_> = rows.drain(songs).collect();
                 let to = match rows.get(to) {
                     // Spotify counts the position after taking the songs out.

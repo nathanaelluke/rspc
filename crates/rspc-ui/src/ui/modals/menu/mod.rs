@@ -29,14 +29,12 @@ use crate::{
         macros::{modal, status_error, status_info, status_warn},
         mpd_client_ext::{Enqueue, MpdClientExt as _},
     },
-    ui::modals::{
-        confirm_modal::{Action, ConfirmModal},
-        menu::select_section::SelectSection,
-    },
+    ui::modals::confirm_modal::{Action, ConfirmModal},
 };
 
 mod input_section;
 mod library;
+pub(crate) use library::LibraryData;
 pub use library::{
     add_saved_library_actions, add_song_collection_actions, add_to_liked_songs,
     remove_from_liked_songs, update_selected_liked_songs,
@@ -45,7 +43,6 @@ mod list_section;
 pub mod modal;
 mod multi_action_section;
 mod rows;
-mod select_section;
 
 pub fn song_sort_modal<'a>(context: String, ctx: &Ctx) -> MenuModal<'a> {
     use crate::config::sort_mode::{SongSort, SongSortKey};
@@ -102,7 +99,6 @@ trait Section {
 #[derive(Debug)]
 enum SectionType<'a> {
     Menu(ListSection),
-    Select(SelectSection),
     Multi(MultiActionSection<'a>),
     Input(InputSection<'a>),
 }
@@ -113,7 +109,6 @@ impl<'a> Deref for SectionType<'a> {
     fn deref(&self) -> &Self::Target {
         match self {
             SectionType::Menu(s) => s,
-            SectionType::Select(s) => s,
             SectionType::Multi(s) => s,
             SectionType::Input(s) => s,
         }
@@ -124,7 +119,6 @@ impl DerefMut for SectionType<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             SectionType::Menu(s) => s,
-            SectionType::Select(s) => s,
             SectionType::Multi(s) => s,
             SectionType::Input(s) => s,
         }
@@ -171,13 +165,13 @@ pub fn create_rating_modal<'a>(
 
             Some(section)
         })
-        .select_section(ctx, move |mut section| {
+        .list_section(ctx, move |mut section| {
             if values.is_empty() {
                 return None;
             }
 
             for i in values {
-                section.add_item(i.to_string());
+                section.add_choice(i.to_string());
             }
 
             section.action(move |ctx, value| {
@@ -324,7 +318,7 @@ fn create_save_modal<'a>(
                 }
             }))
         })
-        .select_section(ctx, move |mut sect| {
+        .list_section(ctx, move |mut sect| {
             sect.action(move |ctx, playlist_name| {
                 add_to_playlist_or_show_modal(
                     playlist_name,
@@ -335,7 +329,7 @@ fn create_save_modal<'a>(
                 Ok(())
             });
             for playlist in playlists {
-                sect.add_item(playlist);
+                sect.add_choice(playlist);
             }
             sect.add_max_height(MAX_PLAYLIST_ROWS);
             Some(sect)
@@ -501,9 +495,9 @@ fn create_delete_modal<'a>(
     ctx: &Ctx,
 ) -> MenuModal<'a> {
     MenuModal::new(ctx)
-        .select_section(ctx, move |mut sect| {
+        .list_section(ctx, move |mut sect| {
             for playlist in playlists {
-                sect.add_item(playlist);
+                sect.add_choice(playlist);
             }
             sect.add_max_height(MAX_PLAYLIST_ROWS);
             sect.action(move |ctx, playlist| {

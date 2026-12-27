@@ -114,10 +114,21 @@ impl Catalog {
         library.saved.extend(local.iter().cloned());
         let user = crate::spotify::discover::username().await.map(Some);
         let user = unwrap_or_log("user name", user);
-        for playlist in unwrap_or_log("playlists", playlists) {
-            let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
-            let list = SongList::Playlist(playlist.id.clone());
-            let tracks = unwrap_or_log("playlist", self.songs(&list).await);
+        use futures::StreamExt as _;
+        let playlists: Vec<_> = futures::stream::iter(unwrap_or_log("playlists", playlists))
+            .map(|playlist| {
+                let catalog = Arc::clone(self);
+                let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
+                async move {
+                    let list = SongList::Playlist(playlist.id.clone());
+                    let tracks = unwrap_or_log("playlist", catalog.songs(&list).await);
+                    (playlist.id, own, tracks)
+                }
+            })
+            .buffered(4)
+            .collect()
+            .await;
+        for (id, own, tracks) in playlists {
             if tracks.is_empty() {
                 continue;
             }
@@ -125,7 +136,7 @@ impl Catalog {
                 .iter()
                 .filter_map(|track| Some(song_key(&track.name, track.artists.first()?)))
                 .collect();
-            library.playlists.push((playlist.id, keys));
+            library.playlists.push((id, keys));
             if own {
                 library.saved.extend(tracks.iter().cloned());
             } else {

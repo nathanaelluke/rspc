@@ -17,10 +17,7 @@ struct Played {
 }
 
 fn read(file: &Path) -> Vec<Played> {
-    std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::paths::read_json_or_default(file)
 }
 
 impl Recent {

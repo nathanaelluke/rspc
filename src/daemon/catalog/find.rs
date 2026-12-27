@@ -133,7 +133,8 @@ impl Catalog {
 
     pub async fn tags(self: &Arc<Self>, tag: &str, query: &str) -> Result<Vec<String>> {
         let filters = filter::parse(query)?;
-        let (spotify, local) = tokio::join!(self.spotify_tags(tag, query), self.local.all());
+        let (spotify, local) =
+            tokio::join!(self.spotify_tags(tag, query, &filters), self.local.all());
         let spotify = match spotify {
             Err(error) if local.is_ok() => {
                 self.report_partial(&error);
@@ -153,22 +154,26 @@ impl Catalog {
         self: &Arc<Self>,
         tag: &str,
         query: &str,
+        filters: &[Predicate],
     ) -> Result<Vec<String>> {
         let key = (tag.to_owned(), query.to_owned());
         let values = async {
-            let values = self.collect_tags(tag, query).await?;
+            let values = self.collect_tags(tag, filters).await?;
             Ok(values.into_iter().collect())
         };
         self.views.tags.get_or_prepare(&key, values.boxed()).await
     }
-    async fn collect_tags(self: &Arc<Self>, tag: &str, query: &str) -> Result<BTreeSet<String>> {
-        let filters = filter::parse(query)?;
+    async fn collect_tags(
+        self: &Arc<Self>,
+        tag: &str,
+        filters: &[Predicate],
+    ) -> Result<BTreeSet<String>> {
         let tag = tag.to_lowercase();
         // Only MPD has genres and others such as the composer.
         if !filter::SPOTIFY_TAGS.contains(&tag.as_str()) {
             return Ok(BTreeSet::new());
         }
-        let albums = match (tag.as_str(), filters.as_slice()) {
+        let albums = match (tag.as_str(), filters) {
             ("artist", []) => {
                 let artists = self.artists().await?;
                 return Ok(artists.into_iter().map(|artist| artist.name).collect());
@@ -183,7 +188,7 @@ impl Catalog {
                 self.saved_albums_by(&by.value).await?
             }
             _ => {
-                let tracks = self.find(query, false).await?;
+                let tracks = self.spotify_find(filters, false).await?;
                 let values = tracks.iter().flat_map(|track| filter::values(track, &tag));
                 return Ok(values.collect());
             }

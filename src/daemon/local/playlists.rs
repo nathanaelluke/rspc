@@ -40,11 +40,17 @@ impl Library {
                     position.unwrap_or_default()
                 )
             }
-            PlaylistEdit::Remove(songs) if songs.is_empty() => return Ok(()),
             PlaylistEdit::Remove(songs) => {
+                let len = self.playlist(name).await?.len();
+                let songs = songs.validate_remove(len)?;
+                if songs.is_empty() {
+                    return Ok(());
+                }
                 format!("playlistdelete {playlist} {}:{}", songs.start, songs.end)
             }
             PlaylistEdit::Move { songs, to } => {
+                let len = self.playlist(name).await?.len();
+                let (songs, to) = songs.validate_move(to, len)?;
                 format!("playlistmove {playlist} {}:{} {to}", songs.start, songs.end)
             }
             PlaylistEdit::Clear => format!("playlistclear {playlist}"),
@@ -54,7 +60,7 @@ impl Library {
             }
             PlaylistEdit::Delete => format!("rm {playlist}"),
         };
-        self.request(&command).await?;
+        self.write(&command).await?;
         Ok(())
     }
 
@@ -87,9 +93,19 @@ impl Library {
             }
             return self.replace_playlist(&playlist, files).await;
         }
-        for file in files {
-            let command = format!("playlistadd {playlist} {file}");
-            self.request(&command).await?;
+        match files.as_slice() {
+            [] => {}
+            [file] => {
+                self.write(&format!("playlistadd {playlist} {file}"))
+                    .await?;
+            }
+            files => {
+                let commands: Vec<_> = files
+                    .iter()
+                    .map(|file| format!("playlistadd {playlist} {file}"))
+                    .collect();
+                self.write_batch(&commands).await?;
+            }
         }
         Ok(())
     }

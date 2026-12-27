@@ -227,7 +227,7 @@ async fn reads_reconnect_but_writes_are_not_replayed() {
     *library.wire.lock().await = Some(Wire::new(Box::new(client)));
     assert!(
         library
-            .request("playlistadd \"mix\" \"fixture.flac\"")
+            .write("playlistadd \"mix\" \"fixture.flac\"")
             .await
             .unwrap_err()
             .to_string()
@@ -249,7 +249,7 @@ async fn reads_reconnect_but_writes_are_not_replayed() {
         vec![("playlistadd \"mix\" \"fixture.flac\"", "OK\n")],
     );
     library
-        .request("playlistadd \"mix\" \"fixture.flac\"")
+        .write("playlistadd \"mix\" \"fixture.flac\"")
         .await
         .unwrap();
     server.await.unwrap();

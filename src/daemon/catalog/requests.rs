@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// How long to send nothing after Spotify refused a request as one too many.
@@ -30,10 +30,12 @@ const MAX_ITEMS: usize = 100_000;
 /// Spreads requests out and lets those go first that the user waits for.
 pub(super) struct Pace {
     pub(super) slots: Semaphore,
+    slots_freed: Notify,
     /// For GX, which makes many small requests in the background.
     discovery: Semaphore,
     /// Requests that the user waits for.
     pub(super) foreground: AtomicUsize,
+    foreground_done: Notify,
     pub(super) next_background: tokio::sync::Mutex<Instant>,
     paused_until: parking_lot::Mutex<Option<Instant>>,
 }
@@ -41,20 +43,35 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(4),
+            slots_freed: Notify::new(),
             discovery: Semaphore::new(8),
             foreground: AtomicUsize::new(0),
+            foreground_done: Notify::new(),
             next_background: tokio::sync::Mutex::new(Instant::now()),
             paused_until: parking_lot::Mutex::new(None),
         }
     }
 }
 
+/// Holds one request slot and wakes waiting background work when released.
+pub(super) struct Permit<'a> {
+    _slot: SemaphorePermit<'a>,
+    freed: &'a Notify,
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.freed.notify_waiters();
+    }
+}
+
 /// While this exists, background requests wait.
-pub(super) struct ForegroundRequest<'a>(Option<&'a AtomicUsize>);
+pub(super) struct ForegroundRequest<'a>(Option<&'a Pace>);
 impl Drop for ForegroundRequest<'_> {
     fn drop(&mut self) {
-        if let Some(active) = self.0 {
-            active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(pace) = self.0
+            && pace.foreground.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            pace.foreground_done.notify_waiters();
         }
     }
 }
@@ -65,7 +82,7 @@ impl Pace {
             return ForegroundRequest(None);
         }
         self.foreground.fetch_add(1, Ordering::Relaxed);
-        ForegroundRequest(Some(&self.foreground))
+        ForegroundRequest(Some(self))
     }
     pub(super) fn is_paused(&self) -> bool {
         self.paused_until
@@ -96,57 +113,84 @@ impl Pace {
         }
     }
 
-    pub(super) async fn permit(&self) -> Result<SemaphorePermit<'_>> {
+    async fn wait_for_foreground(&self) {
+        while self.foreground.load(Ordering::Relaxed) > 0 {
+            let notified = self.foreground_done.notified();
+            if self.foreground.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) async fn permit(&self) -> Result<Permit<'_>> {
         if !background::is_background() {
-            return Ok(self.slots.acquire().await?);
+            return Ok(Permit {
+                _slot: self.slots.acquire().await?,
+                freed: &self.slots_freed,
+            });
         }
         loop {
             ensure!(
                 background::has_budget(),
                 "nothing more is loaded in advance for now"
             );
-            if let Some(permit) = self.background_permit().await {
-                return Ok(permit);
+            self.wait_for_foreground().await;
+            let freed = self.slots_freed.notified();
+            if self.foreground.load(Ordering::Relaxed) > 0 {
+                continue;
             }
-        }
-    }
-    /// Returns `None` after waiting, because priorities may have changed.
-    async fn background_permit(&self) -> Option<SemaphorePermit<'_>> {
-        const RETRY: Duration = Duration::from_millis(25);
-        let busy = || self.foreground.load(Ordering::Relaxed) > 0;
-        let wait = 'wait: {
-            if busy() {
-                break 'wait RETRY;
-            }
-            let Ok(permit) = self.slots.try_acquire() else {
-                break 'wait RETRY;
+            // Acquire 2 permits and release 1 immediately so 1 slot always stays
+            // free for the user without queueing foreground work behind us.
+            let Ok(mut pair) = self.slots.try_acquire_many(2) else {
+                freed.await;
+                continue;
             };
-            // Keep one slot free for the user.
-            if self.slots.available_permits() == 0 {
-                break 'wait RETRY;
+            let slot = pair.split(1).expect("acquired two permits");
+            drop(pair);
+            let delay = {
+                let mut next = self.next_background.lock().await;
+                let now = Instant::now();
+                if self.foreground.load(Ordering::Relaxed) > 0 {
+                    drop(slot);
+                    self.slots_freed.notify_waiters();
+                    continue;
+                }
+                if *next > now {
+                    Some(*next - now)
+                } else {
+                    *next = now + BACKGROUND_INTERVAL;
+                    None
+                }
+            };
+            if let Some(delay) = delay {
+                drop(slot);
+                self.slots_freed.notify_waiters();
+                tokio::time::sleep(delay).await;
+                continue;
             }
-            let mut next = self.next_background.lock().await;
-            let now = Instant::now();
-            if busy() {
-                break 'wait RETRY;
-            }
-            if *next > now {
-                break 'wait *next - now;
-            }
-            *next = now + BACKGROUND_INTERVAL;
             background::spend_request();
-            return Some(permit);
-        };
-        tokio::time::sleep(wait).await;
-        None
+            return Ok(Permit {
+                _slot: slot,
+                freed: &self.slots_freed,
+            });
+        }
     }
 
     /// Make a request for GX when nobody waits for another one.
     pub(super) async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
         let _permit = self.discovery.acquire().await?;
-        while self.foreground.load(Ordering::Relaxed) > 0 || self.slots.available_permits() < 2 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        loop {
+            self.wait_for_foreground().await;
+            let freed = self.slots_freed.notified();
+            if self.foreground.load(Ordering::Relaxed) > 0 {
+                continue;
+            }
+            if self.slots.available_permits() >= 2 {
+                break;
+            }
+            freed.await;
         }
         self.check()?;
         let result = tokio::time::timeout(Duration::from_secs(20), request)

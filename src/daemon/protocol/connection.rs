@@ -154,8 +154,18 @@ pub(super) async fn run_list(
                 return Ok(true);
             }
         };
-        if args[0] == "close" {
-            return Ok(false);
+        match args[0].as_str() {
+            "close" => return Ok(false),
+            "idle" | "noidle" | "rspc_shutdown" => {
+                let error = anyhow::Error::from(super::CommandError::argument(
+                    "command cannot be used inside a command list",
+                ));
+                write
+                    .write_all(failure(&args[0], index, &error).as_bytes())
+                    .await?;
+                return Ok(true);
+            }
+            _ => {}
         }
         match client.execute(engine, args).await {
             Ok(reply) => {

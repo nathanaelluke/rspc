@@ -20,6 +20,38 @@ pub fn cache() -> PathBuf {
 pub fn state() -> PathBuf {
     xdg("XDG_STATE_HOME", ".local/state").join("rspc")
 }
+pub fn runtime(demo: bool) -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| state().join("run"));
+    base.join(if demo { "rspc-demo" } else { "rspc" })
+}
+pub fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    anyhow::ensure!(
+        meta.is_file() && meta.uid() == uid,
+        "Invalid private file ownership or type"
+    );
+    anyhow::ensure!(meta.len() <= max_bytes as u64, "Private file is too large");
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= max_bytes, "Private file is too large");
+    Ok(bytes)
+}
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)

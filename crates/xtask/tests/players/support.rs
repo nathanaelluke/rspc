@@ -242,6 +242,42 @@ impl Harness {
     pub fn doctor(&self) -> Result<String> {
         self.raw("rspc_diagnostics")
     }
+    pub fn selection_info(&self, kind: &str, value: &str) -> Result<Vec<(String, String)>> {
+        let reply = self.raw(&format!(
+            "rspc_selection_info {} {}",
+            quote(kind),
+            quote(value)
+        ))?;
+        let json = reply
+            .trim()
+            .strip_prefix("selection_info: ")
+            .context("missing selection_info prefix")?;
+        Ok(serde_json::from_str(json)?)
+    }
+    pub fn write_demo_queue(&self, tracks: &[(&str, &str)]) -> Result<()> {
+        let queue = self.path("state/rspc/demo-queue.json");
+        fs::create_dir_all(queue.parent().context("queue parent")?)?;
+        let entries: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, (uri, name))| {
+                json!({
+                    "id": index + 1,
+                    "track": {"uri": uri, "name": name, "duration_ms": 180000}
+                })
+            })
+            .collect();
+        fs::write(
+            &queue,
+            serde_json::to_vec(&json!({
+                "entries": entries,
+                "next_id": tracks.len(),
+                "version": 1,
+                "current": null
+            }))?,
+        )?;
+        Ok(())
+    }
     pub fn spotify(&self) -> Value {
         fs::read(self.path("state/rspc/soloist/fixture-state.json"))
             .ok()

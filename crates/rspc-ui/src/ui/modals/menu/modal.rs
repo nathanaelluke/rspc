@@ -28,7 +28,7 @@ use crate::{
     ui::{
         FILTER_PREFIX,
         input::{BufferId, InputResultEvent},
-        modals::{Modal, menu::select_section::SelectSection},
+        modals::Modal,
     },
 };
 
@@ -282,10 +282,7 @@ impl Modal for MenuModal<'_> {
         if id != super::library::QUERY_ID {
             return Ok(());
         }
-        let MpdQueryResult::Any(data) = data else {
-            return Ok(());
-        };
-        let Some(data) = data.downcast_mut::<super::library::LibraryData>() else {
+        let MpdQueryResult::LibraryMenu(data) = data else {
             return Ok(());
         };
         if data.modal != self.id {
@@ -532,24 +529,6 @@ impl<'a> MenuModal<'a> {
         self
     }
 
-    pub fn select_section(
-        mut self,
-        ctx: &Ctx,
-        cb: impl FnOnce(SelectSection) -> Option<SelectSection>,
-    ) -> Self {
-        let section = SelectSection::new(ctx.config.theme.current_item_style);
-        let section = cb(section);
-        if let Some(mut section) = section {
-            section
-                .rows
-                .state
-                .set_content_len(Some(section.items.len()));
-            self.sections.push(SectionType::Select(section));
-            self.areas.push(Rect::default());
-        }
-        self
-    }
-
     fn next(&mut self) {
         if self.sections.is_empty() {
             return;
@@ -638,7 +617,7 @@ mod tests {
 
         let mut modal = MenuModal::new(&ctx)
             .input_section(&ctx, "New playlist", |section| Some(section))
-            .select_section(&ctx, Some)
+            .list_section(&ctx, Some)
             .list_section(&ctx, |section| Some(section.item("Cancel", |_| Ok(()))))
             .build();
         let mut down = ActionEvent::from(Arc::new(vec![CommonAction::Down.into()]));
@@ -656,9 +635,9 @@ mod tests {
         use std::sync::Arc;
 
         let mut modal = MenuModal::new(&ctx)
-            .select_section(&ctx, Some)
+            .list_section(&ctx, Some)
             .list_section(&ctx, |section| Some(section.item("Cancel", |_| Ok(()))))
-            .select_section(&ctx, Some)
+            .list_section(&ctx, Some)
             .build();
         for action in [CommonAction::Bottom, CommonAction::Top] {
             let mut event = ActionEvent::from(Arc::new(vec![action.into()]));

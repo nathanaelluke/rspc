@@ -275,7 +275,7 @@ fn between_neighbors(
     let (mut sum, mut at) = (0.0, [0.0, 0.0]);
     for (similarity, place) in near {
         // Ignore distant neighbors, which would place songs between the clusters.
-        let weight = (similarity / best).powi(12);
+        let weight = (similarity.max(0.0) / best).powi(12);
         sum += weight;
         at[0] += place[0] * weight;
         at[1] += place[1] * weight;

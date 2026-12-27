@@ -67,7 +67,7 @@ mod shared {
 /// Increase this when stored positions or metadata become incompatible.
 const STORE_VERSION: u32 = 2;
 /// Recommendation responses to keep.
-const MAX_RECOMMENDATIONS: usize = 400;
+pub(super) const MAX_RECOMMENDATIONS: usize = 400;
 /// Weight of related artists compared to the song's own artists.
 const RELATED_WEIGHT: f32 = 0.35;
 /// Weights of the link types. Tuned by hiding parts of playlists and measuring

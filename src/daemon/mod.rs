@@ -97,13 +97,13 @@ const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
 fn format_log(
     writer: &mut dyn std::io::Write,
-    _now: &mut flexi_logger::DeferredNow,
+    now: &mut flexi_logger::DeferredNow,
     record: &log::Record,
 ) -> std::io::Result<()> {
     write!(
         writer,
         "{} [{}] {}: {}",
-        chrono::Utc::now().to_rfc3339(),
+        now.now_utc_owned().to_rfc3339(),
         record.level(),
         record.target(),
         record.args()

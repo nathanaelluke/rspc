@@ -96,16 +96,25 @@ impl CollectionKind {
 }
 
 /// Unique URIs, which must all be of this type.
-fn distinct<'a>(uris: &'a [String], kind: &str) -> anyhow::Result<HashSet<&'a str>> {
-    let prefix = format!("spotify:{kind}:");
+fn distinct(uris: &[String], kind: CollectionKind) -> anyhow::Result<HashSet<&str>> {
+    let name = kind.name();
+    let prefix = format!("spotify:{name}:");
+    let invalid = match kind {
+        CollectionKind::Track => NOT_LIKABLE,
+        CollectionKind::Album | CollectionKind::Artist => "Select a Spotify album or artist",
+    };
     let mut unique = HashSet::new();
     for uri in uris {
-        let id = uri.strip_prefix(&prefix).context(NOT_LIKABLE)?;
+        let id = uri.strip_prefix(&prefix).context(invalid)?;
         librespot_core::SpotifyId::from_base62(id)
-            .with_context(|| format!("Invalid Spotify {kind} ID"))?;
+            .with_context(|| format!("Invalid Spotify {name} ID"))?;
         unique.insert(uri.as_str());
     }
-    anyhow::ensure!(!unique.is_empty(), "No songs selected");
+    let empty = match kind {
+        CollectionKind::Track => "No songs selected",
+        CollectionKind::Album | CollectionKind::Artist => "No album or artist selected",
+    };
+    anyhow::ensure!(!unique.is_empty(), "{empty}");
     Ok(unique)
 }
 
@@ -115,7 +124,7 @@ async fn update_items(
     kind: CollectionKind,
     edit: CollectionEdit,
 ) -> anyhow::Result<(usize, usize)> {
-    let mut unique = distinct(uris, kind.name())?;
+    let mut unique = distinct(uris, kind)?;
 
     let _write = client.collections.writes.lock().await;
     let existing = load(client, kind.set()).await?;

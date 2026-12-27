@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     mpd::commands::{
         Song, State,
-        gx::{GxPick, GxRegion, GxStar},
+        gx::{GxMap, GxPick, GxRegion, GxStar},
     },
     shared::events::ClientRequest,
     tests::fixtures::{client_request_channel, ctx},
@@ -76,10 +76,9 @@ fn test_map() -> GxMap {
 fn pane(ctx: &mut Ctx) -> GxPane {
     ctx.supported_commands.insert("rspc_gx".into());
     let mut pane = GxPane::new(ctx);
-    let any = |data| MpdQueryResult::Any(data);
-    pane.on_query_finished(SESSION, any(Box::new(session())), true, ctx)
+    pane.on_query_finished(SESSION, MpdQueryResult::GxSession(session()), true, ctx)
         .expect("session");
-    pane.on_query_finished(MAP, any(Box::new(test_map())), true, ctx)
+    pane.on_query_finished(MAP, MpdQueryResult::GxMap(test_map()), true, ctx)
         .expect("stars");
     pane
 }
@@ -185,7 +184,7 @@ fn input_problem_is_shown_only_for_the_latest_change(
             inputs: [("released".to_owned(), text.to_owned())].into(),
             ..GxSession::default()
         };
-        let data = MpdQueryResult::Any(Box::new(session));
+        let data = MpdQueryResult::GxSession(session);
         pane.on_query_finished(SESSION, data, true, &ctx)
             .expect("session");
     };
@@ -307,6 +306,7 @@ fn view_can_be_switched(mut ctx: Ctx) {
 fn clicking_a_region_name_fills_the_matching_box(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
+    draw(&mut pane, (160, 40), &ctx);
     pane.view = View::Released;
     draw(&mut pane, (160, 40), &ctx);
     // The stars fly to their places first, and names wait for that.
@@ -389,13 +389,8 @@ fn text_is_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Requests)
     ctx.input.set_buffer(" jazz ".into(), buffer);
 
     // News from the player must not replace what is being typed.
-    pane.on_query_finished(
-        SESSION,
-        MpdQueryResult::Any(Box::new(session())),
-        true,
-        &ctx,
-    )
-    .expect("session");
+    pane.on_query_finished(SESSION, MpdQueryResult::GxSession(session()), true, &ctx)
+        .expect("session");
     assert_eq!(ctx.input.value(buffer), " jazz ");
     assert_eq!(commands(&client_request_channel), 0);
 
@@ -455,7 +450,7 @@ fn draw_session(
 
 #[test]
 fn small_and_empty_maps_can_be_drawn() {
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     let nameless = GxMap {
         regions: std::collections::HashMap::new(),
         ..test_map()
@@ -481,7 +476,7 @@ fn marker_of_the_current_song_is_clickable_at_every_angle() {
     }
     // All neighboring stars have the other genre.
     data.stars[7].regions[0] = Some(1);
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     map.load(data);
     let start = Instant::now();
     let mut positions = std::collections::HashSet::new();
@@ -502,7 +497,7 @@ fn marker_of_the_current_song_is_clickable_at_every_angle() {
 
 #[test]
 fn hidden_or_replaced_maps_drop_click_targets() {
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     map.load(test_map());
     let now = Instant::now();
     draw_map(&mut map, (80, 30), now, false);
@@ -523,7 +518,7 @@ fn hidden_or_replaced_maps_drop_click_targets() {
 
 #[test]
 fn galaxy_rotates_only_during_playback() {
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     map.load(test_map());
     let start = Instant::now();
     let mut render = |after, rotating| {
@@ -544,7 +539,7 @@ fn galaxy_rotates_only_during_playback() {
 fn loading_animation_runs_until_a_map_or_problem_arrives() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     let mut nothing = GxSession::default();
     let (again, first) = draw_session(&mut map, &nothing, (80, 30), at(0), false);
     assert!(again.is_some());
@@ -562,7 +557,7 @@ fn loading_animation_runs_until_a_map_or_problem_arrives() {
     assert!(steps.ends_with(&[true]));
 
     // There is nothing to wait for when it went wrong.
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     draw_session(&mut map, &nothing, (80, 30), at(0), false);
     nothing.problem = Some("no songs".into());
     let (again, lines) = draw_session(&mut map, &nothing, (80, 30), at(100), false);
@@ -584,7 +579,7 @@ fn galaxy_is_animated_during_a_search() {
         ..session()
     };
     for rotating in [false, true] {
-        let mut map = Map::new();
+        let mut map = Map::new(View::Genre);
         map.load(test_map());
         let usual = draw_map(&mut map, (80, 30), at(0), rotating).0;
         let mut pictures = Vec::new();
@@ -641,7 +636,7 @@ fn measure_galaxy_frames() {
             s
         })
         .collect();
-    let mut map = Map::new();
+    let mut map = Map::new(View::Genre);
     map.load(data);
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = ratatui::buffer::Buffer::empty(area);
@@ -696,9 +691,7 @@ fn config_sets_view_song_count_and_rotation(mut ctx: Ctx) {
     let text = draw(&mut pane, (160, 40), &ctx).join("\n");
     assert!(text.contains("Map             :  Released"), "{text}");
     assert!(text.contains("Songs           :  <12>"), "{text}");
-    // Once the stars have come together, nothing moves.
-    pane.map.advance_clock(Duration::from_millis(900));
-    draw(&mut pane, (160, 40), &ctx);
+    // With rotation_speed 0 and the map already in its configured view, nothing moves.
     pane.next_frame = None;
     draw(&mut pane, (160, 40), &ctx);
     assert!(

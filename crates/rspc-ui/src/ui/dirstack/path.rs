@@ -6,10 +6,6 @@ impl Path {
         Self(Vec::new())
     }
 
-    pub fn push(&mut self, segment: impl Into<String>) {
-        self.0.push(segment.into());
-    }
-
     pub fn pop(&mut self) -> Option<String> {
         self.0.pop()
     }

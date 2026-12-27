@@ -24,11 +24,17 @@ pub struct VibeText {
 const NAMES_WITH_COMMAS: &[&str] = &[
     "black country, new road",
     "blood, sweat and tears",
+    "blood, sweat & tears",
     "crosby, stills and nash",
+    "crosby, stills & nash",
     "crosby, stills, nash and young",
+    "crosby, stills, nash & young",
     "earth, wind and fire",
+    "earth, wind & fire",
     "emerson, lake and palmer",
+    "emerson, lake & palmer",
     "peter, paul and mary",
+    "peter, paul & mary",
     "tyler, the creator",
 ];
 
@@ -186,8 +192,7 @@ fn take(text: &mut String, phrases: &[&str]) -> bool {
 fn name_with_commas(text: &str) -> Option<usize> {
     NAMES_WITH_COMMAS
         .iter()
-        .flat_map(|name| [(*name).to_owned(), name.replace(" and ", " & ")])
-        .find(|name| text.starts_with(name.as_str()))
+        .find(|&&name| text.starts_with(name))
         .map(|name| name.len())
 }
 

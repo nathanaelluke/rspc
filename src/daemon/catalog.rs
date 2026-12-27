@@ -25,7 +25,7 @@ mod views;
 
 pub use folder::{Contents, Folder};
 pub use gx::{GxLibrary, Played};
-pub use playlists::{PlaylistEdit, SaveMode};
+pub use playlists::{PlaylistEdit, PlaylistRange, SaveMode};
 pub use selection::SelectionKind;
 
 use self::{

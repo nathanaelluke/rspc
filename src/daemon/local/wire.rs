@@ -118,7 +118,19 @@ impl Wire {
             .any(|line| line.strip_prefix("partition: ") == Some(PARTITION)))
     }
     pub(super) async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
-        ensure!(!command.contains(['\n', '\r', '\0']), "invalid MPD command");
+        self.send_lines(std::slice::from_ref(&command)).await
+    }
+    pub(super) async fn command_list(&mut self, commands: &[String]) -> Result<Vec<u8>> {
+        let mut lines = Vec::with_capacity(commands.len() + 2);
+        lines.push("command_list_begin");
+        lines.extend(commands.iter().map(String::as_str));
+        lines.push("command_list_end");
+        self.send_lines(&lines).await
+    }
+    async fn send_lines(&mut self, lines: &[&str]) -> Result<Vec<u8>> {
+        for line in lines {
+            ensure!(!line.contains(['\n', '\r', '\0']), "invalid MPD command");
+        }
         if !self.synchronized {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -128,8 +140,10 @@ impl Wire {
         }
         self.synchronized = false;
         let result = tokio::time::timeout(Duration::from_secs(12), async {
-            self.stream.write_all(command.as_bytes()).await?;
-            self.stream.write_all(b"\n").await?;
+            for line in lines {
+                self.stream.write_all(line.as_bytes()).await?;
+                self.stream.write_all(b"\n").await?;
+            }
             self.stream.flush().await?;
             self.response().await
         })
@@ -252,11 +266,20 @@ pub(super) fn status_volume(status: &HashMap<String, String>) -> Option<u8> {
         .map(|value| value.min(100))
 }
 pub(super) fn outputs(bytes: &[u8]) -> Vec<HashMap<String, String>> {
-    String::from_utf8_lossy(bytes)
-        .split("outputid: ")
-        .skip(1)
-        .map(|record| fields(format!("outputid: {record}").as_bytes()))
-        .collect()
+    let text = String::from_utf8_lossy(bytes);
+    let mut list: Vec<HashMap<String, String>> = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        if key == "outputid" {
+            list.push(HashMap::new());
+        }
+        if let Some(current) = list.last_mut() {
+            current.insert(key.into(), value.into());
+        }
+    }
+    list
 }
 /// The fields that have a place of their own in [`TrackInfo`], or belong to
 /// MPD's queue.

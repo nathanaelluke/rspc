@@ -156,7 +156,11 @@ impl State {
                 (at.elapsed().as_millis() as f64 * self.playback.speed.max(0.0)) as u64
             }))
     }
-    pub fn reserve(&mut self, uri: &str, request: u64) {
+    pub fn reserve(&mut self, uri: &str, request: u64, duration: u64) {
+        self.begin_request(uri, request, duration);
+        self.request.phase = Phase::Reserved;
+    }
+    pub fn begin_request(&mut self, uri: &str, request: u64, duration: u64) {
         self.request.audible = match self.playback.status {
             Status::Loading => self.request.audible,
             status => matches!(status, Status::Playing | Status::Buffering),
@@ -167,6 +171,7 @@ impl State {
         self.request.manual_pause = false;
         self.request.repeated = false;
         self.playback.position = 0;
+        self.playback.duration = duration;
         self.playback.at = Some(Instant::now());
         self.playback.speed = 0.0;
         self.playback.status = Status::Loading;
@@ -289,7 +294,7 @@ impl State {
         if let Some(status) = event["status"].as_str() {
             let status = Status::parse(status);
             self.note_the_end(status, &before, out);
-            if event.get("position").is_none() {
+            if !has_position {
                 if !new_song {
                     self.playback.position = before.position;
                 }

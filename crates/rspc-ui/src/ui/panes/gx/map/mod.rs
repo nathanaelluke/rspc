@@ -193,11 +193,11 @@ struct Markers {
 }
 
 impl Map {
-    pub fn new() -> Self {
+    pub fn new(view: View) -> Self {
         Self {
             version: None,
             data: GxMap::default(),
-            view: View::default(),
+            view,
             stars: Vec::new(),
             regions: Vec::new(),
             projected: Vec::new(),
@@ -372,10 +372,12 @@ impl Map {
         }
         if self.view != scene.view && self.loading_since.is_none() {
             self.view = scene.view;
-            self.transition = Some(Transition {
-                start: scene.now,
-                from: std::mem::take(&mut self.projected),
-            });
+            if !self.projected.is_empty() {
+                self.transition = Some(Transition {
+                    start: scene.now,
+                    from: std::mem::take(&mut self.projected),
+                });
+            }
             self.place_stars();
         }
         self.motion.advance(scene, busy);

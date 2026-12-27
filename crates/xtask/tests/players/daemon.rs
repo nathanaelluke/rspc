@@ -253,19 +253,11 @@ fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
     use TuiStep::{Key, WaitFor};
 
     let mut h = Harness::isolated(true)?;
-    let queue = h.path("state/rspc/demo-queue.json");
-    fs::create_dir_all(queue.parent().unwrap())?;
-    fs::write(
-        &queue,
-        serde_json::to_vec(&json!({
-            "entries": [
-                {"id":1,"track":{"uri":"spotify:track:current-fixture","name":"Current fixture","duration_ms":180000}},
-                {"id":2,"track":{"uri":"spotify:track:selected-fixture","name":"Selected fixture","duration_ms":180000}},
-                {"id":3,"track":{"uri":"spotify:track:demo1","name":"Morning Light","duration_ms":180000}}
-            ],
-            "next_id":3,"version":1,"current":null
-        }))?,
-    )?;
+    h.write_demo_queue(&[
+        ("spotify:track:current-fixture", "Current fixture"),
+        ("spotify:track:selected-fixture", "Selected fixture"),
+        ("spotify:track:demo1", "Morning Light"),
+    ])?;
     h.start()?;
     h.cli(&["play", "0"])?;
     let before = h.status()?["songid"].clone();
@@ -417,18 +409,10 @@ fn local_song_menus_do_not_offer_spotify_library_actions() -> Result<()> {
     use TuiStep::{Key, WaitFor};
 
     let mut h = Harness::isolated(true)?;
-    let queue = h.path("state/rspc/demo-queue.json");
-    fs::create_dir_all(queue.parent().unwrap())?;
-    fs::write(
-        &queue,
-        serde_json::to_vec(&json!({
-            "entries": [
-                {"id":1,"track":{"uri":"spotify:track:demo1","name":"Morning Light","duration_ms":180000}},
-                {"id":2,"track":{"uri":"mpd:local.flac","name":"Local fixture","duration_ms":180000}}
-            ],
-            "next_id":2,"version":1,"current":null
-        }))?,
-    )?;
+    h.write_demo_queue(&[
+        ("spotify:track:demo1", "Morning Light"),
+        ("mpd:local.flac", "Local fixture"),
+    ])?;
     h.start()?;
     let output = h.tui_steps(&[
         WaitFor(b"Local fixture"),
@@ -667,13 +651,7 @@ fn selection_info_on_every_library_page() -> Result<()> {
         ),
         ("artist", "The Example Ensemble", "Releases"),
     ] {
-        let reply = h.raw(&format!(
-            "rspc_selection_info {} {}",
-            quote(kind),
-            quote(value)
-        ))?;
-        let info: Vec<(String, String)> =
-            serde_json::from_str(reply.trim().strip_prefix("selection_info: ").unwrap())?;
+        let info = h.selection_info(kind, value)?;
         assert!(info.iter().any(|(key, value)| key == field && value == "1"));
     }
     for path in ["Liked Songs", "Albums", "Playlists", "People"] {

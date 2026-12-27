@@ -85,9 +85,7 @@ impl Fixture {
                         let request: Value = serde_json::from_str(&text).unwrap();
                         let name = request["command"].as_str().unwrap();
                         let uri = request["uri"].as_str().unwrap_or_default();
-                        if !matches!(name, "get_state" | "set_volume")
-                            && !name.starts_with("set_")
-                        {
+                        if name != "get_state" && !name.starts_with("set_") {
                             seen.lock().push(format!("{name} {uri}").trim().to_owned());
                         }
                         if name == "get_state" {

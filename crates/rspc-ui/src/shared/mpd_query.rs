@@ -1,4 +1,4 @@
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
 use crossbeam::channel::Sender;
@@ -96,10 +96,20 @@ pub(crate) enum MpdQueryResult {
         offset: usize,
         page: crate::mpd::commands::artist_albums::ArtistAlbumPage,
     },
+    Catalog {
+        modal: crate::shared::id::Id,
+        data: Vec<DirOrSong>,
+        path: Option<Path>,
+    },
     DirOrSong {
         data: Vec<DirOrSong>,
         path: Option<Path>,
     },
+    GxSession(crate::mpd::commands::gx::GxSession),
+    GxMap(crate::mpd::commands::gx::GxMap),
+    LibraryMenu(crate::ui::modals::menu::LibraryData),
+    PlaylistsRefreshed(crate::ui::panes::playlists::Refreshed),
+    None,
     SearchResult {
         request_id: crate::shared::id::Id,
         data: Vec<Song>,
@@ -118,7 +128,6 @@ pub(crate) enum MpdQueryResult {
     Decoders(Vec<Decoder>),
     ExternalCommand(Arc<Vec<String>>, Vec<Song>),
     SongStickers(HashMap<String, HashMap<String, String>>),
-    Any(Box<dyn Any + Send + Sync>),
 }
 
 // Is used as a scheduled function and thus needs the -> Result<()>

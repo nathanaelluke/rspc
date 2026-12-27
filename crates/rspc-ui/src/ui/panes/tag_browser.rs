@@ -143,40 +143,32 @@ impl TagBrowserPane {
                     .map_or("<no album>".to_string(), |v| {
                         v.join(&ctx.config.theme.format_tag_separator).to_string()
                     });
-                let song_date = ctx
-                    .config
-                    .artists
-                    .album_date_tags
-                    .iter()
-                    .find_map(|tag| {
-                        song.metadata
-                            .get(Into::<&'static str>::into(tag))
-                            .map(|v| v.last().to_string())
-                    })
-                    .unwrap_or_else(|| "<no date>".to_string());
+                let song_date = ctx.config.artists.album_date_tags.iter().find_map(|tag| {
+                    song.metadata
+                        .get(Into::<&'static str>::into(tag))
+                        .map(|v| v.last().to_string())
+                });
 
                 (album, song_date)
             })
             .into_iter()
-            .sorted_by(
-                |((album_a, date_a), _), ((album_b, date_b), _)| match sort_mode {
-                    AlbumSortMode::Name => album_a.cmp(album_b).then_with(|| date_a.cmp(date_b)),
-                    AlbumSortMode::Date => date_a.cmp(date_b).then_with(|| album_a.cmp(album_b)),
-                },
-            )
+            .sorted_by(|((album_a, date_a), _), ((album_b, date_b), _)| {
+                cmp_album_key(
+                    sort_mode,
+                    (album_a, date_a.as_deref()),
+                    (album_b, date_b.as_deref()),
+                )
+            })
             .map(|((album, date), mut songs)| {
                 songs.sort_by(|a, b| {
                     a.with_custom_sort(&ctx.config.browser_song_sort)
                         .cmp(&b.with_custom_sort(&ctx.config.browser_song_sort))
                 });
 
-                let name = match display_mode {
-                    AlbumDisplayMode::SplitByDate => {
-                        format!("({date}) {album}")
-                    }
-                    AlbumDisplayMode::NameOnly => album.clone(),
-                };
-                (name, songs)
+                (
+                    format_album_label(display_mode, &album, date.as_deref()),
+                    songs,
+                )
             })
             .fold(Vec::new(), |mut acc, album| {
                 match display_mode {
@@ -481,16 +473,11 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
                 DirOrSong::Dir { name, .. } => match path.as_slice() {
                     [_artist] if paged => artist_pages::list_sources(client, sources)?,
                     [_artist] => album_songs,
-                    [] => client.with_read_timeout(
-                        paged.then_some(std::time::Duration::from_secs(300)),
-                        |client| {
-                            client.find(&[Self::root_tag_filter(
-                                root_tag,
-                                separator.as_deref(),
-                                &name,
-                            )])
-                        },
-                    )?,
+                    [] => client.find(&[Self::root_tag_filter(
+                        root_tag,
+                        separator.as_deref(),
+                        &name,
+                    )])?,
                     _ => Vec::new(),
                 },
                 DirOrSong::Song(song) => vec![song],
@@ -573,6 +560,30 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
                 })
             });
         Ok(())
+    }
+}
+
+pub(super) fn cmp_album_key(
+    sort_mode: AlbumSortMode,
+    (name_a, date_a): (&str, Option<&str>),
+    (name_b, date_b): (&str, Option<&str>),
+) -> std::cmp::Ordering {
+    let date_a = date_a.unwrap_or("<no date>");
+    let date_b = date_b.unwrap_or("<no date>");
+    match sort_mode {
+        AlbumSortMode::Name => name_a.cmp(name_b).then_with(|| date_a.cmp(date_b)),
+        AlbumSortMode::Date => date_a.cmp(date_b).then_with(|| name_a.cmp(name_b)),
+    }
+}
+
+pub(super) fn format_album_label(
+    display_mode: AlbumDisplayMode,
+    name: &str,
+    date: Option<&str>,
+) -> String {
+    match display_mode {
+        AlbumDisplayMode::NameOnly => name.to_owned(),
+        AlbumDisplayMode::SplitByDate => format!("({}) {name}", date.unwrap_or("<no date>")),
     }
 }
 

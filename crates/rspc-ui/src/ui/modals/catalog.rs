@@ -41,7 +41,6 @@ pub struct CatalogModal {
     stack: DirStack<DirOrSong, ListState>,
     browser: Browser<DirOrSong>,
     initialized: bool,
-    response_key: String,
 }
 
 impl CatalogModal {
@@ -52,14 +51,12 @@ impl CatalogModal {
             last_modified: chrono::Utc::now(),
             playlist: false,
         };
-        let id = id::new();
         Self {
-            id,
+            id: id::new(),
             title,
             stack: DirStack::new(vec![root]),
             browser: Browser::new(),
             initialized: false,
-            response_key: format!("catalog:{id:?}"),
         }
     }
 }
@@ -124,15 +121,13 @@ impl Modal for CatalogModal {
         ctx: &Ctx,
     ) -> Result<()> {
         if id == FETCH
-            && let MpdQueryResult::DirOrSong {
+            && let MpdQueryResult::Catalog {
+                modal,
                 data,
                 path: Some(path),
             } = data
+            && *modal == self.id
         {
-            if path.current_dir() != Some(self.response_key.as_str()) {
-                return Ok(());
-            }
-            path.pop();
             self.stack.insert(path.clone(), std::mem::take(data));
             self.fetch_data_internal(ctx)?;
             ctx.render()?;
@@ -191,10 +186,8 @@ impl BrowserPane<DirOrSong> for CatalogModal {
             return Ok(());
         };
         let full_path = full_path.clone();
-        let path: Option<Path> = self.stack.next_path().map(|mut path| {
-            path.push(self.response_key.clone());
-            path
-        });
+        let path: Option<Path> = self.stack.next_path();
+        let modal = self.id;
         let mode = ctx.config.show_playlists_in_browser;
         // Nested catalog modals must not replace each other's queued requests.
         ctx.query().id(FETCH).query(move |client| {
@@ -204,7 +197,7 @@ impl BrowserPane<DirOrSong> for CatalogModal {
                 .into_iter()
                 .filter_map(|entry| entry.into_dir_or_song(mode))
                 .collect();
-            Ok(MpdQueryResult::DirOrSong { data, path })
+            Ok(MpdQueryResult::Catalog { modal, data, path })
         });
         Ok(())
     }
@@ -222,12 +215,13 @@ mod tests {
         let mut second = CatalogModal::new("rspc://catalog/album/second".into(), "Second".into());
         first.stack.enter();
         second.stack.enter();
-        let mut data = MpdQueryResult::DirOrSong {
+        let mut data = MpdQueryResult::Catalog {
+            modal: second.id,
             data: vec![DirOrSong::Song(Song {
                 file: "spotify:track:fixture".into(),
                 ..Default::default()
             })],
-            path: Some(vec!["Second".into(), second.response_key.clone()].into()),
+            path: Some(vec!["Second".into()].into()),
         };
         Modal::on_query_finished(&mut first, FETCH, &mut data, &ctx)
             .expect("ignore another modal's response");

@@ -140,20 +140,7 @@ impl Catalog {
     /// This never loads the songs of an artist, which can take many requests.
     async fn artist_info(self: &Arc<Self>, name: &str) -> Result<Info> {
         let first = self.artist_album_page(name, 0).await?;
-        let total = match first.total {
-            Some(total) => total,
-            None => {
-                let mut releases: HashSet<_> =
-                    first.albums.into_iter().map(|album| album.uri).collect();
-                let mut next = first.next;
-                while let Some(offset) = next {
-                    let page = self.artist_album_page(name, offset).await?;
-                    releases.extend(page.albums.into_iter().map(|album| album.uri));
-                    next = page.next.filter(|next| *next > offset);
-                }
-                releases.len()
-            }
-        };
+        let total = first.total.unwrap_or(first.albums.len());
         let mut info = count(name, "Releases", total);
         if let Some(artist) = self.views.artists.fresh(&name.to_owned()).await {
             let local = self.local.all().await.unwrap_or_default();

@@ -217,22 +217,17 @@ impl Player {
     }
 
     pub(super) fn options(&self) -> Options {
+        let (volume, mpd_volume) = match self.volume_source {
+            VolumeSource::Unknown | VolumeSource::Idle => (None, false),
+            VolumeSource::Restored { level, mpd } => (Some(level), mpd),
+            VolumeSource::Current { mpd, .. } => (Some(self.volume), mpd),
+        };
         Options {
             repeat: self.repeat,
             random: self.random,
             single: self.single,
-            volume: (!matches!(
-                self.volume_source,
-                VolumeSource::Unknown | VolumeSource::Idle
-            ))
-            .then_some(match self.volume_source {
-                VolumeSource::Restored { level, .. } => level,
-                _ => self.volume,
-            }),
-            mpd_volume: matches!(
-                self.volume_source,
-                VolumeSource::Restored { mpd: true, .. } | VolumeSource::Current { mpd: true, .. }
-            ),
+            volume,
+            mpd_volume,
         }
     }
 

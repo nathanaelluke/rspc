@@ -67,15 +67,19 @@ impl<'a> VibeMatcher<'a> {
     }
     /// The mean position of the songs, and the similarity that most of them reach.
     fn find(&self, galaxy: &Galaxy) -> Option<(Position, f32)> {
-        let stars = galaxy.stars.iter();
-        let spots = |wanted: &dyn Fn(&Star) -> bool| -> Vec<&'_ Position> {
-            (stars.clone())
-                .filter(|star| !star.spot.direction.is_empty() && wanted(star))
-                .map(|star| &star.spot)
-                .collect()
-        };
-        let own = spots(&|star| self.by_artist(star));
-        let all = spots(&|star| self.belongs(star));
+        let mut own = Vec::new();
+        let mut all = Vec::new();
+        for star in &galaxy.stars {
+            if star.spot.direction.is_empty() {
+                continue;
+            }
+            if self.by_artist(star) {
+                own.push(&star.spot);
+                all.push(&star.spot);
+            } else if self.songs.is_some_and(|songs| songs.contains(&star.key)) {
+                all.push(&star.spot);
+            }
+        }
         let middle = Position::mean(if own.is_empty() { &all } else { &own }.iter().copied());
         if all.len() < MIN_SONGS {
             return (!own.is_empty()).then_some((middle, f32::INFINITY));

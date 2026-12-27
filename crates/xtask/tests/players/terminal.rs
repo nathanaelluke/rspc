@@ -31,7 +31,7 @@ pub enum TuiStep<'a> {
 }
 
 pub fn contains(bytes: &[u8], needle: &[u8]) -> bool {
-    bytes.windows(needle.len()).any(|window| window == needle)
+    needle.is_empty() || bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 /// Turn the -1 of a failed libc call into an error.
@@ -136,10 +136,11 @@ impl Terminal {
         if contains(output, b"\x1b[>q") {
             self.master.write_all(b"\x1bP>|XTerm(390)\x1b\\")?;
         }
-        // Keyboard protocol, followed by the device attributes.
+        // Keyboard protocol and device attributes.
         if contains(output, b"\x1b[?u") {
-            self.master.write_all(b"\x1b[?0u\x1b[?1;2c")?;
-        } else if contains(output, b"\x1b[c") || contains(output, b"\x1b[0c") {
+            self.master.write_all(b"\x1b[?0u")?;
+        }
+        if contains(output, b"\x1b[c") || contains(output, b"\x1b[0c") {
             self.master.write_all(b"\x1b[?1;2c")?;
         }
         // Cursor position.

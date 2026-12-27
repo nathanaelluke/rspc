@@ -326,7 +326,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                     .query(move |client| {
                         let data: Vec<_> = if is_playlist {
                             client
-                                .list_playlist_info(&next_path.to_string(), None)?
+                                .list_playlist_info(&request_path, None)?
                                 .into_iter()
                                 .map(DirOrSong::Song)
                                 .collect()

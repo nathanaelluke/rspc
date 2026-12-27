@@ -1,16 +1,17 @@
 //! A map with a size limit, which drops what was not used for the longest time.
-use std::{collections::HashMap, hash::Hash, time::Instant};
+use std::{collections::HashMap, hash::Hash};
 
 pub(super) struct Bounded<K, V> {
     entries: HashMap<K, Entry<V>>,
     size: usize,
     max_entries: usize,
     max_size: usize,
+    clock: u64,
 }
 struct Entry<V> {
     value: V,
     size: usize,
-    used: Instant,
+    used: u64,
 }
 
 impl<K: Clone + Eq + Hash, V> Bounded<K, V> {
@@ -20,11 +21,17 @@ impl<K: Clone + Eq + Hash, V> Bounded<K, V> {
             size: 0,
             max_entries,
             max_size,
+            clock: 0,
         }
     }
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
     pub(super) fn get(&mut self, key: &K) -> Option<&mut V> {
+        let used = self.tick();
         let entry = self.entries.get_mut(key)?;
-        entry.used = Instant::now();
+        entry.used = used;
         Some(&mut entry.value)
     }
     /// A value that is larger than the whole map is not kept.
@@ -41,7 +48,7 @@ impl<K: Clone + Eq + Hash, V> Bounded<K, V> {
             self.remove(&oldest);
         }
         self.size += size;
-        let used = Instant::now();
+        let used = self.tick();
         self.entries.insert(key, Entry { value, size, used });
     }
     pub(super) fn remove(&mut self, key: &K) {

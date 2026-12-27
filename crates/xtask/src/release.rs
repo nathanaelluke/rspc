@@ -75,17 +75,43 @@ pub fn cask(
 ) -> Result<()> {
     let release = format!("https://github.com/nathanaelluke/rspc/releases/download/v{version}");
     let name = cask_name(version);
+    let conflicts = if name == "rspc" {
+        ""
+    } else {
+        "  conflicts_with cask: \"rspc\"\n"
+    };
     let mut cask = fs::read_to_string(root.join("packaging/homebrew/rspc.rb"))?
         .replace("@NAME@", name)
         .replace("@VERSION@", version)
-        .replace("@DOWNLOADS@", downloads.unwrap_or(&release));
+        .replace("@DOWNLOADS@", downloads.unwrap_or(&release))
+        .replace("@CONFLICTS@", conflicts);
     for target in TARGETS {
         let hash = digest(&artifacts.join(format!("rspc-{version}-{target}.tar.gz")))?;
         cask = cask.replace(&format!("@{target}@"), &hash);
     }
-    if name == "rspc" {
-        cask = cask.replace("  conflicts_with cask: \"rspc\"\n", "");
-    }
+    ensure!(
+        !has_unfilled_placeholder(&cask),
+        "Unfilled placeholder left in generated Homebrew cask"
+    );
     fs::create_dir_all(output)?;
     Ok(fs::write(output.join(format!("{name}.rb")), cask)?)
+}
+
+fn has_unfilled_placeholder(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(offset) = bytes[i..].iter().position(|&b| b == b'@') {
+        let start = i + offset + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+        {
+            end += 1;
+        }
+        if end > start && end < bytes.len() && bytes[end] == b'@' {
+            return true;
+        }
+        i = start;
+    }
+    false
 }

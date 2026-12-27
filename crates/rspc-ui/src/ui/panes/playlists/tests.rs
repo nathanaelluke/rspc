@@ -378,12 +378,12 @@ fn playlists(names: &[&str]) -> MpdQueryResult {
 }
 
 fn open_playlist(names: &[&str], path: &str, songs: Vec<Song>, moves: u64) -> MpdQueryResult {
-    MpdQueryResult::Any(Box::new(Refreshed {
+    MpdQueryResult::PlaylistsRefreshed(Refreshed {
         playlists: names.iter().map(|name| dir(name)).collect(),
         path: path.into(),
         songs,
         moves,
-    }))
+    })
 }
 
 static LAST_ID: AtomicU32 = AtomicU32::new(1);

@@ -175,6 +175,11 @@ pub async fn request(
     };
     Ok(request::read(|| client.extended_metadata(&message)).await?)
 }
+pub(super) fn parse_entity<T: Metadata>(uri: &str, data: &[u8]) -> Option<T> {
+    let uri = SpotifyUri::from_uri(uri).ok()?;
+    T::parse(&T::Message::parse_from_bytes(data).ok()?, &uri).ok()
+}
+
 async fn fetch<T: Entity>(
     client: &Client,
     ids: &[String],
@@ -193,14 +198,7 @@ async fn fetch<T: Entity>(
             let Some(data) = entry.extension_data.as_ref() else {
                 continue;
             };
-            let parsed = SpotifyUri::from_uri(&entry.entity_uri)
-                .ok()
-                .and_then(|uri| {
-                    T::Message::parse_from_bytes(&data.value)
-                        .ok()
-                        .and_then(|msg| T::parse(&msg, &uri).ok())
-                });
-            if let Some(item) = parsed {
+            if let Some(item) = parse_entity::<T>(&entry.entity_uri, &data.value) {
                 result.insert(entry.entity_uri, Arc::new(item));
             }
         }

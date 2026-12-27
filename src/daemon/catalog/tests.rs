@@ -506,7 +506,7 @@ async fn album_and_artist_of_a_song_can_be_listed() {
     let tracks = open(&catalog, &directories[0]).await.songs;
     assert_eq!(tracks.len(), 2);
     for tag in ["Album", "AlbumArtist", "Artist"] {
-        let tags = catalog.spotify_tags(tag, "").await.unwrap();
+        let tags = catalog.spotify_tags(tag, "", &[]).await.unwrap();
         assert!(tags.is_empty(), "{tag} has something that is not saved");
     }
 }
@@ -577,9 +577,9 @@ async fn albums_and_their_artists_have_to_be_saved() {
     };
     catalog.seed_songs(SongList::Liked, &[saved, liked, same_name]);
     catalog.liked().await.unwrap();
-    let artists = catalog.spotify_tags("AlbumArtist", "").await.unwrap();
+    let artists = catalog.spotify_tags("AlbumArtist", "", &[]).await.unwrap();
     assert_eq!(artists, ["Saved Album Artist"]);
-    let albums = catalog.spotify_tags("Album", "").await.unwrap();
+    let albums = catalog.spotify_tags("Album", "", &[]).await.unwrap();
     assert_eq!(albums, ["Some Album"]);
     for (query, count) in [
         ("(AlbumArtist == 'Saved Album Artist')", 1),
@@ -612,12 +612,13 @@ async fn followed_artists_have_all_their_songs() {
         let tracks = catalog.spotify_find(&filters, false).await.unwrap();
         assert_eq!(tracks.len(), count, "{query}");
     }
+    let filters = filter::parse("(Artist == 'The Band')").unwrap();
     let albums = catalog
-        .spotify_tags("Album", "(Artist == 'The Band')")
+        .spotify_tags("Album", "(Artist == 'The Band')", &filters)
         .await;
     assert_eq!(albums.unwrap(), ["Some Album"]);
     for tag in ["Album", "AlbumArtist"] {
-        assert!(catalog.spotify_tags(tag, "").await.unwrap().is_empty());
+        assert!(catalog.spotify_tags(tag, "", &[]).await.unwrap().is_empty());
     }
 }
 
@@ -664,7 +665,7 @@ async fn artists_are_sorted_and_only_the_followed_ones() {
     let found = catalog.artists().await.unwrap();
     let ids: Vec<_> = found.iter().map(|artist| &*artist.id).collect();
     assert_eq!(ids, ["a", "b", "c", "d"]);
-    let tags = catalog.spotify_tags("Artist", "").await.unwrap();
+    let tags = catalog.spotify_tags("Artist", "", &[]).await.unwrap();
     assert_eq!(tags, ["First", "Second", "Twin"]);
     let items = catalog
         .library_items(SelectionKind::Path, "spotify:artist:c")
@@ -713,7 +714,7 @@ async fn a_failed_edit_requests_the_playlist_again() {
     // This fails, because nobody is signed in.
     assert!(
         catalog
-            .edit_playlist("Mix", PlaylistEdit::Remove(0..1))
+            .edit_playlist("Mix", PlaylistEdit::Remove((0..1).into()))
             .await
             .is_err()
     );
@@ -768,7 +769,7 @@ async fn lists_requested_before_an_edit_are_not_kept_after_it() {
 
     let reader = Arc::clone(&catalog);
     let list = (FollowedArtists, vec![profile("old", "Old")]);
-    let read = async move { reader.spotify_tags("Artist", "").await };
+    let read = async move { reader.spotify_tags("Artist", "", &[]).await };
     let names = read_during_an_edit(&catalog, list, read).await;
     assert_eq!(names, ["Old"]);
     assert_eq!(catalog.views.tags.len().await, 0);
@@ -793,11 +794,17 @@ async fn playlists_can_have_a_song_twice() {
     assert_eq!(uris(&added)[..2], [uri, uri]);
     assert!(added[1].added_at.is_some_and(|date| date >= before));
     catalog
-        .edit_playlist("Copy", PlaylistEdit::Remove(0..1))
+        .edit_playlist("Copy", PlaylistEdit::Remove((0..1).into()))
         .await
         .unwrap();
     catalog
-        .edit_playlist("Copy", PlaylistEdit::Move { songs: 0..1, to: 2 })
+        .edit_playlist(
+            "Copy",
+            PlaylistEdit::Move {
+                songs: (0..1).into(),
+                to: 2,
+            },
+        )
         .await
         .unwrap();
     let tracks = catalog.playlist_tracks("Copy").await.unwrap();
@@ -810,7 +817,7 @@ async fn playlists_can_have_a_song_twice() {
     assert!(file.is_err());
     assert!(
         catalog
-            .edit_playlist("Copy", PlaylistEdit::Remove(3..4))
+            .edit_playlist("Copy", PlaylistEdit::Remove((3..4).into()))
             .await
             .is_err()
     );
@@ -948,7 +955,7 @@ async fn compilations_only_show_the_songs_of_the_artist() {
 async fn the_interface_only_reloads_for_changes_it_shows() {
     let (_dir, catalog) = offline();
     let revision = || catalog.content_revision.load(Ordering::Relaxed);
-    let releases = |total| async move { (ArtistAlbums("artist".into()), total) };
+    let releases = |total| (ArtistAlbums("artist".into()), total);
     async fn keep<L: List>(catalog: &Catalog, list: L, total: usize) {
         let read = PageOf { list, offset: 0 };
         let key = catalog.replies.key(&read, &Default::default());
@@ -957,13 +964,13 @@ async fn the_interface_only_reloads_for_changes_it_shows() {
         catalog.keep_reply(0, &key, &read, &page).await;
     }
     // New details are only prepared for later.
-    let (list, total) = releases(1).await;
+    let (list, total) = releases(1);
     keep(&catalog, list, total).await;
     assert_eq!(revision(), 0);
     keep(&catalog, FollowedArtists, 0).await;
     assert_eq!(revision(), 1);
     for _ in 0..2 {
-        let (list, total) = releases(2).await;
+        let (list, total) = releases(2);
         keep(&catalog, list, total).await;
         assert_eq!(revision(), 2);
     }
@@ -1064,8 +1071,10 @@ async fn playlists_can_be_saved_in_mpd() {
         stream.flush().await.unwrap();
         for (expected, response) in [
             ("listplaylists", "OK\n"),
-            ("playlistadd \"Copy\" \"first.flac\"", "OK\n"),
-            ("playlistadd \"Copy\" \"second.flac\"", "OK\n"),
+            ("command_list_begin", ""),
+            ("playlistadd \"Copy\" \"first.flac\"", ""),
+            ("playlistadd \"Copy\" \"second.flac\"", ""),
+            ("command_list_end", "OK\n"),
             ("listplaylists", "playlist: Copy\nOK\n"),
             ("listplaylists", "playlist: Copy\nOK\n"),
             ("playlistadd \"Copy\" \"second.flac\"", "OK\n"),
@@ -1084,8 +1093,10 @@ async fn playlists_can_be_saved_in_mpd() {
                     assert_eq!(command.trim_end(), expected);
                 }
                 let reply = if ping { "OK\n" } else { response };
-                stream.write_all(reply.as_bytes()).await.unwrap();
-                stream.flush().await.unwrap();
+                if !reply.is_empty() {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
                 if !ping {
                     break;
                 }

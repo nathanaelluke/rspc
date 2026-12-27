@@ -37,7 +37,6 @@ build() {
 package() {
   cd "$srcdir/rspc"
   DESTDIR="$pkgdir" ./scripts/install.sh --prefix /usr
-  install -d "$pkgdir/usr/lib/systemd/user"
-  sed 's|^ExecStart=.*|ExecStart=/usr/bin/rspc daemon|' packaging/rspc.service \
-    > "$pkgdir/usr/lib/systemd/user/rspc.service"
+  sed '/^# Install both /d; s|^ExecStart=.*|ExecStart=/usr/bin/rspc daemon|' packaging/rspc.service \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/rspc.service"
 }

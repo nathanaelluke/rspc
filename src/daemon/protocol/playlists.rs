@@ -1,5 +1,5 @@
 //! Playlists on Spotify and in MPD.
-use super::{Command, arg, library::list_songs, range, reply::fields};
+use super::{Command, arg, library::list_songs, open_range, range, reply::fields};
 use crate::daemon::{
     Subsystem,
     catalog::{PlaylistEdit, SaveMode},
@@ -59,19 +59,14 @@ pub async fn load(engine: &Engine, args: &[String]) -> Result<()> {
 pub async fn edit(engine: &Engine, command: Command, args: &[String]) -> Result<()> {
     let catalog = &engine.catalog;
     let name = arg(args, 1)?;
-    let songs = async || {
-        let len = catalog.playlist_tracks(name).await?.len();
-        let (start, end) = range(arg(args, 2)?, len)?;
-        Ok::<_, anyhow::Error>(start..end)
-    };
     let edit = match command {
         Command::PlaylistAdd => PlaylistEdit::Add {
             uri: arg(args, 2)?.to_owned(),
             position: args.get(3).map(|text| text.parse()).transpose()?,
         },
-        Command::PlaylistDelete => PlaylistEdit::Remove(songs().await?),
+        Command::PlaylistDelete => PlaylistEdit::Remove(open_range(arg(args, 2)?)?),
         Command::PlaylistMove => PlaylistEdit::Move {
-            songs: songs().await?,
+            songs: open_range(arg(args, 2)?)?,
             to: arg(args, 3)?.parse()?,
         },
         Command::PlaylistClear => PlaylistEdit::Clear,

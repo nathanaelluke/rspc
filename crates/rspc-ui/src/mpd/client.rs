@@ -54,10 +54,6 @@ impl Client<'_> {
     pub(crate) fn supports_gx(&self) -> bool {
         self.supported_commands.contains("rspc_gx")
     }
-
-    pub(crate) fn supports_artist_albums(&self) -> bool {
-        self.supported_commands.contains("rspc_artist_albums")
-    }
 }
 
 impl std::fmt::Debug for Client<'_> {
@@ -623,9 +619,7 @@ mod tests {
                 Ok(())
             })
             .expect("complete scoped operation");
-        client
-            .supported_commands
-            .insert("rspc_artist_albums".into());
+        client.supported_commands.insert("rspc_identity".into());
         client
             .with_catalog_timeout(|client| {
                 assert_eq!(

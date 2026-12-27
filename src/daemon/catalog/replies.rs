@@ -178,14 +178,17 @@ impl Replies {
     }
     pub(super) async fn get(&self, key: &Key) -> Option<Arc<Reply>> {
         let generation = self.generation();
-        let reply = match self.in_memory(key).await {
-            Some(reply) => reply,
-            None => {
-                let file = self.directory.as_ref()?.join(key.file_name());
-                let bytes = tokio::fs::read(file).await.ok()?;
-                Arc::new(serde_json::from_slice(&bytes).ok()?)
+        {
+            let mut memory = self.memory.lock().await;
+            if let Some(reply) = memory.replies.get(key).cloned() {
+                memory.clock += 1;
+                reply.used.store(memory.clock, Ordering::Relaxed);
+                return Some(reply);
             }
-        };
+        }
+        let file = self.directory.as_ref()?.join(key.file_name());
+        let bytes = tokio::fs::read(file).await.ok()?;
+        let reply = Arc::new(serde_json::from_slice(&bytes).ok()?);
         let mut memory = self.memory.lock().await;
         // Everything may have been dropped while this file was read.
         if generation == self.generation() {

@@ -40,7 +40,8 @@ pub(super) struct LibraryRequest {
     state: LoadState,
 }
 
-pub(super) struct LibraryData {
+#[derive(Debug)]
+pub(crate) struct LibraryData {
     pub(super) modal: Id,
     pub(super) section: usize,
     request: Id,
@@ -206,13 +207,13 @@ pub(super) fn start_loading(section: &mut ListSection, ctx: &Ctx, modal: Id, ind
             saved: Vec::new(),
             errors: Vec::new(),
         };
-        Ok(crate::MpdQueryResult::Any(Box::new(request.load(
+        Ok(crate::MpdQueryResult::LibraryMenu(request.load(
             client,
             cached,
             liked_supported,
             saved_supported,
             data,
-        )?)))
+        )?))
     });
     true
 }
@@ -228,7 +229,7 @@ pub(super) fn apply(section: &mut ListSection, data: &mut LibraryData, ctx: &Ctx
     if let Some(liked) = data.liked.take() {
         ctx.liked_song_uris.replace(Some(liked));
     }
-    let mut actions = ListSection::new(ctx.config.theme.current_item_style);
+    let mut actions = Vec::new();
     add_liked_song_actions(
         &mut actions,
         ctx,
@@ -236,22 +237,33 @@ pub(super) fn apply(section: &mut ListSection, data: &mut LibraryData, ctx: &Ctx
         std::mem::take(&mut data.remove),
     );
     append_saved_actions(&mut actions, std::mem::take(&mut data.saved));
-    replace_items(section, actions.items);
+    replace_items(section, actions);
     for error in data.errors.drain(..) {
         status_warn!("{error}");
     }
     true
 }
 
-fn append_saved_actions(section: &mut ListSection, items: Vec<LibraryItem>) {
-    for item in items {
+fn push_action(
+    items: &mut Vec<MenuItem>,
+    label: impl Into<String>,
+    on_confirm: impl FnOnce(&Ctx) -> Result<()> + Send + Sync + 'static,
+) {
+    items.push(MenuItem {
+        label: label.into(),
+        on_confirm: Some(Box::new(on_confirm)),
+    });
+}
+
+fn append_saved_actions(items: &mut Vec<MenuItem>, saved: Vec<LibraryItem>) {
+    for item in saved {
         let (label, done) = match (item.uri.starts_with("spotify:album:"), item.saved) {
             (true, false) => ("Save album", "Saved album"),
             (true, true) => ("Remove album", "Removed album"),
             (false, false) => ("Follow artist", "Following artist"),
             (false, true) => ("Unfollow artist", "Unfollowed artist"),
         };
-        section.add_item(format!("{label}: {}", item.name), move |ctx| {
+        push_action(items, format!("{label}: {}", item.name), move |ctx| {
             let remove = item.saved;
             let message = format!("{label} \"{}\"?", item.name);
             let update = move |ctx: &Ctx| -> Result<()> {
@@ -284,19 +296,19 @@ fn append_saved_actions(section: &mut ListSection, items: Vec<LibraryItem>) {
 }
 
 fn add_liked_song_actions(
-    section: &mut ListSection,
+    items: &mut Vec<MenuItem>,
     ctx: &Ctx,
     add: Vec<String>,
     remove: Vec<String>,
 ) {
     if !add.is_empty() && ctx.supported_commands.contains("rspc_library_add") {
-        section.add_item("Add to Liked Songs", move |ctx| {
+        push_action(items, "Add to Liked Songs", move |ctx| {
             add_to_liked_songs(ctx, move |_| Ok(add));
             Ok(())
         });
     }
     if !remove.is_empty() && ctx.supported_commands.contains("rspc_library_remove") {
-        section.add_item("Remove from Liked Songs", move |ctx| {
+        push_action(items, "Remove from Liked Songs", move |ctx| {
             remove_from_liked_songs(ctx, remove)
         });
     }
@@ -682,13 +694,13 @@ mod tests {
             .expect("type menu filter");
 
         let mut stale =
-            crate::MpdQueryResult::Any(Box::new(reply(request, "spotify:track:wrong-menu")));
+            crate::MpdQueryResult::LibraryMenu(reply(request, "spotify:track:wrong-menu"));
         menu.on_query_finished(QUERY_ID, &mut stale, &ctx)
             .expect("ignore another menu reply");
         assert!(ctx.liked_song_uris.borrow().is_none());
         let mut data = reply(request, "spotify:track:current");
         data.modal = menu.id();
-        let mut data = crate::MpdQueryResult::Any(Box::new(data));
+        let mut data = crate::MpdQueryResult::LibraryMenu(data);
         menu.on_query_finished(QUERY_ID, &mut data, &ctx)
             .expect("apply library actions");
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20))
@@ -742,15 +754,14 @@ mod tests {
                 ),
                 supported
             );
-            let mut section = ListSection::default();
+            let mut items = Vec::new();
             add_liked_song_actions(
-                &mut section,
+                &mut items,
                 &ctx,
                 vec!["spotify:track:new".into()],
                 vec!["spotify:track:old".into()],
             );
-            let labels = section
-                .items
+            let labels = items
                 .iter()
                 .map(|item| item.label.as_str())
                 .collect::<Vec<_>>();
@@ -786,14 +797,10 @@ mod tests {
         } else {
             Vec::new()
         };
-        let mut section = ListSection::default();
-        add_liked_song_actions(&mut section, &ctx, add, remove);
+        let mut items = Vec::new();
+        add_liked_song_actions(&mut items, &ctx, add, remove);
         assert_eq!(
-            section
-                .items
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect_vec(),
+            items.iter().map(|item| item.label.as_str()).collect_vec(),
             expected
         );
     }

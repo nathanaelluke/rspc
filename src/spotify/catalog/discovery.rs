@@ -7,8 +7,7 @@ use super::super::{
 };
 use super::{collection, entities};
 use crate::model::TrackInfo;
-use librespot_core::SpotifyUri;
-use librespot_metadata::{Album, Artist, Metadata, Track};
+use librespot_metadata::{Album, Artist, Track};
 use librespot_protocol::extension_kind::ExtensionKind;
 use protobuf::Message;
 use std::collections::HashMap;
@@ -60,10 +59,7 @@ async fn extensions(
         .collect())
 }
 
-fn entity<T: Metadata>(uri: &str, data: &[u8]) -> Option<T> {
-    let uri = SpotifyUri::from_uri(uri).ok()?;
-    T::parse(&T::Message::parse_from_bytes(data).ok()?, &uri).ok()
-}
+use super::entities::parse_entity;
 
 fn count(value: i64) -> Option<u64> {
     u64::try_from(value).ok().filter(|count| *count > 0)
@@ -77,7 +73,7 @@ pub async fn facts(uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
     for (kind, uri, data) in extensions(uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
         match kind {
             TRACK => {
-                if let Some(track) = entity::<Track>(&uri, &data) {
+                if let Some(track) = parse_entity::<Track>(&uri, &data) {
                     songs.insert(uri, TrackInfo::from(&track));
                 }
             }
@@ -86,13 +82,14 @@ pub async fn facts(uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
                     tags.insert(uri, descriptors(found));
                 }
             }
-            _ => {
+            REPUTATION => {
                 if let Ok(found) = Reputation::parse_from_bytes(&data)
                     && let Ok(count) = u64::try_from(found.total_plays)
                 {
                     plays.insert(uri, count);
                 }
             }
+            _ => {}
         }
     }
     Ok(songs
@@ -125,7 +122,7 @@ pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Nei
         let entry = found.entry(uri.clone()).or_default();
         match kind {
             ARTIST => {
-                if let Some(artist) = entity::<Artist>(&uri, &data) {
+                if let Some(artist) = parse_entity::<Artist>(&uri, &data) {
                     if let Some(top) = artist.top_tracks.first() {
                         entry.top_tracks =
                             top.tracks.iter().filter_map(|t| t.to_uri().ok()).collect();
@@ -138,7 +135,8 @@ pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Nei
                     entry.name = artist.name;
                 }
             }
-            _ => entry.related = related(&data),
+            RELATED => entry.related = related(&data),
+            _ => {}
         }
     }
     Ok(found)
@@ -155,10 +153,10 @@ pub async fn audiences(artists: &[String]) -> anyhow::Result<HashMap<String, Aud
     let mut found: HashMap<String, Audience> = HashMap::new();
     for (kind, uri, data) in extensions(artists, &[RELATED, REPUTATION]).await? {
         let entry = found.entry(uri).or_default();
-        if kind == RELATED {
-            entry.related = related(&data);
-        } else {
-            entry.monthly_listeners = monthly_listeners(&data);
+        match kind {
+            RELATED => entry.related = related(&data),
+            REPUTATION => entry.monthly_listeners = monthly_listeners(&data),
+            _ => {}
         }
     }
     Ok(found)
@@ -184,7 +182,7 @@ pub async fn album_songs(albums: &[String]) -> anyhow::Result<HashMap<String, Ve
         .await?
         .into_iter()
         .filter_map(|(_, uri, data)| {
-            let album = entity::<Album>(&uri, &data)?;
+            let album = parse_entity::<Album>(&uri, &data)?;
             let songs = album.tracks().filter_map(|id| id.to_uri().ok()).collect();
             Some((uri, songs))
         })

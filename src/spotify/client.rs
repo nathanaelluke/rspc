@@ -416,12 +416,16 @@ impl Client {
             return Ok(Some(session.clone()));
         }
         if cache.retry_at.is_some_and(|at| Instant::now() < at) {
-            return Ok(None);
+            return Err(ApiError::unreachable(
+                "The login for the library could not connect",
+            ));
         }
         cache.retry_at = Some(Instant::now() + Duration::from_secs(30));
-        cache.session = super::connection::catalog_fallback(&self.username())
+        let session = super::connection::catalog_fallback(&self.username())
             .await
             .map_err(|_| ApiError::unreachable("The login for the library could not connect"))?;
+        cache.retry_at = None;
+        cache.session = session;
         Ok(cache.session.clone())
     }
 

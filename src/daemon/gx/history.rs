@@ -171,11 +171,6 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
     if let Some(parent) = path.parent() {
         crate::paths::ensure_private_dir(parent)?;
     }
-    let mut text = Vec::new();
-    for play in plays {
-        serde_json::to_writer(&mut text, play)?;
-        text.push(b'\n');
-    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -187,8 +182,13 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
     if file.seek(SeekFrom::End(-1)).is_ok() {
         file.read_exact(&mut last)?;
     }
+    let mut text = Vec::new();
     if last != *b"\n" {
-        text.insert(0, b'\n');
+        text.push(b'\n');
+    }
+    for play in plays {
+        serde_json::to_writer(&mut text, play)?;
+        text.push(b'\n');
     }
     file.write_all(&text).context("write the listening history")
 }
@@ -319,6 +319,13 @@ fn read_limited(file: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExportEntry {
+    Play(Exported),
+    Ignore(serde::de::IgnoredAny),
+}
+
 /// Add Spotify's record of past plays. Importing the same file twice adds
 /// nothing. Returns the number of new plays.
 pub fn import(source: &Path, history: &Path) -> Result<usize> {
@@ -335,12 +342,15 @@ pub fn import(source: &Path, history: &Path) -> Result<usize> {
         parse(&old).map(|play| (play.at / 60, play.key())).collect();
     let mut plays = Vec::new();
     for file in files {
-        let entries: Vec<serde_json::Value> =
+        let entries: Vec<ExportEntry> =
             serde_json::from_slice(&file).context("this is not a Spotify streaming history")?;
         plays.extend(
             entries
                 .into_iter()
-                .filter_map(|entry| serde_json::from_value::<Exported>(entry).ok()?.play())
+                .filter_map(|entry| match entry {
+                    ExportEntry::Play(exported) => exported.play(),
+                    ExportEntry::Ignore(_) => None,
+                })
                 .filter(|play| known.insert((play.at / 60, play.key()))),
         );
     }

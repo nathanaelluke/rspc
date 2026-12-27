@@ -22,8 +22,16 @@ type Broken = &'static str;
 
 pub(super) struct Request {
     pub value: Value,
+    pub expects_ack: bool,
     pub deadline: Instant,
     pub done: oneshot::Sender<Result<()>>,
+}
+
+pub(super) fn command_value(command: &str, extra: Value) -> Value {
+    let mut fields = extra.as_object().cloned().unwrap_or_default();
+    fields.insert("type".into(), json!("command"));
+    fields.insert("command".into(), json!(command));
+    Value::Object(fields)
 }
 
 pub(super) fn frame(value: &Value) -> Message {
@@ -48,7 +56,8 @@ impl Connection {
         let mut check = tokio::time::interval(Duration::from_secs(1));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let deadline = self.pending.iter().map(|request| request.deadline).min();
+            self.pending.retain(|request| !request.done.is_closed());
+            let deadline = self.pending.front().map(|request| request.deadline);
             let result = tokio::select! {
                 request = requests.recv() => match request {
                     Some(request) => self.forward(request).await,
@@ -84,7 +93,7 @@ impl Connection {
                 return Err(reason);
             }
         }
-        if request.value["command"] == "get_state" {
+        if !request.expects_ack {
             // Its answer is a snapshot instead of a result.
             let _ = request.done.send(Ok(()));
         } else {
@@ -165,10 +174,9 @@ impl Connection {
     }
 
     /// Send a command without waiting for its result.
-    async fn write(&mut self, command: &str, mut fields: Value) -> Result<(), Broken> {
-        fields["type"] = json!("command");
-        fields["command"] = json!(command);
-        match timeout(COMMAND_TIMEOUT, self.socket.send(frame(&fields))).await {
+    async fn write(&mut self, command: &str, fields: Value) -> Result<(), Broken> {
+        let value = command_value(command, fields);
+        match timeout(COMMAND_TIMEOUT, self.socket.send(frame(&value))).await {
             Ok(Ok(())) => Ok(()),
             _ => Err("Soloist does not take commands"),
         }

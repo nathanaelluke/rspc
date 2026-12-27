@@ -77,16 +77,23 @@ impl CollectionSorts {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(file)?;
-        serde_json::to_writer(&mut writer, &self.entries)?;
-        writer
-            .flush()
-            .context("Could not save song sort preferences")
+        let temporary = file.with_extension(format!("{}.tmp", rand::random::<u64>()));
+        let result = (|| -> Result<()> {
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            serde_json::to_writer(&mut writer, &self.entries)?;
+            writer.flush()?;
+            drop(writer);
+            std::fs::rename(&temporary, file)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.context("Could not save song sort preferences")
     }
 }
 

@@ -1,12 +1,11 @@
 //! rspc's optional paged artist index. Native MPD keeps the tag-based browser.
-use super::{FETCH_ALBUM, FETCH_ARTIST_PAGE, TagBrowserPane};
+use super::{FETCH_ALBUM, FETCH_ARTIST_PAGE, TagBrowserPane, cmp_album_key, format_album_label};
 use crate::mpd::commands::{
     artist_albums::{ArtistAlbum, ArtistAlbumPage},
     lsinfo::LsInfoEntry,
 };
 use crate::{
     MpdQueryResult,
-    config::artists::{AlbumDisplayMode, AlbumSortMode},
     ctx::Ctx,
     mpd::{client::Client, commands::Song, mpd_client::MpdClient},
     ui::{
@@ -94,24 +93,21 @@ impl TagBrowserPane {
         let tags = &ctx.config.artists.album_date_tags;
         let mut albums: Vec<_> = pages.albums.iter().collect();
         albums.sort_by(|a, b| {
-            let dates = a.date_from(tags).cmp(&b.date_from(tags));
-            match ctx.config.artists.album_sort_by {
-                AlbumSortMode::Name => a.name.cmp(&b.name).then(dates),
-                AlbumSortMode::Date => dates.then(a.name.cmp(&b.name)),
-            }
+            cmp_album_key(
+                ctx.config.artists.album_sort_by,
+                (&a.name, a.date_from(tags)),
+                (&b.name, b.date_from(tags)),
+            )
         });
         let path = Path::from(artist);
         let mut names = Vec::new();
         let mut groups: HashMap<String, Vec<String>> = HashMap::new();
         for album in albums {
-            let name = match ctx.config.artists.album_display_mode {
-                AlbumDisplayMode::NameOnly => album.name.clone(),
-                AlbumDisplayMode::SplitByDate => format!(
-                    "({}) {}",
-                    album.date_from(tags).unwrap_or("<no date>"),
-                    album.name
-                ),
-            };
+            let name = format_album_label(
+                ctx.config.artists.album_display_mode,
+                &album.name,
+                album.date_from(tags),
+            );
             if !groups.contains_key(&name) {
                 names.push(name.clone());
             }
@@ -198,7 +194,10 @@ mod tests {
         panes::{Pane, tag_browser::INIT},
     };
     use crate::{
-        config::{artists::AlbumDateTag, tabs::PaneType},
+        config::{
+            artists::{AlbumDateTag, AlbumDisplayMode},
+            tabs::PaneType,
+        },
         mpd::mpd_client::Tag,
         ui::dirstack::DirStack,
     };

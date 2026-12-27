@@ -25,7 +25,7 @@ use crate::{
     mpd::{
         commands::{
             State,
-            gx::{GxMap, GxRegion, GxSession},
+            gx::{GxRegion, GxSession},
         },
         mpd_client::MpdClient,
     },
@@ -80,7 +80,7 @@ impl GxPane {
     pub fn new(ctx: &Ctx) -> Self {
         Self {
             session: GxSession::default(),
-            map: Map::new(),
+            map: Map::new(ctx.config.gx.view),
             view: ctx.config.gx.view,
             form: Form::new(ctx),
             changed: None,
@@ -103,13 +103,7 @@ impl GxPane {
                 .id(SESSION)
                 .replace_id(SESSION)
                 .target(PaneType::Gx)
-                .query(|client| Ok(MpdQueryResult::Any(Box::new(client.gx_session()?))));
-        }
-    }
-
-    fn send(ctx: &Ctx, action: &'static str, args: &'static [&'static str]) {
-        if Self::supported(ctx) {
-            ctx.command(move |client| Ok(client.gx(action, args)?));
+                .query(|client| Ok(MpdQueryResult::GxSession(client.gx_session()?)));
         }
     }
 
@@ -120,7 +114,7 @@ impl GxPane {
         if *known != value && Self::supported(ctx) {
             known.clone_from(&value);
             self.changed = Some((name, value.clone()));
-            ctx.command(move |client| Ok(client.gx("set", &[name, &value])?));
+            ctx.command(move |client| Ok(client.gx_set(name, &value)?));
         }
     }
 
@@ -154,15 +148,16 @@ impl GxPane {
         }
         match self.form.focused() {
             Row::Button(Action::Add) => {
-                Self::send(ctx, "add", &[]);
+                if Self::supported(ctx) {
+                    ctx.command(|client| Ok(client.gx_add()?));
+                }
                 status_info!("Adding songs to the queue");
             }
             Row::Button(Action::Endless) => {
-                Self::send(
-                    ctx,
-                    "endless",
-                    if self.session.endless { &["0"] } else { &["1"] },
-                );
+                if Self::supported(ctx) {
+                    let enabled = !self.session.endless;
+                    ctx.command(move |client| Ok(client.gx_set_endless(enabled)?));
+                }
             }
             Row::Button(Action::Reset) => self.reset(ctx),
             Row::View => self.view = self.view.next(),
@@ -332,20 +327,14 @@ impl Pane for GxPane {
         _is_visible: bool,
         ctx: &Ctx,
     ) -> Result<()> {
-        let MpdQueryResult::Any(data) = data else {
-            return Ok(());
-        };
-        match id {
-            SESSION => {
-                let Ok(session) = data.downcast::<GxSession>() else {
-                    return Ok(());
-                };
+        match (id, data) {
+            (SESSION, MpdQueryResult::GxSession(session)) => {
                 // Ignore replies that were sent before the change.
                 let arrived = self.changed.as_ref().is_some_and(|(name, value)| {
                     let received = session.inputs.get(*name).map_or("", String::as_str);
                     value.chars().take(MAX_TEXT).eq(received.chars())
                 });
-                self.session = *session;
+                self.session = session;
                 self.form.update(ctx, &self.session);
                 if arrived
                     && let Some((name, _)) = self.changed.take()
@@ -358,14 +347,11 @@ impl Pane for GxPane {
                         .id(MAP)
                         .replace_id(MAP)
                         .target(PaneType::Gx)
-                        .query(|client| Ok(MpdQueryResult::Any(Box::new(client.gx_map()?))));
+                        .query(|client| Ok(MpdQueryResult::GxMap(client.gx_map()?)));
                 }
             }
-            MAP => {
-                let Ok(map) = data.downcast::<GxMap>() else {
-                    return Ok(());
-                };
-                self.map.load(*map);
+            (MAP, MpdQueryResult::GxMap(map)) => {
+                self.map.load(map);
             }
             _ => return Ok(()),
         }
@@ -423,7 +409,7 @@ impl Pane for GxPane {
                         self.toggle(&region, ctx);
                     } else if let Some(region) = self.map.region_at(at).map(ToOwned::to_owned) {
                         let view = self.map.view().id();
-                        ctx.command(move |client| Ok(client.gx("play", &[view, &region])?));
+                        ctx.command(move |client| Ok(client.gx_play(view, &region)?));
                     }
                 }
             }

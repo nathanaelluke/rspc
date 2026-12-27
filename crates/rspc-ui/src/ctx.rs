@@ -115,7 +115,7 @@ impl Ctx {
             .clone();
         scheduler.start();
         let collection_sorts =
-            crate::shared::collection_sort::CollectionSorts::load(format!("{:?}", config.address));
+            crate::shared::collection_sort::CollectionSorts::load(config.address.storage_key());
         Ok(Self {
             ytdlp_manager: YtDlpManager::new(work_sender.clone()),
             mpd_version: client.version(),

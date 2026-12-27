@@ -125,11 +125,8 @@ fn digits(count: u64, most: i32) -> i32 {
     (count.max(1).ilog10() as i32).clamp(3, most)
 }
 fn counted(input: &'static str, digits: i32, most: i32) -> Region {
-    let short = |digits: i32| match digits {
-        ..6 => format!("1{}k", "0".repeat((digits - 3) as usize)),
-        6..9 => format!("1{}m", "0".repeat((digits - 6) as usize)),
-        _ => "1b".to_owned(),
-    };
+    const LABELS: [&str; 7] = ["1k", "10k", "100k", "1m", "10m", "100m", "1b"];
+    let short = |digits: i32| LABELS[(digits.clamp(3, 9) - 3) as usize];
     let (low, high) = (short(digits), short(digits + 1));
     if digits == 3 {
         region(format!("under {high}"), input, format!("-{high}"))

@@ -277,15 +277,28 @@ impl SoloistAuth {
     }
 
     async fn client_token(&self, http: &Client) -> Result<Grant, ApiError> {
-        let device = std::fs::read_to_string(self.data.join(".device_id"))
-            .map_err(|_| ApiError::other("Cannot read Soloist device identifier"))?;
-        let key = crate::soloist::api_key().map_err(ApiError::other)?;
+        let data_dir = self.data.clone();
+        let (device, key, os_release) = tokio::task::spawn_blocking(move || {
+            let bytes = crate::paths::read_private_file(&data_dir.join(".device_id"), 1024)
+                .map_err(|_| ApiError::other("Cannot read Soloist device identifier"))?;
+            let device = String::from_utf8(bytes.to_vec())
+                .map_err(|_| ApiError::other("Cannot read Soloist device identifier"))?;
+            let key = crate::soloist::api_key().map_err(ApiError::other)?;
+            let os_release = if cfg!(target_os = "linux") {
+                std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            Ok::<_, ApiError>((device, key, os_release))
+        })
+        .await
+        .map_err(ApiError::other)??;
         let linux = proto::LinuxData {
-            system_name: "Linux".into(),
-            system_release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .unwrap_or_default()
-                .trim()
-                .into(),
+            system_name: std::env::consts::OS.into(),
+            system_release: os_release,
             system_version: std::env::consts::OS.into(),
             hardware: std::env::consts::ARCH.into(),
             ..Default::default()
@@ -298,7 +311,7 @@ impl SoloistAuth {
         };
         let data = proto::ConnectivityData {
             device_id: device.trim().into(),
-            developer_api_key: key,
+            developer_api_key: (*key).clone(),
             platform_specific_data: MessageField::some(proto::PlatformData {
                 desktop_linux: MessageField::some(linux),
                 ..Default::default()

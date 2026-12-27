@@ -481,8 +481,9 @@ impl<'a> Selection<'a> {
                 + c.value;
             let count = self.by_artist[c.artist];
             let other = if c.by_named_artist {
-                let last = self.last_artists[turn.wrapping_sub(1) % (ARTIST_GAP - 1)];
-                count < 2 * self.artist_limit && last != c.artist
+                let repeated =
+                    turn > 0 && self.last_artists[(turn - 1) % (ARTIST_GAP - 1)] == c.artist;
+                count < 2 * self.artist_limit && !repeated
             } else {
                 count < self.artist_limit && !self.last_artists.contains(&c.artist)
             };

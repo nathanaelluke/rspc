@@ -209,9 +209,13 @@ pub trait MpdClient: Sized {
 
     fn gx_map(&mut self) -> MpdResult<GxMap>;
 
-    /// Runs `rspc_gx_<action>`, such as `add` with a count or `set` with a box
-    /// and its text.
-    fn gx(&mut self, action: &str, args: &[&str]) -> MpdResult<()>;
+    fn gx_set(&mut self, field: &str, value: &str) -> MpdResult<()>;
+
+    fn gx_add(&mut self) -> MpdResult<()>;
+
+    fn gx_set_endless(&mut self, enabled: bool) -> MpdResult<()>;
+
+    fn gx_play(&mut self, view: &str, region: &str) -> MpdResult<()>;
 
     fn update_saved_item(&mut self, uri: &str, remove: bool) -> MpdResult<usize>;
 
@@ -400,13 +404,32 @@ impl MpdClient for Client<'_> {
         read_json(self)
     }
 
-    fn gx(&mut self, action: &str, args: &[&str]) -> MpdResult<()> {
-        let mut command = format!("rspc_gx_{action}");
-        for arg in args {
-            command.push(' ');
-            command.push_str(&arg.quote_and_escape());
-        }
-        self.execute(&command).and_then(|()| self.read_ok())
+    fn gx_set(&mut self, field: &str, value: &str) -> MpdResult<()> {
+        self.execute(&format!(
+            "rspc_gx_set {} {}",
+            field.quote_and_escape(),
+            value.quote_and_escape()
+        ))
+        .and_then(|()| self.read_ok())
+    }
+
+    fn gx_add(&mut self) -> MpdResult<()> {
+        self.execute("rspc_gx_add").and_then(|()| self.read_ok())
+    }
+
+    fn gx_set_endless(&mut self, enabled: bool) -> MpdResult<()> {
+        let flag = if enabled { "1" } else { "0" };
+        self.execute(&format!("rspc_gx_endless {flag}"))
+            .and_then(|()| self.read_ok())
+    }
+
+    fn gx_play(&mut self, view: &str, region: &str) -> MpdResult<()> {
+        self.execute(&format!(
+            "rspc_gx_play {} {}",
+            view.quote_and_escape(),
+            region.quote_and_escape()
+        ))
+        .and_then(|()| self.read_ok())
     }
 
     fn library_items(&mut self, kind: &str, value: &str) -> MpdResult<Vec<LibraryItem>> {
@@ -462,7 +485,7 @@ impl MpdClient for Client<'_> {
         operation: impl FnOnce(&mut Self) -> MpdResult<T>,
     ) -> MpdResult<T> {
         let timeout = self
-            .supports_artist_albums()
+            .is_rspc()
             .then_some(std::time::Duration::from_secs(300));
         self.with_read_timeout(timeout, operation)
     }
@@ -519,12 +542,14 @@ impl MpdClient for Client<'_> {
 
     fn enter_idle(&mut self, subsystem: Option<IdleEvent>) -> MpdResult<()> {
         if subsystem.is_none() && self.supports_gx() {
+            use std::fmt::Write as _;
+            use strum::VariantArray;
             // rspc only tells about its own events by name.
-            return self.execute(&format!(
-                "idle player mixer playlist options database update stored_playlist output \
-                 partition sticker subscription message neighbor mount {}",
-                IdleEvent::RspcGx
-            ));
+            let mut cmd = String::from("idle");
+            for event in IdleEvent::VARIANTS {
+                let _ = write!(cmd, " {event}");
+            }
+            return self.execute(&cmd);
         }
         self.send_idle(subsystem)
     }
