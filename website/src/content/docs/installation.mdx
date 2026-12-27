@@ -77,12 +77,12 @@ These pages cover rspc `0.2.0`. Check your version with `rspc --version`. If you
 
         You also need:
 
-        - OpenSSL 3
+        - On macOS, OpenSSL 3 from Homebrew (`openssl@3`)
         - On Linux, `glibc` 2.35 or newer for `x86-64` and 2.39 or newer for `AArch64`
         - [Soloist](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates) on your `PATH`, preferably `1.4` or newer. It is available as the `spotify-soloist` Homebrew cask and as `spotify-soloist-bin` on the AUR. If you keep it somewhere else, set `RSPC_SOLOIST_PATH`.
     </TabItem>
     <TabItem label="From source">
-        You need the [Rust toolchain](https://www.rust-lang.org/tools/install), `pkg-config`, the OpenSSL 3 development headers and `git`. If you use Nix, `nix develop` has all of them.
+        You need the [Rust toolchain](https://www.rust-lang.org/tools/install), `pkg-config`, the OpenSSL development headers (3 or newer) and `git`. If you use Nix, `nix develop` has all of them.
 
         ```sh
         git clone https://github.com/nathanaelluke/rspc.git

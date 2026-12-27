@@ -12,7 +12,8 @@ use std::{
 
 pub const BUNDLE: &str = "packaging/LICENSE-THIRD-PARTY";
 const TOOL: &str = "cargo-about 0.9.0";
-// Notices missing from published crates, plus the statically linked Rust library.
+// Notices missing from published crates, plus the statically linked Rust library
+// and OpenSSL, which only the Linux builds contain.
 // Hashes pin the original text independently of changes to the remote repository.
 const EXTRA_NOTICES: &[(&str, &str, &str)] = &[
     (
@@ -34,6 +35,11 @@ const EXTRA_NOTICES: &[(&str, &str, &str)] = &[
         "Rust standard library",
         "https://raw.githubusercontent.com/rust-lang/rust/6f1c7ee0ec0ea64802f4b7a184b63b7efb645b3b/LICENSE-MIT",
         "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+    ),
+    (
+        "OpenSSL 3.0 (part of the Linux executables)",
+        "https://raw.githubusercontent.com/openssl/openssl/1bf649b5998ac98511203f54ce954eccfaf75467/LICENSE.txt",
+        "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
     ),
 ];
 const INPUTS: &[&str] = &[
@@ -190,7 +196,7 @@ fn render(root: &Path, report: &Value, extra: &[(String, String)]) -> Result<Str
     }
     let mut text = format!(
         "These notices cover Rust dependencies for all three supported release targets,\n\
-         including build tools. rspc's own licenses are distributed separately.\n\n\
+         including build tools, and OpenSSL. rspc's own licenses are distributed separately.\n\n\
          Corresponding source and rebuilding\n\
          ===================================\n\
          The complete application and vendored Cargo dependency sources are provided in\n\

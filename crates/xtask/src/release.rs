@@ -176,6 +176,7 @@ pub fn recipes(root: &Path, version: &str, artifacts: &Path, output: &Path) -> R
 
     depends_on arch: :arm64
     depends_on macos: :ventura
+    depends_on formula: "openssl@3"
   end
   on_linux do
     on_arm do
@@ -193,7 +194,6 @@ pub fn recipes(root: &Path, version: &str, artifacts: &Path, output: &Path) -> R
   homepage "{REPOSITORY}"
 
 {conflicts}  depends_on cask: "spotify-soloist"
-  depends_on formula: "openssl@3"
 
   binary "rspc-#{{version}}/bin/rspc"
   binary "rspc-#{{version}}/bin/rspc-ui"

@@ -220,8 +220,8 @@ fn recipes_have_real_checksums_and_existing_player_dependencies() -> Result<()> 
         [
             "depends_on arch: :arm64",
             "depends_on macos: :ventura",
-            "depends_on cask: \"spotify-soloist\"",
             "depends_on formula: \"openssl@3\"",
+            "depends_on cask: \"spotify-soloist\"",
         ]
     );
     assert!(!cask.contains("no_check"));
