@@ -530,31 +530,6 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
     assert!(catalog.playlists.lock().await.is_none());
 }
 #[tokio::test]
-async fn songs_that_arrive_with_an_album_are_not_requested_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut catalog = Catalog::new(false);
-    catalog.disk_root = dir.path().join("catalog");
-    *catalog.cooldown.get_mut() = Some(std::time::Instant::now() + Duration::from_secs(60));
-    let mut songs = [playlist_track(0), playlist_track(1)];
-    let mut album = songs[0]["album"].clone();
-    for song in &mut songs {
-        song.as_object_mut().unwrap().remove("album");
-    }
-    album["rspc_track_uris"] = json!([songs[0]["uri"], songs[1]["uri"]]);
-    album["rspc_tracks"] = json!(songs);
-    let catalog = Arc::new(catalog);
-    let tracks = catalog
-        .album_tracks_many(std::slice::from_ref(&album))
-        .await
-        .unwrap();
-    assert_eq!(tracks.len(), 2);
-    assert_eq!(tracks[1].uri.as_deref(), songs[1]["uri"].as_str());
-    assert_eq!(tracks[1].album, album["name"].as_str().unwrap());
-    // Playing one of them later needs no request either.
-    let uri = songs[1]["uri"].as_str().unwrap();
-    assert_eq!(catalog.resolve(uri).await.unwrap().len(), 1);
-}
-#[tokio::test]
 async fn song_info_catalog_navigation_fetches_full_releases_without_changing_library_roots() {
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::new(false);
@@ -1016,7 +991,6 @@ async fn releases_listed_without_songs_are_completed_for_an_artists_songs() {
     );
     album["rspc_partial"] = Value::Null;
     album["rspc_track_uris"] = json!([song["uri"]]);
-    album["rspc_tracks"] = json!([song]);
     crate::paths::write_private_file_atomic(
         &catalog.disk(&catalog.cache_key("albums/album1", &[])),
         &serde_json::to_vec(&Cached::new(&album).unwrap()).unwrap(),
@@ -1025,6 +999,9 @@ async fn releases_listed_without_songs_are_completed_for_an_artists_songs() {
     // One release must not cost a request for each of the others.
     let name = album["name"].as_str().unwrap();
     let catalog = Arc::new(catalog);
+    catalog
+        .remember(vec![track_from_json(&song).unwrap()])
+        .await;
     let tracks = catalog.artist_release_tracks("Playlist Artist", name).await;
     assert_eq!(tracks.unwrap().len(), 1);
     assert!(catalog.artist_tracks("Playlist Artist").await.is_err());

@@ -178,8 +178,7 @@ impl Catalog {
             .get_or_insert_with(|| format!("{error}; showing local music only"));
     }
     pub fn notice(&self) -> Option<String> {
-        let notice = self.notice.lock().unwrap().clone();
-        notice.or_else(crate::spotify::official::notice)
+        self.notice.lock().unwrap().clone()
     }
     pub fn clear_notice(&self) {
         *self.notice.lock().unwrap() = None;
@@ -283,10 +282,7 @@ impl Catalog {
             Err(error) => {
                 if error
                     .downcast_ref::<crate::spotify::ApiError>()
-                    .is_some_and(|error| {
-                        !error.endpoint_quota
-                            && error.status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                    })
+                    .is_some_and(|error| error.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
                 {
                     *self.cooldown.lock().await =
                         Some(std::time::Instant::now() + Duration::from_secs(30));
@@ -629,25 +625,6 @@ impl Catalog {
                 .filter_map(|uri| cache.get(uri).map(|track| (uri.clone(), track)))
                 .collect()
         };
-        // The official API sends the songs along with the album.
-        let mut included = Vec::new();
-        for album in albums {
-            let mut release = album.clone();
-            let songs = release["rspc_tracks"].take();
-            for song in songs.as_array().into_iter().flatten() {
-                let mut song = song.clone();
-                song["album"] = release.clone();
-                included.extend(track_from_json(&song).filter(|track| {
-                    let uri = track.uri.as_deref().unwrap_or_default();
-                    !known.contains_key(uri)
-                }));
-            }
-        }
-        for track in self.remember(included).await {
-            if let Some(uri) = &track.uri {
-                known.insert(uri.clone(), track);
-            }
-        }
         let mut requested = std::collections::HashSet::new();
         let missing: Vec<_> = uris
             .iter()
@@ -1114,12 +1091,8 @@ fn prefer_local_tracks(spotify: Vec<TrackInfo>, local: Vec<TrackInfo>) -> Vec<Tr
     );
     merged
 }
-/// The parts of an album that are read again later. Only the official API sends
-/// songs along, and they need the rest of the album.
+/// The parts of an album that are read again later.
 fn known_album(album: &Value) -> Value {
-    if !album["rspc_tracks"].is_null() {
-        return album.clone();
-    }
     ["id", "name", "rspc_partial", "rspc_track_uris"]
         .into_iter()
         .filter_map(|field| Some((field.to_owned(), album.get(field)?.clone())))

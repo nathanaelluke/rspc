@@ -35,7 +35,7 @@ If you do not want Spotify at all, [`rspc --local`](/rspc/guides/local-music/#wi
 
 Spotify tracks are played by Soloist, Spotify's official headless Connect player. You need Spotify Premium and your own [Soloist API key](/rspc/spotify-setup/) for it.
 
-Your library and the Spotify session are handled with protocol libraries from [librespot](https://github.com/librespot-org/librespot). If you would rather have your library, playlists and search read through Spotify's Web API, there is `rspc login --official`.
+Your library, playlists, search and GX use the same internal API as Spotify's own apps, with protocol libraries from [librespot](https://github.com/librespot-org/librespot). Spotify does not document or support this API, so changes on their side can break these features until rspc is updated. Local music is not affected.
 
 Local files and streams are played by MPD `0.24` or newer. rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. You do not need MPD if you only listen to Spotify. There is a short gap when the queue moves between Spotify and MPD.
 

@@ -45,24 +45,6 @@ rspc pair
 
 Then pick `rspc` from the devices in a Spotify app on the same network. If you have set a [`device_name`](/rspc/configuration/spotify/#player), it has that name instead. You still need to have a Soloist API key saved.
 
-## Using Spotify's Web API
-
-rspc normally uses librespot to read your library and playlists and to search. It can use Spotify's official Web API for this instead, but you have to create a Spotify app of your own first. It is free.
-
-```sh
-rspc login --official
-```
-
-1. Create an app at the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard/create).
-2. Set the Redirect URI to `http://127.0.0.1:8987/callback` and select **Web API**.
-3. Paste the 32-character Client ID into the terminal and approve the app in your browser. If the browser is on another machine it will end up on a page that does not load. Paste the URL of that page into the terminal.
-
-To go back to librespot:
-
-```sh
-rspc login --no-official
-```
-
 ## Soloist versions
 
 Soloist builds stop working 90 days after their release, so keep it updated.

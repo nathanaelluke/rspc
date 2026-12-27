@@ -5,8 +5,6 @@ use reqwest::StatusCode;
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
-    /// An endpoint quota is already enforced by the Web API client.
-    pub endpoint_quota: bool,
     message: String,
 }
 impl std::fmt::Display for ApiError {
@@ -17,17 +15,8 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 pub fn failure(status: StatusCode, message: impl Into<String>) -> anyhow::Error {
     ApiError {
-        endpoint_quota: false,
         status,
         message: message.into(),
-    }
-    .into()
-}
-pub fn quota_exceeded(message: String) -> anyhow::Error {
-    ApiError {
-        status: StatusCode::TOO_MANY_REQUESTS,
-        endpoint_quota: true,
-        message,
     }
     .into()
 }

@@ -459,7 +459,6 @@ impl Engine {
     pub async fn clear_error(&self) {
         self.player.lock().await.error.clear();
         self.catalog.clear_notice();
-        crate::spotify::official::clear_notice();
         self.changed(vec!["player"]);
     }
     /// Bitrate and format of a local file, as fields of a status reply.
@@ -1496,7 +1495,6 @@ impl Engine {
         self.catalog.local.watch(self.tx.clone());
     }
     pub async fn diagnostics(&self) -> String {
-        let library_api = crate::spotify::official::description().await;
         let p = self.player.lock().await;
         let loading = p.loading.is_some();
         let error = super::protocol::clean(&p.error);
@@ -1533,7 +1531,7 @@ impl Engine {
         let requests = crate::spotify::client::diagnostics();
         let gx = self.gx.diagnostics();
         format!(
-            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nlibrary_api: {library_api}\nplayer_request: {request}\nloading: {}\n{timing}{}{local}{requests}{gx}error: {error}\n",
+            "engine: rspc\nactive_source: {active}\nqueue_control: {queue_control}\ncatalog_auth: {catalog_auth}\nplayer_request: {request}\nloading: {}\n{timing}{}{local}{requests}{gx}error: {error}\n",
             u8::from(loading),
             detail
         )

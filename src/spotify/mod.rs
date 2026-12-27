@@ -10,7 +10,6 @@ pub(crate) mod client;
 pub(crate) mod connect_auth;
 pub mod connection;
 pub mod login;
-pub mod official;
 mod people;
 mod request;
 use anyhow::{Result, bail};
@@ -37,41 +36,15 @@ pub enum PlaylistChange {
     Rename(String),
 }
 pub async fn edit_playlist(id: &str, change: PlaylistChange) -> Result<()> {
-    let official = official::api().await;
-    if let Some(api) = official
-        && api.edit_playlist(id, &change).await?
-    {
-        return Ok(());
-    }
     let session = connection::current().await?;
-    let result = playlists::edit(&session, id, change).await;
-    if let Some(api) = official {
-        api.playlist_edited(id).await;
-    }
-    result
+    playlists::edit(&session, id, change).await
 }
 /// Returns how many songs were added and removed.
 pub async fn edit_liked_tracks(uris: &[String], edit: CollectionEdit) -> Result<(usize, usize)> {
-    if let Some(api) = official::api().await {
-        return api.edit_library(uris, "track", edit).await;
-    }
     let session = connection::current().await?;
     library::edit_tracks(&session, uris, edit).await
 }
 pub async fn update_saved_item(uri: &str, remove: bool) -> Result<usize> {
-    if let Some(api) = official::api().await {
-        let kind = match uri.split(':').nth(1) {
-            Some(kind @ ("album" | "artist")) => kind,
-            _ => bail!("Select a Spotify album or artist"),
-        };
-        let edit = if remove {
-            CollectionEdit::Remove
-        } else {
-            CollectionEdit::Add
-        };
-        let (added, removed) = api.edit_library(&[uri.to_owned()], kind, edit).await?;
-        return Ok(added + removed);
-    }
     let session = connection::current().await?;
     library::update_saved(&session, uri, remove).await
 }
@@ -83,9 +56,6 @@ pub async fn set_crossfade(seconds: u8) -> Result<()> {
     Ok(connection::current().await?.set_crossfade(seconds).await?)
 }
 pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
-    if let Some(api) = official::api().await {
-        return api.create_playlist(name, &uris).await;
-    }
     let session = connection::current().await?;
     let id = playlists::create(&session, name).await?;
     if !uris.is_empty()
@@ -107,9 +77,6 @@ pub async fn create_playlist(name: &str, uris: Vec<String>) -> Result<()> {
     Ok(())
 }
 pub async fn remove_playlist(id: &str) -> Result<()> {
-    if let Some(api) = official::api().await {
-        return api.remove_playlist(id).await;
-    }
     let session = connection::current().await?;
     playlists::unlist(&session, &format!("spotify:playlist:{id}")).await
 }
@@ -128,15 +95,6 @@ pub async fn get(
     q: &[(&str, String)],
     exclusions: &crate::config::PlaylistExclusions,
 ) -> Result<Value> {
-    // Personalized Spotify playlists and listener profiles are absent from
-    // the Web API. Their requests need not wait for a Web API token refresh.
-    if !matches!(path, "personal-search" | "me/following/users")
-        && !path.starts_with("users/")
-        && let Some(api) = official::api().await
-        && let Some(answer) = api.get(path, q, exclusions).await?
-    {
-        return Ok(answer);
-    }
     let s = connection::current().await?;
     let paging = request::Window::query(q, 100);
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();

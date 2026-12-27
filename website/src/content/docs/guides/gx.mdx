@@ -5,7 +5,7 @@ sidebar:
     order: 1
 ---
 
-GX is a map of songs, both from your library and ones you have never played. Songs that are alike are close together. You can pick songs from the map or describe what you want to hear, and GX adds them to your queue.
+GX represents songs as vectors in a 132-dimensional space, both the ones from your library and ones you have never played. Songs that are alike are close together. What you see is that space projected onto a galaxy. You can pick songs from the map or describe what you want to hear, and GX adds them to your queue.
 
 ![GX tab with the text boxes on the left and the galaxy on the right](../assets/gx.png)
 
@@ -20,6 +20,14 @@ Press `m` or `d` to arrange the galaxy by something else, and `M` to go back. It
 How it is arranged at first and how fast it turns can be set with `view` and `rotation_speed` in [`gx`](/rspc/configuration/#gx).
 
 The song that is playing is marked on the map. It is a solid dot with a halo, and the other songs that were added with it have dim rings.
+
+### The space behind it
+
+128 of the dimensions are an embedding on the unit hypersphere. It is a random projection of the sparse matrix that ties songs to their genres, artists, related artists, playlists and Spotify recommendations, propagated twice so that songs are also close to the companions of their companions. The other four are the release year, the plays, the listeners of the artist and when you last listened to the song, the counts on a logarithmic scale.
+
+How alike two songs are is the cosine similarity of their embeddings, minus a weighted L1 distance over the other four dimensions. For the `Genre` view, t-SNE, a nonlinear dimensionality reduction, projects up to 700 landmark songs onto a plane so that their local neighborhoods are preserved. The remaining songs are interpolated from their four nearest neighbors. The plane is then wound around the arms of the spiral.
+
+All of this is calculated on your computer.
 
 ## Adding songs
 

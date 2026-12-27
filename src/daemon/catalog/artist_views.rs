@@ -73,7 +73,7 @@ impl Catalog {
     async fn release_tracks(self: &Arc<Self>, releases: Vec<Value>) -> Result<Vec<TrackInfo>> {
         let albums: Vec<_> = stream::iter(releases)
             .map(|album| async move {
-                // The official API lists releases without their songs.
+                // Caches from earlier versions can list releases without their songs.
                 match album["id"].as_str() {
                     Some(id) if album["rspc_partial"] == true => self.whole_album(id).await,
                     _ => Ok(album),
