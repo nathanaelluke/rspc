@@ -194,15 +194,36 @@ impl Settings {
 }
 
 fn parse(text: &str) -> ron::error::SpannedResult<Config> {
+    parse_settings(text)
+}
+
+pub(crate) fn parse_settings<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> ron::error::SpannedResult<T> {
     // `crossfade: 6` should not need an extension at the top of the file.
-    ron::Options::default()
-        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-        .from_str(text)
+    let options =
+        ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let mut de = ron::de::Deserializer::from_str_with_options(text, &options)?;
+    let value = T::deserialize(&mut de).map_err(|err| de.span_error(err))?;
+    // Match the interface's handling of legacy files with trailing text.
+    if de.end().is_err() {
+        log::warn!("Ignoring everything after the end of the config");
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trailing_text_is_ignored_only_after_a_complete_config() {
+        let config =
+            parse(r#"(spotify: (crossfade: 4), mpd: (address: "/tmp/music.sock")) ) leftover"#)
+                .unwrap();
+        assert_eq!(config.spotify.crossfade, Some(4));
+        assert_eq!(config.mpd.address.as_deref(), Some("/tmp/music.sock"));
+        assert!(parse("(spotify: (crossfade: 4) leftover").is_err());
+    }
     #[test]
     fn exclusions_match_names_paths_and_stable_spotify_uris() {
         let rules = PlaylistExclusions {

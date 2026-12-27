@@ -7,7 +7,7 @@ use std::{
     io::{IsTerminal, Write},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitCode, ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
@@ -338,7 +338,14 @@ fn chooses_config(frontend_args: &[OsString]) -> bool {
     false
 }
 
-async fn local(args: &Args) -> Result<()> {
+fn frontend_exit(status: ExitStatus) -> Result<ExitCode> {
+    let code = status
+        .code()
+        .with_context(|| format!("rspc interface exited with {status}"))?;
+    Ok(ExitCode::from(u8::try_from(code)?))
+}
+
+async fn local(args: &Args) -> Result<ExitCode> {
     anyhow::ensure!(
         args.command.is_none(),
         "--local forwards frontend commands after --"
@@ -355,11 +362,10 @@ async fn local(args: &Args) -> Result<()> {
         command.arg("--address").arg(address);
     }
     let status = command.args(&args.frontend_args).status().await?;
-    anyhow::ensure!(status.success(), "local MPD interface exited with {status}");
-    Ok(())
+    frontend_exit(status)
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args = Args::parse();
     args.validate_mode()?;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -371,7 +377,7 @@ fn main() -> Result<()> {
 }
 
 #[tokio::main(worker_threads = 2)]
-async fn run(args: Args) -> Result<()> {
+async fn run(args: Args) -> Result<ExitCode> {
     if args.local {
         return local(&args).await;
     }
@@ -439,12 +445,10 @@ async fn run(args: Args) -> Result<()> {
                 .args(&args.frontend_args)
                 .status()
                 .await?;
-            if !status.success() {
-                bail!("rspc interface exited with {status}");
-            }
-            Ok(())
+            return frontend_exit(status);
         }
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn stop(paths: &Paths) -> Result<()> {

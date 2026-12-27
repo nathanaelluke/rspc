@@ -108,7 +108,11 @@ fn an_explicit_config_supplies_the_same_mpd_address_in_both_launch_modes() -> Re
     h.stop()?;
     h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
     let file = h.path("other.ron");
-    fs::write(&file, format!("(address: {:?})", h.path("mpd.sock")))?;
+    // The interface accepts legacy files with text after the final bracket.
+    fs::write(
+        &file,
+        format!("(address: {:?})\n) leftover", h.path("mpd.sock")),
+    )?;
     h.extra.extend(["--config".into(), file.into_os_string()]);
     h.start()?;
     assert!(h.raw("lsinfo \"Local Files\"")?.contains("mpd:long.wav"));

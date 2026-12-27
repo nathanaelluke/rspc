@@ -46,7 +46,7 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
 /// A player that has lost its connection and finds no MPD to connect to.
 pub(in crate::daemon) fn unreachable_player(directory: &Path) -> Arc<Player> {
     let lease = directory.join("lease.json");
-    Arc::new(expired_player(Settings::default(), lease, false))
+    Arc::new(expired_player(Settings::unconfigured(), lease, false))
 }
 
 fn scripted_peer(
@@ -285,7 +285,7 @@ async fn only_changed_files_drop_the_listing() {
 #[tokio::test]
 async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
     let directory = tempfile::tempdir().unwrap();
-    let library = Library::with_settings(Settings::default());
+    let library = Library::with_settings(Settings::unconfigured());
     let path = directory.path().join("one\nTitle: two.flac");
     std::fs::write(&path, b"").unwrap();
     let url = url::Url::from_file_path(&path).unwrap();
@@ -787,7 +787,7 @@ async fn check_load_volume(
     let (done, _) = watch::channel(false);
     let directory = tempfile::tempdir().unwrap();
     let player = Player {
-        settings: Settings::default(),
+        settings: Settings::unconfigured(),
         state: Mutex::new(PlayerState {
             wire: Wire::new(Box::new(client)),
             lease: Some(Lease {
@@ -950,7 +950,7 @@ fn connected_player(
             server.flush().await.unwrap();
         }
     });
-    let mut player = expired_player(Settings::default(), lease_path, true);
+    let mut player = expired_player(Settings::unconfigured(), lease_path, true);
     player.state.get_mut().wire = Wire::new(Box::new(client));
     (player, task)
 }

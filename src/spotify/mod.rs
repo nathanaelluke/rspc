@@ -202,12 +202,19 @@ fn recent_file() -> std::path::PathBuf {
     crate::paths::state().join("recent.json")
 }
 pub fn load_recent() -> Vec<Value> {
+    if cfg!(test) {
+        return Vec::new();
+    }
     std::fs::read(recent_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 pub fn record(track: &crate::model::TrackInfo) {
+    // Unit tests share the developer's home. Player integration tests use isolated XDG paths.
+    if cfg!(test) {
+        return;
+    }
     // Quickly changing songs record at the same time.
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _write = WRITES.lock().unwrap_or_else(|error| error.into_inner());

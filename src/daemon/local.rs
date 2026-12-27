@@ -41,21 +41,25 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            address: if cfg!(test) {
-                format!("/tmp/rspc-offline-{}.sock", uuid::Uuid::new_v4())
-            } else {
-                "127.0.0.1:6600".into()
-            },
+            address: "127.0.0.1:6600".into(),
             password: None,
             output: None,
         }
     }
 }
 impl Settings {
+    // Keep real defaults for parsing, but never connect unit tests to the user's MPD.
+    fn unconfigured() -> Self {
+        let mut settings = Self::default();
+        if cfg!(test) {
+            settings.address = format!("/tmp/rspc-offline-{}.sock", uuid::Uuid::new_v4());
+        }
+        settings
+    }
     /// The environment comes first, then rspc's own config, then rmpc's.
     fn discover(config: &MpdSettings, config_file: Option<&Path>) -> Self {
         if cfg!(test) {
-            return Self::default();
+            return Self::unconfigured();
         }
         let file = config_file
             .map(Path::to_path_buf)
@@ -64,13 +68,10 @@ impl Settings {
                 crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron")
             });
         let mut value = match std::fs::read_to_string(file) {
-            Ok(text) => ron::Options::default()
-                .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-                .from_str(&text)
-                .unwrap_or_else(|_| {
-                    log::warn!("could not read the fallback MPD settings");
-                    Self::default()
-                }),
+            Ok(text) => crate::config::parse_settings(&text).unwrap_or_else(|_| {
+                log::warn!("could not read the fallback MPD settings");
+                Self::default()
+            }),
             Err(_) => Self::default(),
         };
         value.apply(config);
@@ -478,7 +479,7 @@ pub struct Library {
 }
 impl Library {
     pub fn new() -> Self {
-        Self::with_settings(Settings::default())
+        Self::with_settings(Settings::unconfigured())
     }
     /// Use the MPD server from the config. Call this before the first request.
     pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) {

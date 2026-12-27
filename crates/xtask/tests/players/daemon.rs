@@ -842,6 +842,30 @@ fn local_mode_uses_existing_rmpc_config_without_creating_rspc_config() -> Result
 }
 
 #[test]
+fn albumart_exit_codes_reach_the_caller_in_both_modes() -> Result<()> {
+    let h = Harness::demo()?;
+    for (action, expected) in [("play 0", 2), ("clear", 3)] {
+        h.raw(action)?;
+        for mode in ["--demo", "--local"] {
+            let result = support::output(
+                std::process::Command::new(support::executable("rspc"))
+                    .env_clear()
+                    .envs(&h.env)
+                    .args([mode, "--socket"])
+                    .arg(&h.socket)
+                    .arg("--frontend")
+                    .arg(support::executable("rspc-ui"))
+                    .args(["--", "albumart", "-o", "-"]),
+                Duration::from_secs(5),
+            )?;
+            assert_eq!(result.status.code(), Some(expected), "{mode} {result:?}");
+            assert!(result.stdout.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn saved_playlist_edits_preserve_queue() -> Result<()> {
     let h = Harness::demo()?;
     let queue = h.queue()?;
