@@ -175,8 +175,8 @@ pub fn recipes(root: &Path, version: &str, artifacts: &Path, output: &Path) -> R
     url "{base}/rspc-#{{version}}-aarch64-apple-darwin.tar.gz"
 
     depends_on arch: :arm64
-    depends_on macos: :ventura
     depends_on formula: "openssl@3"
+    depends_on macos: :ventura
   end
   on_linux do
     on_arm do
