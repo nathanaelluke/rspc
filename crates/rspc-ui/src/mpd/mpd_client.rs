@@ -677,12 +677,19 @@ impl MpdClient for Client<'_> {
             .then_some(std::time::Duration::from_secs(20));
         self.with_read_timeout(timeout, |client| {
             if ignore_diacritics && client.supported_commands.contains("stringnormalization") {
+                const RESET: &str = "stringnormalization disable strip_diacritics";
                 client.send_start_cmd_list()?;
                 client.execute("stringnormalization enable strip_diacritics")?;
                 client.send_search(filter)?;
-                client.execute("stringnormalization disable strip_diacritics")?;
+                client.execute(RESET)?;
                 client.send_execute_cmd_list()?;
-                client.read_response()
+                let response = client.read_response();
+                // An ACK for the search aborts the list before the reset.
+                if matches!(&response, Err(MpdError::Mpd(err)) if err.command_list_index == 1) {
+                    client.execute(RESET)?;
+                    client.read_ok()?;
+                }
+                response
             } else {
                 client
                     .send_search(filter)

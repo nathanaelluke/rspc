@@ -350,6 +350,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_search_resets_diacritics_before_the_next_request() {
+        let (mut client, mut peer) = pair();
+        client
+            .supported_commands
+            .insert("stringnormalization".into());
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        // A failed list stops at search. The next OK belongs to the cleanup,
+        // and the following response must reach the next search.
+        peer.write_all(b"ACK [50@1] {search} missing object\nOK\nfile: song.flac\nOK\n")
+            .expect("responses");
+        assert!(
+            matches!(client.search(&[], true), Err(MpdError::Mpd(e)) if e.command_list_index == 1)
+        );
+        let songs = client.search(&[], false).expect("next search");
+        assert_eq!(songs.len(), 1);
+        drop(client);
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert!(
+            sent.contains(
+                "command_list_end\nstringnormalization disable strip_diacritics\nsearch "
+            )
+        );
+    }
+
+    #[test]
     fn every_decoder_is_sorted() {
         let (mut client, mut peer) = pair();
         peer.write_all(
