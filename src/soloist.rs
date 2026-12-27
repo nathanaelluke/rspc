@@ -27,6 +27,8 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a pause may go unnoticed before Soloist is asked for its state.
+const PAUSE_UNCONFIRMED: Duration = Duration::from_millis(400);
 /// A player that does nothing for this long has dropped the song it was asked
 /// for.
 const DROPPED: Duration = Duration::from_secs(2);
@@ -1205,6 +1207,7 @@ impl Soloist {
         }
         self.pause().await?;
         let start = Instant::now();
+        let mut asked = start;
         while {
             let state = self.state.lock().unwrap();
             state.active && !matches!(state.status.as_str(), "paused" | "idle")
@@ -1213,6 +1216,15 @@ impl Soloist {
                 start.elapsed() < Duration::from_secs(3),
                 "Spotify did not pause before switching to local playback"
             );
+            // A player that was not playing yet has nothing to report after
+            // the pause, and a song may start in spite of it.
+            if asked.elapsed() >= PAUSE_UNCONFIRMED {
+                if self.is_playing() {
+                    self.pause().await?;
+                }
+                self.send("get_state", json!({})).await?;
+                asked = Instant::now();
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(())

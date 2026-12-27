@@ -205,6 +205,52 @@ async fn an_abandoned_play_request_does_not_hide_the_pause_before_local_music() 
 }
 
 #[tokio::test]
+async fn an_unreported_pause_is_looked_up_before_local_music() {
+    for starts_late in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let auth = json!({"type":"auth_state","logged_in":true,"is_active":true});
+            socket.send(frame(&auth)).await.unwrap();
+            let (mut pauses, mut playing) = (0, false);
+            while let Some(Ok(Message::Text(received))) = socket.next().await {
+                let value: Value = serde_json::from_str(&received).unwrap();
+                let reply = if value["command"] == "pause" {
+                    pauses += 1;
+                    // The song may start after the first pause.
+                    playing = starts_late && pauses == 1;
+                    json!({"type":"command_result","command":"pause"})
+                } else if value["command"] == "get_state" {
+                    let status = match pauses {
+                        0 => "buffering",
+                        _ if playing => "playing",
+                        _ => "paused",
+                    };
+                    json!({"type":"playback_state","status":status,"is_active":true,
+                        "item":{"uri":"spotify:track:test"}})
+                } else {
+                    continue;
+                };
+                socket.send(frame(&reply)).await.unwrap();
+            }
+            (pauses, playing)
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        let (tx, _updates) = mpsc::unbounded_channel();
+        let soloist = Soloist::from_socket(1, socket, None, None, tx);
+        authenticated(&soloist).await;
+        soloist.reserve("spotify:track:test", 10_000).unwrap();
+        soloist.suspend().await.unwrap();
+        drop(soloist);
+        assert_eq!(server.await.unwrap(), (1 + usize::from(starts_late), false));
+    }
+}
+
+#[tokio::test]
 async fn a_late_acknowledgement_cannot_complete_the_next_command() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
