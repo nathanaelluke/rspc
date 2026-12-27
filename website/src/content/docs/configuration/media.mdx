@@ -29,6 +29,8 @@ album_art: (
 | `vertical_align` | `Center` | `Top`, `Center` or `Bottom`. The default config has `Top`. |
 | `horizontal_align` | `Center` | `Left`, `Center` or `Right` |
 
+If your config still has a top-level `image_method`, it takes precedence over `album_art.method`. Move the value into `album_art` and remove the old key. rspc ignores the old `album_art_max_size_px` setting. Use `max_size_px` inside `album_art` instead.
+
 | Method | Terminals |
 | --- | --- |
 | `Auto` | Finds out what your terminal can do |

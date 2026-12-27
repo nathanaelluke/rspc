@@ -206,6 +206,12 @@ Ratings are saved as stickers in MPD, so they only work with [`rspc --local`](/r
 
 `kind` is `Modal(values: [0, 5, 10], custom: true, like: true)`, `Value(...)`, `Like()`, `Neutral()` or `Dislike()`. `current: true` rates the current song instead of the one under the cursor. `min_rating` and `max_rating` are the limits for your own values, `0` and `10` by default.
 
+## Older keybinds
+
+- In `global`, `QueueTab`, `DirectoriesTab`, `ArtistsTab`, `AlbumsTab`, `PlaylistsTab` and `SearchTab` switch to the tab with that exact name minus `Tab`. For example, `QueueTab` does the same as `SwitchToTab("Queue")`. If you rename a tab, use `SwitchToTab` with its new name.
+- In `gx`, `NextMap` and `NextDimension` still work as `NextView`. `PreviousMap` and `NextUpDimension` both mean `PreviousView`.
+- In `queue`, the old `Save`, `AddToPlaylist` and `ShowInfo` actions do nothing. Bind `Save(...)` and `ShowInfo` in `navigation` instead.
+
 ## Running commands
 
 `Command` runs something from [command mode](/rspc/reference/cli/#command-mode):

@@ -81,6 +81,7 @@ The modifiers are `Bold`, `Dim`, `Italic`, `Underlined`, `Reversed` and `Crossed
 | Option | Default | Info |
 | --- | --- | --- |
 | `background_color` | `None` | Background of the window. `None` shows the background of your terminal. |
+| `header_background_color` | `None` | Older themes can set the header background and the fallback background of inactive tabs here. `None` uses `background_color`. |
 | `text_color` | `None` | Text without a color of its own |
 | `modal_background_color` | `None` | Background of windows that open on top. `None` uses `background_color`. |
 | `modal_backdrop` | `false` | Dim everything behind these windows |
@@ -141,9 +142,12 @@ song_table_format: [
 | Field | Default | Info |
 | --- | --- | --- |
 | `prop` | | A [property](/rspc/configuration/layout/#properties) of the song. Needed. |
-| `label_prop` | name of the property | What `QueueHeader()` shows above the column. `label: "Time"` works too. |
-| `width` | | `"30%"` or a number of columns like `"8"` |
+| `label_prop` | name of the property | What `QueueHeader()` shows above the column. For plain text, use `label: "Time"`. If you set both, `label_prop` wins. |
+| `width` | | Set a percentage like `"30%"` or a number of columns like `"8"`. Each column needs a width. |
+| `width_percent` | | If you leave out `width`, you can write `width_percent: 30` for 30%. |
 | `alignment` | `Left` | `Left`, `Center` or `Right` |
+
+The old `show_song_table_header` setting has no effect. To show column labels, put `Pane(QueueHeader())` above `Pane(Queue)` in the [layout](/rspc/configuration/layout/).
 
 ### Other queue options
 

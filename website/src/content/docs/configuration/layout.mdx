@@ -28,6 +28,8 @@ If you write `tabs`, only the tabs in there are shown, so start from the ones in
 - `Split(...)` divides the space between several others
 - `Component("...")` is a pane or split with a name, from `components` in the theme
 
+In older configs you may see `border_type` on a tab. rspc ignores it. Use `borders` and `border_symbols` on the panes in a split.
+
 ## Splits
 
 A `Split` has a `direction`, which is `Horizontal` (next to each other) or `Vertical` (on top of each other), and a list of `panes`. Each of them takes:
