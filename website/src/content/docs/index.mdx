@@ -8,12 +8,14 @@ hero:
 
 import FrontPage from "../../components/FrontPage.astro";
 import home from "./assets/home.png";
+import galaxy from "./assets/home.mp4";
 
 <FrontPage
     title="Rusty Spotify Player Client"
-    text="rspc is a terminal music player for Spotify, local files and streams. It is based on rmpc and looks and works a lot like it."
+    text="rspc is a terminal music player that plays Spotify, local files and streams in one queue."
     image={home}
-    alt="Screenshot of the GX tab while a song from Blade Runner is playing"
+    video={galaxy}
+    alt="The galaxy turning in the GX tab while a song from Blade Runner is playing"
     rows={[
         { text: "Overview", note: "What it can do", link: "/rspc/overview/" },
         { text: "Installation", note: "Linux and macOS", link: "/rspc/installation/" },

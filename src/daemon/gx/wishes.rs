@@ -5,8 +5,7 @@ use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// How many similar songs to add at once.
-pub const DEFAULT_SONGS: usize = 5;
+/// How many songs to add at once.
 pub const MAX_SONGS: usize = 500;
 const MAX_TEXT: usize = 200;
 
@@ -191,15 +190,17 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Wishes, BTreeMap<&'static s
     (wishes, problems)
 }
 
-/// How many songs to add, and why the text in the box could not be used.
-pub fn songs(inputs: &Inputs) -> (usize, Option<String>) {
+/// How many songs to add, and why the text in the box could not be used. An
+/// empty box stands for the usual number.
+pub fn songs(inputs: &Inputs, usual: usize) -> (usize, Option<String>) {
+    let usual = usual.clamp(1, MAX_SONGS);
     let text = inputs.songs.trim();
     match amount(text) {
         Some(count @ 1..=MAX_SONGS) => (count, None),
-        _ if text.is_empty() => (DEFAULT_SONGS, None),
+        _ if text.is_empty() => (usual, None),
         _ => {
             let help = format!("\"{text}\" is not understood. Try a number up to {MAX_SONGS}");
-            (DEFAULT_SONGS, Some(help))
+            (usual, Some(help))
         }
     }
 }
@@ -627,7 +628,7 @@ mod tests {
         let (wishes, problems) = read(&Inputs::default(), now());
         assert_eq!(wishes, Wishes::default());
         assert!(problems.is_empty());
-        assert_eq!(songs(&Inputs::default()), (5, None));
+        assert_eq!(songs(&Inputs::default(), 5), (5, None));
     }
 
     #[test]
@@ -635,14 +636,15 @@ mod tests {
         let songs = |text: &str| {
             let mut inputs = Inputs::default();
             assert!(inputs.set("songs", text));
-            songs(&inputs)
+            songs(&inputs, 8)
         };
+        assert_eq!(songs(""), (8, None));
         assert_eq!(songs("7"), (7, None));
         assert_eq!(songs(" 500 "), (500, None));
         assert_eq!(songs("12 songs"), (12, None));
         for text in ["0", "501", "-1", "many"] {
             let (count, problem) = songs(text);
-            assert!(count == DEFAULT_SONGS && problem.unwrap().contains(text));
+            assert!(count == 8 && problem.unwrap().contains(text));
         }
     }
 
@@ -877,7 +879,7 @@ mod tests {
         assert_eq!(wishes.plays, Some((500, 1000)));
         assert_eq!(wishes.listeners, Some((0, 1_500_000)));
         assert_eq!((wishes.heard, wishes.known), (Some(0.7), Some(0.5)));
-        assert_eq!(songs(&inputs), (100, None));
+        assert_eq!(songs(&inputs, 5), (100, None));
     }
 
     #[test]
@@ -983,7 +985,7 @@ mod tests {
             for share in [wishes.heard, wishes.known].into_iter().flatten() {
                 assert!((0.0..=1.0).contains(&share), "{text:?}: {share}");
             }
-            assert!((1..=MAX_SONGS).contains(&songs(&inputs).0));
+            assert!((1..=MAX_SONGS).contains(&songs(&inputs, 5).0));
         }
     }
 

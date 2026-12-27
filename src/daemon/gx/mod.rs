@@ -16,7 +16,7 @@ mod wishes;
 mod zip;
 
 use super::{catalog::Catalog, engine::Engine, protocol::clean};
-use crate::model::TrackInfo;
+use crate::{config::GxSettings, model::TrackInfo};
 use anyhow::{Context, Result, ensure};
 use futures::FutureExt;
 use galaxy::{Collection, Galaxy, Store};
@@ -108,6 +108,7 @@ struct Order {
 
 #[derive(Default)]
 struct State {
+    config: GxSettings,
     saved: Saved,
     /// Read when GX is first used.
     history: Option<Arc<History>>,
@@ -152,6 +153,9 @@ impl State {
             || (self.asked, self.saved.inputs.clone()),
             |order| (order.asked, order.inputs.clone()),
         )
+    }
+    fn songs(&self, inputs: &Inputs) -> usize {
+        wishes::songs(inputs, self.config.songs).0
     }
     fn has_planned(&self, id: u32) -> bool {
         self.saved.planned.iter().any(|song| song.id == id)
@@ -242,6 +246,9 @@ impl Gx {
             dirty: AtomicBool::new(false),
         }
     }
+    pub fn configure(&self, config: GxSettings) {
+        self.state().config = config;
+    }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -310,6 +317,9 @@ impl Gx {
         let play = Play::new(track, ms, skipped);
         let mut state = self.state();
         state.failures = 0;
+        if !state.config.listening_history {
+            return;
+        }
         state.plays += 1;
         let result = match (&mut state.history, &self.files) {
             (Some(history), _) => Arc::make_mut(history).add(play),
@@ -347,6 +357,7 @@ impl Gx {
         let galaxy = state.galaxy.clone();
         let planned = state.saved.planned.clone();
         let inputs = state.saved.inputs.clone();
+        let usual = state.config.songs;
         let unknown = state
             .unknown
             .as_ref()
@@ -366,9 +377,11 @@ impl Gx {
         };
         drop(state);
         session.problems = wishes::read(&session.inputs, chrono::Utc::now()).1;
-        session
-            .problems
-            .extend(wishes::songs(&session.inputs).1.map(|text| ("songs", text)));
+        session.problems.extend(
+            wishes::songs(&session.inputs, usual)
+                .1
+                .map(|text| ("songs", text)),
+        );
         if let Some(term) = unknown {
             session
                 .problems
@@ -554,7 +567,7 @@ impl Engine {
                 state.asked += 1;
                 state.replan |= state.saved.endless;
                 state.problem = None;
-            } else if wishes::songs(&before) != wishes::songs(&state.saved.inputs) {
+            } else if state.songs(&before) != state.songs(&state.saved.inputs) {
                 state.replan |= state.saved.endless;
             }
         }

@@ -881,6 +881,41 @@ fn passworded_config_is_accepted() -> Result<()> {
 }
 
 #[test]
+fn reloading_crossfade_replaces_a_command_and_notifies_clients() -> Result<()> {
+    let mut h = Harness::isolated(true)?;
+    let config = h.path("crossfade.ron");
+    h.extra
+        .extend(["--config".into(), config.clone().into_os_string()]);
+    let write = |revision, text: &str| -> Result<()> {
+        let temp = config.with_extension("new");
+        fs::write(&temp, text)?;
+        fs::File::open(&temp)?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(revision))?;
+        fs::rename(temp, &config)?;
+        Ok(())
+    };
+    write(1, "(spotify:(crossfade:6))")?;
+    h.start()?;
+    let has =
+        |seconds| -> Result<bool> { Ok(h.raw("status")?.contains(&format!("xfade: {seconds}\n"))) };
+    assert!(has(6)?);
+    h.raw("crossfade 3")?;
+    assert!(has(3)?);
+    write(2, "(spotify:(")?;
+    thread::sleep(Duration::from_millis(250));
+    assert!(has(3)?);
+    let mut client = Protocol::connect(&h.socket)?;
+    client.send("idle options")?;
+    write(3, "(spotify:(crossfade:8))")?;
+    assert_eq!(client.response()?, "changed: options\n");
+    assert!(has(8)?);
+    // Going back to 6 must not revive the previous command.
+    write(4, "(spotify:(crossfade:6))")?;
+    wait(|| has(6))?;
+    Ok(())
+}
+
+#[test]
 fn exclusions_reload_without_restarting_playback() -> Result<()> {
     let mut h = Harness::isolated(true)?;
     let config = h.path("exclusions.ron");

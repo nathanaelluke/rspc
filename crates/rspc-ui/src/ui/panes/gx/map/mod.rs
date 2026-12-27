@@ -17,6 +17,7 @@ use self::{
     spiral::{Camera, Spot, Star, unroll},
 };
 use super::look::{Look, fit, mix, put, step};
+pub use crate::config::gx::GxView as View;
 use crate::mpd::commands::gx::{GxPick, GxRegion, GxSession, GxStars};
 
 /// Time between two pictures while it turns.
@@ -73,16 +74,6 @@ pub struct Map {
     area: Rect,
 }
 
-/// What the regions of the galaxy are.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum View {
-    #[default]
-    Genre,
-    Released,
-    Plays,
-    Listeners,
-}
-
 impl View {
     const ALL: [Self; 4] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
 
@@ -122,6 +113,8 @@ pub struct Scene<'a> {
     pub playing: Option<u32>,
     /// Music plays now, so things may move.
     pub lively: bool,
+    /// How fast the galaxy turns, compared to the usual speed.
+    pub speed: f64,
     pub view: View,
     pub look: &'a Look,
     pub now: Instant,
@@ -350,7 +343,8 @@ impl Map {
         } else if self.waiting.is_none() {
             self.waiting = Some(scene.now);
         }
-        self.angle = (self.angle + time * TURNING * self.pace) % std::f64::consts::TAU;
+        self.angle =
+            (self.angle + time * TURNING * scene.speed * self.pace) % std::f64::consts::TAU;
         if self.pace > 0.0 || self.seen.is_empty() || self.flight.is_some() {
             let camera = Camera::new(self.angle);
             let left = self.left(scene.now);

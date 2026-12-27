@@ -38,7 +38,7 @@ impl Catalog {
                     if track.is_playable
                         && uri.starts_with("spotify:track:")
                         && seen.insert(uri)
-                        && filter::matches(track, &filters, true)?
+                        && filter::matches(track, &filters, true)
                     {
                         matches.push(track.clone());
                         if matches.len() == 50 {

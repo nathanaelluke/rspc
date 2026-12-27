@@ -52,9 +52,11 @@ impl AlbumArtPane {
 
         let disabled_protos = &ctx.config.album_art.disabled_protocols;
         let song_uri = current_song.file.as_str();
+        // The shared queue prefixes MPD files and streams with their source.
+        let source = song_uri.strip_prefix("mpd:").unwrap_or(song_uri);
         if disabled_protos
             .iter()
-            .any(|proto| song_uri.starts_with(proto))
+            .any(|proto| song_uri.starts_with(proto) || source.starts_with(proto))
         {
             log::debug!(uri = song_uri; "Not downloading album art because the protocol is disabled");
             return false;
@@ -235,6 +237,34 @@ mod tests {
             panes::{Pane, album_art::ALBUM_ART},
         },
     };
+
+    #[rstest]
+    fn disabled_stream_protocols_apply_in_both_queues(
+        mut ctx: crate::ctx::Ctx,
+        client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+    ) {
+        ctx.client_request_sender = client_request_channel.0;
+        let art = &mut std::sync::Arc::make_mut(&mut ctx.config).album_art;
+        art.method = ImageMethod::Block;
+        art.disabled_protocols = vec!["https://".into()];
+        ctx.status.songid = Some(1);
+        ctx.status.state = State::Play;
+        for (uri, fetch) in [
+            ("https://example.org/radio", false),
+            ("mpd:https://example.org/radio", false),
+            ("mpd:http://example.org/radio", true),
+            ("mpd:album/song.flac", true),
+            ("spotify:track:demo", true),
+        ] {
+            ctx.queue = vec![Song {
+                id: 1,
+                file: uri.into(),
+                ..Song::default()
+            }];
+            assert_eq!(AlbumArtPane::fetch_album_art(&ctx), fetch, "{uri}");
+            assert_eq!(client_request_channel.1.try_recv().is_ok(), fetch, "{uri}");
+        }
+    }
 
     #[rstest]
     fn song_changes_fetch_covers_while_the_queue_is_hidden(

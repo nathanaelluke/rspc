@@ -3627,6 +3627,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures",
+ "icu_normalizer",
  "libc",
  "librespot-core",
  "librespot-metadata",

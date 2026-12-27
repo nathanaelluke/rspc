@@ -7,8 +7,6 @@ import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
 
 rspc runs on Linux (`x86-64` and `AArch64`) and on Apple Silicon Macs with macOS 13 or newer. There is no Windows version and WSL is not tested. Spotify playback does not work on Intel Macs.
 
-The latest stable release is `v0.1.2`. If you want the GX tab you need the `0.2.0` beta. Crossfade comes in `v0.2.0-beta.4`, which is not released yet.
-
 ## Steps
 
 <Steps>
@@ -23,13 +21,13 @@ The latest stable release is `v0.1.2`. If you want the GX tab you need the `0.2.
 
 <Tabs>
     <TabItem label="Homebrew">
-        This installs the stable release (`v0.1.2`) together with Soloist:
+        This installs rspc together with Soloist:
 
         ```sh
         brew install --cask nathanaelluke/tap/rspc
         ```
 
-        The `0.2.0` beta is a separate cask. Remove the stable one first:
+        There is a separate cask for beta versions. Remove the stable one first:
 
         ```sh
         rspc stop
@@ -52,10 +50,10 @@ The latest stable release is `v0.1.2`. If you want the GX tab you need the `0.2.
         nix profile add github:nathanaelluke/rspc#rspc
         ```
 
-        For a beta, remove the previous package first and put the tag in the flake URL:
+        For a beta, remove the previous package first and put its tag from the [releases](https://github.com/nathanaelluke/rspc/releases) in the flake URL:
 
         ```sh
-        nix profile add github:nathanaelluke/rspc/v0.2.0-beta.3#rspc
+        nix profile add github:nathanaelluke/rspc/<tag>#rspc
         ```
 
         There is also a development shell if you have a checkout:

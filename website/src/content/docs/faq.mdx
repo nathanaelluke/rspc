@@ -3,10 +3,6 @@ title: FAQ
 description: Frequently asked questions about rspc
 ---
 
-### How is rspc different from rmpc?
-
-rmpc is a client for MPD. rspc takes its interface (from [rmpc](https://github.com/mierak/rmpc) 0.11) and adds a daemon that plays Spotify as well. The config, theme and keybind format is the same.
-
 ### Do I need Spotify Premium?
 
 Yes, and your own [Soloist API key](/rspc/spotify-setup/). You can [try the demo](/rspc/try-without-an-account/) or play [local music](/rspc/guides/local-music/) without it.
@@ -27,9 +23,13 @@ They are played by two different programs, Soloist and MPD. One has to stop befo
 
 Soloist builds expire 90 days after their release. Update Soloist and restart rspc with `rspc stop && rspc`. See [Troubleshooting](/rspc/guides/troubleshooting/) if that does not help.
 
-### Are GX and crossfade in the stable release?
+### Can songs overlap?
 
-No, the latest stable release is `v0.1.2`. [GX](/rspc/guides/gx/) is in the `0.2.0` beta. [Crossfade](/rspc/configuration/spotify/#crossfade) comes in `v0.2.0-beta.4`, which is not released yet.
+Yes, Spotify tracks can. Set [`crossfade`](/rspc/configuration/spotify/#crossfade) in the config.
+
+### Can I turn off the listening history?
+
+Yes, with [`listening_history: false`](/rspc/configuration/#gx). It is only stored on your computer either way.
 
 ### Where does rspc keep its files?
 
@@ -43,4 +43,4 @@ No, the latest stable release is `v0.1.2`. [GX](/rspc/guides/gx/) is in the `0.2
 
 ### Is rspc affiliated with Spotify?
 
-No, and not with rmpc or librespot either.
+No.

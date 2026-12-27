@@ -834,7 +834,7 @@ impl ToDescription for CommonAction {
                 "Close/Stop whatever action is currently going on. Cancel filter, close a modal, etc.".into()
             }
             CommonAction::Confirm => {
-                "Confirm whatever action is currently going on. In browser panes it either enters a directory or adds and plays a song under cursor".into()
+                "Confirm whatever action is currently going on. In browser panes it either enters a directory or replaces the queue with the songs in the list and plays from the one under cursor".into()
             }
             CommonAction::FocusInput => {
                 "Focuses textbox if any is on the screen and is not focused".into()

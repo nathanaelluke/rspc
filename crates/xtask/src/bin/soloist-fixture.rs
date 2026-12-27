@@ -17,6 +17,10 @@ struct Player {
     duration: u64,
     volume: u64,
     active: bool,
+    /// The volume Spotify last saw this device play with. It puts it back once
+    /// the device is active again.
+    remembered: u64,
+    replaces_volume: bool,
 }
 impl Player {
     fn snapshot(&self) -> Value {
@@ -82,10 +86,14 @@ fn carry_out(state: &mut Player, name: &str, request: &Value) -> Vec<Value> {
         }
         "activate" => {
             state.active = true;
+            state.replaces_volume = true;
             return vec![json!({"type":"device_changed","is_active":true})];
         }
         "set_volume" => {
             state.volume = request["volume"].as_u64().unwrap_or(0);
+            if state.active && !state.replaces_volume {
+                state.remembered = state.volume;
+            }
             return vec![json!({"type":"volume_changed","volume":state.volume})];
         }
         "pause" => {
@@ -98,6 +106,13 @@ fn carry_out(state: &mut Player, name: &str, request: &Value) -> Vec<Value> {
                 state.position = 0.0;
             }
             state.status = "playing".into();
+            if std::mem::take(&mut state.replaces_volume) {
+                state.volume = state.remembered;
+                return vec![
+                    json!({"type":"volume_changed","volume":state.volume}),
+                    state.snapshot(),
+                ];
+            }
         }
         "seek" => state.position = request["position_ms"].as_f64().unwrap_or(0.0),
         "get_state" => {}
@@ -213,7 +228,9 @@ async fn main() -> Result<()> {
         at: Instant::now(),
         duration: 1200,
         volume: 37,
-        active: true,
+        active: false,
+        remembered: 37,
+        replaces_volume: false,
     };
     loop {
         let (stream, _) = listener.accept().await?;

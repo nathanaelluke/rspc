@@ -1,11 +1,11 @@
 ---
 title: Spotify configuration
-description: Hide folders and playlists and set the crossfade
+description: Hide playlists, set the crossfade and configure Spotify's player
 sidebar:
     order: 2
 ---
 
-These options go under `spotify` in `~/.config/rspc/config.ron`. If you use an rmpc config with `--config`, you can add `spotify` to that.
+These options go under `spotify` in `~/.config/rspc/config.ron`.
 
 ```ron
 (
@@ -14,26 +14,31 @@ These options go under `spotify` in `~/.config/rspc/config.ron`. If you use an r
         exclude_folders: ["archive"],
         exclude_playlists: ["Old Mix"],
         crossfade: 6,
+        normalization: Normal,
     ),
     // ...
 )
 ```
 
-Changes apply without a restart. If there is a mistake in the file, rspc tells you once and keeps using the previous settings until it is fixed.
+If the daemon cannot read these settings, it logs the error once and keeps using the previous settings until you fix the file.
 
-## `exclude_folders`
+## Playlists
+
+Changes to these apply without a restart.
+
+### `exclude_folders`
 
 Hides playlist folders and everything in them. The default config has `["archive"]` here.
 
 You can use the name of a folder (`"archive"`), its path (`"Music/Old"`) or its Spotify URI (`"spotify:folder:AbC"`). Names and paths are not case sensitive, URIs are.
 
-## `exclude_playlists`
+### `exclude_playlists`
 
 Hides single playlists, by name (`"Old Mix"`, not case sensitive) or by Spotify URI (`"spotify:playlist:XyZ"`).
 
 ## `crossfade`
 
-How many seconds two Spotify tracks overlap, from `0` to `12`. Anything above `12` counts as `12`. This comes in `v0.2.0-beta.4`, which is not released yet.
+How many seconds two Spotify tracks overlap, from `0` to `12`. Anything above `12` counts as `12`. Changes apply without a restart.
 
 ```ron
 spotify: (
@@ -45,6 +50,34 @@ spotify: (
 
 Be careful though, because this is a setting of your Spotify account and not only of rspc. Other Spotify apps can pick it up too.
 
-It only works between two Spotify tracks. Local files and streams do not overlap with anything. The last song in the queue is always played to its end. If you change the queue in the last few seconds of a song, the next one can start without an overlap.
+It only works between two Spotify tracks. Local files and streams do not overlap with anything. When you set crossfade in rspc, it switches the account setting off near the end of a song with no Spotify track following it. If you change the queue in the last few seconds of a song, the next one can start without an overlap. If you seek into the overlap, the next song can start right away.
 
 You can also change it with the `CrossfadeUp` and `CrossfadeDown` actions or with MPD's `crossfade` command. That lasts until rspc restarts or `config.ron` changes.
+
+## Player
+
+These are for Soloist, the program from Spotify that plays the music. They are only read when it starts, so run `rspc stop` and open rspc again after you change them.
+
+```ron
+spotify: (
+    device_name: "Living room",
+    audio_device: "alsa_output.usb-DAC-00.analog-stereo",
+    exclusive_output: false,
+    normalization: Normal,
+    cache_size_mb: 256,
+),
+```
+
+| Option | Default | Info |
+| --- | --- | --- |
+| `device_name` | `"rspc"` | The name of this computer in the device menu of other Spotify apps |
+| `audio_device` | `None` | Name or ID of the PipeWire output to play on. Without it, Soloist uses the default output. |
+| `exclusive_output` | `false` | Ask for exclusive use of the audio output. Other programs may not be able to play sound while rspc does. |
+| `normalization` | `None` | `Quiet`, `Normal` or `Loud` to make all songs about equally loud, or `Off` |
+| `cache_size_mb` | `256` | How much music Soloist keeps on disk, at least `100`. `0` for no limit. |
+
+`wpctl status` lists your PipeWire outputs with their ID, and `pw-cli ls Node` has the names. An ID can change after a restart, a name does not.
+
+Soloist remembers `normalization`. If you take it out of the config again, the last choice stays, so set it to `Off` to turn it off.
+
+The output for local music is [`mpd.output`](/rspc/configuration/#mpd).

@@ -149,8 +149,13 @@ impl Catalog {
                 .filter(|track| track.artists.iter().any(|artist| artist == name))
             {
                 let date = track.release_date.clone().unwrap_or_default();
-                let std::collections::btree_map::Entry::Vacant(album) =
-                    local_albums.entry((track.album.clone(), date.clone()))
+                let original_date = track
+                    .tag("OriginalDate")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let key = (track.album.clone(), date.clone(), original_date.clone());
+                let std::collections::btree_map::Entry::Vacant(album) = local_albums.entry(key)
                 else {
                     continue;
                 };
@@ -158,11 +163,13 @@ impl Catalog {
                 uri.query_pairs_mut()
                     .append_pair("artist", name)
                     .append_pair("album", &track.album)
-                    .append_pair("date", &date);
+                    .append_pair("date", &date)
+                    .append_pair("original", &original_date);
                 album.insert(ArtistAlbum {
                     uri: uri.into(),
                     name: track.album.clone(),
                     date,
+                    original_date,
                 });
             }
         }
@@ -197,6 +204,7 @@ impl Catalog {
                 .get("date")
                 .map(|date| date.as_ref())
                 .unwrap_or_default();
+            let original = query.get("original").map(|date| date.as_ref());
             self.local
                 .all()
                 .await?
@@ -204,6 +212,9 @@ impl Catalog {
                 .filter(|track| {
                     track.album == album.as_ref()
                         && track.release_date.as_deref().unwrap_or_default() == date
+                        && original.is_none_or(|original| {
+                            track.tag("OriginalDate").next().unwrap_or_default() == original
+                        })
                 })
                 .cloned()
                 .collect()
@@ -229,5 +240,6 @@ fn album_summary(artist: &str, id: &str, album: &Value) -> ArtistAlbum {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        original_date: String::new(),
     }
 }

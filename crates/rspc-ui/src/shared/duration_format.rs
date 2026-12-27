@@ -67,9 +67,29 @@ impl DurationFormat {
 
         let mut result = String::with_capacity(16);
         let days = total_seconds / 86400;
-        let hours = (total_seconds / 3600) % 24;
-        let minutes = (total_seconds / 60) % 60;
-        let seconds = total_seconds % 60;
+        // The biggest unit in the template also counts what is above it, so an
+        // hour is 60:00 and not 00:00 without a place for hours.
+        let has = |units: &[FormatPart]| self.parts.iter().any(|part| units.contains(part));
+        let with_days = has(&[FormatPart::Days, FormatPart::DaysPadded]);
+        let with_hours = has(&[FormatPart::Hours, FormatPart::HoursPadded]);
+        let with_minutes = has(&[FormatPart::Minutes, FormatPart::MinutesPadded]);
+        let below_days = if with_days {
+            total_seconds % 86400
+        } else {
+            total_seconds
+        };
+        let below_hours = if with_hours {
+            total_seconds % 3600
+        } else {
+            below_days
+        };
+        let hours = below_days / 3600;
+        let minutes = below_hours / 60;
+        let seconds = if with_minutes {
+            total_seconds % 60
+        } else {
+            below_hours
+        };
 
         for part in &self.parts {
             // Writing to a string cannot fail
@@ -107,6 +127,15 @@ mod tests {
 
         let unpadded = DurationFormat::parse("%m:%s").unwrap();
         assert_eq!(unpadded.format(85), "1:25");
+    }
+
+    #[test]
+    fn the_biggest_unit_counts_everything_above_it() {
+        let format = |template| DurationFormat::parse(template).unwrap().format(93_784);
+        assert_eq!(format("%m:%S"), "1563:04");
+        assert_eq!(format("%h:%M:%S"), "26:03:04");
+        assert_eq!(format("%d %H:%M:%S"), "1 02:03:04");
+        assert_eq!(format("%s"), "93784");
     }
 
     #[test]

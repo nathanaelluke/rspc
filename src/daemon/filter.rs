@@ -1,12 +1,29 @@
 //! Parser for the tag predicates emitted by the library browsers and search pane.
 use crate::model::TrackInfo;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 #[derive(Debug, Clone)]
 pub struct Predicate {
     pub tag: String,
     pub op: String,
     pub value: String,
     regex: Option<(regex::Regex, regex::Regex)>,
+    /// Find `Björk` with `bjork`. Like in MPD, not for regular expressions and
+    /// only in searches that ignore case.
+    pub ignore_diacritics: bool,
+}
+
+impl Predicate {
+    fn folded(&self, value: &str) -> String {
+        let value = value.to_lowercase();
+        if !self.ignore_diacritics || value.is_ascii() {
+            return value;
+        }
+        icu_normalizer::DecomposingNormalizer::new_nfd()
+            .normalize(&value)
+            .chars()
+            .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+            .collect()
+    }
 }
 
 pub fn parse_pairs(args: &[String], search: bool) -> Result<Vec<Predicate>> {
@@ -23,6 +40,7 @@ pub fn parse_pairs(args: &[String], search: bool) -> Result<Vec<Predicate>> {
             op: op.to_owned(),
             value: value.clone(),
             regex: None,
+            ignore_diacritics: false,
         })
         .collect())
 }
@@ -93,10 +111,25 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
             op,
             value,
             regex,
+            ignore_diacritics: false,
         });
     }
 }
-fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) -> Result<()> {
+/// The tags that songs from Spotify can have.
+pub const SPOTIFY_TAGS: [&str; 10] = [
+    "artist",
+    "albumartist",
+    "album",
+    "title",
+    "file",
+    "filename",
+    "date",
+    "originaldate",
+    "track",
+    "disc",
+];
+
+fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) {
     match tag {
         "artist" => track.artists.iter().for_each(|value| visit(value)),
         "albumartist" => track.album_artists().iter().for_each(|value| visit(value)),
@@ -104,7 +137,9 @@ fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) -> Re
         "genre" => track.genres.iter().for_each(|value| visit(value)),
         "title" => visit(&track.name),
         "file" | "filename" => visit(track.uri.as_deref().unwrap_or_default()),
+        "originaldate" if track.tag(tag).next().is_some() => track.tag(tag).for_each(visit),
         "date" | "originaldate" => visit(track.release_date.as_deref().unwrap_or_default()),
+        "disc" => visit(&track.disc_number.to_string()),
         "track" => visit(&track.track_number.to_string()),
         "any" => {
             visit(&track.name);
@@ -113,25 +148,25 @@ fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) -> Re
             track.artists.iter().for_each(|value| visit(value));
             track.genres.iter().for_each(|value| visit(value));
         }
-        _ => bail!("Spotify does not expose the requested tag: {tag}"),
+        // Spotify has no others.
+        _ => track.tag(tag).for_each(visit),
     }
-    Ok(())
 }
 
-pub fn values(track: &TrackInfo, tag: &str) -> Result<Vec<String>> {
+pub fn values(track: &TrackInfo, tag: &str) -> Vec<String> {
     let mut values = Vec::new();
     visit_values(track, &tag.to_ascii_lowercase(), |value| {
         values.push(value.to_owned())
-    })?;
-    Ok(values)
+    });
+    values
 }
 
-pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> Result<bool> {
+pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> bool {
     use std::borrow::Cow;
     for p in filters {
         let fold = insensitive && !matches!(p.op.as_str(), "=~" | "!~");
         let value = if fold {
-            Cow::Owned(p.value.to_lowercase())
+            Cow::Owned(p.folded(&p.value))
         } else {
             Cow::Borrowed(p.value.as_str())
         };
@@ -141,7 +176,7 @@ pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> R
                 return;
             }
             let candidate = if fold {
-                Cow::Owned(candidate.to_lowercase())
+                Cow::Owned(p.folded(candidate))
             } else {
                 Cow::Borrowed(candidate)
             };
@@ -156,12 +191,12 @@ pub fn matches(track: &TrackInfo, filters: &[Predicate], insensitive: bool) -> R
                 }
                 _ => false,
             };
-        })?;
+        });
         if found == matches!(p.op.as_str(), "!=" | "!~") {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 #[cfg(test)]
 mod tests {
@@ -175,18 +210,43 @@ mod tests {
         assert!(parse("(Genre == 'x') OR (Title == 'y')").is_err());
     }
     #[test]
+    fn diacritics_are_ignored_when_asked_for() {
+        let mut track = super::super::catalog::demo_tracks().remove(0);
+        track.name = "Jóga".into();
+        let found = |query: &str, ignore: bool, insensitive: bool| {
+            let mut filters = parse(query).unwrap();
+            filters[0].ignore_diacritics = ignore;
+            matches(&track, &filters, insensitive)
+        };
+        for query in ["(Title contains 'joga')", "(Title == 'JOGÂ')"] {
+            assert!(!found(query, false, true));
+            assert!(found(query, true, true));
+            assert!(!found(query, true, false));
+        }
+        assert!(found("(Title contains 'jóg')", true, true));
+    }
+    #[test]
     fn search_is_insensitive_and_multiple_filters_are_anded() {
         let track = super::super::catalog::demo_tracks().remove(0);
-        assert!(matches(&track, &parse("(Title contains 'morning')").unwrap(), true).unwrap());
-        assert!(!matches(&track, &parse("(Title contains 'MORNING')").unwrap(), false).unwrap());
-        assert!(
-            !matches(
-                &track,
-                &parse("(Title contains 'morning') AND (Album == 'wrong')").unwrap(),
-                true
-            )
-            .unwrap()
-        );
-        assert!(matches(&track, &parse(r"(Title =~ '\\p{Lu}orning')").unwrap(), true).unwrap());
+        assert!(matches(
+            &track,
+            &parse("(Title contains 'morning')").unwrap(),
+            true
+        ));
+        assert!(!matches(
+            &track,
+            &parse("(Title contains 'MORNING')").unwrap(),
+            false
+        ));
+        assert!(!matches(
+            &track,
+            &parse("(Title contains 'morning') AND (Album == 'wrong')").unwrap(),
+            true
+        ));
+        assert!(matches(
+            &track,
+            &parse(r"(Title =~ '\\p{Lu}orning')").unwrap(),
+            true
+        ));
     }
 }

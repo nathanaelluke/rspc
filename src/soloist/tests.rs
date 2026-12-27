@@ -874,3 +874,38 @@ fn an_unreadable_key_is_not_reported_as_missing() {
     let error = read_key(&path).unwrap_err().to_string();
     assert!(error.contains("Cannot read"), "{error}");
 }
+
+#[test]
+fn the_config_decides_how_the_player_starts() {
+    assert_eq!(
+        arguments(&PlayerSettings::default()),
+        ["-n", "rspc", "-z", "256"]
+    );
+    let options = PlayerSettings {
+        device_name: "Desk".into(),
+        audio_device: Some("alsa_output.usb".into()),
+        exclusive_output: true,
+        normalization: Some(Normalization::Loud),
+        cache_size_mb: 0,
+    };
+    assert_eq!(
+        arguments(&options).join(" "),
+        "-n Desk -z 0 -d alsa_output.usb -e --volume-normalization loud"
+    );
+}
+
+#[test]
+fn a_volume_that_spotify_replaces_at_the_start_is_set_again_once() {
+    let changed = |volume| json!({"type":"volume_changed","volume":volume});
+    let soon = Instant::now() + Duration::from_secs(1);
+    let mut s = State {
+        start_volume: Some((15, soon)),
+        ..Default::default()
+    };
+    assert_eq!(s.replaced_volume(&changed(15)), None);
+    assert_eq!(s.replaced_volume(&changed(100)), Some(15));
+    assert_eq!(s.replaced_volume(&changed(40)), None);
+    // Too late to come from Spotify itself.
+    s.start_volume = Some((15, Instant::now()));
+    assert_eq!(s.replaced_volume(&changed(100)), None);
+}

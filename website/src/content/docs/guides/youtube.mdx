@@ -19,7 +19,10 @@ rspc can play audio from YouTube, SoundCloud and NicoVideo, but it needs a littl
     ```ron
     cache_dir: Some("~/.cache/rspc/yt"),
     ```
-4. Connect to MPD with a Unix socket and not an IP address, otherwise MPD cannot play files from outside its music directory. Set `address` in `~/.config/rmpc/config.ron` to the path of the socket, or use `RSPC_MPD_ADDRESS`.
+4. Connect to MPD with a Unix socket and not an IP address, otherwise MPD cannot play files from outside its music directory. Put the path of the socket in the config:
+    ```ron
+    mpd: (address: "~/.local/share/mpd/socket"),
+    ```
 5. Check that everything was found:
     ```sh
     rspc -- debuginfo
@@ -52,5 +55,5 @@ rspc -- addyt --position +0 "https://www.youtube.com/watch?v=..."
 In the interface, press `:` and type the same thing without `rspc --`. Press `od` to see the downloads.
 
 <Aside type="caution">
-    `addyt` also takes playlists. Be careful though, because it downloads every video in the playlist and that can take a while. From `v0.2.0-beta.4` on, which is not released yet, `--position` keeps the order of the playlist.
+    `addyt` also takes playlists. Be careful though, because it downloads every video in the playlist and that can take a while. `--position` keeps the order of the playlist.
 </Aside>

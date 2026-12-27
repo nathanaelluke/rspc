@@ -65,6 +65,10 @@ impl DirectoriesPane {
     }
 
     fn request_library(&self, ctx: &Ctx) {
+        // Plain MPD has no Liked Songs and would answer with an error.
+        if self.root == Some(LIKED_SONGS) && !self.rspc {
+            return;
+        }
         let sort = ctx.config.directories_sort.clone();
         let playlist_display_mode = ctx.config.show_playlists_in_browser;
         let path =

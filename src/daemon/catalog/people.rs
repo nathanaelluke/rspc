@@ -106,7 +106,7 @@ impl Catalog {
                         .or_else(|| profile["public_playlists"]["items"].as_array())
                         .context("Spotify returned an invalid public playlist list")?
                 };
-                let rules = self.playlist_settings.lock().unwrap().rules.clone();
+                let rules = self.settings.lock().unwrap().rules.clone();
                 let mut directories = Vec::new();
                 let mut names = HashMap::<String, usize>::new();
                 for item in items {

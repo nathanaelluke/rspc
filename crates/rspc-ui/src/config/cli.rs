@@ -474,7 +474,7 @@ pub enum OnOffOneshot {
     On,
     /// Disable
     Off,
-    /// Tracks get removed from playlist after it has been played
+    /// Enable for one song only
     Oneshot,
 }
 

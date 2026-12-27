@@ -1,5 +1,6 @@
 //! MPD library reads and an isolated single-track player for the shared queue.
 use crate::{
+    config::MpdSettings,
     model::TrackInfo,
     playback::{AudioEvent, AudioUpdate, Backend},
 };
@@ -33,41 +34,51 @@ pub(super) const MAX_ARTWORK_CHUNK: usize = 1024 * 1024;
 pub struct Settings {
     pub address: String,
     password: Option<String>,
+    /// The name of the output to play on. Other programs' configs lack it.
+    #[serde(skip)]
+    output: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            address: "127.0.0.1:6600".into(),
+            address: if cfg!(test) {
+                format!("/tmp/rspc-offline-{}.sock", uuid::Uuid::new_v4())
+            } else {
+                "127.0.0.1:6600".into()
+            },
             password: None,
+            output: None,
         }
     }
 }
 impl Settings {
-    fn discover() -> Self {
+    /// The environment comes first, then rspc's own config, then rmpc's.
+    fn discover(config: &MpdSettings, config_file: Option<&Path>) -> Self {
         if cfg!(test) {
-            return Self {
-                address: format!("/tmp/rspc-offline-{}.sock", uuid::Uuid::new_v4()),
-                password: None,
-            };
+            return Self::default();
         }
-        let file = std::env::var_os("RSPC_MPD_CONFIG")
-            .map(PathBuf::from)
+        let file = config_file
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("RSPC_MPD_CONFIG").map(PathBuf::from))
             .unwrap_or_else(|| {
                 crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron")
             });
         let mut value = match std::fs::read_to_string(file) {
-            Ok(text) => ron::from_str(&text).unwrap_or_else(|_| {
-                log::warn!("could not read MPD settings from rmpc config; using 127.0.0.1:6600 or RSPC_MPD_ADDRESS");
-                Self::default()
-            }),
+            Ok(text) => ron::Options::default()
+                .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+                .from_str(&text)
+                .unwrap_or_else(|_| {
+                    log::warn!("could not read the fallback MPD settings");
+                    Self::default()
+                }),
             Err(_) => Self::default(),
         };
-        if let Ok(address) = std::env::var("RSPC_MPD_ADDRESS") {
-            value.address = address;
-        }
-        if let Ok(password) = std::env::var("RSPC_MPD_PASSWORD") {
-            value.password = Some(password);
-        }
+        value.apply(config);
+        value.apply(&MpdSettings {
+            address: std::env::var("RSPC_MPD_ADDRESS").ok(),
+            password: std::env::var("RSPC_MPD_PASSWORD").ok(),
+            output: std::env::var("RSPC_MPD_OUTPUT").ok(),
+        });
         if let Some(path) = value.address.strip_prefix("~/") {
             value.address = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(path)
@@ -75,6 +86,21 @@ impl Settings {
                 .into_owned();
         }
         value
+    }
+    fn apply(&mut self, chosen: &MpdSettings) {
+        if let Some(address) = &chosen.address
+            && *address != self.address
+        {
+            // A password from a lower-priority source belongs to its server.
+            self.password = None;
+            self.address.clone_from(address);
+        }
+        if chosen.password.is_some() {
+            self.password.clone_from(&chosen.password);
+        }
+        if chosen.output.is_some() {
+            self.output.clone_from(&chosen.output);
+        }
     }
 }
 pub fn quote(text: &str) -> Result<String> {
@@ -344,6 +370,27 @@ fn outputs(bytes: &[u8]) -> Vec<HashMap<String, String>> {
         .map(|record| fields(format!("outputid: {record}").as_bytes()))
         .collect()
 }
+/// The fields that have a place of their own in [`TrackInfo`], or belong to
+/// MPD's queue.
+const KNOWN_FIELDS: [&str; 16] = [
+    "file",
+    "Title",
+    "Artist",
+    "AlbumArtist",
+    "Album",
+    "Genre",
+    "duration",
+    "Time",
+    "Track",
+    "Disc",
+    "Date",
+    "Added",
+    "Pos",
+    "Id",
+    "Prio",
+    "Range",
+];
+
 pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
     let text = String::from_utf8_lossy(bytes);
     let mut records: Vec<Vec<(&str, &str)>> = Vec::new();
@@ -405,6 +452,15 @@ pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
                 image_url: None,
                 release_date: get("Date").map(str::to_owned),
                 added_at: get("Added").and_then(|date| date.parse().ok()),
+                tags: r
+                    .iter()
+                    .filter(|(k, _)| {
+                        !KNOWN_FIELDS
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(k))
+                    })
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
             })
         })
         .collect()
@@ -414,7 +470,7 @@ pub struct Browse {
     pub tracks: Vec<TrackInfo>,
 }
 pub struct Library {
-    pub settings: Settings,
+    settings: std::sync::Mutex<Settings>,
     wire: Mutex<Option<Wire>>,
     cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
     unavailable: Mutex<Option<Instant>>,
@@ -422,12 +478,23 @@ pub struct Library {
 }
 impl Library {
     pub fn new() -> Self {
-        Self::with_settings(Settings::discover())
+        Self::with_settings(Settings::default())
+    }
+    /// Use the MPD server from the config. Call this before the first request.
+    pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) {
+        *self.settings.lock().unwrap() = Settings::discover(config, config_file);
+    }
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+    #[cfg(test)]
+    pub fn set_address(&self, address: String) {
+        self.settings.lock().unwrap().address = address;
     }
     fn with_settings(settings: Settings) -> Self {
         let (done, _) = watch::channel(false);
         Self {
-            settings,
+            settings: std::sync::Mutex::new(settings),
             wire: Mutex::new(None),
             cached: Mutex::new(None),
             unavailable: Mutex::new(None),
@@ -436,7 +503,7 @@ impl Library {
     }
     pub fn watch(self: &Arc<Self>, tx: mpsc::UnboundedSender<AudioUpdate>) {
         let weak = Arc::downgrade(self);
-        let settings = self.settings.clone();
+        let settings = self.settings();
         let mut done = self.done.subscribe();
         tokio::spawn(async move {
             loop {
@@ -457,21 +524,28 @@ impl Library {
                             _ = done.changed() => return,
                             response = response => response,
                         };
-                        if response.is_err() {
+                        let Ok(response) = response else {
                             break;
-                        }
+                        };
+                        // Saving a playlist does not change the files, and
+                        // loading them again would reset what is on screen.
+                        let files = String::from_utf8_lossy(&response)
+                            .lines()
+                            .any(|line| matches!(line, "changed: database" | "changed: update"));
                         let Some(library) = weak.upgrade() else {
                             return;
                         };
                         // This may wait for a long listing, so it must not
                         // happen where the events of the player are handled.
-                        library.invalidate().await;
+                        if files {
+                            library.invalidate().await;
+                        }
                         drop(library);
                         if tx
                             .send(AudioUpdate {
                                 backend: Backend::Mpd,
                                 epoch: 0,
-                                event: AudioEvent::LibraryChanged,
+                                event: AudioEvent::LibraryChanged { files },
                             })
                             .is_err()
                         {
@@ -519,6 +593,7 @@ impl Library {
                     | "albumart"
                     | "decoders"
                     | "status"
+                    | "config"
             )
         );
         if !read_only && let Some(wire) = slot.as_mut() {
@@ -534,9 +609,11 @@ impl Library {
         let mut retried = false;
         loop {
             if slot.is_none() {
-                *slot = Some(Wire::open(&self.settings).await.context(
-                    "Local MPD unavailable; check RSPC_MPD_ADDRESS or your rmpc config",
-                )?);
+                *slot = Some(
+                    Wire::open(&self.settings())
+                        .await
+                        .context("Local MPD unavailable; check mpd.address in the rspc config")?,
+                );
             }
             let wire = slot.as_mut().unwrap();
             let result = async {
@@ -568,7 +645,7 @@ impl Library {
 
     pub(super) async fn replace_playlist(&self, name: &str, paths: Vec<String>) -> Result<()> {
         let partition = quote(&format!("rspc-save-{}", uuid::Uuid::new_v4().simple()))?;
-        let mut wire = Wire::open(&self.settings).await?;
+        let mut wire = Wire::open(&self.settings()).await?;
         let result = async {
             wire.command(&format!("newpartition {partition}")).await?;
             wire.command(&format!("partition {partition}")).await?;
@@ -585,7 +662,7 @@ impl Library {
         .await;
         let cleanup = async {
             if !wire.synchronized {
-                wire = Wire::open(&self.settings).await?;
+                wire = Wire::open(&self.settings()).await?;
             }
             wire.enter("default").await?;
             wire.command(&format!("delpartition {partition}")).await?;
@@ -669,6 +746,11 @@ impl Library {
                     "expected a local audio file"
                 );
             }
+            if path.starts_with('/')
+                && let Some(track) = self.describe(&path).await
+            {
+                return Ok(vec![track]);
+            }
             return Ok(tracks(format!("file: {path}\n").as_bytes()));
         }
         let reply = self
@@ -680,6 +762,29 @@ impl Library {
             "MPD file or directory has no indexed songs"
         );
         Ok(found)
+    }
+    /// What MPD knows about a file, which it only tells through a Unix socket.
+    /// A file from its library gets the name it has there.
+    async fn describe(&self, path: &str) -> Option<TrackInfo> {
+        let reply = self
+            .request(&format!("lsinfo {}", quote(path).ok()?))
+            .await
+            .ok()?;
+        let track = tracks(&reply).into_iter().next()?;
+        let config = fields(&self.request("config").await.unwrap_or_default());
+        let known = config
+            .get("music_directory")
+            .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
+            .and_then(|file| file.to_str());
+        if let Some(file) = known
+            && let Ok(reply) = self
+                .request(&format!("listallinfo {}", quote(file).ok()?))
+                .await
+            && let Some(track) = tracks(&reply).into_iter().next()
+        {
+            return Some(track);
+        }
+        Some(track)
     }
     pub async fn playlists(&self) -> Result<Vec<String>> {
         let reply = self.request("listplaylists").await?;
@@ -737,6 +842,8 @@ pub struct Player {
     tx: mpsc::UnboundedSender<AudioUpdate>,
     done: watch::Sender<bool>,
     lease_path: PathBuf,
+    /// Bitrate and format of what plays, as fields of a status reply.
+    format: std::sync::Mutex<String>,
 }
 impl Player {
     pub async fn connect(
@@ -763,6 +870,7 @@ impl Player {
                 ended: false,
             }),
             generation: AtomicU64::new(0),
+            format: std::sync::Mutex::default(),
             closed: AtomicBool::new(false),
             tx,
             done,
@@ -889,17 +997,17 @@ impl Player {
         p.wire.enter("default").await?;
         let status = fields(&p.wire.command("status").await?);
         let reply = p.wire.command("outputs").await?;
-        let wanted = std::env::var("RSPC_MPD_OUTPUT").ok();
+        let wanted = &self.settings.output;
         let output = outputs(&reply)
             .into_iter()
             .find(|r| {
                 r.get("plugin").is_none_or(|p| p != "dummy")
-                    && match &wanted {
+                    && match wanted {
                         Some(name) => r.get("outputname") == Some(name),
                         None => r.get("outputenabled").is_some_and(|v| v == "1"),
                     }
             })
-            .context("No enabled MPD output in the default partition; configure RSPC_MPD_OUTPUT")?;
+            .context("No enabled MPD output in the default partition; check mpd.output in the rspc config")?;
         let lease = Lease {
             name: output
                 .get("outputname")
@@ -1024,11 +1132,14 @@ impl Player {
             self.emit(request, AudioEvent::Error(error.clone()));
             return Ok(());
         }
-        let song = tracks(&p.wire.command("currentsong").await?)
-            .into_iter()
-            .next();
+        let reply = p.wire.command("currentsong").await?;
+        let song = tracks(&reply).into_iter().next();
         if let Some(track) = song {
-            if track.uri != p.current {
+            // MPD shortens the path of a file in its music directory.
+            let path = fields(&reply)
+                .get("RealUri")
+                .map(|uri| format!("mpd:{uri}"));
+            if track.uri != p.current && path != p.current {
                 bail!("MPD rspc partition was changed by another client");
             }
             self.emit(request, AudioEvent::Metadata { request, track });
@@ -1036,6 +1147,10 @@ impl Player {
         if let Some(value) = status_volume(&status) {
             self.emit(request, AudioEvent::Volume { value, observed_at });
         }
+        *self.format.lock().unwrap() = ["bitrate", "audio"]
+            .iter()
+            .filter_map(|&name| Some(format!("{name}: {}\n", status.get(name)?)))
+            .collect();
         let state = status.get("state").map(String::as_str).unwrap_or("stop");
         let position = status
             .get("elapsed")
@@ -1057,6 +1172,13 @@ impl Player {
             self.emit(request, AudioEvent::Ended { request });
         }
         Ok(())
+    }
+    /// Empty while no local file plays.
+    pub fn format(&self) -> String {
+        if self.generation.load(Ordering::Relaxed) == 0 {
+            return String::new();
+        }
+        self.format.lock().unwrap().clone()
     }
     pub async fn pause(&self, paused: bool) -> Result<()> {
         let mut p = self.state.lock().await;

@@ -12,8 +12,8 @@ enum SaveMode {
 }
 
 impl Catalog {
-    pub async fn reload_playlist_settings(&self) -> Result<bool> {
-        let changed = self.playlist_settings.lock().unwrap().refresh()?;
+    pub async fn reload_settings(&self) -> Result<bool> {
+        let changed = self.settings.lock().unwrap().refresh()?;
         if changed {
             self.warming.lock().await.clear();
             self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
@@ -24,7 +24,7 @@ impl Catalog {
     }
     pub async fn playlist_names(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
         if self.demo {
-            let rules = self.playlist_settings.lock().unwrap().rules.clone();
+            let rules = self.settings.lock().unwrap().rules.clone();
             return Ok(self
                 .demo_playlists
                 .lock()

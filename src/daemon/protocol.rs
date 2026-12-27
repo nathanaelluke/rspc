@@ -4,6 +4,7 @@ use super::{
     filter,
     queue::{Entry, InvalidArgument, MissingQueueId, Queue},
 };
+use crate::playback::Backend;
 use anyhow::{Context, Result, bail, ensure};
 use std::{fmt::Write as _, sync::Arc};
 use tokio::{
@@ -83,6 +84,7 @@ const COMMANDS: &[&str] = &[
     "notcommands",
     "binarylimit",
     "tagtypes",
+    "stringnormalization",
     "status",
     "stats",
     "currentsong",
@@ -162,12 +164,14 @@ const MAX_BINARY_LIMIT: usize = 8_400_896;
 
 struct ClientState {
     binary_limit: usize,
+    ignore_diacritics: bool,
 }
 
 impl ClientState {
     fn new() -> Self {
         Self {
             binary_limit: super::local::DEFAULT_BINARY_LIMIT,
+            ignore_diacritics: false,
         }
     }
 
@@ -183,7 +187,32 @@ impl ClientState {
             self.binary_limit = limit;
             return Ok(Vec::new());
         }
-        execute_command(engine, args, self.binary_limit).await
+        if args[0] == "stringnormalization" {
+            return self.string_normalization(&args[1..]);
+        }
+        execute_command(engine, args, self).await
+    }
+
+    /// Which differences between letters a search ignores.
+    fn string_normalization(&mut self, args: &[String]) -> Result<Vec<u8>> {
+        const NAME: &str = "strip_diacritics";
+        let Some((action, names)) = args.split_first() else {
+            let enabled = self.ignore_diacritics.then_some(NAME);
+            return Ok(fields("stringnormalization: ", enabled).into_bytes());
+        };
+        let enable = match action.as_str() {
+            "available" => return Ok(fields("stringnormalization: ", [NAME]).into_bytes()),
+            "all" | "enable" => true,
+            "clear" | "disable" => false,
+            _ => return Err(InvalidArgument("unknown sub command").into()),
+        };
+        if matches!(action.as_str(), "enable" | "disable")
+            && (names.is_empty() || names.iter().any(|name| name != NAME))
+        {
+            return Err(InvalidArgument("unknown string normalization").into());
+        }
+        self.ignore_diacritics = enable;
+        Ok(Vec::new())
     }
 }
 
@@ -314,10 +343,20 @@ pub fn song(entry: &Entry, position: Option<usize>) -> String {
 fn append_song(s: &mut String, entry: &Entry, position: Option<usize>) {
     let t = &entry.track;
     append_field(s, "file: ", t.uri.as_deref().unwrap_or_default());
-    append_field(s, "Title: ", &t.name);
-    append_field(s, "Album: ", &t.album);
-    writeln!(s, "Track: {}", t.track_number).unwrap();
-    append_field(s, "Date: ", t.release_date.as_deref().unwrap_or_default());
+    let date = t.release_date.as_deref().unwrap_or_default();
+    // An empty tag would count as known and hide what a theme shows instead.
+    for (field, value) in [
+        ("Title: ", &*t.name),
+        ("Album: ", &t.album),
+        ("Date: ", date),
+    ] {
+        if !value.is_empty() {
+            append_field(s, field, value);
+        }
+    }
+    if t.track_number > 0 {
+        writeln!(s, "Track: {}", t.track_number).unwrap();
+    }
     writeln!(
         s,
         "Time: {}\nduration: {:.3}",
@@ -339,6 +378,11 @@ fn append_song(s: &mut String, entry: &Entry, position: Option<usize>) {
     }
     for artist in t.album_artists() {
         append_field(s, "AlbumArtist: ", artist);
+    }
+    for (tag, value) in &t.tags {
+        if !tag.is_empty() && !tag.contains(['\n', '\r', '\0', ':']) {
+            append_field(s, &format!("{tag}: "), value);
+        }
     }
     if let Some(position) = position {
         writeln!(s, "Pos: {position}\nId: {}", entry.id).unwrap();
@@ -394,7 +438,11 @@ pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
     ClientState::new().execute(engine, args).await
 }
 
-async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) -> Result<Vec<u8>> {
+async fn execute_command(
+    engine: &Engine,
+    args: &[String],
+    client: &ClientState,
+) -> Result<Vec<u8>> {
     let command = arg(args, 0)?;
     let text = match command {
         "ping" | "password" | "noidle" => String::new(),
@@ -481,7 +529,18 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
             String::new()
         }
         "rspc_diagnostics" => engine.diagnostics().await,
-        "rspc_pair" => engine.prepare_audio().await?,
+        "rspc_pair" => {
+            let reply = engine.prepare_audio().await?;
+            let device = engine
+                .catalog
+                .settings
+                .lock()
+                .unwrap()
+                .player
+                .device_name
+                .clone();
+            format!("{reply}device: {}\n", clean(&device))
+        }
         "rspc_login" => engine.login_spotify().await?,
         "rspc_check_spotify" => {
             ensure!(
@@ -510,8 +569,11 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                         "Album",
                         "Title",
                         "Track",
+                        "Disc",
                         "Date",
+                        "OriginalDate",
                         "Genre",
+                        "Composer",
                     ],
                 )
             } else {
@@ -520,6 +582,7 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
         }
         "config" => "music_directory: /rspc\n".into(),
         "status" => {
+            let format = engine.local_format();
             let p = engine.player.lock().await;
             let state = p.playback();
             let mode = if state.stopped {
@@ -560,6 +623,9 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 {
                     s.push_str(&format!("nextsong: {index}\nnextsongid: {}\n", next.id));
                 }
+            }
+            if !state.stopped && matches!(p.backend, Some(Backend::Mpd)) {
+                s.push_str(&format);
             }
             let error = Some(state.error)
                 .filter(|error| !error.is_empty())
@@ -807,11 +873,14 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 filter_args = filters;
                 position = Some(value.as_str());
             }
-            let filters = if expression || filter_args.len() == 1 {
+            let mut filters = if expression || filter_args.len() == 1 {
                 filter::parse(query)?
             } else {
                 filter::parse_pairs(filter_args, search)?
             };
+            for filter in &mut filters {
+                filter.ignore_diacritics = client.ignore_diacritics;
+            }
             let tracks = engine.catalog.find_filtered(&filters, search).await?;
             if add {
                 engine
@@ -1025,16 +1094,17 @@ async fn execute_command(engine: &Engine, args: &[String], binary_limit: usize) 
                 let reply = engine
                     .catalog
                     .local
-                    .artwork(command, file, offset, binary_limit)
+                    .artwork(command, file, offset, client.binary_limit)
                     .await?;
-                return limit_binary_response(reply, binary_limit);
+                return limit_binary_response(reply, client.binary_limit);
             }
             let tracks = engine.catalog.resolve(uri).await?;
             let track = tracks.first().context("track not found")?;
             let uri = track.image_url.as_deref().ok_or(MissingArtwork)?;
             let data = engine.catalog.artwork(uri).await?;
             ensure!(offset <= data.len(), "artwork offset out of range");
-            let end = (offset + binary_limit.min(super::local::MAX_ARTWORK_CHUNK)).min(data.len());
+            let end =
+                (offset + client.binary_limit.min(super::local::MAX_ARTWORK_CHUNK)).min(data.len());
             let mut reply = format!(
                 "size: {}\ntype: image/jpeg\nbinary: {}\n",
                 data.len(),

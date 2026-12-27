@@ -203,8 +203,8 @@ impl Pane for PlaylistsPane {
 
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
-            UiEvent::Database | UiEvent::Reconnected => Self::request_playlists(ctx, INIT),
-            UiEvent::StoredPlaylist => Self::request_playlists(ctx, REINIT),
+            UiEvent::Reconnected => Self::request_playlists(ctx, INIT),
+            UiEvent::Database | UiEvent::StoredPlaylist => Self::request_playlists(ctx, REINIT),
             _ => return Ok(()),
         }
         self.initialized = true;

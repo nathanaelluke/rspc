@@ -17,6 +17,8 @@ use std::{
 };
 use tokio::{net::UnixListener, task::JoinSet};
 pub struct DaemonOptions {
+    /// An explicit config also supplies the fallback top-level MPD settings.
+    /// Otherwise use rspc's config and look for those settings in rmpc's.
     pub config: Option<PathBuf>,
     pub socket: PathBuf,
     pub queue: PathBuf,
@@ -155,16 +157,28 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     let engine = engine::Engine::new(options.demo, options.queue, tx).await?;
+    let config = options
+        .config
+        .clone()
+        .unwrap_or_else(|| crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"));
     if let Err(error) = engine
         .catalog
-        .playlist_settings
+        .settings
         .lock()
         .unwrap()
-        .configure(options.config)
+        .configure(Some(config))
     {
         // The interface explains config errors. Music must still play, and the
-        // exclusions load as soon as the file is fixed.
-        log::warn!("playlist exclusions are off until the config is fixed: {error:#}");
+        // settings load as soon as the file is fixed.
+        log::warn!("the config is not used until it is fixed: {error:#}");
+    }
+    {
+        let settings = engine.catalog.settings.lock().unwrap();
+        engine
+            .catalog
+            .local
+            .configure(&settings.mpd, options.config.as_deref());
+        engine.gx.configure(settings.gx);
     }
     // Finish migration before clients or periodic saves can change the queue.
     engine.gx_reunite().await;
@@ -394,7 +408,7 @@ mod startup_socket_tests {
 
     fn options(dir: &Path, socket: &str) -> DaemonOptions {
         DaemonOptions {
-            config: None,
+            config: Some(dir.join("config.ron")),
             socket: dir.join(socket),
             queue: dir.join(format!("{socket}.json")),
             demo: true,

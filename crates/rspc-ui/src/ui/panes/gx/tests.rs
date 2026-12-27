@@ -426,6 +426,7 @@ fn draw_session(
             batch: &batch,
             playing: Some(1),
             lively,
+            speed: 1.0,
             view: View::default(),
             look: &look,
             now,
@@ -643,6 +644,7 @@ fn measure_galaxy_frames() {
                 batch: &batch,
                 playing: Some(1),
                 lively: true,
+                speed: 1.0,
                 view: View::Genre,
                 look: &look,
                 now,
@@ -663,4 +665,27 @@ fn measure_galaxy_frames() {
             digest.finish()
         );
     }
+}
+
+#[rstest]
+fn the_config_sets_the_first_view_and_the_number_of_songs(mut ctx: Ctx) {
+    let file: crate::config::ConfigFile = ron::from_str(
+        "(gx: (songs: 12, view: Released, rotation_speed: 0, listening_history: false))",
+    )
+    .expect("a valid config");
+    std::sync::Arc::make_mut(&mut ctx.config).gx = file.gx;
+    play(&mut ctx, 6);
+    let mut pane = pane(&mut ctx);
+    let text = draw(&mut pane, (160, 40), &ctx).join("\n");
+    assert!(text.contains("Map             :  Released"), "{text}");
+    assert!(text.contains("Songs           :  <12>"), "{text}");
+    // Once the stars have come together, nothing moves.
+    std::thread::sleep(Duration::from_millis(900));
+    draw(&mut pane, (160, 40), &ctx);
+    pane.next = None;
+    draw(&mut pane, (160, 40), &ctx);
+    assert!(
+        pane.next.is_none(),
+        "a galaxy that stands still is drawn again"
+    );
 }

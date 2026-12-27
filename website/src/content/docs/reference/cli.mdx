@@ -18,7 +18,7 @@ Usage: rspc [OPTIONS] [-- <FRONTEND_ARGS>...] [COMMAND]
 | Option | Description |
 | --- | --- |
 | `--demo` | Start the [demo](/rspc/try-without-an-account/) |
-| `--local` | Only use MPD, with your rmpc config |
+| `--local` | Only use MPD, [without Spotify](/rspc/guides/local-music/#without-spotify) |
 | `--socket <SOCKET>` | Path of the daemon's Unix socket |
 | `-c, --config <CONFIG>` | Path of the config file |
 | `--frontend <FRONTEND>` | Path of `rspc-ui` |
@@ -32,9 +32,9 @@ Usage: rspc [OPTIONS] [-- <FRONTEND_ARGS>...] [COMMAND]
 | `daemon` | Run the daemon in the foreground, for example from systemd |
 | `status` | Print what is playing. Does not start the daemon. |
 | `doctor` | Print the state of Spotify, MPD and the audio output, and any errors |
-| `pair` | Pair with a Spotify app over Spotify Connect |
+| `pair` | [Pair](/rspc/spotify-setup/#pairing-over-spotify-connect) with a Spotify app over Spotify Connect |
 | `stop` | Stop the daemon and the music |
-| `history <PATH>` | Import your listening history from Spotify into GX, from a `.zip` or a folder (`0.2.0` beta) |
+| `history <PATH>` | Import your listening history from Spotify into GX, from a `.zip` or a folder |
 | `login` | Sign in to Spotify |
 | `help` | Print help for `rspc` or a command |
 
@@ -60,16 +60,106 @@ rspc -- volume +5
 rspc -- remote switchtab "Queue"
 ```
 
-These are the commands. `rspc -- help` explains them, and most are also in the [rmpc CLI reference](https://rmpc.mierak.dev/configuration/).
+`rspc -- help <COMMAND>` prints the help for a command.
 
-| | |
+### Options
+
+These go before the command, for example `rspc -- --theme custom.ron`.
+
+| Option | Description |
 | --- | --- |
-| Playback | `play`, `pause`, `unpause`, `togglepause`, `stop`, `next`, `prev`, `seek`, `volume`, `repeat`, `random`, `single`, `consume`, `togglerepeat`, `togglerandom`, `togglesingle`, `toggleconsume`, `status`, `song` |
-| Queue | `clear`, `add`, `addrandom`, `save`, `load`, `queue` |
-| [YouTube](/rspc/guides/youtube/) | `addyt`, `searchyt` |
-| MPD | `listall`, `update`, `rescan`, `outputs`, `toggleoutput`, `enableoutput`, `disableoutput`, `decoders`, `mount`, `unmount`, `listmounts`, `listpartitions`, `sticker` |
-| Config | `config`, `theme`, `albumart`, `lyricsindex`, `debuginfo`, `version` |
-| Running instance | `remote` with `keybind`, `switchtab`, `query`, `status`, `set` or `indexlrc`, and `sendmessage` |
+| `-t, --theme <FILE>` | Path of the theme |
+
+These only work with [`rspc --local`](/rspc/guides/local-music/#without-spotify), for example `rspc --local -- --address localhost:6601`:
+
+| Option | Description |
+| --- | --- |
+| `-c, --config <FILE>` | Path of the config file. Without `--local` use `rspc --config <FILE>`. |
+| `-a, --address <ADDRESS>` | Address or Unix socket of MPD |
+| `-p, --password <PASSWORD>` | Password for it |
+| `--partition <PARTITION>` | MPD partition to use |
+| `--autocreate` | Create the partition if it does not exist |
+| `--clean` | Open the interface with the defaults instead of your config. Has to be the only argument. |
+
+### Playback
+
+| Command | Description |
+| --- | --- |
+| `play [POSITION]` | Play the song at this position in the queue, or continue |
+| `pause`, `unpause`, `togglepause` | Pause and continue |
+| `stop` | Stop |
+| `next` | Next song. `-k` stays paused if it is paused. |
+| `prev` | Previous song, also with `-k`. `-r` goes to the start of the song first if more than 5 seconds have played, `-r 10` after 10 seconds. |
+| `seek <SECONDS>` | Go to this second, or `+10` and `-10` from where you are |
+| `volume [VALUE]` | Set the volume, or change it with `+5` and `-5`. Prints it if you leave out the value. |
+| `repeat`, `random` | `on` or `off` |
+| `single`, `consume` | `on`, `off` or `oneshot` |
+| `togglerepeat`, `togglerandom` | Turn them on or off |
+| `togglesingle`, `toggleconsume` | The same. `-s` skips `oneshot`. |
+| `status` | State, volume, modes and position as JSON |
+| `song` | The current song as JSON, or `-p <PATH>` for another one |
+
+### Queue
+
+| Command | Description |
+| --- | --- |
+| `queue` | Print the queue as JSON |
+| `add <FILES>...` | Add songs, files or streams. `-p` sets the position. `--skip-ext-check` also adds files with an extension that MPD does not know. |
+| `addrandom <TAG> <COUNT>` | Add random songs. `<TAG>` is `song`, `artist`, `album`, `albumartist` or `genre`. |
+| `clear` | Empty the queue |
+| `save <NAME>` | Save the queue as a playlist |
+| `load <NAMES>...` | Add playlists to the queue |
+
+A position is a number like `3`, or `+1` and `-1` counted from the current song.
+
+### YouTube
+
+| Command | Description |
+| --- | --- |
+| `addyt <URL>` | Add a song or playlist from [YouTube](/rspc/guides/youtube/), SoundCloud or NicoVideo. `-p` sets the position. |
+| `searchyt <QUERY>` | Add the first result. `--provider` is `youtube`, `soundcloud` or `nicovideo`, `-i` lets you pick, `-l` sets how many to pick from and `-p` the position. |
+
+### Local music
+
+| Command | Description |
+| --- | --- |
+| `listall [FILES]...` | Print the paths of the songs in the library, or in these directories |
+| `update [PATH]` | Look for new and changed files. `-w` waits until it is done. |
+| `rescan [PATH]` | The same, but it also reads the files that have not changed |
+| `outputs`, `decoders` | Print the outputs and decoders |
+| `listpartitions` | Print the partitions |
+
+These only work with [`rspc --local`](/rspc/guides/local-music/#without-spotify):
+
+| Command | Description |
+| --- | --- |
+| `toggleoutput <ID>`, `enableoutput <ID>`, `disableoutput <ID>` | Turn an output on or off |
+| `mount <NAME> <PATH>`, `unmount <NAME>`, `listmounts` | Mount storage in MPD |
+| `sticker` | `set`, `get`, `list`, `find`, `delete` and `deleteall` stickers of songs |
+| `sendmessage <CHANNEL> <CONTENT>` | Send a message to other MPD clients |
+
+### Config and debugging
+
+| Command | Description |
+| --- | --- |
+| `config`, `theme` | Print an example with the defaults. `-c` prints what you are using. |
+| `albumart -o <OUTPUT>` | Save the cover of the current song, `-` for stdout. Exits with `2` if there is no cover and `3` if nothing is playing. |
+| `lyricsindex` | Print the lyrics that were found in `lyrics_dir` |
+| `debuginfo` | Print what rspc found out about your terminal, album art and `yt-dlp` |
+| `version` | Print the version |
+
+### `remote`
+
+Controls an `rspc-ui` that is already open. If there are several, all of them do it, unless you pick one with `--pid <PID>`.
+
+| Command | Description |
+| --- | --- |
+| `remote keybind <KEY>` | Press a key |
+| `remote switchtab <TAB>` | Go to a tab |
+| `remote query activetab` | Print the name of the current tab |
+| `remote status <MESSAGE>` | Show a message. `-l` is `info`, `warn` or `error` and `-t` how long to show it in milliseconds, `5000` by default. |
+| `remote set theme <PATH>` | Use another theme until rspc is closed, `-` for stdin |
+| `remote indexlrc -p <PATH>` | Tell rspc about a new `.lrc` file |
 
 ## Command mode
 
@@ -81,4 +171,4 @@ Press `:` in the interface to run most of these commands without leaving it:
 :addyt https://www.youtube.com/watch?v=...
 ```
 
-You can put these on a key too, see [Quotes in `Command`](/rspc/configuration/keybinds/#quotes-in-command).
+You can put these on a key too, see [Running commands](/rspc/configuration/keybinds/#running-commands).

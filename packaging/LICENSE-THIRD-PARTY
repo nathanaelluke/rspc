@@ -1,6 +1,6 @@
 rspc third-party licenses
 Generated with cargo-about 0.9.0
-Inputs SHA256: 498234382d3d8cccd4cbfbd1f458803d711988b8eddd9065adbb3f449ec39558
+Inputs SHA256: f0e84977908c284e25152078d0c323fc9b51c6b87f265fa3ebed0030f8d5a387
 Text SHA256: 69d74ef35638b70cd8f7a6d562a32a81ad3fd66ff18053ded6262f39f8ae415a
 
 These notices cover Rust dependencies for all three supported release targets,

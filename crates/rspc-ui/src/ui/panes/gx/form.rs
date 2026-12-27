@@ -23,6 +23,8 @@ use crate::{
     },
 };
 
+/// The most songs that the player adds at once.
+const MAX_SONGS: usize = 500;
 /// The row to begin with.
 const FIRST_BOX: usize = 2;
 
@@ -32,7 +34,7 @@ pub struct Field {
     pub name: &'static str,
     label: &'static str,
     buffer: BufferId,
-    /// What happens while it is empty.
+    /// What happens while it is empty. The number of songs is in the config.
     empty: &'static str,
 }
 
@@ -92,7 +94,7 @@ impl Form {
             field("heard", "Song heard", "<Half>"),
             field("known", "Artist heard", "<Most>"),
             Row::Rule,
-            field("songs", "Songs", "<5>"),
+            field("songs", "Songs", ""),
             Row::Button(Action::Add),
             Row::Rule,
             Row::Button(Action::Endless),
@@ -275,12 +277,18 @@ fn render_box(field: &Field, area: Rect, buf: &mut Buffer, ctx: &Ctx, style: Sty
         put(buf, area, 0, &fit(&text, area.width.into()), style);
         return;
     }
+    let songs = format!("<{}>", ctx.config.gx.songs.clamp(1, MAX_SONGS));
+    let empty = if field.name == "songs" {
+        &songs
+    } else {
+        field.empty
+    };
     Input::builder()
         .ctx(ctx)
         .buffer_id(field.buffer)
         .borderless(true)
         .label("")
-        .placeholder(field.empty)
+        .placeholder(empty)
         .focused(typing)
         .input_style(style)
         .build()

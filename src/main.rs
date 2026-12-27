@@ -259,14 +259,13 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         .mode(0o600)
         .open(&paths.log)?;
     let mut child = Command::new(std::env::current_exe()?);
-    if let Some(config) = &args.config {
-        child.env("RSPC_MPD_CONFIG", config);
-    }
     child.args([
         OsString::from("--socket"),
         paths.socket.as_os_str().to_owned(),
     ]);
-    child.arg("--config").arg(&paths.config);
+    if let Some(config) = &args.config {
+        child.arg("--config").arg(config);
+    }
     if args.demo {
         child.arg("--demo");
     }
@@ -298,16 +297,13 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
 }
 async fn ensure_daemon_compatible(socket: &Path) -> Result<()> {
     let commands = request(socket, "commands").await?;
+    // The newest commands. Without them, new features would silently be missing.
     anyhow::ensure!(
-        [
-            "rspc_library_add",
-            "rspc_library_remove",
-            "rspc_library_toggle"
-        ]
-        .iter()
-        .all(|command| commands
-            .lines()
-            .any(|line| line.strip_prefix("command: ") == Some(*command))),
+        ["rspc_library_toggle", "rspc_gx", "crossfade"]
+            .iter()
+            .all(|command| commands
+                .lines()
+                .any(|line| line.strip_prefix("command: ") == Some(*command))),
         "The running rspc daemon is older than this build. Run `rspc stop`, then reopen rspc to load the updated daemon."
     );
     Ok(())
@@ -325,6 +321,23 @@ fn frontend(args: &Args) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether the options in front of the command already say which config to use.
+/// The interface accepts them only once, and `config -c` means something else.
+fn chooses_config(frontend_args: &[OsString]) -> bool {
+    let mut args = frontend_args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next().filter(|arg| arg.starts_with('-')) {
+        match &*arg {
+            "--config" | "--clean" => return true,
+            "-a" | "--address" | "-p" | "--password" | "-t" | "--theme" | "--partition" => {
+                args.next();
+            }
+            _ if arg.starts_with("-c") || arg.starts_with("--config=") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 async fn local(args: &Args) -> Result<()> {
     anyhow::ensure!(
         args.command.is_none(),
@@ -335,7 +348,7 @@ async fn local(args: &Args) -> Result<()> {
         .clone()
         .unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron"));
     let mut command = tokio::process::Command::new(frontend(args)?);
-    if config.is_file() {
+    if (args.config.is_some() || config.is_file()) && !chooses_config(&args.frontend_args) {
         command.arg("--config").arg(config);
     }
     if let Some(address) = &args.socket {
@@ -366,7 +379,7 @@ async fn run(args: Args) -> Result<()> {
     match args.command {
         Some(Commands::Daemon) => {
             rspc::run_daemon(rspc::DaemonOptions {
-                config: Some(paths.config),
+                config: args.config,
                 socket: paths.socket,
                 queue: paths.queue,
                 demo: args.demo,
@@ -451,8 +464,12 @@ async fn stop(paths: &Paths) -> Result<()> {
 async fn pair(args: &Args, paths: &Paths) -> Result<()> {
     rspc::setup::player_key(false, false)?;
     start_daemon(args, paths).await?;
-    request(&paths.socket, "rspc_pair").await?;
-    println!("Select rspc in Spotify's device menu if it is not paired yet.");
+    let reply = request(&paths.socket, "rspc_pair").await?;
+    let name = reply
+        .lines()
+        .find_map(|line| line.strip_prefix("device: "))
+        .unwrap_or("rspc");
+    println!("Select {name} in Spotify's device menu if it is not paired yet.");
     for _ in 0..300 {
         if request(&paths.socket, "rspc_diagnostics")
             .await?
@@ -464,7 +481,7 @@ async fn pair(args: &Args, paths: &Paths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    bail!("Soloist is still waiting for pairing; select rspc in Spotify and run rspc doctor.")
+    bail!("Soloist is still waiting for pairing; select {name} in Spotify and run rspc doctor.")
 }
 
 /// Offer the Spotify sign-in before the interface opens, so that a new user
@@ -513,6 +530,23 @@ async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_options_before_the_command_choose_the_config() {
+        for (args, expected) in [
+            ("-c a.ron", true),
+            ("-ca.ron status", true),
+            ("-c=a.ron status", true),
+            ("-a host --config=a.ron status", true),
+            ("--clean", true),
+            ("config -c", false),
+            ("-t theme.ron config -c", false),
+            ("status", false),
+        ] {
+            let args: Vec<OsString> = args.split(' ').map(Into::into).collect();
+            assert_eq!(chooses_config(&args), expected, "{args:?}");
+        }
+    }
 
     #[test]
     fn defaults_are_installed_whole_and_never_over_an_existing_file() {
@@ -606,6 +640,10 @@ mod tests {
             ),
             (
                 "command: rspc_library_add\ncommand: rspc_library_remove\ncommand: rspc_library_toggle\n",
+                false,
+            ),
+            (
+                "command: crossfade\ncommand: rspc_gx\ncommand: rspc_library_toggle\n",
                 true,
             ),
         ] {

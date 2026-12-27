@@ -49,6 +49,77 @@ fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> 
 }
 
 #[test]
+fn files_added_by_their_path_play_from_inside_and_outside_the_library() -> Result<()> {
+    let h = Harness::mixed()?;
+    let outside = h.path("outside.wav");
+    std::fs::copy(h.path("music/long.wav"), &outside)?;
+    let inside = h.path("music/long.wav");
+    h.raw("clear")?;
+    for file in [&inside, &outside] {
+        h.cli(&["add", file.to_str().unwrap()])?;
+    }
+    let queue = h.queue()?;
+    assert_eq!(queue[0]["file"], "mpd:long.wav");
+    assert_eq!(queue[1]["file"], format!("mpd:{}", outside.display()));
+    for (index, song) in queue.as_array().unwrap().iter().enumerate() {
+        assert_eq!(song["duration"]["secs"], 30, "{song}");
+        h.raw(&format!("play {index}"))?;
+        wait(|| {
+            let state = h.status()?;
+            Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) > 0.3)
+        })?;
+        assert!(h.status()?["error"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_config_can_choose_the_mpd_server_and_its_output() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.stop()?;
+    h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
+    // A different server's saved password must not be sent to the test MPD.
+    fs::create_dir_all(h.path("config/rmpc"))?;
+    fs::write(
+        h.path("config/rmpc/config.ron"),
+        r#"(address: "/other.sock", password: Some("fixture"))"#,
+    )?;
+    let config = h.path("config/rspc/config.ron");
+    let socket = h.path("mpd.sock");
+    let write = |output: &str| {
+        let text = format!("(mpd: (address: {socket:?}, output: {output:?}))");
+        std::fs::write(&config, text)
+    };
+    write("Isolated fixture")?;
+    h.start()?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    h.stop()?;
+    write("Missing")?;
+    h.start()?;
+    let error = h.raw("playid 4").unwrap_err().to_string();
+    assert!(error.contains("check mpd.output"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn an_explicit_config_supplies_the_same_mpd_address_in_both_launch_modes() -> Result<()> {
+    let mut h = Harness::mixed()?;
+    h.stop()?;
+    h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
+    let file = h.path("other.ron");
+    fs::write(&file, format!("(address: {:?})", h.path("mpd.sock")))?;
+    h.extra.extend(["--config".into(), file.into_os_string()]);
+    h.start()?;
+    assert!(h.raw("lsinfo \"Local Files\"")?.contains("mpd:long.wav"));
+    h.stop()?;
+    h.cli(&["status"])?;
+    assert!(h.raw("lsinfo \"Local Files\"")?.contains("mpd:long.wav"));
+    h.stop()?;
+    Ok(())
+}
+
+#[test]
 fn restarting_mpd_recovers_the_same_local_song_without_skipping_the_queue() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.raw("playid 4")?;
@@ -625,6 +696,22 @@ fn playback_settings_and_volume_survive_restarts() -> Result<()> {
 }
 
 #[test]
+fn a_volume_set_before_the_first_spotify_song_is_kept() -> Result<()> {
+    let h = Harness::mixed()?;
+    wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
+    h.raw("setvol 12")?;
+    h.raw("playid 1")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(h.spotify()["volume"], 12);
+    assert_eq!(h.status()?["volume"], 12);
+    // A change that follows is left alone.
+    h.raw("setvol 30")?;
+    wait(|| Ok(h.spotify()["volume"] == 30 && h.status()?["volume"] == 30))?;
+    Ok(())
+}
+
+#[test]
 fn local_playback_after_a_restart_never_jumps_to_a_louder_mpd() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.mpd("setvol 100", "default")?;
@@ -675,7 +762,7 @@ fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> 
     thread::sleep(Duration::from_millis(3200));
     assert_eq!(
         fs::read_to_string(&log)?
-            .matches("playlist exclusions")
+            .matches("read settings from")
             .count(),
         1
     );
@@ -683,7 +770,7 @@ fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> 
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         fs::read_to_string(&log)?
-            .matches("playlist exclusions")
+            .matches("read settings from")
             .count(),
         1
     );

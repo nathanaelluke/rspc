@@ -51,7 +51,8 @@ pub(crate) fn is_lrc_file(path: &Path) -> bool {
 
 pub(crate) fn get_lrc_path(lyrics_dir: &str, song_file: &str) -> Result<PathBuf> {
     let mut path = PathBuf::from(lyrics_dir);
-    path.push(song_file);
+    // The daemon marks local files with `mpd:`, which is not part of their path.
+    path.push(song_file.strip_prefix("mpd:").unwrap_or(song_file));
     ensure!(
         path.set_extension("lrc"),
         "No file name in lyrics path: {}",
@@ -63,6 +64,14 @@ pub(crate) fn get_lrc_path(lyrics_dir: &str, song_file: &str) -> Result<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_song_has_its_lyrics_at_its_own_path() {
+        for song in ["Artist/Song.flac", "mpd:Artist/Song.flac"] {
+            let path = get_lrc_path("/lyrics", song).expect("path");
+            assert_eq!(path, Path::new("/lyrics/Artist/Song.lrc"));
+        }
+    }
 
     #[test]
     fn lrc_files_are_recognised_by_their_extension() {

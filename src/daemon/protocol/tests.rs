@@ -234,8 +234,9 @@ async fn binary_limits_are_per_client_and_preserve_artwork_offsets_and_framing()
     let socket = dir.path().join("artwork.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let catalog = Arc::get_mut(&mut Arc::get_mut(&mut engine).unwrap().catalog).unwrap();
-    Arc::get_mut(&mut catalog.local).unwrap().settings.address =
-        socket.to_string_lossy().into_owned();
+    catalog
+        .local
+        .set_address(socket.to_string_lossy().into_owned());
     let data: Vec<u8> = (0..20000).map(|i| i as u8).collect();
     let artwork = data.clone();
     let peer = tokio::spawn(async move {
@@ -1114,5 +1115,32 @@ async fn playlist_save_rejects_invalid_modes_and_missing_targets_without_mutatio
             queue
         );
         assert!(!events.has_changed().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn string_normalization_belongs_to_the_client() {
+    let (_dir, engine) = fixture().await;
+    let mut client = ClientState::new();
+    const LIST: &str = "stringnormalization: strip_diacritics\n";
+    for (command, reply) in [
+        ("stringnormalization", ""),
+        ("stringnormalization available", LIST),
+        ("stringnormalization enable strip_diacritics", ""),
+        ("stringnormalization", LIST),
+        ("stringnormalization disable strip_diacritics", ""),
+        ("stringnormalization", ""),
+        ("stringnormalization all", ""),
+        ("stringnormalization", LIST),
+        ("stringnormalization clear", ""),
+        ("stringnormalization", ""),
+    ] {
+        let answer = client.execute(&engine, &words(command).unwrap()).await;
+        assert_eq!(answer.unwrap(), reply.as_bytes(), "{command}");
+    }
+    for command in ["enable", "enable other", "other"] {
+        let command = format!("stringnormalization {command}");
+        let answer = client.execute(&engine, &words(&command).unwrap()).await;
+        assert!(answer.is_err(), "{command}");
     }
 }

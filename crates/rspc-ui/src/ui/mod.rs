@@ -165,12 +165,9 @@ impl<'ui> Ui<'ui> {
 
     pub fn render(&mut self, frame: &mut Frame, ctx: &mut Ctx) -> Result<()> {
         self.area = frame.area();
-        if let Some(bg_color) = ctx.config.theme.background_color {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(bg_color)),
-                frame.area(),
-            );
-        }
+        let mut base = ctx.config.as_text_style();
+        base.bg = ctx.config.theme.background_color;
+        frame.render_widget(Block::default().style(base), frame.area());
 
         self.layout.for_each_pane_custom_data(
             self.area,

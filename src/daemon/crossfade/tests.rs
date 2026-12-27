@@ -140,7 +140,7 @@ impl Fixture {
             }
         });
         engine.crossfade.state.lock().unwrap().account = Some((account, Instant::now()));
-        engine.catalog.playlist_settings.lock().unwrap().crossfade = chosen;
+        engine.catalog.settings.lock().unwrap().crossfade = chosen;
         let fixture = Self {
             engine,
             soloist,
@@ -297,15 +297,6 @@ async fn music_that_is_not_from_spotify_does_not_overlap() {
     assert_eq!(f.engine.ending().await.unwrap().next, None);
     f.engine.player.lock().await.playing = false;
     assert_eq!(f.engine.ending().await, None);
-}
-
-#[test]
-fn the_config_wins_when_it_changes_after_the_command() {
-    let crossfade = Crossfade::default();
-    assert_eq!(crossfade.chosen(None), None);
-    crossfade.state.lock().unwrap().chosen = Some((3, Some(6)));
-    assert_eq!(crossfade.chosen(Some(6)), Some(3));
-    assert_eq!(crossfade.chosen(Some(8)), Some(8));
 }
 
 #[tokio::test]

@@ -462,6 +462,15 @@ impl Engine {
         crate::spotify::official::clear_notice();
         self.changed(vec!["player"]);
     }
+    /// Bitrate and format of a local file, as fields of a status reply.
+    pub fn local_format(&self) -> String {
+        // Connecting or releasing an MPD output must not hold up status replies.
+        self.local_audio
+            .try_read()
+            .ok()
+            .and_then(|local| local.as_ref().map(|l| l.format()))
+            .unwrap_or_default()
+    }
     pub async fn playback(&self) -> Playback {
         self.player.lock().await.playback()
     }
@@ -479,7 +488,8 @@ impl Engine {
             old.shutdown().await;
         }
         let epoch = self.soloist_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let n = Arc::new(Soloist::connect(epoch, self.tx.clone()).await?);
+        let options = self.catalog.settings.lock().unwrap().player.clone();
+        let n = Arc::new(Soloist::connect(epoch, &options, self.tx.clone()).await?);
         *self.soloist.write().await = Some(Arc::clone(&n));
         Ok(n)
     }
@@ -501,8 +511,7 @@ impl Engine {
             old.shutdown().await;
         }
         let player =
-            super::local::Player::connect(self.catalog.local.settings.clone(), self.tx.clone())
-                .await?;
+            super::local::Player::connect(self.catalog.local.settings(), self.tx.clone()).await?;
         *slot = Some(Arc::clone(&player));
         Ok(player)
     }
@@ -1103,8 +1112,12 @@ impl Engine {
         Ok(())
     }
     pub async fn audio_event(&self, backend: Backend, epoch: u64, event: AudioEvent) -> Result<()> {
-        if matches!(event, AudioEvent::LibraryChanged) {
-            self.changed(vec!["database", "stored_playlist", "update"]);
+        if let AudioEvent::LibraryChanged { files } = event {
+            self.changed(if files {
+                vec!["database", "stored_playlist", "update"]
+            } else {
+                vec!["stored_playlist"]
+            });
             return Ok(());
         }
         if backend == Backend::Spotify && self.soloist_epoch.load(Ordering::Relaxed) != epoch {
@@ -1428,11 +1441,16 @@ impl Engine {
     }
     pub async fn tick(&self) -> Result<()> {
         self.announce_notice();
-        match self.catalog.reload_playlist_settings().await {
+        let crossfade = self.crossfade();
+        match self.catalog.reload_settings().await {
             Ok(true) => self.changed(vec!["stored_playlist"]),
-            Err(error) => log::warn!("playlist exclusions: {error:#}"),
+            Err(error) => log::warn!("{error:#}"),
             _ => {}
         }
+        if self.crossfade() != crossfade {
+            self.changed(vec!["options"]);
+        }
+        self.gx.configure(self.catalog.settings.lock().unwrap().gx);
         if self.catalog.demo {
             let _control = self.control.lock().await;
             let s = self.playback().await;

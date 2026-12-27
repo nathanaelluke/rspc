@@ -15,10 +15,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
 pub(super) struct ArtistPages {
@@ -94,18 +91,10 @@ impl TagBrowserPane {
                 .into_iter()
                 .filter(|album| uris.insert(album.uri.clone())),
         );
-        let use_date = ctx
-            .config
-            .artists
-            .album_date_tags
-            .contains(&crate::config::artists::AlbumDateTag::Date);
+        let tags = &ctx.config.artists.album_date_tags;
         let mut albums: Vec<_> = pages.albums.iter().collect();
         albums.sort_by(|a, b| {
-            let dates = if use_date {
-                a.date.cmp(&b.date)
-            } else {
-                Ordering::Equal
-            };
+            let dates = a.date_from(tags).cmp(&b.date_from(tags));
             match ctx.config.artists.album_sort_by {
                 AlbumSortMode::Name => a.name.cmp(&b.name).then(dates),
                 AlbumSortMode::Date => dates.then(a.name.cmp(&b.name)),
@@ -119,11 +108,7 @@ impl TagBrowserPane {
                 AlbumDisplayMode::NameOnly => album.name.clone(),
                 AlbumDisplayMode::SplitByDate => format!(
                     "({}) {}",
-                    if !use_date || album.date.is_empty() {
-                        "<no date>"
-                    } else {
-                        &album.date
-                    },
+                    album.date_from(tags).unwrap_or("<no date>"),
                     album.name
                 ),
             };
@@ -212,7 +197,11 @@ mod tests {
         browser::BrowserPane,
         panes::{Pane, tag_browser::INIT},
     };
-    use crate::{config::tabs::PaneType, mpd::mpd_client::Tag, ui::dirstack::DirStack};
+    use crate::{
+        config::{artists::AlbumDateTag, tabs::PaneType},
+        mpd::mpd_client::Tag,
+        ui::dirstack::DirStack,
+    };
     use crate::{shared::mpd_client_ext::Enqueue, tests::fixtures::ctx};
     use itertools::Itertools;
     use rstest::rstest;
@@ -223,6 +212,7 @@ mod tests {
             uri: uri.into(),
             name: name.into(),
             date: date.into(),
+            original_date: String::new(),
         }
     }
 
@@ -308,6 +298,25 @@ mod tests {
         // Replayed responses do not duplicate releases.
         pane.process_artist_page("Composer".into(), 0, ArtistAlbumPage::default(), &ctx);
         assert_eq!(pane.album_sources[&path].len(), 2);
+    }
+
+    #[rstest]
+    fn the_configured_date_of_a_release_is_shown(mut ctx: Ctx) {
+        let mut config = (*ctx.config).clone();
+        config.artists.album_date_tags = vec![AlbumDateTag::OriginalDate, AlbumDateTag::Date];
+        ctx.config = Arc::new(config);
+        ctx.supported_commands.insert("rspc_artist_albums".into());
+        let mut pane = TagBrowserPane::new(Tag::Artist, PaneType::Artists, None, &ctx);
+        let mut remaster = album("local", "Remaster", "2009");
+        remaster.original_date = "1969".into();
+        let page = ArtistAlbumPage {
+            albums: vec![album("spotify", "Other", "1980"), remaster],
+            next: None,
+        };
+        pane.process_artist_page("Composer".into(), 0, page, &ctx);
+        let albums = pane.stack.get(&"Composer".into()).expect("albums");
+        let names = albums.items.iter().map(DirOrSong::as_path).collect_vec();
+        assert_eq!(names, ["(1969) Remaster", "(1980) Other"]);
     }
 
     fn page(uri: &str, next: Option<usize>) -> ArtistAlbumPage {

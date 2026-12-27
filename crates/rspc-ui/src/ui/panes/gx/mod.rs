@@ -81,7 +81,7 @@ impl GxPane {
         Self {
             session: GxSession::default(),
             map: Map::new(),
-            view: View::default(),
+            view: ctx.config.gx.view,
             form: Form::new(ctx),
             changed: None,
             form_area: Rect::default(),
@@ -269,6 +269,7 @@ impl Pane for GxPane {
             .filter(|pick| Some(pick.batch) == batch)
             .collect();
         let now = Instant::now();
+        let speed = ctx.config.gx.rotation_speed;
         let again = self.map.render(
             map,
             buf,
@@ -276,7 +277,9 @@ impl Pane for GxPane {
                 session: &self.session,
                 batch: &batch,
                 playing,
-                lively: ctx.status.state == State::Play,
+                // A galaxy that stands still has no reason to be drawn again.
+                lively: ctx.status.state == State::Play && speed > 0.0,
+                speed,
                 view: self.view,
                 look: &look,
                 now,

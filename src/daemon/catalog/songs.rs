@@ -69,6 +69,7 @@ struct Song {
     explicit: bool,
     is_local: bool,
     is_playable: bool,
+    tags: Box<[(String, String)]>,
 }
 
 fn id_in(uri: &str) -> &str {
@@ -92,6 +93,7 @@ impl Song {
             && self.explicit == track.explicit
             && self.is_local == track.is_local
             && self.is_playable == track.is_playable
+            && *self.tags == *track.tags
             && self.album.matches(track)
             && self.credits.matches(track)
     }
@@ -115,6 +117,7 @@ impl Song {
             explicit: self.explicit,
             is_local: self.is_local,
             is_playable: self.is_playable,
+            tags: self.tags.to_vec(),
         }
     }
 }
@@ -182,6 +185,7 @@ impl Songs {
                     explicit: track.explicit,
                     is_local: track.is_local,
                     is_playable: track.is_playable,
+                    tags: track.tags.clone().into(),
                 },
             );
         }
@@ -241,6 +245,7 @@ mod tests {
             explicit: true,
             is_local: false,
             is_playable: false,
+            tags: vec![("Composer".into(), "Somebody".into())],
         }
     }
 
@@ -286,7 +291,7 @@ mod tests {
 
     #[test]
     fn every_changed_detail_replaces_the_song() {
-        let changes: [fn(&mut TrackInfo); 17] = [
+        let changes: [fn(&mut TrackInfo); 18] = [
             |t| t.id = None,
             |t| t.name.push('!'),
             |t| t.duration_ms += 1,
@@ -304,6 +309,7 @@ mod tests {
             |t| t.explicit ^= true,
             |t| t.is_local ^= true,
             |t| t.is_playable ^= true,
+            |t| t.tags.clear(),
         ];
         for (index, change) in changes.into_iter().enumerate() {
             let mut songs = Songs::default();

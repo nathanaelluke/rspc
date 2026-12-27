@@ -2,6 +2,7 @@
 pub(crate) mod discovery;
 mod process;
 use crate::{
+    config::{Normalization, PlayerSettings},
     model::{ArtistRef, TrackInfo},
     playback::{AudioEvent, AudioUpdate},
 };
@@ -29,6 +30,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// A player that does nothing for this long has dropped the song it was asked
 /// for.
 const DROPPED: Duration = Duration::from_secs(2);
+/// Spotify puts back the volume it remembers shortly after a player becomes
+/// active. Later changes come from someone who wants them.
+const VOLUME_REPLACED: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct State {
     logged_in: bool,
@@ -47,6 +51,8 @@ struct State {
     finishing: bool,
     manual_pause: bool,
     volume: Option<u8>,
+    /// The volume that the player became active with, and until when.
+    start_volume: Option<(u8, Instant)>,
     received_auth: bool,
     awaiting_play: bool,
     /// The song was asked for a second time.
@@ -68,6 +74,20 @@ struct State {
     audible: bool,
 }
 impl State {
+    /// The volume to set once more because Spotify replaced it with its own.
+    fn replaced_volume(&mut self, event: &Value) -> Option<u8> {
+        let (wanted, until) = self.start_volume?;
+        if Instant::now() >= until {
+            self.start_volume = None;
+            return None;
+        }
+        if event["type"] != "volume_changed" || event["volume"] == wanted {
+            return None;
+        }
+        self.start_volume = None;
+        Some(wanted)
+    }
+
     fn volume_event(&mut self, snapshot: &Value) -> Option<AudioEvent> {
         let value = snapshot["volume"].as_u64()?.min(100) as u8;
         self.volume = Some(value);
@@ -558,6 +578,27 @@ pub(crate) fn api_key() -> Result<String> {
     );
     Ok(key.trim().into())
 }
+/// The choices from the config, the way Soloist takes them.
+fn arguments(options: &PlayerSettings) -> Vec<String> {
+    let mut list = vec!["-n".into(), options.device_name.clone()];
+    list.extend(["-z".into(), options.cache_size_mb.to_string()]);
+    if let Some(device) = &options.audio_device {
+        list.extend(["-d".into(), device.clone()]);
+    }
+    if options.exclusive_output {
+        list.push("-e".into());
+    }
+    if let Some(level) = options.normalization {
+        let level = match level {
+            Normalization::Off => "off",
+            Normalization::Quiet => "quiet",
+            Normalization::Normal => "normal",
+            Normalization::Loud => "loud",
+        };
+        list.extend(["--volume-normalization".into(), level.into()]);
+    }
+    list
+}
 fn read_key(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -610,7 +651,11 @@ impl Soloist {
         Ok(())
     }
 
-    pub async fn connect(epoch: u64, tx: mpsc::UnboundedSender<AudioUpdate>) -> Result<Self> {
+    pub async fn connect(
+        epoch: u64,
+        options: &PlayerSettings,
+        tx: mpsc::UnboundedSender<AudioUpdate>,
+    ) -> Result<Self> {
         let executable = binary();
         ensure!(
             executable.is_file(),
@@ -641,7 +686,7 @@ impl Soloist {
             .mode(0o600)
             .open(&log_path)?;
         let mut command = Command::new(executable);
-        command.args(["-n", "rspc"]);
+        command.args(arguments(options));
         if !private_key {
             command.arg("-k").arg(key);
         }
@@ -650,7 +695,7 @@ impl Soloist {
             .arg(&data)
             .arg("-C")
             .arg(cache)
-            .args(["-z", "256", "-w", "127.0.0.1:0"])
+            .args(["-w", "127.0.0.1:0"])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -814,9 +859,20 @@ impl Soloist {
                                 _ => {
                                     let refresh = (value["type"] == "auth_state" && value["logged_in"] == true)
                                         || (value["type"] == "device_changed" && value["is_active"] == true);
-                                    let updates = state.lock().unwrap().event(&value);
+                                    let (updates, replaced) = {
+                                        let mut state = state.lock().unwrap();
+                                        match state.replaced_volume(&value) {
+                                            Some(volume) => (Vec::new(), Some(volume)),
+                                            None => (state.event(&value), None),
+                                        }
+                                    };
                                     for update in updates {
                                         let _ = events.send(AudioUpdate::spotify(epoch, update));
+                                    }
+                                    if let Some(volume) = replaced
+                                        && Self::write(&mut socket, "set_volume", json!({"volume":volume})).await.is_err()
+                                    {
+                                        failure = Some("Soloist volume could not be restored");
                                     }
                                     // Granular login/device events may omit track metadata.
                                     if refresh && Self::request_state(&mut socket).await.is_err() {
@@ -880,8 +936,13 @@ impl Soloist {
     }
 
     async fn request_state(socket: &mut Socket) -> Result<()> {
-        let message = frame(&json!({"type":"command", "command":"get_state"}));
-        tokio::time::timeout(COMMAND_TIMEOUT, socket.send(message)).await??;
+        Self::write(socket, "get_state", json!({})).await
+    }
+    /// Send a command from the reader itself, without waiting for its result.
+    async fn write(socket: &mut Socket, command: &str, mut fields: Value) -> Result<()> {
+        fields["type"] = json!("command");
+        fields["command"] = json!(command);
+        tokio::time::timeout(COMMAND_TIMEOUT, socket.send(frame(&fields))).await??;
         Ok(())
     }
 
@@ -994,6 +1055,10 @@ impl Soloist {
             && (!active || self.state.lock().unwrap().volume != Some(volume))
         {
             self.volume(volume).await?;
+            if !active {
+                self.state.lock().unwrap().start_volume =
+                    Some((volume, Instant::now() + VOLUME_REPLACED));
+            }
         }
         let (arrived, ahead, playing) = {
             let mut state = self.state.lock().unwrap();
@@ -1180,6 +1245,7 @@ impl Soloist {
             .await
     }
     pub async fn volume(&self, value: u8) -> Result<()> {
+        self.state.lock().unwrap().start_volume = None;
         self.send("set_volume", json!({"volume":value})).await
     }
     pub fn diagnostics(&self) -> String {

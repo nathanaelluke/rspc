@@ -1,0 +1,218 @@
+---
+title: Tabs and layout
+description: Tabs, panes, components and the text properties you can put in them
+sidebar:
+    order: 4
+---
+
+What you see is made of panes. `tabs` in `config.ron` says which tabs there are and what is in them. `layout` in the [theme](/rspc/configuration/theme/) says what is around the tabs. Both use the same building blocks.
+
+## Tabs
+
+```ron
+tabs: [
+    (
+        name: "Queue",
+        pane: Split(direction: Horizontal, panes: [
+            (size: "32%", pane: Pane(AlbumArt)),
+            (size: "68%", pane: Pane(Queue)),
+        ]),
+    ),
+    (name: "Liked Songs", pane: Pane(LikedSongs)),
+],
+```
+
+If you write `tabs`, only the tabs in there are shown, so start from the ones in the config that rspc installed. Every tab has a `name` and one of these as its `pane`:
+
+- `Pane(...)` is one of the [panes](#panes) below
+- `Split(...)` divides the space between several others
+- `Component("...")` is a pane or split with a name, from `components` in the theme
+
+## Splits
+
+A `Split` has a `direction`, which is `Horizontal` (next to each other) or `Vertical` (on top of each other), and a list of `panes`. Each of them takes:
+
+| Field | Default | Info |
+| --- | --- | --- |
+| `size` | | See below. Needed. |
+| `pane` | | `Pane(...)`, `Split(...)` or `Component("...")`. Needed. |
+| `borders` | `"NONE"` | `"ALL"`, or some of `"TOP \| RIGHT \| BOTTOM \| LEFT"` |
+| `border_symbols` | `Plain` | See [Borders](#borders) |
+| `border_style`, `border_active_style` | `None` | [Style](/rspc/configuration/theme/#colors-and-styles) of the border, and while the pane has the focus |
+| `border_title` | `[]` | List of [properties](#properties) to write in the border |
+| `border_title_position` | `Top` | `Top` or `Bottom` |
+| `border_title_alignment` | `Left` | `Left`, `Center` or `Right` |
+| `background_color` | `None` | [Color](/rspc/configuration/theme/#colors-and-styles) behind the pane |
+
+`size` is a string:
+
+| Size | Info |
+| --- | --- |
+| `"32%"` | Percent of the space |
+| `"3"` | Rows or columns |
+| `"0.5r"` | Multiple of the other side, to keep a shape |
+| `"auto"` | As wide as the text of a `Property` pane, only in a `Horizontal` split |
+
+`"100%"` takes everything the others leave over.
+
+## Panes
+
+| Pane | Info |
+| --- | --- |
+| `Queue` | The queue |
+| `QueueHeader()` | Names of the columns in the queue. Click one to sort the queue by it. |
+| `GX` | [GX](/rspc/guides/gx/). |
+| `Artists`, `AlbumArtists` | Artists, their albums and songs |
+| `LikedSongs` | Your Liked Songs on Spotify |
+| `Albums` | Saved albums and the ones from your files |
+| `Playlists` | Playlists |
+| `Directories` | Local files and everything else by folder |
+| `Search` | Search |
+| `Browser(root_tag: "...", separator: ...)` | Browse by a tag, for example `Browser(root_tag: "genre")` for your local files. A `separator` like `Some(", ")` splits tags with several values. |
+| `AlbumArt` | [Album cover](/rspc/configuration/media/#album-art) |
+| `Lyrics` | [Lyrics](/rspc/configuration/media/#lyrics) |
+| `Cava` | [Visualizer](/rspc/configuration/media/#visualizer) |
+| `ProgressBar` | Progress of the current song. Click it to seek. |
+| `Volume(...)` | Slider for the volume, see below |
+| `Property(...)` | Text, see [Properties](#properties) |
+| `Empty()` | Nothing, for some space |
+
+These only belong in the `layout` of the theme:
+
+| Pane | Info |
+| --- | --- |
+| `TabContent` | The current tab. There has to be exactly one. |
+| `Tabs` | Names of the tabs |
+| `Header` | Header with left, center and right columns, from `header` in the theme |
+
+Apart from `Property` and `Empty`, a pane can be in the tabs or in the layout, but not in both.
+
+### `Volume`
+
+```ron
+Pane(Volume(kind: Slider(
+    symbols: (start: "♪", filled: "─", thumb: "●", track: "─", end: "♫"),
+    filled_style: (fg: "#b0b0b0"),
+    thumb_style: (fg: "#ffffff"),
+    track_style: (fg: "#404040"),
+)))
+```
+
+Click or drag it to change the volume. The mouse wheel works too.
+
+## Borders
+
+`border_symbols` is one of `Plain`, `Rounded`, `Double`, `Thick`, `Empty`, `Full`, `ProportionalWide`, `ProportionalTall`, `OneEighthWide` and `OneEighthTall`.
+
+You can change some of the symbols of another one with `Inherited`:
+
+```ron
+border_symbols: Inherited(parent: Rounded, top_left: "├", top_right: "┤"),
+```
+
+The symbols are `top_left`, `top_right`, `bottom_left`, `bottom_right`, `vertical_left`, `vertical_right`, `horizontal_top` and `horizontal_bottom`. `Custom(...)` takes all of them.
+
+If you use the same one often, give it a name in the theme and use it with `Library`:
+
+```ron
+border_symbol_sets: {
+    "joined": (parent: Rounded, top_left: "├", top_right: "┤"),
+},
+```
+
+```ron
+border_symbols: Library("joined"),
+```
+
+## Properties
+
+Text like the title of the song, the volume or the columns in the queue is made of properties. Each of them has a `kind`, and optionally a [`style`](/rspc/configuration/theme/#colors-and-styles) and a `default` to use when there is nothing to show:
+
+```ron
+Pane(Property(
+    content: [
+        (
+            kind: Property(Song(Title)),
+            style: (fg: "#ffffff", modifiers: "Bold"),
+            default: (kind: Text("Nothing playing")),
+        ),
+        (kind: Text(" by ")),
+        (kind: Property(Song(Artist))),
+    ],
+    align: Center,
+    scroll_speed: 1,
+)),
+```
+
+| Field | Default | Info |
+| --- | --- | --- |
+| `content` | | List of properties. Needed. |
+| `align` | `Left` | `Left`, `Center` or `Right` |
+| `vertical_align` | `Top` | `Top`, `Center` or `Bottom` |
+| `scroll_speed` | `0` | Columns per second to scroll text that does not fit while music plays. `0` to not scroll. |
+| `wrap` | `false` | Continue on the next line instead |
+
+### Kinds
+
+| Kind | Info |
+| --- | --- |
+| `Text("...")` | The text itself |
+| `Property(...)` | One of the properties below |
+| `Group([...])` | Several properties. Not shown if one of them is empty. |
+| `Sticker("...")` | A sticker of the song. Only with [`rspc --local`](/rspc/guides/local-music/#without-spotify). |
+| `Transform(Truncate(content: ..., length: 20, from_start: false))` | Cut a property after some characters, or keep the end with `from_start: true` |
+| `Transform(Replace(content: ..., replacements: [(match: "...", replace: ...)]))` | Show another property if the text is exactly `match` |
+
+In a pane, `Property` takes `Song(...)`, `Status(...)` or `Widget(...)`. In the theme's `song_table_format` and `browser_song_format`, and in `browser_song_sort`, there are only songs, so you leave `Song` out: `Property(Title)`.
+
+### Song
+
+`Title`, `Artist`, `Album`, `Track`, `Disc`, `Duration`, `Filename`, `File` (the whole path or URI), `FileExtension`, `Position` (in the queue), `SampleRate()`, `Bits()`, `Channels()`, `Added()`, `LastModified()` and `Other("...")` for any other tag, for example `Other("albumartist")` or `Other("date")`.
+
+`SampleRate()`, `Bits()` and `Channels()` are only known for local files.
+
+### Status
+
+| Property | Info |
+| --- | --- |
+| `State` | `Playing`, `Paused` or `Stopped` |
+| `StateV2(...)` | The same with `playing_label`, `paused_label`, `stopped_label` and `playing_style`, `paused_style`, `stopped_style` |
+| `Repeat`, `Random`, `Single`, `Consume` | `On` or `Off`, the last two also `OS` for oneshot |
+| `RepeatV2(...)`, `RandomV2(...)` | The same with `on_label`, `off_label`, `on_style`, `off_style` |
+| `SingleV2(...)`, `ConsumeV2(...)` | The same as `RepeatV2` with `oneshot_label` and `oneshot_style` |
+| `Volume` | Volume in percent |
+| `Elapsed`, `Duration` | Position in the current song and its duration |
+| `Crossfade` | [Crossfade](/rspc/configuration/spotify/#crossfade) in seconds |
+| `Bitrate` | Bitrate of a local file |
+| `SampleRate()`, `Bits()`, `Channels()` | Format of the sound that is played, for local files |
+| `QueueLength(thousands_separator: ",")` | Number of songs in the queue |
+| `QueueTimeTotal(separator: None)` | Duration of the queue. A separator like `Some(" ")` writes it as `1h 2m 3s`. |
+| `QueueTimeRemaining(separator: None)` | What is left of it |
+| `ActiveTab` | Name of the current tab |
+| `InputMode()` | `Normal` or `Insert` |
+| `InputBuffer()` | Keys you have pressed so far, for keybinds like `gg` |
+| `Partition` | The MPD partition. Only with [`rspc --local`](/rspc/guides/local-music/#without-spotify). |
+
+### Widget
+
+| Property | Info |
+| --- | --- |
+| `States(active_style: (...), separator_style: (...))` | `Repeat / Random / Consume / Single` with the active ones highlighted. Oneshot is written as `Oneshot(C)` and `Oneshot(S)`. |
+| `Volume` | Volume as a small bar |
+| `ScanStatus` | Shown while MPD is looking for new files |
+
+## Components
+
+`components` in the theme gives names to panes and splits, so you can use them in the tabs and the layout:
+
+```ron
+components: {
+    "now_playing": Pane(AlbumArt),
+},
+```
+
+```ron
+(size: "32%", pane: Component("now_playing")),
+```
+
+The default theme has `state`, `song_info`, `now_playing`, `content_divider`, `volume`, `footer_status`, `input_mode`, `states`, `separator`, `footer_elapsed`, `footer_duration`, `footer_queue` and `progress_bar`. The default tabs use `now_playing` and `content_divider`, so keep those two if you use the default tabs with a theme of your own.

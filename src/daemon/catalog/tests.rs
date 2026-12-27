@@ -435,12 +435,7 @@ async fn people_browsing_keeps_curators_separate_and_opens_public_playlist_track
     let mut catalog = Catalog::new(false);
     catalog.disk_root = dir.path().join("catalog");
     catalog.versions.get_mut().unwrap().clear();
-    catalog
-        .playlist_settings
-        .lock()
-        .unwrap()
-        .rules
-        .exclude_playlists = vec!["Hidden".into()];
+    catalog.settings.lock().unwrap().rules.exclude_playlists = vec!["Hidden".into()];
     cache_page(
         &catalog,
         "me/playlists",
@@ -516,7 +511,7 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
         .unwrap();
     let catalog = Catalog::new(false);
     catalog
-        .playlist_settings
+        .settings
         .lock()
         .unwrap()
         .configure(Some(config.clone()))
@@ -529,7 +524,7 @@ async fn changing_exclusions_invalidates_playlist_caches_without_discarding_albu
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10))
         .unwrap();
-    assert!(catalog.reload_playlist_settings().await.unwrap());
+    assert!(catalog.reload_settings().await.unwrap());
     assert_ne!(catalog.cache_key("me/playlists", &[]), before);
     assert_eq!(catalog.cache_key("me/albums", &[]), albums);
     assert!(catalog.playlists.lock().await.is_none());
@@ -1642,9 +1637,10 @@ async fn playlist_save_modes_write_local_playlists_without_touching_the_mpd_queu
             }
         }
     });
-    let mut catalog = Catalog::new(true);
-    Arc::get_mut(&mut catalog.local).unwrap().settings.address =
-        address.to_string_lossy().into_owned();
+    let catalog = Catalog::new(true);
+    catalog
+        .local
+        .set_address(address.to_string_lossy().into_owned());
     let catalog = Arc::new(catalog);
     let first = TrackInfo {
         uri: Some("mpd:first.flac".into()),

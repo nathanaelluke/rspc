@@ -70,7 +70,7 @@ fn account_namespace(account: Option<&str>) -> String {
 }
 
 pub struct Catalog {
-    pub playlist_settings: std::sync::Mutex<crate::config::PlaylistSettings>,
+    pub settings: std::sync::Mutex<crate::config::Settings>,
     pub local: Arc<super::local::Library>,
     tracks: Mutex<Songs>,
     artwork: Mutex<artwork::Memory>,
@@ -127,7 +127,7 @@ impl Catalog {
                 .unwrap_or_default()
         };
         Self {
-            playlist_settings: std::sync::Mutex::new(Default::default()),
+            settings: std::sync::Mutex::new(Default::default()),
             local: Arc::new(super::local::Library::new()),
             demo,
             disk_root,
@@ -271,7 +271,7 @@ impl Catalog {
                 .is_none_or(|until| until <= std::time::Instant::now()),
             "Spotify is cooling down; cached music remains available"
         );
-        let rules = self.playlist_settings.lock().unwrap().rules.clone();
+        let rules = self.settings.lock().unwrap().rules.clone();
         let result = tokio::time::timeout(
             Duration::from_secs(12),
             crate::spotify::get(path, query, &rules),
@@ -371,7 +371,7 @@ impl Catalog {
         };
         if path == "me/playlists" {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
-            self.playlist_settings.lock().unwrap().rules.hash(&mut hash);
+            self.settings.lock().unwrap().rules.hash(&mut hash);
             key.push_str(&format!("|exclusions-v1:{:016x}", hash.finish()));
         }
         key
@@ -803,21 +803,17 @@ impl Catalog {
                 Some(track) => vec![track],
                 None => self.local.resolve(&uri.value).await?,
             };
-            return tracks
+            return Ok(tracks
                 .into_iter()
-                .filter_map(|t| match filter::matches(&t, filters, search) {
-                    Ok(true) => Some(Ok(t)),
-                    Ok(false) => None,
-                    Err(e) => Some(Err(e)),
-                })
-                .collect();
+                .filter(|t| filter::matches(t, filters, search))
+                .collect());
         }
         let (spotify, local) = tokio::join!(self.spotify_find(filters, search), self.local.all());
         let local_available = local.is_ok();
         let mut local_matches = Vec::new();
         if let Ok(local) = local {
             for track in local.iter() {
-                if filter::matches(track, filters, search)? {
+                if filter::matches(track, filters, search) {
                     local_matches.push(track.clone());
                 }
             }
@@ -933,7 +929,7 @@ impl Catalog {
         };
         let mut selected = Vec::new();
         for track in tracks {
-            if filter::matches(&track, filters, search)? {
+            if filter::matches(&track, filters, search) {
                 selected.push(track);
             }
         }
@@ -949,8 +945,8 @@ impl Catalog {
         let mut values = std::collections::BTreeSet::new();
         if let Ok(local) = local {
             for track in local.iter() {
-                if filter::matches(track, &filters, false)? {
-                    values.extend(filter::values(track, tag)?);
+                if filter::matches(track, &filters, false) {
+                    values.extend(filter::values(track, tag));
                 }
             }
         }
@@ -978,7 +974,8 @@ impl Catalog {
         let filters = filter::parse(query)?;
         let mut values = std::collections::BTreeSet::new();
         match tag.to_lowercase().as_str() {
-            "genre" => {} // Spotify has no per-track genre tag; local MPD provides it.
+            // Only MPD has genres and others such as the composer.
+            tag if !filter::SPOTIFY_TAGS.contains(&tag) => {}
             "artist" if filters.is_empty() => {
                 for (_, name) in self.artists().await? {
                     values.insert(name);
@@ -1014,7 +1011,7 @@ impl Catalog {
             }
             _ => {
                 for track in self.find(query, false).await? {
-                    values.extend(filter::values(&track, tag)?);
+                    values.extend(filter::values(&track, tag));
                 }
             }
         }
@@ -1191,6 +1188,7 @@ pub fn track_from_json(v: &Value) -> Option<TrackInfo> {
         track_number: v["track_number"].as_u64().unwrap_or(0) as u32,
         disc_number: v["disc_number"].as_u64().unwrap_or(0) as u32,
         explicit: v["explicit"].as_bool().unwrap_or(false),
+        tags: Vec::new(),
     })
 }
 pub fn demo_tracks() -> Vec<TrackInfo> {

@@ -25,8 +25,6 @@ pub struct Crossfade {
 }
 #[derive(Default)]
 struct State {
-    /// Set with MPD's `crossfade` command, along with the config it replaced.
-    chosen: Option<(u8, Option<u8>)>,
     /// What the account uses, and when that was last known.
     account: Option<(u8, Instant)>,
     retry_at: Option<Instant>,
@@ -42,13 +40,6 @@ struct Ending {
 }
 
 impl Crossfade {
-    /// What the user chose in rspc. A later change of the config wins.
-    pub fn chosen(&self, config: Option<u8>) -> Option<u8> {
-        match self.state.lock().unwrap().chosen {
-            Some((seconds, replaced)) if replaced == config => Some(seconds),
-            _ => config,
-        }
-    }
     fn account(&self) -> Option<u8> {
         let known = self.state.lock().unwrap().account;
         known
@@ -84,12 +75,11 @@ impl Crossfade {
 impl Engine {
     /// The overlap that the user chose in rspc, in seconds.
     pub fn crossfade(&self) -> Option<u8> {
-        let config = self.catalog.playlist_settings.lock().unwrap().crossfade;
-        self.crossfade.chosen(config)
+        self.catalog.settings.lock().unwrap().crossfade
     }
     pub fn set_crossfade(&self, seconds: u8) {
-        let config = self.catalog.playlist_settings.lock().unwrap().crossfade;
-        self.crossfade.state.lock().unwrap().chosen = Some((seconds.min(MAX_CROSSFADE), config));
+        // A command overrides the in-memory value until the next successful reload.
+        self.catalog.settings.lock().unwrap().crossfade = Some(seconds.min(MAX_CROSSFADE));
         self.changed(vec!["options"]);
     }
 

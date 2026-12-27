@@ -47,7 +47,7 @@ impl Engine {
         let stopped = self.player.lock().await.stopped;
         {
             let mut state = self.gx.state();
-            let count = count.unwrap_or_else(|| wishes::songs(&state.saved.inputs).0);
+            let count = count.unwrap_or_else(|| state.songs(&state.saved.inputs));
             let waiting: usize = state.orders.iter().map(|order| order.count).sum();
             let count = count.min(most.saturating_sub(waiting));
             if count > 0 {
@@ -276,11 +276,16 @@ impl Engine {
         if self.gx_may_go_on(&galaxy) {
             let replan = std::mem::take(&mut self.gx.state().replan);
             changed |= self.gx_tidy(replan).await;
-            let inputs = self.gx.state().saved.inputs.clone();
+            let (inputs, count) = {
+                let state = self.gx.state();
+                let inputs = state.saved.inputs.clone();
+                let count = state.songs(&inputs);
+                (inputs, count)
+            };
             let wishes = super::Gx::wishes(&inputs);
             let ask = Ask {
                 wishes: &wishes,
-                count: wishes::songs(&inputs).0,
+                count,
                 repeat: true,
                 without: &HashSet::new(),
                 artists: &[],

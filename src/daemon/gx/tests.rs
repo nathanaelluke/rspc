@@ -875,3 +875,29 @@ fn measure_picking() {
         eprintln!("10k stars {count} picks median={}us", times[5]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_config_sets_the_usual_number_and_whether_plays_are_kept() {
+    let f = Fixture::new().await;
+    f.engine.gx.configure(GxSettings {
+        songs: 3,
+        listening_history: false,
+    });
+    f.send(&["clear"]).await;
+    f.send(&["rspc_gx_add"]).await;
+    f.until("songs", async |f: &Fixture| f.queue().await.len() >= 3)
+        .await;
+    assert_eq!(f.queue().await.len(), 3);
+    f.send(&["rspc_gx_set", "songs", "2"]).await;
+    let count = |f: &Fixture| {
+        let state = f.engine.gx.state();
+        (state.songs(&state.saved.inputs), state.plays)
+    };
+    assert_eq!(count(&f), (2, 0));
+    let track = crate::daemon::catalog::demo_tracks().remove(0);
+    f.engine.gx.listened(&track, 60_000, false);
+    assert_eq!(count(&f).1, 0);
+    f.engine.gx.configure(GxSettings::default());
+    f.engine.gx.listened(&track, 60_000, false);
+    assert_eq!(count(&f).1, 1);
+}

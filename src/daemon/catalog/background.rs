@@ -177,7 +177,7 @@ impl Catalog {
     pub async fn warm(self: &Arc<Self>) -> WarmProgress {
         let revision = self.content_revision.load(Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Relaxed);
-        let rules = self.playlist_settings.lock().unwrap().rules.clone();
+        let rules = self.settings.lock().unwrap().rules.clone();
         let mut plan = std::mem::take(&mut *self.warming.lock().await);
         let pass = REQUESTS_LEFT.scope(Cell::new(128), async {
             if plan.pending.is_empty() {
@@ -272,7 +272,7 @@ impl Catalog {
         WARMING.scope(Cell::new(false), pass).await;
         let mut saved = self.warming.lock().await;
         if generation == self.generation.load(Ordering::Relaxed)
-            && self.playlist_settings.lock().unwrap().rules == rules
+            && self.settings.lock().unwrap().rules == rules
         {
             if plan.pending.is_empty() {
                 plan.clear();

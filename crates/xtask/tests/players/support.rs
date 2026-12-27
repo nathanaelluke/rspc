@@ -149,6 +149,7 @@ impl Harness {
         let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
         for key in [
             "TMUX",
+            "RSPC_MPD_CONFIG",
             "RSPC_MPD_OUTPUT",
             "RSPC_MPD_PASSWORD",
             "RSPC_MPD_ADDRESS",

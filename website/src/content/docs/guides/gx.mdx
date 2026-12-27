@@ -5,13 +5,7 @@ sidebar:
     order: 1
 ---
 
-import { Aside } from "@astrojs/starlight/components";
-
 GX is a map of songs, both from your library and ones you have never played. Songs that are alike are close together. You can pick songs from the map or describe what you want to hear, and GX adds them to your queue.
-
-<Aside type="note">
-    GX is only in the `0.2.0` beta, `v0.1.2` does not have it. `v0.2.0-beta.4` is not released yet.
-</Aside>
 
 ![GX tab with the text boxes on the left and the galaxy on the right](../assets/gx.png)
 
@@ -23,7 +17,9 @@ Click a name to add it to `Vibe`, click it again to remove it. Click a star to p
 
 Press `m` or `d` to arrange the galaxy by something else, and `M` to go back. It can be arranged by `Genre`, `Released`, `Song plays` or `Artist listeners`. This is the `Map` row on the left.
 
-The song that is playing is marked on the map. In `v0.2.0-beta.4` it is a solid dot with a halo, and the other songs that were added with it have dim rings.
+How it is arranged at first and how fast it turns can be set with `view` and `rotation_speed` in [`gx`](/rspc/configuration/#gx).
+
+The song that is playing is marked on the map. It is a solid dot with a halo, and the other songs that were added with it have dim rings.
 
 ## Adding songs
 
@@ -37,9 +33,9 @@ Fill in what you care about on the left and leave the rest empty, then select `A
 | `Artist listeners` | `<Any>` | `10k-200k`, `50k`, `under 1m`, `niche`, `medium`, `hits` |
 | `Song heard` | `<Half>` | `none`, `all`, `25%`, `most`, `some`. How many of the songs you have heard before. |
 | `Artist heard` | `<Most>` | `none`, `all`, `50%`. How many of the songs are by artists you have heard before. |
-| `Songs` | `<5>` | `1` to `500` |
+| `Songs` | `<5>` | `1` to `500`. The default can be changed with [`gx.songs`](/rspc/configuration/#gx). |
 
-`Reset` empties all of them. Your queue, the map and `Endless` stay as they are. In `v0.2.0-beta.4` you can also press `D` outside of a text box.
+`Reset` empties all of them. Your queue, the map and `Endless` stay as they are. You can also press `D` outside of a text box.
 
 ### Writing in `Vibe`
 
@@ -51,7 +47,7 @@ You can also write a whole sentence. `obscure 80s jazz I've never heard` sets th
 
 ## Listening history
 
-GX remembers what you have played, so that `Song heard` and `Artist heard` know what is new to you. This is only stored on your computer. Skipping a song does not count against it.
+GX remembers what you have played, so that `Song heard` and `Artist heard` know what is new to you. This is only stored on your computer. Skipping a song does not count against it. If you do not want rspc to write it down, set [`gx.listening_history`](/rspc/configuration/#gx) to `false`.
 
 It also looks at your `On Repeat`, `Repeat Rewind` and yearly `Top Songs` playlists on Spotify, to know about songs you played somewhere else. You can import the rest of your history from Spotify:
 
