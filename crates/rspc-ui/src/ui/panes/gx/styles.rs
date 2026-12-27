@@ -1,4 +1,4 @@
-//! Styles of the theme in the roles that GX gives them.
+//! The parts of the theme that GX uses, and helpers to draw text.
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -9,25 +9,25 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::theme::UiConfig;
 
-pub struct Look {
+pub struct GxStyles {
     pub text: Style,
-    /// What plays, and titles.
+    /// The current song and selected regions.
     pub strong: Style,
     pub selected: Style,
-    /// A text box in use.
+    /// The label of a text box while typing.
     pub active: Style,
     pub dim: Style,
     pub line: Style,
-    /// Songs you know, new songs, and songs that do not fit what is typed.
+    /// Known songs, new songs, and songs that do not match the text boxes.
     pub heard: Color,
     pub new: Color,
-    pub outside: Color,
-    /// The strongest light on the map, and what is behind it.
+    pub other: Color,
+    /// The brightest color on the map.
     pub bright: Color,
     pub background: Option<Color>,
 }
 
-impl Look {
+impl GxStyles {
     pub fn new(theme: &UiConfig) -> Self {
         let foreground = |style: Style| Style { bg: None, ..style };
         let color = |style: Style| style.fg.unwrap_or_default();
@@ -51,7 +51,7 @@ impl Look {
             line: foreground(theme.borders_style),
             heard: color(theme.highlighted_item_style),
             new: color(theme.highlight_border_style),
-            outside: between(color(theme.borders_style), theme.background_color),
+            other: halfway(color(theme.borders_style), theme.background_color),
             bright: color(strong),
             background: theme.background_color,
         }
@@ -69,8 +69,8 @@ fn is_darker(color: Color, other: Color) -> bool {
     }
 }
 
-/// Halfway to the background, for what should hardly be seen.
-fn between(color: Color, background: Option<Color>) -> Color {
+/// The color halfway to the background.
+fn halfway(color: Color, background: Option<Color>) -> Color {
     match (color, background) {
         (Color::Rgb(r, g, b), Some(Color::Rgb(red, green, blue))) => Color::Rgb(
             u8::midpoint(r, red),
@@ -81,13 +81,7 @@ fn between(color: Color, background: Option<Color>) -> Color {
     }
 }
 
-/// The nearest of a few steps from 0 to 1. With fewer different colors, less
-/// is sent to the terminal when things move.
-pub fn step(part: f64, steps: u8) -> f64 {
-    (part.clamp(0.0, 1.0) * f64::from(steps)).round() / f64::from(steps)
-}
-
-/// Part of the way from one color to another.
+/// Blend two colors. A part of 0 gives the first one, and 1 the second one.
 pub fn mix(from: Color, to: Color, part: f64) -> Color {
     let part = part.clamp(0.0, 1.0);
     match (from, to) {
@@ -95,14 +89,14 @@ pub fn mix(from: Color, to: Color, part: f64) -> Color {
             let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * part) as u8;
             Color::Rgb(mix(r, red), mix(g, green), mix(b, blue))
         }
-        // The terminal chooses these colors, so there is nothing in between.
+        // The terminal defines these colors, so they cannot be blended.
         _ if part < 0.5 => from,
         _ => to,
     }
 }
 
-/// The text in exactly this many columns, cut short with dots if needed.
-pub fn fit(text: &str, width: usize) -> String {
+/// Pad the text to exactly this many columns, or shorten it with dots.
+pub fn fit_width(text: &str, width: usize) -> String {
     let full = text.width();
     if full <= width {
         return format!("{text}{:1$}", "", width - full);
@@ -124,14 +118,15 @@ pub fn fit(text: &str, width: usize) -> String {
     format!("{out}{:.<dots$}{:2$}", "", "", width - used - dots)
 }
 
-pub fn put(buf: &mut Buffer, area: Rect, y: u16, text: &str, style: Style) {
+/// Draw text in row `y` of the area.
+pub fn draw_text(buf: &mut Buffer, area: Rect, y: u16, text: &str, style: Style) {
     if y < area.height {
         buf.set_stringn(area.x, area.y + y, text, area.width.into(), style);
     }
 }
 
-pub fn rule(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
-    put(buf, area, y, &"─".repeat(area.width.into()), style);
+pub fn draw_rule(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
+    draw_text(buf, area, y, &"─".repeat(area.width.into()), style);
 }
 
 #[cfg(test)]
@@ -140,13 +135,13 @@ mod tests {
 
     #[test]
     fn texts_fill_their_columns_exactly() {
-        assert_eq!(fit("abc", 5), "abc  ");
-        assert_eq!(fit("abcdef", 5), "ab...");
-        assert_eq!(fit("ab cdef", 6), "ab... ");
-        assert_eq!(fit("音楽音楽", 6), "音... ");
-        assert_eq!(fit("👩‍💻abcdef", 5), "👩‍💻...");
+        assert_eq!(fit_width("abc", 5), "abc  ");
+        assert_eq!(fit_width("abcdef", 5), "ab...");
+        assert_eq!(fit_width("ab cdef", 6), "ab... ");
+        assert_eq!(fit_width("音楽音楽", 6), "音... ");
+        assert_eq!(fit_width("👩‍💻abcdef", 5), "👩‍💻...");
         for width in 0..12 {
-            assert_eq!(fit("音楽 and more", width).width(), width);
+            assert_eq!(fit_width("音楽 and more", width).width(), width);
         }
     }
 }

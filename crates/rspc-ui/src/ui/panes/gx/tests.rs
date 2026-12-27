@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     mpd::commands::{
         Song, State,
-        gx::{GxPick, GxRegion},
+        gx::{GxPick, GxRegion, GxStar},
     },
     shared::events::ClientRequest,
     tests::fixtures::{client_request_channel, ctx},
@@ -34,8 +34,8 @@ fn session() -> GxSession {
     }
 }
 
-fn stars() -> GxStars {
-    GxStars {
+fn test_map() -> GxMap {
+    GxMap {
         version: 3,
         regions: [
             ("genre", "sound", ["jazz", "folk"]),
@@ -57,7 +57,7 @@ fn stars() -> GxStars {
                 let side = if i % 2 == 0 { 500 } else { -500 };
                 let (x, y) = (side + i * 37 % 300 - 150, side + i * 53 % 300 - 150);
                 let heard = i32::from(i % 4 < 2);
-                [x, y, heard, 1, i % 2, i / 200, i % 3 / 2, i % 7 / 4]
+                GxStar::from([x, y, heard, 1, i % 2, i / 200, i % 3 / 2, i % 7 / 4])
             })
             .collect(),
     }
@@ -69,7 +69,7 @@ fn pane(ctx: &mut Ctx) -> GxPane {
     let any = |data| MpdQueryResult::Any(data);
     pane.on_query_finished(SESSION, any(Box::new(session())), true, ctx)
         .expect("session");
-    pane.on_query_finished(STARS, any(Box::new(stars())), true, ctx)
+    pane.on_query_finished(MAP, any(Box::new(test_map())), true, ctx)
         .expect("stars");
     pane
 }
@@ -115,7 +115,7 @@ fn every_size_can_be_drawn(mut ctx: Ctx) {
 }
 
 #[rstest]
-fn a_taller_window_shows_the_first_boxes_again(mut ctx: Ctx) {
+fn form_scrolls_back_when_the_window_grows(mut ctx: Ctx) {
     let mut pane = pane(&mut ctx);
     pane.act(&CommonAction::Bottom, &ctx);
     let top = |pane: &mut GxPane, height| draw(pane, (120, height), &ctx)[0].clone();
@@ -124,7 +124,7 @@ fn a_taller_window_shows_the_first_boxes_again(mut ctx: Ctx) {
 }
 
 #[rstest]
-fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
+fn form_and_map_are_rendered(mut ctx: Ctx) {
     play(&mut ctx, 6);
     let mut pane = pane(&mut ctx);
     let lines = draw(&mut pane, (160, 40), &ctx);
@@ -147,7 +147,11 @@ fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
         );
     }
     let galaxy = |lines: &[String]| -> String {
-        let right = |line: &String| line.chars().skip(FORM as usize + 2).collect::<String>();
+        let right = |line: &String| {
+            line.chars()
+                .skip(FORM_WIDTH as usize + 2)
+                .collect::<String>()
+        };
         lines.iter().map(right).collect()
     };
     assert!(!galaxy(&lines).contains(char::is_alphanumeric));
@@ -160,7 +164,10 @@ fn the_boxes_and_a_galaxy_without_text_are_shown(mut ctx: Ctx) {
 }
 
 #[rstest]
-fn a_problem_is_told_when_its_answer_arrives(mut ctx: Ctx, client_request_channel: Requests) {
+fn input_problem_is_shown_only_for_the_latest_change(
+    mut ctx: Ctx,
+    client_request_channel: Requests,
+) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     let answer = |pane: &mut GxPane, text: &str| {
@@ -181,7 +188,7 @@ fn a_problem_is_told_when_its_answer_arrives(mut ctx: Ctx, client_request_channe
 }
 
 #[rstest]
-fn names_can_be_clicked_while_nothing_moves(mut ctx: Ctx, client_request_channel: Requests) {
+fn clicking_a_genre_name_toggles_it(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     for (name, expected) in [("jazz", "jazz"), ("folk", "jazz, folk"), ("jazz", "folk")] {
@@ -190,7 +197,7 @@ fn names_can_be_clicked_while_nothing_moves(mut ctx: Ctx, client_request_channel
             .find_map(|(y, row)| {
                 // Not the one in the box.
                 let x = row[..row.rfind(name)?].chars().count();
-                (x > usize::from(FORM)).then_some((x as u16, y as u16))
+                (x > usize::from(FORM_WIDTH)).then_some((x as u16, y as u16))
             })
             .expect("a name next to the galaxy");
         let kind = MouseEventKind::LeftClick;
@@ -204,7 +211,7 @@ fn names_can_be_clicked_while_nothing_moves(mut ctx: Ctx, client_request_channel
 }
 
 #[rstest]
-fn a_click_next_to_stars_plays_a_song_from_there(mut ctx: Ctx, client_request_channel: Requests) {
+fn clicking_near_a_star_plays_its_region(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     play(&mut ctx, 6);
@@ -215,9 +222,9 @@ fn a_click_next_to_stars_plays_a_song_from_there(mut ctx: Ctx, client_request_ch
         for x in 0..160 {
             let region = pane.map.region_at((x, y).into()).map(ToOwned::to_owned);
             // The form comes first.
-            assert!(region.is_none() || x > FORM);
+            assert!(region.is_none() || x > FORM_WIDTH);
             let sent = usize::from(region.is_some());
-            if x > FORM {
+            if x > FORM_WIDTH {
                 for (kind, sent) in [
                     (MouseEventKind::LeftClick, sent),
                     (MouseEventKind::DoubleClick, 0),
@@ -235,11 +242,11 @@ fn a_click_next_to_stars_plays_a_song_from_there(mut ctx: Ctx, client_request_ch
         .into();
     assert_eq!(regions, [true, true]);
     // Far from all stars nothing happens.
-    assert_eq!(pane.map.region_at((FORM + 3, 0).into()), None);
+    assert_eq!(pane.map.region_at((FORM_WIDTH + 3, 0).into()), None);
 }
 
 #[rstest]
-fn a_range_is_typed_into_one_box(mut ctx: Ctx, client_request_channel: Requests) {
+fn ranges_are_sent_as_typed(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     pane.act(&CommonAction::Down, &ctx);
@@ -253,7 +260,7 @@ fn a_range_is_typed_into_one_box(mut ctx: Ctx, client_request_channel: Requests)
         ctx.input.normal_mode();
         assert_eq!(pane.session.inputs["released"], text);
 
-        pane.form.fill(&ctx, &pane.session);
+        pane.form.update(&ctx, &pane.session);
         let line = draw(&mut pane, (120, 30), &ctx)[3].clone();
         let shown: String = line.chars().skip(19).take(17).collect();
         let expected = if text.is_empty() { "<Any>" } else { text };
@@ -263,7 +270,7 @@ fn a_range_is_typed_into_one_box(mut ctx: Ctx, client_request_channel: Requests)
 }
 
 #[rstest]
-fn the_galaxy_can_show_other_things(mut ctx: Ctx) {
+fn view_can_be_switched(mut ctx: Ctx) {
     let mut pane = pane(&mut ctx);
     pane.act(&CommonAction::Top, &ctx);
     let mut seen = Vec::new();
@@ -273,7 +280,7 @@ fn the_galaxy_can_show_other_things(mut ctx: Ctx) {
             .draw(|frame| pane.render(frame, frame.area(), &ctx).expect("render"))
             .expect("draw");
         let buffer = terminal.backend().buffer().clone();
-        let row: String = (0..FORM).map(|x| buffer[(x, 0)].symbol()).collect();
+        let row: String = (0..FORM_WIDTH).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row.trim(), format!("Map             :  {name}"));
         assert!(!seen.contains(&buffer), "{name}");
         seen.push(buffer);
@@ -287,20 +294,20 @@ fn the_galaxy_can_show_other_things(mut ctx: Ctx) {
 }
 
 #[rstest]
-fn names_of_other_views_fill_their_boxes(mut ctx: Ctx, client_request_channel: Requests) {
+fn clicking_a_region_name_fills_the_matching_box(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     pane.view = View::Released;
     draw(&mut pane, (160, 40), &ctx);
     // The stars fly to their places first, and names wait for that.
-    assert!(pane.map.name_at((100, 20).into()).is_none());
+    assert!(pane.map.label_at((100, 20).into()).is_none());
     std::thread::sleep(Duration::from_millis(750));
     for expected in ["90s", ""] {
         let rows = draw(&mut pane, (160, 40), &ctx);
         let (x, y) = (rows.iter().enumerate())
             .find_map(|(y, row)| {
                 let x = row[..row.rfind("90s")?].chars().count();
-                (x > usize::from(FORM)).then_some((x as u16, y as u16))
+                (x > usize::from(FORM_WIDTH)).then_some((x as u16, y as u16))
             })
             .expect("a name next to the galaxy");
         let kind = MouseEventKind::LeftClick;
@@ -339,7 +346,7 @@ fn reset_clears_all_fields_and_preserves_playback_settings(
 }
 
 #[rstest]
-fn buttons_add_songs_and_switch_the_endless_queue(mut ctx: Ctx, client_request_channel: Requests) {
+fn buttons_send_commands(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     commands(&client_request_channel);
@@ -353,7 +360,7 @@ fn buttons_add_songs_and_switch_the_endless_queue(mut ctx: Ctx, client_request_c
 }
 
 #[rstest]
-fn other_servers_get_an_explanation(ctx: Ctx, client_request_channel: Requests) {
+fn unsupported_server_shows_a_message(ctx: Ctx, client_request_channel: Requests) {
     let mut pane = GxPane::new(&ctx);
     let text = draw(&mut pane, (100, 20), &ctx).join("\n");
     assert!(text.contains("GX needs the rspc player"));
@@ -362,7 +369,7 @@ fn other_servers_get_an_explanation(ctx: Ctx, client_request_channel: Requests) 
 }
 
 #[rstest]
-fn boxes_are_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Requests) {
+fn text_is_sent_when_typing_ends(mut ctx: Ctx, client_request_channel: Requests) {
     ctx.client_request_sender = client_request_channel.0.clone();
     let mut pane = pane(&mut ctx);
     commands(&client_request_channel);
@@ -402,9 +409,9 @@ fn draw_map(
     map: &mut Map,
     size: (u16, u16),
     now: Instant,
-    lively: bool,
+    rotating: bool,
 ) -> (Option<Duration>, Vec<String>) {
-    draw_session(map, &session(), size, now, lively)
+    draw_session(map, &session(), size, now, rotating)
 }
 
 fn draw_session(
@@ -412,10 +419,10 @@ fn draw_session(
     session: &GxSession,
     (width, height): (u16, u16),
     now: Instant,
-    lively: bool,
+    rotating: bool,
 ) -> (Option<Duration>, Vec<String>) {
     let batch: Vec<_> = session.picks.iter().take(5).collect();
-    let look = Look::new(&crate::config::theme::UiConfig::default());
+    let styles = GxStyles::new(&crate::config::theme::UiConfig::default());
     let area = Rect::new(0, 0, width, height);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     let again = map.render(
@@ -425,10 +432,10 @@ fn draw_session(
             session,
             batch: &batch,
             playing: Some(1),
-            lively,
+            rotating,
             speed: 1.0,
             view: View::default(),
-            look: &look,
+            styles: &styles,
             now,
         },
     );
@@ -437,18 +444,18 @@ fn draw_session(
 }
 
 #[test]
-fn small_libraries_have_a_galaxy_too() {
+fn small_and_empty_maps_can_be_drawn() {
     let mut map = Map::new();
-    let nameless = GxStars {
+    let nameless = GxMap {
         regions: std::collections::HashMap::new(),
-        ..stars()
+        ..test_map()
     };
-    let one = GxStars {
-        stars: stars().stars[..1].to_vec(),
-        ..stars()
+    let one = GxMap {
+        stars: test_map().stars[..1].to_vec(),
+        ..test_map()
     };
     let now = Instant::now();
-    for stars in [stars(), nameless, one, GxStars::default()] {
+    for stars in [test_map(), nameless, one, GxMap::default()] {
         map.load(stars);
         for size in [(100, 30), (20, 4), (21, 9)] {
             draw_map(&mut map, size, now, true);
@@ -457,13 +464,13 @@ fn small_libraries_have_a_galaxy_too() {
 }
 
 #[test]
-fn the_visible_marker_wins_over_a_crowd_at_every_angle() {
-    let mut data = stars();
+fn marker_of_the_current_song_is_clickable_at_every_angle() {
+    let mut data = test_map();
     for star in &mut data.stars {
-        star[4] = 0;
+        star.regions[0] = Some(0);
     }
     // All neighboring stars have the other genre.
-    data.stars[7][4] = 1;
+    data.stars[7].regions[0] = Some(1);
     let mut map = Map::new();
     map.load(data);
     let start = Instant::now();
@@ -486,12 +493,12 @@ fn the_visible_marker_wins_over_a_crowd_at_every_angle() {
 #[test]
 fn hidden_or_replaced_maps_drop_click_targets() {
     let mut map = Map::new();
-    map.load(stars());
+    map.load(test_map());
     let now = Instant::now();
     draw_map(&mut map, (80, 30), now, false);
     let label = Rect::new(0, 0, 80, 30)
         .positions()
-        .find(|at| map.name_at(*at).is_some())
+        .find(|at| map.label_at(*at).is_some())
         .expect("visible label");
     draw_map(&mut map, (80, 3), now, false);
     assert!(
@@ -500,18 +507,18 @@ fn hidden_or_replaced_maps_drop_click_targets() {
             .all(|at| map.region_at(at).is_none())
     );
     draw_map(&mut map, (80, 30), now, false);
-    map.load(GxStars::default());
-    assert!(map.name_at(label).is_none());
+    map.load(GxMap::default());
+    assert!(map.label_at(label).is_none());
 }
 
 #[test]
-fn only_music_turns_the_galaxy() {
+fn galaxy_rotates_only_during_playback() {
     let mut map = Map::new();
-    map.load(stars());
+    map.load(test_map());
     let start = Instant::now();
-    let mut render = |after, lively| {
+    let mut render = |after, rotating| {
         let now = start + Duration::from_secs(after);
-        draw_map(&mut map, (80, 30), now, lively)
+        draw_map(&mut map, (80, 30), now, rotating)
     };
     let (again, first) = render(0, true);
     assert!(again.is_some());
@@ -524,7 +531,7 @@ fn only_music_turns_the_galaxy() {
 }
 
 #[test]
-fn dust_gathers_until_there_is_a_map() {
+fn loading_animation_runs_until_a_map_or_problem_arrives() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let mut map = Map::new();
@@ -537,7 +544,7 @@ fn dust_gathers_until_there_is_a_map() {
     assert_eq!(map.region_at((40, 15).into()), None);
 
     // The songs take over from there, and then it rests.
-    map.load(stars());
+    map.load(test_map());
     let (again, _) = draw_map(&mut map, (80, 30), at(1000), false);
     assert!(again.is_some());
     let mut rest = |ms| draw_map(&mut map, (80, 30), at(ms), false).0.is_none();
@@ -559,21 +566,21 @@ fn dust_gathers_until_there_is_a_map() {
 }
 
 #[test]
-fn a_search_moves_the_galaxy_until_it_is_over() {
+fn galaxy_is_animated_during_a_search() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let searching = GxSession {
         busy: true,
         ..session()
     };
-    for lively in [false, true] {
+    for rotating in [false, true] {
         let mut map = Map::new();
-        map.load(stars());
-        let usual = draw_map(&mut map, (80, 30), at(0), lively).0;
+        map.load(test_map());
+        let usual = draw_map(&mut map, (80, 30), at(0), rotating).0;
         let mut pictures = Vec::new();
         for step in 1..20 {
             let now = at(step * 50);
-            let (again, lines) = draw_session(&mut map, &searching, (80, 30), now, lively);
+            let (again, lines) = draw_session(&mut map, &searching, (80, 30), now, rotating);
             assert!(again.is_some());
             // Nothing needs to be said about it.
             assert!(!lines.concat().contains(char::is_alphabetic));
@@ -581,7 +588,7 @@ fn a_search_moves_the_galaxy_until_it_is_over() {
         }
         assert_ne!(pictures[8], pictures[18]);
         // It slows down first.
-        let mut after = |ms| draw_map(&mut map, (80, 30), at(ms), lively).0;
+        let mut after = |ms| draw_map(&mut map, (80, 30), at(ms), rotating).0;
         assert!(after(1000).is_some());
         let last = (21..100).map(|step| after(step * 50)).last();
         assert_eq!(last, Some(usual));
@@ -589,21 +596,21 @@ fn a_search_moves_the_galaxy_until_it_is_over() {
 }
 
 #[test]
-fn a_moving_map_has_one_timer() {
+fn only_one_frame_timer_is_active() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let (fast, slow) = (Duration::from_millis(33), Duration::from_millis(100));
     let mut next = None;
-    assert!(wake(&mut next, at(0), slow));
+    assert!(needs_timer(&mut next, at(0), slow));
     // Keys and the clock draw the map as well.
-    assert!(!wake(&mut next, at(10), slow));
-    assert!(!wake(&mut next, at(99), slow));
-    assert!(wake(&mut next, at(100), slow));
+    assert!(!needs_timer(&mut next, at(10), slow));
+    assert!(!needs_timer(&mut next, at(99), slow));
+    assert!(needs_timer(&mut next, at(100), slow));
     // Flying stars cannot wait that long, and the older timer changes nothing.
-    assert!(wake(&mut next, at(110), fast));
-    assert!(wake(&mut next, at(143), slow));
-    assert!(!wake(&mut next, at(200), slow));
-    assert!(wake(&mut next, at(243), slow));
+    assert!(needs_timer(&mut next, at(110), fast));
+    assert!(needs_timer(&mut next, at(143), slow));
+    assert!(!needs_timer(&mut next, at(200), slow));
+    assert!(needs_timer(&mut next, at(243), slow));
 }
 
 /// Compare release builds with a fixed camera path and terminal size.
@@ -611,7 +618,7 @@ fn a_moving_map_has_one_timer() {
 #[ignore = "manual release performance measurement"]
 fn measure_galaxy_frames() {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut data = stars();
+    let mut data = test_map();
     data.stars = data
         .stars
         .into_iter()
@@ -619,8 +626,8 @@ fn measure_galaxy_frames() {
         .take(10_000)
         .enumerate()
         .map(|(i, mut s)| {
-            s[0] += i32::try_from(i * 17 % 713).expect("a small number") - 356;
-            s[1] += i32::try_from(i * 79 % 619).expect("a small number") - 309;
+            s.x += i32::try_from(i * 17 % 713).expect("a small number") - 356;
+            s.y += i32::try_from(i * 79 % 619).expect("a small number") - 309;
             s
         })
         .collect();
@@ -628,9 +635,9 @@ fn measure_galaxy_frames() {
     map.load(data);
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    let mut look = Look::new(&crate::config::theme::UiConfig::default());
-    look.background = Some(ratatui::style::Color::Rgb(16, 16, 16));
-    look.bright = ratatui::style::Color::Rgb(255, 255, 255);
+    let mut styles = GxStyles::new(&crate::config::theme::UiConfig::default());
+    styles.background = Some(ratatui::style::Color::Rgb(16, 16, 16));
+    styles.bright = ratatui::style::Color::Rgb(255, 255, 255);
     let start = Instant::now();
     for busy in [false, true] {
         let session = GxSession { busy, ..session() };
@@ -643,10 +650,10 @@ fn measure_galaxy_frames() {
                 session: &session,
                 batch: &batch,
                 playing: Some(1),
-                lively: true,
+                rotating: true,
                 speed: 1.0,
                 view: View::Genre,
-                look: &look,
+                styles: &styles,
                 now,
             };
             buf.reset();
@@ -668,7 +675,7 @@ fn measure_galaxy_frames() {
 }
 
 #[rstest]
-fn the_config_sets_the_first_view_and_the_number_of_songs(mut ctx: Ctx) {
+fn config_sets_view_song_count_and_rotation(mut ctx: Ctx) {
     let file: crate::config::ConfigFile = ron::from_str(
         "(gx: (songs: 12, view: Released, rotation_speed: 0, listening_history: false))",
     )
@@ -682,10 +689,10 @@ fn the_config_sets_the_first_view_and_the_number_of_songs(mut ctx: Ctx) {
     // Once the stars have come together, nothing moves.
     std::thread::sleep(Duration::from_millis(900));
     draw(&mut pane, (160, 40), &ctx);
-    pane.next = None;
+    pane.next_frame = None;
     draw(&mut pane, (160, 40), &ctx);
     assert!(
-        pane.next.is_none(),
+        pane.next_frame.is_none(),
         "a galaxy that stands still is drawn again"
     );
 }

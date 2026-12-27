@@ -1,89 +1,66 @@
-//! Spotify catalog operations expressed in rspc's own record format.
+//! Requests for Spotify's catalog.
 pub(super) mod collection;
 pub(crate) mod discovery;
 pub(super) mod entities;
 pub(super) mod playlists;
-pub(super) mod records;
 pub(super) mod search;
 #[cfg(test)]
 mod tests;
-use super::{client::Client, request::Window};
+use super::{
+    client::Client,
+    records::{Album, Page, ReleaseGroup},
+    request::Window,
+};
+use crate::model::TrackInfo;
+use anyhow::Result;
 use entities::{many, one};
-use librespot_metadata::{Album, Artist, Track};
-use records::{Page, Performer, Release, Song, value};
-use serde_json::Value;
+use librespot_metadata::{Album as SpotifyAlbum, Artist, Track};
+use std::collections::HashSet;
 
-pub async fn track(client: &Client, id: &str) -> anyhow::Result<Value> {
-    let metadata = one::<Track>(client, &format!("spotify:track:{id}")).await?;
-    Ok(value(Song::from(metadata.as_ref())))
+pub async fn album(client: &Client, id: &str) -> Result<Album> {
+    let album = one::<SpotifyAlbum>(client, &format!("spotify:album:{id}")).await?;
+    Ok(album.as_ref().into())
 }
-pub async fn album(client: &Client, id: &str) -> anyhow::Result<Value> {
-    let metadata = one::<Album>(client, &format!("spotify:album:{id}")).await?;
-    Ok(value(Release::from(metadata.as_ref())))
-}
-pub async fn tracks_by_ids(client: &Client, ids: &str) -> anyhow::Result<Value> {
-    let uris = ids
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|id| format!("spotify:track:{id}"))
-        .collect::<Vec<_>>();
-    Ok(serde_json::json!({"tracks":full_tracks(client,&uris).await?}))
-}
-pub async fn full_tracks(client: &Client, ids: &[String]) -> anyhow::Result<Vec<Value>> {
-    Ok(many::<Track>(client, ids)
-        .await?
-        .into_iter()
+pub async fn tracks(client: &Client, uris: &[String]) -> Result<Vec<TrackInfo>> {
+    let tracks = many::<Track>(client, uris).await?;
+    Ok(tracks
+        .iter()
         .flatten()
-        .map(|track| value(Song::from(track.as_ref())))
+        .map(|track| track.as_ref().into())
         .collect())
 }
-pub async fn full_artists(client: &Client, ids: &[String]) -> anyhow::Result<Vec<Value>> {
-    Ok(many::<Artist>(client, ids)
-        .await?
-        .into_iter()
-        .flatten()
-        .map(|artist| value(Performer::from(artist.as_ref())))
-        .collect())
-}
-pub async fn album_tracks(client: &Client, id: &str, window: Window) -> anyhow::Result<Value> {
-    let album = one::<Album>(client, &format!("spotify:album:{id}")).await?;
-    let ids = album
-        .tracks()
-        .map(|uri| uri.to_uri())
-        .collect::<Result<Vec<_>, _>>()?;
-    let songs = full_tracks(client, window.select(&ids)).await?;
-    Ok(value(Page::new(songs, window, ids.len())))
-}
-pub async fn artist_albums(client: &Client, id: &str, window: Window) -> anyhow::Result<Value> {
+pub async fn artist_albums(client: &Client, id: &str, window: Window) -> Result<Page<Album>> {
     let artist = one::<Artist>(client, &format!("spotify:artist:{id}")).await?;
     let mut releases = Vec::new();
-    let mut unique = std::collections::HashSet::new();
-    for (label, groups) in [
-        ("album", &artist.albums),
-        ("single", &artist.singles),
-        ("compilation", &artist.compilations),
-        ("appears_on", &artist.appears_on_albums),
+    let mut unique = HashSet::new();
+    for (group, albums) in [
+        (ReleaseGroup::Album, &artist.albums),
+        (ReleaseGroup::Single, &artist.singles),
+        (ReleaseGroup::Compilation, &artist.compilations),
+        (ReleaseGroup::AppearsOn, &artist.appears_on_albums),
     ] {
-        for group in groups.iter() {
-            if let Some(uri) = group.iter().find_map(|id| id.to_uri().ok())
+        for versions in albums.iter() {
+            if let Some(uri) = versions.iter().find_map(|id| id.to_uri().ok())
                 && unique.insert(uri.clone())
             {
-                releases.push((uri, label));
+                releases.push((uri, group));
             }
         }
     }
     let selected = window.select(&releases);
-    let ids = selected
+    let uris: Vec<_> = selected.iter().map(|(uri, _)| uri.clone()).collect();
+    let albums = many::<SpotifyAlbum>(client, &uris).await?;
+    let items = selected
         .iter()
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    for ((_, group), album) in selected.iter().zip(many::<Album>(client, &ids).await?) {
-        if let Some(album) = album {
-            let mut row = Release::from(album.as_ref());
-            row.album_group = Some(group);
-            rows.push(row);
-        }
-    }
-    Ok(value(Page::new(rows, window, releases.len())))
+        .zip(albums)
+        .filter_map(|((_, group), album)| {
+            Some(Album {
+                group: *group,
+                ..album?.as_ref().into()
+            })
+        });
+    Ok(Page {
+        items: items.collect(),
+        total: releases.len(),
+    })
 }

@@ -5,10 +5,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
-    },
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -132,13 +129,6 @@ pub struct Harness {
     pub mpd: Option<Process>,
 }
 
-pub enum TuiStep<'a> {
-    Key(&'a [u8]),
-    WaitFor(&'a [u8]),
-    WaitUntilGone(&'a [u8]),
-    Resize { rows: u16, columns: u16 },
-}
-
 impl Harness {
     pub fn isolated(demo: bool) -> Result<Self> {
         ensure!(
@@ -250,7 +240,7 @@ impl Harness {
         Ok(serde_json::from_str(&self.cli(&["queue"])?)?)
     }
     pub fn doctor(&self) -> Result<String> {
-        self.action("doctor")
+        self.raw("rspc_diagnostics")
     }
     pub fn spotify(&self) -> Value {
         fs::read(self.path("state/rspc/soloist/fixture-state.json"))
@@ -276,226 +266,6 @@ impl Harness {
         self.daemon.take();
         Ok(())
     }
-    pub fn tui(&self, keys: &[&[u8]], hangup: bool) -> Result<Vec<u8>> {
-        let steps: Vec<_> = keys.iter().map(|key| TuiStep::Key(key)).collect();
-        self.tui_steps(&steps, hangup)
-    }
-
-    pub fn tui_steps(&self, steps: &[TuiStep<'_>], hangup: bool) -> Result<Vec<u8>> {
-        let mut master = -1;
-        let mut slave = -1;
-        let mut size = libc::winsize {
-            ws_row: 35,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // openpty returns two owned descriptors. No pointers escape the call.
-        // macOS requires writable settings and size pointers.
-        ensure!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &raw mut size,
-                )
-            } == 0,
-            "Cannot open test terminal"
-        );
-        let mut master = unsafe { fs::File::from_raw_fd(master) };
-        let slave = unsafe { fs::File::from_raw_fd(slave) };
-        for file in [&master, &slave] {
-            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("Cannot prevent test terminal descriptor inheritance");
-            }
-        }
-        // Keep terminal I/O nonblocking so hangups cannot bypass the deadline.
-        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                < 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("Cannot make test terminal nonblocking");
-        }
-        let mut command = self.command();
-        command
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave));
-        // Only async-signal-safe libc operations run between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut process = Process(command.spawn()?);
-        // Only the child should retain the slave terminal.
-        drop(command);
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(12);
-        let mut terminal = vt100::Parser::new(size.ws_row, size.ws_col, 0);
-        let mut screen = String::new();
-        let mut frames = Vec::new();
-        let mut output_bytes = 0;
-        let mut populated = None;
-        let mut next = None;
-        let mut index = 0;
-        let mut quit = false;
-        let mut signalled = false;
-        while Instant::now() < deadline {
-            let mut poll = libc::pollfd {
-                fd: master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 25) } > 0 {
-                let mut buffer = [0; 65536];
-                match master.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        let chunk = &buffer[..count];
-                        output_bytes += count;
-                        terminal.process(chunk);
-                        let rendered = terminal.screen().contents();
-                        if rendered != screen {
-                            screen = rendered;
-                            frames.extend_from_slice(screen.as_bytes());
-                            frames.push(b'\n');
-                        }
-                        ensure!(
-                            output_bytes < 4 * 1024 * 1024 && frames.len() < 4 * 1024 * 1024,
-                            "Terminal fixture output exceeds limit"
-                        );
-                        if contains(chunk, b"\x1b[>q") {
-                            master.write_all(b"\x1bP>|XTerm(390)\x1b\\")?;
-                        }
-                        if contains(chunk, b"\x1b[?u") {
-                            master.write_all(b"\x1b[?0u\x1b[?1;2c")?;
-                        } else if contains(chunk, b"\x1b[c") || contains(chunk, b"\x1b[0c") {
-                            master.write_all(b"\x1b[?1;2c")?;
-                        }
-                        if contains(chunk, b"\x1b[6n") {
-                            master.write_all(b"\x1b[1;1R")?;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if populated.is_none()
-                && (screen.contains(self.ready) || screen.contains("Paste the key here"))
-            {
-                populated = Some(start.elapsed());
-                next = Some(Instant::now() + Duration::from_millis(150));
-                if hangup {
-                    unsafe {
-                        libc::kill(-(process.0.id() as i32), libc::SIGHUP);
-                    }
-                    signalled = true;
-                    break;
-                }
-            }
-            if next.is_some_and(|at| Instant::now() >= at) {
-                match steps.get(index) {
-                    Some(TuiStep::Key(key)) => {
-                        master.write_all(key)?;
-                        index += 1;
-                        next = Some(Instant::now() + Duration::from_millis(150));
-                    }
-                    Some(TuiStep::WaitFor(text)) => {
-                        if contains(screen.as_bytes(), text) {
-                            index += 1;
-                        }
-                    }
-                    Some(TuiStep::WaitUntilGone(text)) => {
-                        if !contains(screen.as_bytes(), text) {
-                            index += 1;
-                        }
-                    }
-                    Some(TuiStep::Resize { rows, columns }) => {
-                        size.ws_row = *rows;
-                        size.ws_col = *columns;
-                        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) }
-                            < 0
-                        {
-                            return Err(std::io::Error::last_os_error())
-                                .context("Resize test terminal");
-                        }
-                        terminal.screen_mut().set_size(*rows, *columns);
-                        index += 1;
-                        next = Some(Instant::now() + Duration::from_millis(200));
-                    }
-                    None if !quit => {
-                        master.write_all(b"q")?;
-                        quit = true;
-                        next = None;
-                    }
-                    None => {}
-                }
-            }
-            if process.0.try_wait()?.is_some() {
-                break;
-            }
-        }
-        // macOS can defer a hung-up child's exit until the PTY master closes.
-        drop(master);
-        match steps.get(index) {
-            Some(TuiStep::WaitFor(text)) => anyhow::bail!(
-                "TUI did not display {}. Last screen:\n{}",
-                String::from_utf8_lossy(text),
-                screen
-            ),
-            Some(TuiStep::WaitUntilGone(text)) => anyhow::bail!(
-                "TUI did not hide {}. Last screen:\n{}",
-                String::from_utf8_lossy(text),
-                screen
-            ),
-            _ => {}
-        }
-        let end = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = process.0.try_wait()? {
-                break status;
-            }
-            ensure!(Instant::now() < end, "TUI did not close");
-            thread::sleep(Duration::from_millis(10));
-        };
-        use std::os::unix::process::ExitStatusExt;
-        ensure!(
-            if signalled {
-                status.signal() == Some(libc::SIGHUP)
-            } else {
-                status.success()
-            },
-            "TUI exited unsuccessfully ({status}, sent {index}/{} steps, quit={quit}): {}",
-            steps.len(),
-            screen
-        );
-        ensure!(
-            populated.is_some(),
-            "TUI never produced its first populated frame"
-        );
-        ensure!(
-            !contains(&frames, b"unsupported command"),
-            "TUI used an unsupported command"
-        );
-        println!(
-            "TUI first populated frame: {} ms",
-            populated.unwrap().as_millis()
-        );
-        Ok(frames)
-    }
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -503,9 +273,6 @@ impl Drop for Harness {
         self.daemon.take();
         self.mpd.take();
     }
-}
-pub fn contains(bytes: &[u8], needle: &[u8]) -> bool {
-    bytes.windows(needle.len()).any(|window| window == needle)
 }
 pub fn quote(value: &str) -> String {
     serde_json::to_string(value).expect("string quoting")

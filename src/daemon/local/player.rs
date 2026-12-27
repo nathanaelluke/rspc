@@ -1,6 +1,21 @@
 //! Plays one song at a time in an MPD partition of its own, on the output of the
 //! user's partition.
-use super::*;
+use super::{
+    PARTITION, Settings, quote,
+    wire::{
+        CommandFailure, Wire, disconnected, fields, mixer_unavailable, output_missing, outputs,
+        status_volume, tracks,
+    },
+};
+use crate::playback::{AudioEvent, AudioUpdate, Backend};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, mpsc, watch};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Lease {
@@ -161,7 +176,7 @@ impl Player {
             .into_iter()
             .find(|output| output.get("outputname").is_some_and(|other| other == name))
             .and_then(|mut output| output.remove("outputid"))
-            .context("MPD output is missing")?;
+            .context("MPD's output is gone")?;
         wire.command(&format!("enableoutput {id}")).await?;
         Ok(true)
     }
@@ -199,7 +214,7 @@ impl Player {
                         None => r.get("outputenabled").is_some_and(|v| v == "1"),
                     }
             })
-            .context("No enabled MPD output in the default partition; check mpd.output in the rspc config")?;
+            .context("There is no enabled MPD output in the `default` partition. Enable one or check mpd.output in rspc's config")?;
         let lease = Lease {
             name: output
                 .get("outputname")
@@ -220,7 +235,7 @@ impl Player {
         p.lease = Some(lease);
         ensure!(
             Self::take_output(&mut p.wire, &name).await?,
-            "MPD output move failed"
+            "MPD could not hand its output to rspc"
         );
         Ok(())
     }
@@ -332,7 +347,7 @@ impl Player {
                 .get("RealUri")
                 .map(|uri| format!("mpd:{uri}"));
             if track.uri != p.current && path != p.current {
-                bail!("MPD rspc partition was changed by another client");
+                bail!("another MPD client changed what rspc is playing");
             }
             self.emit(request, AudioEvent::Metadata { request, track });
         }
@@ -436,7 +451,7 @@ impl Player {
             Err(error) if disconnected(&error) => {
                 p.wire = Wire::open(&self.settings)
                     .await
-                    .context("Reconnect MPD to stop local playback")?;
+                    .context("MPD does not answer, so its music could not be stopped")?;
                 // Cleanup is idempotent: check output ownership again in case
                 // the first attempt moved it before the connection was lost.
                 self.stop_inner(&mut p).await
@@ -451,7 +466,7 @@ impl Player {
             let output = outputs(&reply)
                 .into_iter()
                 .find(|o| o.get("outputname") == Some(&lease.name))
-                .context("MPD output return failed")?;
+                .context("MPD could not take its output back")?;
             if !lease.enabled
                 && let Some(id) = output.get("outputid")
             {

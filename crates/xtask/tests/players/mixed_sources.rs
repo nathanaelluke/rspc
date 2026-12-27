@@ -1,4 +1,7 @@
-use crate::support::{self, Harness, Protocol, TuiStep, quote, state_is, wait};
+use crate::{
+    support::{self, Harness, Protocol, quote, state_is, wait},
+    terminal::TuiStep,
+};
 use anyhow::Result;
 use serde_json::json;
 use std::{
@@ -429,7 +432,7 @@ fn controls_and_ui_exit_preserve_local_playback_and_handoff() -> Result<()> {
     );
     assert!(h.mpd("status", "rspc")?.contains("volume: 23"));
     h.cli(&["play"])?;
-    h.tui(&[], false)?;
+    h.tui(&[])?;
     let before = h.status()?;
     thread::sleep(Duration::from_millis(150));
     assert!(h.status()?["elapsed"].as_f64() > before["elapsed"].as_f64());
@@ -536,22 +539,19 @@ fn first_launch_offers_one_sign_in() -> Result<()> {
     let declined = h.path("state/rspc/spotify-setup-declined");
     let prompt = "Paste the key here";
     fs::remove_file(&declined)?;
-    let screen = h.tui_steps(
-        &[
-            TuiStep::Key(b"not a key\r"),
-            TuiStep::WaitFor(b"does not look like"),
-            TuiStep::Key(b"\r"),
-            TuiStep::WaitFor(b"Morning Light"),
-        ],
-        false,
-    )?;
+    let screen = h.tui_steps(&[
+        TuiStep::Key(b"not a key\r"),
+        TuiStep::WaitFor(b"does not look like"),
+        TuiStep::Key(b"\r"),
+        TuiStep::WaitFor(b"Morning Light"),
+    ])?;
     let screen = String::from_utf8_lossy(&screen);
     assert!(screen.contains(prompt));
     assert!(!screen.contains("not a key"), "typed text must stay hidden");
     assert!(declined.exists());
     assert!(!h.path("config/rspc/soloist-api-key").exists());
 
-    let screen = h.tui(&[], false)?;
+    let screen = h.tui(&[])?;
     let screen = String::from_utf8_lossy(&screen);
     assert!(!screen.contains(prompt));
     // Nobody who declined needs to hear that Spotify is missing.
@@ -875,16 +875,13 @@ fn local_mode_shows_which_outputs_another_partition_uses() -> Result<()> {
         h.path("config/rspc/config.ron").into_os_string(),
     ];
     h.ready = "1 tracks";
-    let screen = h.tui_steps(
-        &[
-            TuiStep::Key(b"o"),
-            TuiStep::Key(b"o"),
-            TuiStep::WaitFor(b"Isolated fixture"),
-            TuiStep::Key(b"\x1b"),
-            TuiStep::WaitUntilGone(b"Isolated fixture"),
-        ],
-        false,
-    )?;
+    let screen = h.tui_steps(&[
+        TuiStep::Key(b"o"),
+        TuiStep::Key(b"o"),
+        TuiStep::WaitFor(b"Isolated fixture"),
+        TuiStep::Key(b"\x1b"),
+        TuiStep::WaitUntilGone(b"Isolated fixture"),
+    ])?;
     h.socket = engine;
     h.extra.clear();
     let screen = String::from_utf8_lossy(&screen);

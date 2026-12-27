@@ -47,14 +47,14 @@
 *,
 *::before,
 *::after {
-    border-radius: 0 !important;
-    transition: none !important;
+    border-radius: 0;
+    transition: none;
 }
 @media screen {
     *,
     *::before,
     *::after {
-        box-shadow: none !important;
+        box-shadow: none;
     }
 }
 ::selection {
@@ -67,14 +67,10 @@ html {
 
 /* Header.astro draws its own bars from edge to edge. */
 header.header {
-    padding: 0 !important;
+    padding: 0;
     border: 0;
 }
-.site-title {
-    font-size: 1em;
-}
 site-search button[data-open-modal] {
-    width: auto;
     padding: 0;
     border: 0;
     background: none;
@@ -88,23 +84,19 @@ site-search button[data-open-modal] > svg {
     display: none;
 }
 site-search button[data-open-modal] > span {
-    display: block !important;
+    display: block;
 }
 site-search button[data-open-modal] > kbd {
-    font-family: inherit;
     padding: 0;
     background: none;
     font-size: 1em;
     color: var(--sl-color-gray-4);
 }
-starlight-theme-select label {
-    --sl-select-width: 8ch !important;
-    font-size: 1em;
-}
 starlight-theme-select svg {
-    display: none !important;
+    display: none;
 }
 starlight-theme-select select {
+    width: calc(8ch + 1rem);
     padding: 0;
     margin: 0;
 }
@@ -191,8 +183,7 @@ starlight-theme-select select {
 /* A pane with its name on the border. */
 .starlight-aside {
     position: relative;
-    margin-top: 1.75rem !important;
-    padding: 1rem;
+    margin-top: 1.75rem;
     border: 1px solid var(--sl-color-gray-4);
     background: none;
 }
@@ -211,32 +202,31 @@ starlight-theme-select select {
 
 /* Numbers without circles or a line between them. */
 .sl-steps > li {
-    padding-inline-start: 3ch !important;
+    padding-inline-start: 3ch;
 }
 .sl-steps > li::before {
-    content: counter(steps-counter) "." !important;
-    width: auto !important;
-    background: none !important;
-    text-align: start !important;
-    font-size: 1em !important;
-    font-weight: 400 !important;
-    line-height: inherit !important;
+    content: counter(steps-counter) ".";
+    width: auto;
+    background: none;
+    text-align: start;
+    font-size: 1em;
+    font-weight: 400;
 }
 .sl-steps > li::after {
-    display: none !important;
+    display: none;
 }
 
 /* The app's tabs. */
 starlight-tabs [role="tablist"] {
-    border-bottom: 1px solid var(--sl-color-gray-5) !important;
+    border-bottom: 1px solid var(--sl-color-gray-5);
 }
 starlight-tabs .tab {
-    margin: 0 !important;
+    margin: 0;
     white-space: nowrap;
 }
 starlight-tabs .tab > [role="tab"] {
-    padding: 0.1rem 1ch !important;
-    border: 0 !important;
+    padding: 0.1rem 1ch;
+    border: 0;
 }
 starlight-tabs .tab > [role="tab"][aria-selected="true"] {
     background: var(--sl-color-gray-5);
@@ -266,10 +256,10 @@ starlight-tabs .tab > [role="tab"][aria-selected="true"] {
 
 /* The word instead of an icon in a box. */
 .expressive-code .copy button {
-    width: auto !important;
-    height: auto !important;
-    padding: 0 0.5ch !important;
-    background: var(--sl-color-gray-6) !important;
+    width: auto;
+    height: auto;
+    padding: 0 0.5ch;
+    background: var(--sl-color-gray-6);
     color: var(--sl-color-gray-3);
     font: inherit;
     font-size: var(--sl-text-sm);
@@ -279,15 +269,15 @@ starlight-tabs .tab > [role="tab"][aria-selected="true"] {
 }
 .expressive-code .copy button::before,
 .expressive-code .copy button div {
-    display: none !important;
+    display: none;
 }
 .expressive-code .copy button::after {
-    content: "copy" !important;
-    position: static !important;
-    margin: 0 !important;
-    background: none !important;
-    mask: none !important;
-    -webkit-mask: none !important;
+    content: "copy";
+    position: static;
+    margin: 0;
+    background: none;
+    mask: none;
+    -webkit-mask: none;
 }
 
 #starlight__search {
@@ -306,13 +296,9 @@ site-search dialog {
     border: 1px solid var(--sl-color-gray-4);
 }
 site-search dialog::backdrop {
-    background: rgb(0 0 0 / 0.5) !important;
-    backdrop-filter: none !important;
+    background: rgb(0 0 0 / 0.5);
+    backdrop-filter: none;
 }
 :focus-visible {
     outline: 1px solid var(--sl-color-white);
-}
-
-site-search button[data-open-modal] kbd {
-    font-family: inherit;
 }

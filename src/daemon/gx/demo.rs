@@ -66,14 +66,8 @@ const REGIONS: &[(&str, &[&str])] = &[
     ("soul", &["motown", "soul funk", "soulful", "jazz blues"]),
 ];
 pub fn galaxy() -> (Galaxy, History) {
-    // Building the map is slow in debug builds, so the tests share one.
-    #[cfg(test)]
-    {
-        static ONCE: std::sync::OnceLock<(Galaxy, History)> = std::sync::OnceLock::new();
-        ONCE.get_or_init(generate).clone()
-    }
-    #[cfg(not(test))]
-    generate()
+    static GALAXY: std::sync::OnceLock<(Galaxy, History)> = std::sync::OnceLock::new();
+    GALAXY.get_or_init(generate).clone()
 }
 
 fn title_case(genre: &str) -> String {

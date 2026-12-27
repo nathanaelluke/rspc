@@ -26,7 +26,6 @@ pub fn audio_available() -> bool {
 pub fn catalog_available() -> Result<bool> {
     Ok(cache()?.credentials().is_some())
 }
-#[cfg(not(test))]
 pub(crate) fn cached_account() -> Option<String> {
     let paired = super::auth::cached_username().ok()?;
     match cache().ok()?.credentials() {

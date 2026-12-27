@@ -25,6 +25,9 @@ const REPLACE_DELAY: Duration = Duration::from_secs(60);
 pub(super) enum Authentication {
     Catalog(Session),
     Soloist(Box<SoloistAuth>),
+    /// For a server that a test pretends to be.
+    #[cfg(test)]
+    Fixture,
 }
 
 pub(super) struct RequestAuth {
@@ -166,7 +169,7 @@ impl SoloistAuth {
         }
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
             return Err(Error::unavailable(
-                "Soloist login renewal is waiting before retrying",
+                "Spotify refused to renew the login; rspc tries again in a moment",
             ));
         }
         state.retry_at = Some(Instant::now() + FAILURE_DELAY);
@@ -188,10 +191,10 @@ impl SoloistAuth {
             .await
             .map_err(Error::unavailable)?
             .map_err(Error::failed_precondition)?
-            .ok_or_else(|| Error::unauthenticated("Soloist needs pairing; run rspc login"))?;
+            .ok_or_else(|| Error::unauthenticated("Spotify is not signed in; run rspc login"))?;
         if stored.username != self.username {
             return Err(Error::unauthenticated(
-                "Spotify account changed; restart rspc's daemon",
+                "The Spotify account changed. Run rspc stop and open rspc again",
             ));
         }
         if !state.client.as_ref().is_some_and(Grant::fresh) {
@@ -257,9 +260,9 @@ impl SoloistAuth {
                     &self.data.with_file_name("soloist-refresh-recovery.json"),
                     &body,
                 )
-                .map_err(|_| Error::unavailable("Cannot save rotated Spotify credentials"))?;
+                .map_err(|_| Error::unavailable("Cannot save the renewed Spotify login"))?;
                 return Err(Error::failed_precondition(
-                    "Spotify rotated Soloist's refresh token; recovery credentials saved; run rspc login --repair",
+                    "Soloist needs a new login; run rspc login --repair",
                 ));
             }
             if grant.access_token.is_empty()

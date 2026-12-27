@@ -1,4 +1,4 @@
-//! Query bounds, typed request errors and the retry policy for idempotent reads.
+//! Parts of lists, request errors and the retry policy for idempotent reads.
 use librespot_core::{Error, error::ErrorKind};
 use reqwest::StatusCode;
 
@@ -40,27 +40,12 @@ pub fn segment(name: &str) -> String {
         .replace('+', "%20")
 }
 
-pub fn parameter<'a>(query: &'a [(&str, String)], name: &str) -> Option<&'a str> {
-    query
-        .iter()
-        .find_map(|(key, value)| (*key == name).then_some(value.as_str()))
-}
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
     pub offset: usize,
     pub limit: usize,
 }
 impl Window {
-    pub fn query(query: &[(&str, String)], fallback: usize) -> Self {
-        let offset = parameter(query, "offset")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let limit = parameter(query, "limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(fallback)
-            .clamp(1, 1000);
-        Self { offset, limit }
-    }
     pub fn select<T>(self, values: &[T]) -> &[T] {
         values
             .get(self.offset..self.offset.saturating_add(self.limit).min(values.len()))
@@ -91,17 +76,11 @@ where
 mod tests {
     use super::*;
     #[test]
-    fn pagination_is_bounded_and_overflow_safe() {
-        let window = Window::query(
-            &[
-                ("limit", "99999999".into()),
-                ("offset", usize::MAX.to_string()),
-            ],
-            20,
-        );
-        assert_eq!(window.limit, 1000);
-        assert!(window.select(&[1, 2, 3]).is_empty());
-        assert_eq!(Window::query(&[("limit", "0".into())], 20).limit, 1);
+    fn windows_end_with_the_list() {
+        let window = |offset, limit| Window { offset, limit };
+        assert_eq!(window(1, 1).select(&[1, 2, 3]), [2]);
+        assert_eq!(window(1, 9).select(&[1, 2, 3]), [2, 3]);
+        assert!(window(usize::MAX, 9).select(&[1, 2, 3]).is_empty());
     }
     #[tokio::test]
     async fn limits_and_authentication_failures_are_not_retried() {

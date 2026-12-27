@@ -1,13 +1,14 @@
 //! Adds picked songs to the normal queue, either a fixed number or continuously
 //! in endless mode.
 use super::{
-    Order, Planned, busy,
+    Gx, Order, Planned, busy,
     criteria::{self, Criteria},
-    galaxy::Galaxy,
+    galaxy::{Galaxy, Star},
     history::folded,
     now,
     picker::{self, Batch, BatchRequest, Pick},
     regions::View,
+    vibe,
 };
 use crate::{
     daemon::engine::{Engine, PlayTarget},
@@ -15,142 +16,147 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rand::seq::IteratorRandom;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Played songs to keep visible in endless mode.
 const KEEP_PLAYED: usize = 50;
 pub(super) const MAX_FAILURES: u32 = 3;
-/// Maximum search retries per order.
-const MAX_ROUNDS: u32 = 5;
+/// Maximum number of extra searches per order.
+const MAX_EXTRA_SEARCHES: u32 = 5;
 /// Target number of upcoming songs in endless mode.
 const UPCOMING_SONGS: usize = 5;
+/// Batches to try at once until enough songs are upcoming.
+const MAX_BATCHES: usize = 4;
 const NO_MATCHES: &str = "GX found no more matching songs in this search.";
 const NO_ANSWER: &str = "Spotify did not answer. Please try again in a moment.";
 
-struct Upcoming {
+/// A batch with the metadata of its songs, in the same order.
+struct ChosenBatch {
     batch: Batch,
     tracks: Vec<TrackInfo>,
 }
 
-impl Engine {
+/// An order that can be filled now, completely or in part.
+struct ReadyOrder {
+    order: Order,
+    /// Songs that can be picked from the current map.
+    available: usize,
+    clears: u64,
+}
+
+/// Keeps the queue filled. Runs for the life of the daemon.
+pub async fn keep_queue_filled(engine: Arc<Engine>) {
+    let mut events = engine.events.subscribe();
+    loop {
+        if let Err(error) = Session::new(&engine).fill_queue().await {
+            log::warn!("GX: {error:#}");
+            engine.gx.set_problem(&format!("{error:#}"));
+        }
+        tokio::select! {
+            changed = events.changed() => if changed.is_err() { return },
+            () = engine.gx.queue_wake.notified() => {}
+        }
+    }
+}
+
+/// GX's access to the queue and the player.
+pub struct Session<'a> {
+    engine: &'a Engine,
+    gx: &'a Gx,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(engine: &'a Engine) -> Self {
+        Self {
+            engine,
+            gx: &engine.gx,
+        }
+    }
+
     /// Queue a batch using the current filters. Start playback if stopped.
-    pub async fn gx_add(&self, count: Option<usize>) -> Result<()> {
+    pub async fn add(&self, count: Option<usize>) -> Result<()> {
         let most = criteria::MAX_SONGS;
         ensure!(
             count.is_none_or(|count| (1..=most).contains(&count)),
             "GX adds 1 to {most} songs at once"
         );
-        let stopped = self.player.lock().await.is_stopped();
+        let stopped = self.engine.player.lock().await.is_stopped();
         {
             let mut state = self.gx.state();
             let count = count.unwrap_or_else(|| state.songs(&state.saved.inputs));
             let waiting: usize = state.orders.iter().map(|order| order.count).sum();
             let count = count.min(most.saturating_sub(waiting));
             if count > 0 {
-                let (inputs, asked) = (state.saved.inputs.clone(), state.asked);
+                let (inputs, search) = (state.saved.inputs.clone(), state.search.requested);
                 state.orders.push(Order {
                     count,
                     inputs,
-                    asked,
+                    search,
+                    extra_searches: 0,
                     added: HashSet::new(),
                     artists: Vec::new(),
-                    drawn: None,
-                    useful: false,
+                    picked_from: None,
+                    search_helped: false,
                     center: None,
-                    rounds: 0,
                 });
             }
-            state.dry |= stopped;
-            state.failures = 0;
+            state.out_of_songs |= stopped;
+            state.recovery.failures = 0;
             state.problem = None;
         }
-        self.gx_wanted();
-        self.gx_changed();
-        self.gx.feed.notify_one();
+        self.gx.request_map();
+        self.gx.notify();
+        self.gx.queue_wake.notify_one();
         Ok(())
     }
 
     /// Replace the current song with a random pick from the selected region.
     /// Only the heard filter applies. An empty region includes the whole map.
-    pub async fn gx_play(&self, view: &str, region: &str) -> Result<()> {
+    pub async fn play_from(&self, view: &str, region: &str) -> Result<()> {
         let view = (View::ALL.into_iter())
             .find(|other| other.name() == view)
             .with_context(|| format!("unknown GX view: {view}"))?;
         let (galaxy, heard) = {
             let state = self.gx.state();
-            let heard = super::Gx::criteria(&state.saved.inputs).heard;
-            (state.galaxy.clone(), heard)
+            let heard = Gx::criteria(&state.saved.inputs).heard;
+            (state.map.galaxy.clone(), heard)
         };
         let galaxy = galaxy.context("the galaxy is not ready yet")?;
-        let current = self
-            .playback()
-            .await
-            .entry
-            .and_then(|entry| entry.track.uri);
-        let (names, of) = busy(|| galaxy.division(view));
-        let wanted = names.iter().position(|other| other.name == region);
-        let candidates = galaxy
-            .stars
-            .iter()
-            .zip(of.iter().copied())
-            .filter(|(star, _)| star.track.uri.is_some() && star.track.uri != current)
-            .filter(|(star, _)| criteria::wants(heard, star.heard.is_some()))
-            .filter(|(_, of)| region.is_empty() || wanted.is_some() && *of == wanted);
-        // Some stars are in a region only because of their position. Prefer songs that
-        // have the clicked genre.
-        let tagged = |(star, _): &(&super::galaxy::Star, Option<usize>)| {
-            star.tags
-                .iter()
-                .any(|(tag, _)| super::vibe::contains_words(tag, region))
-        };
-
-        let matching = if view == View::Genre && !region.is_empty() {
-            candidates.clone().filter(tagged).choose(&mut rand::rng())
-        } else {
-            None
-        };
-        let (star, _) = matching
-            .or_else(|| candidates.choose(&mut rand::rng()))
-            .with_context(|| format!("no songs are in {region}"))?;
-        let track = self
-            .catalog
-            .remember(vec![star.track.as_ref().clone()])
-            .await;
+        let current = self.engine.playback().await.entry;
+        let current = current.and_then(|entry| entry.track.uri);
+        let star = random_star(&galaxy, view, region, |star| {
+            star.track.uri.is_some()
+                && star.track.uri != current
+                && criteria::wants(heard, star.heard.is_some())
+        })
+        .with_context(|| format!("no songs are in {region}"))?;
+        let track = star.track.as_ref().clone();
+        let track = self.engine.catalog.remember(vec![track]).await;
         let track = track.into_iter().next().context("missing song")?;
-        let title = track.name.clone();
-        let artist = track.artists.first().cloned().unwrap_or_default();
-        let pick = Pick {
-            uri: track.uri.clone().unwrap_or_default(),
-            reason: String::new(),
-            heard: star.heard.is_some(),
-            at: star.at,
-        };
 
-        let _control = self.control.lock().await;
+        let _control = self.engine.control.lock().await;
         let (id, old) = {
-            let mut player = self.player.lock().await;
+            let mut player = self.engine.player.lock().await;
             let place = player.queue.cursor().map_or(0, |index| index + 1);
             // Without a current song there is nothing to replace.
             let old = player.queue.current.filter(|_| !player.is_stopped());
-            let id = player.queue.add(vec![track], place)?[0];
+            let id = player.queue.add(vec![track.clone()], place)?[0];
             let mut state = self.gx.state();
             state.problem = None;
             state.saved.batch = state.saved.batch.wrapping_add(1);
-            let batch = state.saved.batch;
-            state.saved.planned.push(Planned {
-                id,
-                batch,
-                endless: false,
-                name: region.to_owned(),
-                title,
-                artist,
-                pick,
-            });
+            let pick = Pick {
+                uri: track.uri.clone().unwrap_or_default(),
+                reason: String::new(),
+                heard: star.heard.is_some(),
+                at: star.at,
+            };
+            let song = Planned::new(id, state.saved.batch, region, &track, pick);
+            state.saved.planned.push(song);
             (id, old)
         };
-        let result = self.play_inner(PlayTarget::Id(id)).await;
+        let result = self.engine.start(PlayTarget::Id(id), 0).await;
         {
-            let mut player = self.player.lock().await;
+            let mut player = self.engine.player.lock().await;
             let queue = &mut player.queue;
             // If the song could not be started, leave the current one alone.
             let gone = if queue.current == Some(id) {
@@ -162,22 +168,22 @@ impl Engine {
             queue.changed();
         }
         self.gx.save();
-        self.queue_changed().await;
-        self.gx_changed();
+        self.engine.queue_changed().await;
+        self.gx.notify();
         result
     }
 
-    pub async fn gx_endless(&self, on: bool) {
+    pub async fn set_endless(&self, on: bool) {
         let over = {
-            let player = self.player.lock().await;
+            let player = self.engine.player.lock().await;
             player.is_stopped() && player.unplayed().next().is_none()
         };
         {
             let mut state = self.gx.state();
             state.saved.endless = on;
             if on {
-                state.dry |= over;
-                state.failures = 0;
+                state.out_of_songs |= over;
+                state.recovery.failures = 0;
             } else {
                 state.replan = false;
                 // Queued songs are treated like the user's own from here on.
@@ -190,42 +196,300 @@ impl Engine {
         self.gx.save();
         if on {
             // Start the periodic map check.
-            self.gx.prepare.notify_one();
+            self.gx.map_wake.notify_one();
         }
-        self.gx_changed();
-        self.gx.feed.notify_one();
+        self.gx.notify();
+        self.gx.queue_wake.notify_one();
     }
 
-    /// Called when the user clears the queue.
-    pub(in crate::daemon) fn gx_abandon(&self) {
-        {
-            let mut state = self.gx.state();
-            state.orders.clear();
-            state.cleared += 1;
-            state.dry = false;
-            self.gx.typed.notify_waiters();
-            if !state.saved.endless && state.saved.planned.is_empty() {
-                return;
+    pub(super) async fn fill_queue(&self) -> Result<()> {
+        self.recover().await?;
+        self.forget_removed_songs().await;
+        let galaxy = {
+            let state = self.gx.state();
+            // Wait for the first map before changing the queue.
+            match &state.map.galaxy {
+                Some(galaxy) if state.saved.endless || !state.orders.is_empty() => galaxy.clone(),
+                _ => return Ok(()),
             }
-            state.saved.endless = false;
-            state.saved.planned.clear();
+        };
+        let mut added = Vec::new();
+        while let Some(ready) = self.take_order(&galaxy) {
+            added.extend(self.fill_order(&galaxy, ready).await);
         }
-        self.gx.save();
-        self.gx_changed();
+        let _control = self.engine.control.lock().await;
+        let mut changed = !added.is_empty();
+        if self.endless_can_continue(&galaxy) {
+            let replan = std::mem::take(&mut self.gx.state().replan);
+            changed |= self.tidy_queue(replan).await;
+            let endless = self.add_endless_songs(&galaxy).await;
+            changed |= !endless.is_empty();
+            added.extend(endless);
+        }
+        if changed {
+            self.gx.save();
+            self.engine.queue_changed().await;
+            self.gx.notify();
+        }
+        // Skip songs that the user removed in the meantime.
+        let first = {
+            let queue = &self.engine.player.lock().await.queue;
+            added.into_iter().find(|id| queue.index(*id).is_ok())
+        };
+        if let Some(id) = first
+            && std::mem::take(&mut self.gx.state().out_of_songs)
+        {
+            self.engine.start(PlayTarget::Id(id), 0).await?;
+        }
+        Ok(())
     }
 
-    /// Cancel a pending resume.
-    pub(in crate::daemon) fn gx_dry(&self, dry: bool) {
+    /// Forget songs that have left the queue.
+    async fn forget_removed_songs(&self) {
+        let forgotten = {
+            let player = self.engine.player.lock().await;
+            let entries = player.queue.entries.iter();
+            let queue: Vec<u32> = entries.map(|entry| entry.id).collect();
+            // Hold both locks, since songs may be added at the same time.
+            let mut state = self.gx.state();
+            let count = state.saved.planned.len();
+            state.keep_planned(&queue);
+            state.saved.planned.len() != count
+        };
+        if forgotten {
+            self.gx.save();
+            self.gx.notify();
+        }
+    }
+
+    /// Take the oldest order if some of its songs can be picked now. While a
+    /// search is active, use each map at most once per order.
+    fn take_order(&self, galaxy: &Galaxy) -> Option<ReadyOrder> {
+        let (count, search, early) = {
+            let state = self.gx.state();
+            let order = state.orders.first()?;
+            let early = order.search > state.search.finished || state.search.running;
+            if early && order.picked_from == Some(state.map.built) {
+                return None;
+            }
+            let early = early.then(|| Gx::criteria(&order.inputs));
+            (order.count, order.search, early)
+        };
+        let available = early.map_or(count, |criteria| {
+            self.gx.available_early(galaxy, &criteria, count)
+        });
         let mut state = self.gx.state();
-        state.dry = dry && state.saved.endless;
-        if !dry {
-            // Forget the failed song so that it cannot interrupt other playback.
-            state.failed = None;
-            state.interrupted = None;
+        // The user may have cleared the queue in the meantime.
+        let same = |order: &Order| order.search == search && order.count == count;
+        if available == 0 || !state.orders.first().is_some_and(same) {
+            return None;
+        }
+        let mut order = state.orders.remove(0);
+        order.picked_from = Some(state.map.built);
+        Some(ReadyOrder {
+            order,
+            available,
+            clears: state.clears,
+        })
+    }
+
+    /// Add as many songs as are available, and keep the order if some are missing.
+    async fn fill_order(&self, galaxy: &Galaxy, ready: ReadyOrder) -> Vec<u32> {
+        let ReadyOrder {
+            mut order,
+            available,
+            clears,
+        } = ready;
+        let criteria = Gx::criteria(&order.inputs);
+        let more_to_come = available < order.count;
+        let (batches, may_search) = self
+            .choose_for_order(galaxy, &criteria, &mut order, available)
+            .await;
+        let chosen: usize = batches.iter().map(|batch| batch.tracks.len()).sum();
+        let missing = available - chosen;
+
+        let _control = self.engine.control.lock().await;
+        let mut ids = Vec::new();
+        if self.gx.state().clears != clears {
+            return ids;
+        }
+        for batch in batches {
+            let uris = batch.batch.picks.iter().map(|pick| pick.uri.clone());
+            order.added.extend(uris);
+            match self.append(batch, false).await {
+                Ok(more) => ids.extend(more),
+                Err(error) => {
+                    self.gx.set_problem(&format!("{error:#}"));
+                    return ids;
+                }
+            }
+        }
+        if more_to_come {
+            order.count -= chosen;
+            order.search_helped |= chosen > 0;
+            self.gx.state().orders.insert(0, order);
+            return ids;
+        }
+        // Ignore searches for other criteria.
+        self.gx.search_changed.notify_waiters();
+        self.search_if_few_left(galaxy, &criteria);
+        if missing > 0 && may_search {
+            self.search_again(order, missing);
+        } else {
+            self.explain_missing(&order, missing);
+        }
+        ids
+    }
+
+    /// Choose up to `available` songs. Also returns whether another search may
+    /// find the missing ones.
+    async fn choose_for_order(
+        &self,
+        galaxy: &Galaxy,
+        criteria: &Criteria,
+        order: &mut Order,
+        available: usize,
+    ) -> (Vec<ChosenBatch>, bool) {
+        let mut present: HashSet<String> = {
+            let player = self.engine.player.lock().await;
+            let entries = player
+                .unplayed()
+                .filter_map(|entry| entry.track.uri.clone());
+            entries.collect()
+        };
+        present.extend(order.added.iter().cloned());
+        let more_to_come = available < order.count;
+        let wants_new = criteria::wants(criteria.heard, false);
+        // Repeat earlier songs only after a search found no new ones.
+        let mut repeat = !(more_to_come || wants_new && order.extra_searches < MAX_EXTRA_SEARCHES);
+        let mut batches: Vec<ChosenBatch> = Vec::new();
+        let mut left = available;
+        while left > 0 {
+            let request = BatchRequest {
+                criteria,
+                count: left,
+                repeat,
+                without: &present,
+                artists: &order.artists,
+                center: order.center.as_deref(),
+                flow: false,
+            };
+            let Some(next) = self.choose(galaxy, &request) else {
+                if repeat || more_to_come {
+                    break;
+                }
+                // Search again only if the last search found something.
+                let answered = self.gx.state().search.failed_at.is_none();
+                let helped =
+                    order.extra_searches == 0 || order.search_helped || !batches.is_empty();
+                if answered && helped {
+                    return (batches, true);
+                }
+                repeat = true;
+                continue;
+            };
+            left -= next.tracks.len();
+            present.extend(next.batch.picks.iter().map(|pick| pick.uri.clone()));
+            let artists = next.tracks.iter().filter_map(|track| track.artists.first());
+            order.artists.extend(artists.map(|name| folded(name)));
+            order
+                .center
+                .get_or_insert_with(|| next.batch.center.clone());
+            batches.push(next);
+            // Choosing many songs is slow, so let other tasks run in between.
+            tokio::task::yield_now().await;
+        }
+        (batches, false)
+    }
+
+    /// Put the order back and start a search for the missing songs.
+    fn search_again(&self, mut order: Order, missing: usize) {
+        let mut state = self.gx.state();
+        state.search.requested += 1;
+        order.search = state.search.requested;
+        order.count = missing;
+        order.search_helped = false;
+        order.extra_searches += 1;
+        state.orders.insert(0, order);
+        self.gx.map_wake.notify_one();
+    }
+
+    fn explain_missing(&self, order: &Order, missing: usize) {
+        let count = order.added.len();
+        if count == 0 {
+            let offline = {
+                let mut state = self.gx.state();
+                state.out_of_songs &= state.saved.endless;
+                state.search.failed_at.is_some()
+            };
+            self.gx
+                .set_problem(if offline { NO_ANSWER } else { NO_MATCHES });
+        } else if missing > 0 {
+            let songs = if count == 1 { "song fits" } else { "songs fit" };
+            self.gx
+                .set_problem(&format!("Only {count} more {songs} what you typed."));
         }
     }
 
-    fn gx_choose(&self, galaxy: &Galaxy, ask: &BatchRequest) -> Option<Upcoming> {
+    /// Whether endless mode is on and the map has songs for it.
+    fn endless_can_continue(&self, galaxy: &Galaxy) -> bool {
+        let criteria = {
+            let state = self.gx.state();
+            if !state.saved.endless || !state.search.pending() {
+                return state.saved.endless;
+            }
+            Gx::criteria(&state.saved.inputs)
+        };
+        self.gx.available_early(galaxy, &criteria, UPCOMING_SONGS) == UPCOMING_SONGS
+    }
+
+    /// Add batches until enough songs are upcoming.
+    async fn add_endless_songs(&self, galaxy: &Galaxy) -> Vec<u32> {
+        let (inputs, count) = {
+            let state = self.gx.state();
+            let inputs = state.saved.inputs.clone();
+            let count = state.songs(&inputs);
+            (inputs, count)
+        };
+        let criteria = Gx::criteria(&inputs);
+        let request = BatchRequest {
+            criteria: &criteria,
+            count,
+            repeat: true,
+            without: &HashSet::new(),
+            artists: &[],
+            center: None,
+            flow: true,
+        };
+        let mut added = Vec::new();
+        for _ in 0..MAX_BATCHES {
+            let upcoming = self.engine.player.lock().await.unplayed().count();
+            if upcoming >= count.min(UPCOMING_SONGS) {
+                break;
+            }
+            let Some(next) = self.choose(galaxy, &request) else {
+                self.gx.set_problem(NO_MATCHES);
+                break;
+            };
+            match self.append(next, true).await {
+                Ok(ids) => added.extend(ids),
+                Err(error) => {
+                    self.gx.set_problem(&format!("{error:#}"));
+                    break;
+                }
+            }
+            self.search_if_few_left(galaxy, &criteria);
+        }
+        added
+    }
+
+    fn search_if_few_left(&self, galaxy: &Galaxy, criteria: &Criteria) {
+        if self.gx.count_new(galaxy, criteria) < super::MIN_UNPLAYED {
+            self.gx.map_wake.notify_one();
+        }
+    }
+
+    fn choose(&self, galaxy: &Galaxy, request: &BatchRequest) -> Option<ChosenBatch> {
         // Only this task changes the memory. Release the lock while picking.
         let (history, mut memory) = {
             let state = self.gx.state();
@@ -235,7 +499,8 @@ impl Engine {
             )
         };
         let batch = busy(|| {
-            picker::next_batch(galaxy, ask, &history, &mut memory, now(), &mut rand::rng())
+            let mut rng = rand::rng();
+            picker::next_batch(galaxy, request, &history, &mut memory, now(), &mut rng)
         });
         self.gx.state().saved.memory = memory;
         let batch = batch?;
@@ -249,295 +514,33 @@ impl Engine {
             .filter_map(|pick| track(&pick).map(|track| (pick, track)))
             .unzip();
         let batch = Batch { picks, ..batch };
-        Some(Upcoming { batch, tracks })
+        Some(ChosenBatch { batch, tracks })
     }
 
-    pub(super) async fn gx_feed(&self) -> Result<()> {
-        self.gx_recover().await?;
-        self.gx_forget().await;
-        let galaxy = {
-            let state = self.gx.state();
-            // Wait for the first map before changing the queue.
-            match &state.galaxy {
-                Some(galaxy) if state.saved.endless || !state.orders.is_empty() => galaxy.clone(),
-                _ => return Ok(()),
-            }
-        };
-        let mut added = Vec::new();
-        while let Some((order, most, cleared)) = self.gx_order(&galaxy) {
-            added.extend(self.gx_fill(&galaxy, order, most, cleared).await);
-        }
-        let _control = self.control.lock().await;
-        let mut changed = !added.is_empty();
-        if self.gx_may_go_on(&galaxy) {
-            let replan = std::mem::take(&mut self.gx.state().replan);
-            changed |= self.gx_tidy(replan).await;
-            let (inputs, count) = {
-                let state = self.gx.state();
-                let inputs = state.saved.inputs.clone();
-                let count = state.songs(&inputs);
-                (inputs, count)
-            };
-            let criteria = super::Gx::criteria(&inputs);
-            let ask = BatchRequest {
-                criteria: &criteria,
-                count,
-                repeat: true,
-                without: &HashSet::new(),
-                artists: &[],
-                center: None,
-                flow: true,
-            };
-            for _ in 0..4 {
-                if self.player.lock().await.unplayed().count() >= ask.count.min(UPCOMING_SONGS) {
-                    break;
-                }
-                let Some(next) = self.gx_choose(&galaxy, &ask) else {
-                    self.gx_problem(NO_MATCHES);
-                    break;
-                };
-                match self.gx_append(next, true).await {
-                    Ok(ids) => added.extend(ids),
-                    Err(error) => {
-                        self.gx_problem(&format!("{error:#}"));
-                        break;
-                    }
-                }
-                changed = true;
-                self.gx_restock(&galaxy, &criteria);
-            }
-        }
-        if changed {
-            self.gx.save();
-            self.queue_changed().await;
-            self.gx_changed();
-        }
-        // Skip songs that the user removed in the meantime.
-        let first = {
-            let queue = &self.player.lock().await.queue;
-            added.into_iter().find(|id| queue.index(*id).is_ok())
-        };
-        if let Some(id) = first
-            && std::mem::take(&mut self.gx.state().dry)
-        {
-            self.play_inner(PlayTarget::Id(id)).await?;
-        }
-        Ok(())
-    }
-
-    /// Forget songs that have left the queue.
-    async fn gx_forget(&self) {
-        let forgotten = {
-            let player = self.player.lock().await;
-            let entries = player.queue.entries.iter();
-            let queue: Vec<u32> = entries.map(|entry| entry.id).collect();
-            // Hold both locks, since songs may be added at the same time.
-            let mut state = self.gx.state();
-            let count = state.saved.planned.len();
-            state.forget(&queue);
-            state.saved.planned.len() != count
-        };
-        if forgotten {
-            self.gx.save();
-            self.gx_changed();
-        }
-    }
-
-    fn gx_problem(&self, text: &str) {
-        let mut state = self.gx.state();
-        if state.problem.as_deref() != Some(text) {
-            state.problem = Some(text.to_owned());
-            drop(state);
-            self.gx_changed();
-        }
-    }
-
-    /// Take the oldest order, its current batch limit and the queue clear count.
-    /// While a search is active, use each map at most once per order.
-    fn gx_order(&self, galaxy: &Galaxy) -> Option<(Order, usize, u64)> {
-        let (count, asked, hurry) = {
-            let state = self.gx.state();
-            let order = state.orders.first()?;
-            let hurry = order.asked > state.answered || state.searching;
-            if hurry && order.drawn == Some(state.maps) {
-                return None;
-            }
-            let hurry = hurry.then(|| super::Gx::criteria(&order.inputs));
-            (order.count, order.asked, hurry)
-        };
-        let most = hurry.map_or(count, |criteria| self.gx.choice(galaxy, &criteria, count));
-        let mut state = self.gx.state();
-        // The user may have cleared the queue in the meantime.
-        let same = |order: &Order| order.asked == asked && order.count == count;
-        if most == 0 || !state.orders.first().is_some_and(same) {
-            return None;
-        }
-        let mut order = state.orders.remove(0);
-        order.drawn = Some(state.maps);
-        Some((order, most, state.cleared))
-    }
-
-    fn gx_may_go_on(&self, galaxy: &Galaxy) -> bool {
-        let criteria = {
-            let state = self.gx.state();
-            // A search may be starting.
-            let searching = state.searching || state.asked > state.answered;
-            if !state.saved.endless || !searching {
-                return state.saved.endless;
-            }
-            super::Gx::criteria(&state.saved.inputs)
-        };
-        self.gx.choice(galaxy, &criteria, UPCOMING_SONGS) == UPCOMING_SONGS
-    }
-
-    async fn gx_fill(
-        &self,
-        galaxy: &Galaxy,
-        mut order: Order,
-        most: usize,
-        cleared: u64,
-    ) -> Vec<u32> {
-        let criteria = super::Gx::criteria(&order.inputs);
-        let mut present: HashSet<String> = {
-            let player = self.player.lock().await;
-            let entries = player
-                .unplayed()
-                .filter_map(|entry| entry.track.uri.clone());
-            entries.collect()
-        };
-        present.extend(order.added.iter().cloned());
-        let mut batches: Vec<Upcoming> = Vec::new();
-        let mut left = most;
-        let more_to_come = most < order.count;
-        // Repeat earlier songs only after a search found no new ones.
-        let may_search =
-            more_to_come || criteria::wants(criteria.heard, false) && order.rounds < MAX_ROUNDS;
-        let mut search = false;
-        let mut repeat = !may_search;
-        while left > 0 {
-            let ask = BatchRequest {
-                criteria: &criteria,
-                count: left,
-                repeat,
-                without: &present,
-                artists: &order.artists,
-                center: order.center.as_deref(),
-                flow: false,
-            };
-            let Some(next) = self.gx_choose(galaxy, &ask) else {
-                if repeat || more_to_come {
-                    break;
-                }
-                // Search again only if the last search found something.
-                let answered = self.gx.state().failed_at.is_none();
-                search = answered && (order.rounds == 0 || order.useful || !batches.is_empty());
-                if search {
-                    break;
-                }
-                repeat = true;
-                continue;
-            };
-            left -= next.tracks.len();
-            present.extend(next.batch.picks.iter().map(|pick| pick.uri.clone()));
-            let artists = next.tracks.iter().filter_map(|track| track.artists.first());
-            order.artists.extend(artists.map(|name| folded(name)));
-            order
-                .center
-                .get_or_insert_with(|| next.batch.center.clone());
-            batches.push(next);
-            // Choosing many songs is slow, so do it on a blocking thread.
-            tokio::task::yield_now().await;
-        }
-        let _control = self.control.lock().await;
-        let mut ids = Vec::new();
-        if self.gx.state().cleared != cleared {
-            return ids;
-        }
-        for batch in batches {
-            let uris = batch.batch.picks.iter().map(|pick| pick.uri.clone());
-            order.added.extend(uris);
-            match self.gx_append(batch, false).await {
-                Ok(more) => ids.extend(more),
-                Err(error) => {
-                    self.gx_problem(&format!("{error:#}"));
-                    return ids;
-                }
-            }
-        }
-        if more_to_come {
-            order.count -= most - left;
-            order.useful |= left < most;
-            self.gx.state().orders.insert(0, order);
-            return ids;
-        }
-        // Ignore searches for other criteria.
-        self.gx.typed.notify_waiters();
-        self.gx_restock(galaxy, &criteria);
-        if search {
-            let mut state = self.gx.state();
-            state.asked += 1;
-            order.asked = state.asked;
-            order.count = left;
-            order.useful = false;
-            order.rounds += 1;
-            state.orders.insert(0, order);
-            self.gx.prepare.notify_one();
-        } else if order.added.is_empty() {
-            let mut state = self.gx.state();
-            state.dry &= state.saved.endless;
-            let offline = state.failed_at.is_some();
-            drop(state);
-            self.gx_problem(if offline { NO_ANSWER } else { NO_MATCHES });
-        } else if left > 0 {
-            let count = order.added.len();
-            let songs = if count == 1 { "song fits" } else { "songs fit" };
-            self.gx_problem(&format!("Only {count} more {songs} what you typed."));
-        }
-        ids
-    }
-
-    fn gx_restock(&self, galaxy: &Galaxy, criteria: &Criteria) {
-        if self.gx.fresh(galaxy, criteria) < super::MIN_UNPLAYED {
-            self.gx.prepare.notify_one();
-        }
-    }
-
-    /// Queue a batch. Endless mode always adds at the end.
-    async fn gx_append(&self, next: Upcoming, endless: bool) -> Result<Vec<u32>> {
-        let tracks = self.catalog.remember(next.tracks).await;
-        let titles: Vec<_> = tracks
-            .iter()
-            .map(|track| {
-                let artist = track.artists.first().cloned().unwrap_or_default();
-                (track.name.clone(), artist)
-            })
-            .collect();
+    /// Add a batch at the end of the queue.
+    async fn append(&self, next: ChosenBatch, endless: bool) -> Result<Vec<u32>> {
+        let tracks = self.engine.catalog.remember(next.tracks).await;
         let ids = {
-            let mut player = self.player.lock().await;
+            let mut player = self.engine.player.lock().await;
             let end = player.queue.entries.len();
-            player.queue.add(tracks, end)?
+            player.queue.add(tracks.clone(), end)?
         };
         let mut state = self.gx.state();
         state.problem = None;
         state.saved.batch = state.saved.batch.wrapping_add(1);
         let batch = state.saved.batch;
-        for ((pick, id), (title, artist)) in next.batch.picks.into_iter().zip(&ids).zip(titles) {
+        for ((pick, id), track) in next.batch.picks.into_iter().zip(&ids).zip(&tracks) {
             state.saved.planned.push(Planned {
-                id: *id,
-                batch,
                 endless,
-                name: next.batch.name.clone(),
-                title,
-                artist,
-                pick,
+                ..Planned::new(*id, batch, &next.batch.name, track, pick)
             });
         }
         Ok(ids)
     }
 
-    /// Prioritize manual additions and prune old picks.
-    async fn gx_tidy(&self, replan: bool) -> bool {
-        let mut player = self.player.lock().await;
+    /// Move the user's own songs before the endless ones and remove old picks.
+    async fn tidy_queue(&self, replan: bool) -> bool {
+        let mut player = self.engine.player.lock().await;
         let queue = &mut player.queue;
         let before: Vec<u32> = queue.entries.iter().map(|entry| entry.id).collect();
         let mut state = self.gx.state();
@@ -560,69 +563,95 @@ impl Engine {
         });
         queue.entries.extend(upcoming);
         let after: Vec<u32> = queue.entries.iter().map(|entry| entry.id).collect();
-        state.forget(&after);
+        state.keep_planned(&after);
         if after != before {
             queue.changed();
         }
         after != before
     }
 
-    /// Skip failed tracks up to the consecutive failure limit.
-    async fn gx_recover(&self) -> Result<()> {
-        let _control = self.control.lock().await;
-        let (failed, resume) = {
-            let mut state = self.gx.state();
-            let Some(id) = state.failed.take() else {
+    /// Continue after a failed song: resume an interrupted one, or else skip it. Stops
+    /// after several failures in a row.
+    async fn recover(&self) -> Result<()> {
+        let _control = self.engine.control.lock().await;
+        let (failed, resume_at) = {
+            let recovery = &mut self.gx.state().recovery;
+            let Some(id) = recovery.failed.take() else {
                 return Ok(());
             };
-            let interrupted = state.interrupted.take().filter(|song| song.0 == id);
-            if state.failures >= MAX_FAILURES {
+            let interrupted = recovery.interrupted.take().filter(|song| song.0 == id);
+            if recovery.failures >= MAX_FAILURES {
                 return Ok(());
             }
-            state.failures += 1;
-            let resume = interrupted.filter(|_| state.resumed != Some(id));
+            recovery.failures += 1;
+            let resume = interrupted.filter(|_| recovery.retried != Some(id));
             if resume.is_some() {
-                state.resumed = Some(id);
+                recovery.retried = Some(id);
             }
-            (id, resume)
+            (id, resume.map(|(_, position)| position))
         };
-        if let Some((id, position)) = resume {
-            return self.play_inner_at(PlayTarget::Id(id), position).await;
+        if let Some(position) = resume_at {
+            return self.engine.start(PlayTarget::Id(failed), position).await;
         }
         let next = {
-            let mut player = self.player.lock().await;
+            let mut player = self.engine.player.lock().await;
             let Ok(index) = player.queue.index(failed) else {
                 return Ok(());
             };
             player.queue.delete(index, index + 1)?;
             player.queue.current
         };
-        self.queue_changed().await;
+        self.engine.queue_changed().await;
         match next {
-            Some(id) => self.play_inner(PlayTarget::Id(id)).await,
+            Some(id) => self.engine.start(PlayTarget::Id(id), 0).await,
             None => {
-                // In endless mode, continue with the next song.
-                self.gx_dry(true);
+                self.gx.queue_ended();
                 Ok(())
             }
         }
     }
+}
 
-    pub(in crate::daemon) fn gx_interrupted(&self, id: u32, position_ms: u64) {
-        let mut state = self.gx.state();
-        if state.has_planned(id) {
-            state.interrupted = Some((id, position_ms));
+impl Planned {
+    fn new(id: u32, batch: u32, name: &str, track: &TrackInfo, pick: Pick) -> Self {
+        Self {
+            id,
+            batch,
+            endless: false,
+            name: name.to_owned(),
+            title: track.name.clone(),
+            artist: track.artists.first().cloned().unwrap_or_default(),
+            pick,
         }
     }
+}
 
-    pub(in crate::daemon) fn gx_failed(&self, id: Option<u32>) {
-        let mut state = self.gx.state();
-        if let Some(id) = id
-            && state.has_planned(id)
-        {
-            state.failed = Some(id);
-            drop(state);
-            self.gx.feed.notify_one();
-        }
+/// A random star from the region, or from the whole map if the region is empty.
+fn random_star<'a>(
+    galaxy: &'a Galaxy,
+    view: View,
+    region: &str,
+    usable: impl Fn(&Star) -> bool,
+) -> Option<&'a Star> {
+    let (regions, region_of) = busy(|| galaxy.division(view));
+    let wanted = regions.iter().position(|other| other.name == region);
+    if wanted.is_none() && !region.is_empty() {
+        return None;
     }
+    let candidates = || {
+        (galaxy.stars.iter().zip(region_of))
+            .filter(|(star, of)| usable(star) && (wanted.is_none() || **of == wanted))
+            .map(|(star, _)| star)
+    };
+    // Some stars are in a region only because of their position. Prefer songs
+    // that have the clicked genre.
+    let has_genre = |star: &&Star| {
+        let mut tags = star.tags.iter();
+        tags.any(|(tag, _)| vibe::contains_words(tag, region))
+    };
+    let by_genre = view == View::Genre && !region.is_empty();
+    by_genre
+        .then(|| candidates().filter(has_genre).choose(&mut rand::rng()))
+        .flatten()
+        .or_else(|| candidates().choose(&mut rand::rng()))
 }

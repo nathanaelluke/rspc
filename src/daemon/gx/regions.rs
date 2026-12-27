@@ -146,7 +146,7 @@ mod tests {
     use crate::daemon::gx::{criteria, demo, picker::Filter};
 
     #[test]
-    fn the_text_of_a_region_finds_its_songs() {
+    fn region_filters_select_their_songs() {
         let (galaxy, _) = demo::galaxy();
         let now = chrono::Utc::now();
         for view in View::ALL {
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_have_short_names() {
+    fn count_ranges_have_short_names() {
         let name = |count, most| counted("plays", digits(count, most), most).name;
         assert_eq!(name(0, 9), "under 10k");
         assert_eq!(name(9_999, 9), "under 10k");

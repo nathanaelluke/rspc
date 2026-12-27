@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     daemon::{
-        catalog::{Catalog, track_from_json},
+        catalog::Catalog,
         gx::{
             DAY,
             criteria::Criteria,
@@ -15,10 +15,14 @@ use crate::{
             vibe_text::{overlap, without_fillers},
         },
     },
-    spotify::discover,
+    model::TrackInfo,
+    spotify::{
+        discover,
+        reads::{PageOf, Search, SearchFor, SongList},
+        records::{Album, Playlist, SearchResults},
+    },
 };
 use anyhow::Result;
-use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -150,18 +154,17 @@ async fn search_for(
     let tags = || store.songs.values().flat_map(|song| song.tags.iter());
     let genre = tags().any(|(tag, _)| contains_words(tag, term));
     let exactly = tags().any(|(tag, _)| tag == term);
-    let kinds = if exactly {
-        "playlist"
-    } else {
-        "playlist,artist,track,album"
+    let search = Search {
+        text: term.to_owned(),
+        kind: if exactly {
+            SearchFor::Playlists
+        } else {
+            SearchFor::Everything
+        },
+        limit: 10,
     };
-    let query = [
-        ("q", term.to_owned()),
-        ("type", kinds.into()),
-        ("limit", "10".into()),
-    ];
-    let page = catalog.get("search", &query).await?;
-    let (share, playlists) = playlists_about(&page, term);
+    let found = catalog.read(&search).await?;
+    let (share, playlists) = playlists_about(&found.playlists, term);
     let exact = share >= 1.0;
     // Spotify returns results for any text, even nonsense.
     let playlists = if exact || loosely && share >= MIN_TITLE_MATCH {
@@ -171,31 +174,36 @@ async fn search_for(
     };
     let mut meaning = Meaning::default();
     let pages = playlists.into_iter().map(|id| async move {
-        let path = format!("playlists/{id}/tracks");
-        let part = [("limit", "100".into()), ("offset", "0".into())];
-        catalog.get(&path, &part).await
+        let list = SongList::Playlist(id);
+        catalog.read(&PageOf { list, offset: 0 }).await
     });
     let mut lists = Vec::new();
     let mut tracks = HashMap::new();
+    let mut note = |songs: Vec<TrackInfo>| {
+        let mut uris = Vec::new();
+        for track in songs {
+            if let Some(uri) = track.uri.clone() {
+                uris.push(uri.clone());
+                tracks.entry(uri).or_insert(track);
+            }
+        }
+        uris
+    };
     for reply in futures::future::join_all(pages).await {
         match reply {
-            Ok(page) => lists.push(songs_in(&page, &mut tracks)),
+            Ok(page) => lists.push(note(page.items.into_iter().flatten().collect())),
             Err(error) => meaning.finds.problem = Some(error),
         }
     }
-    for track in items(&page, "tracks").filter_map(track_from_json) {
-        if let Some(uri) = track.uri.clone() {
-            tracks.entry(uri).or_insert(track);
-        }
-    }
+    note(found.tracks.clone());
     if !exactly {
         // Playlist titles show whether the text has another meaning.
         let sure = !exact && !genre;
         let title = meaning
             .finds
-            .optional(title_called(catalog, &page, term, &lists, sure, store).await);
+            .optional(title_called(catalog, &found, term, &lists, sure, store).await);
         let plays = title.as_ref().and_then(|title| title.plays).unwrap_or(0);
-        let found = match artist_called(&page, term) {
+        let certain = match artist_called(&found, term) {
             Some((same, uri)) => {
                 let least = match (sure, same) {
                     (true, _) => 0,
@@ -217,7 +225,7 @@ async fn search_for(
             }
             None => false,
         };
-        if !found && let Some(title) = title {
+        if !certain && let Some(title) = title {
             let result = Box::pin(add_title(catalog, title, store, &mut meaning)).await;
             meaning.finds.optional(result);
         }
@@ -251,54 +259,29 @@ async fn search_for(
     Ok(meaning)
 }
 
-fn items<'a>(page: &'a Value, kind: &str) -> impl Iterator<Item = &'a Value> {
-    page[kind]["items"].as_array().into_iter().flatten()
-}
-fn songs_in(page: &Value, tracks: &mut HashMap<String, crate::model::TrackInfo>) -> Vec<String> {
-    let songs = page["items"].as_array().into_iter().flatten();
-    songs
-        .filter_map(|item| {
-            let song = item
-                .get("track")
-                .filter(|v| v.is_object())
-                .or_else(|| item.get("item"))?;
-            let uri = song["uri"].as_str()?.to_owned();
-            if let Some(track) = track_from_json(song) {
-                tracks.entry(uri.clone()).or_insert(track);
-            }
-            Some(uri)
-        })
-        .filter(|uri| uri.starts_with("spotify:track:"))
-        .collect()
-}
-
 /// Prefer an exact artist name. The flag distinguishes exact and fuzzy matches.
-fn artist_called(page: &Value, term: &str) -> Option<(bool, String)> {
+fn artist_called(found: &SearchResults, term: &str) -> Option<(bool, String)> {
     let named = |wanted: &dyn Fn(&str) -> bool| {
-        items(page, "artists")
-            .find(|artist| artist["name"].as_str().is_some_and(wanted))
-            .and_then(|artist| artist["uri"].as_str())
-            .map(str::to_owned)
+        let artist = found.artists.iter().find(|artist| wanted(&artist.name))?;
+        Some(format!("spotify:artist:{}", artist.id))
     };
     if let Some(uri) = named(&|name| plain(name) == plain(term)) {
         return Some((true, uri));
     }
-    let titled = |item: &Value| {
-        let name = item["name"].as_str().unwrap_or("");
-        names_title(term, name, &artists_of(item)).is_some()
-    };
-    if items(page, "tracks")
-        .chain(items(page, "albums"))
-        .any(titled)
-    {
+    let songs = found.tracks.iter();
+    let mut songs = songs.map(|track| names_title(term, &track.name, &track.artists));
+    let albums = found.albums.iter();
+    let mut albums = albums.map(|album| names_title(term, &album.name, &artists_of(album)));
+    if songs.any(|named| named.is_some()) || albums.any(|named| named.is_some()) {
         return None;
     }
     named(&|name| is_misspelling(name, term)).map(|uri| (false, uri))
 }
-fn artists_of(item: &Value) -> Vec<String> {
-    let artists = item["artists"].as_array().into_iter().flatten();
-    artists
-        .filter_map(|artist| Some(artist["name"].as_str()?.to_owned()))
+fn artists_of(album: &Album) -> Vec<String> {
+    album
+        .artists
+        .iter()
+        .map(|artist| artist.name.clone())
         .collect()
 }
 
@@ -382,7 +365,7 @@ struct Title {
 /// Find a song or album by title, optionally followed by its artist.
 async fn title_called(
     catalog: &Arc<Catalog>,
-    page: &Value,
+    found: &SearchResults,
     term: &str,
     lists: &[Vec<String>],
     sure: bool,
@@ -392,11 +375,12 @@ async fn title_called(
     // Skip albums named after a genre, such as "City Pop".
     let kind = !sure && share_songs(lists);
     // Titles are not unique, so take the best-known song.
-    let songs: Vec<(bool, String, String)> = items(page, "tracks")
-        .filter_map(track_from_json)
+    let songs: Vec<(bool, String, String)> = found
+        .tracks
+        .iter()
         .filter_map(|track| {
             let certain = names_title(term, &track.name, &track.artists)?;
-            Some((certain, track.uri?, track.name))
+            Some((certain, track.uri.clone()?, track.name.clone()))
         })
         .collect();
     let uris = songs.iter().map(|(_, uri, _)| uri.clone());
@@ -406,13 +390,14 @@ async fn title_called(
     let song = (songs.into_iter().rev()).max_by_key(|(_, uri, _)| plays(uri));
     let song = song.map(|(certain, uri, name)| (certain, plays(&uri), uri, name));
     // For albums, compare the listeners of their artists.
-    let albums: Vec<(bool, String, String, String)> = items(page, "albums")
+    let albums: Vec<(bool, String, String, String)> = found
+        .albums
+        .iter()
         .filter_map(|album| {
-            let name = album["name"].as_str()?;
-            let certain = names_title(term, name, &artists_of(album))?;
-            let artist = album["artists"][0]["uri"].as_str().unwrap_or("");
-            let uri = album["uri"].as_str()?;
-            Some((certain, uri.to_owned(), name.to_owned(), artist.to_owned()))
+            let certain = names_title(term, &album.name, &artists_of(album))?;
+            let artist = album.artists.first().and_then(|artist| artist.id.as_ref());
+            let artist = artist.map_or_else(String::new, |id| format!("spotify:artist:{id}"));
+            Some((certain, album.uri(), album.name.clone(), artist))
         })
         .collect();
     let artists = albums.iter().map(|(.., artist)| artist.clone());
@@ -529,16 +514,17 @@ fn names_title(term: &str, title: &str, artists: &[String]) -> Option<bool> {
 
 /// Return the highest fraction of matching query words and up to four
 /// playlists with that score. Match whole words so "jun" excludes "junko".
-fn playlists_about(page: &Value, term: &str) -> (f32, Vec<String>) {
-    let mut playlists: Vec<(f32, String)> = items(page, "playlists")
-        .filter_map(|playlist| {
-            let text = ["name", "description"].map(|key| playlist[key].as_str().unwrap_or(""));
+fn playlists_about(playlists: &[Playlist], term: &str) -> (f32, Vec<String>) {
+    let mut playlists: Vec<(f32, String)> = playlists
+        .iter()
+        .map(|playlist| {
+            let text = format!("{} {}", playlist.name, playlist.description);
             // Playlist descriptions contain HTML entities.
-            let text = text.join(" ").replace("&#x27;", "'").replace("&amp;", "&");
+            let text = text.replace("&#x27;", "'").replace("&amp;", "&");
             // Accept a possessive or plural form of the word.
             let apart = words(&text.replace(['\'', '’'], " "));
             let all: Vec<String> = words(&text).into_iter().chain(apart).collect();
-            Some((overlap(term, &all), playlist["id"].as_str()?.to_owned()))
+            (overlap(term, &all), playlist.id.clone())
         })
         .collect();
     let most = playlists
@@ -555,10 +541,10 @@ fn playlists_about(page: &Value, term: &str) -> (f32, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::{model::ArtistRef, spotify::records::Profile};
 
     #[test]
-    fn playlists_agree_when_several_songs_are_in_more_than_one() {
+    fn playlists_need_common_songs_to_be_used() {
         let list = |songs: &str| songs.split(' ').map(str::to_owned).collect::<Vec<_>>();
         assert!(share_songs(&[list("a b c d"), list("a b x"), list("c y")]));
         assert!(!share_songs(&[list("a b c d"), list("a b x"), list("y z")]));
@@ -569,14 +555,18 @@ mod tests {
 
     #[test]
     fn playlists_must_have_every_typed_word_unless_none_does() {
-        let playlist = |id: &str, name: &str, description: &str| json!({"id":id,"name":name,"description":description});
-        let page = json!({"playlists":{"items":[
+        let playlist = |id: &str, name: &str, description: &str| Playlist {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            ..Playlist::default()
+        };
+        let page = [
             playlist("radio", "Junko Tanaka Radio", ""),
             playlist("own", "JUN TANAKA", ""),
-            null,
             playlist("fan", "Albums", "from Jun&#x27;s lists (Tanaka)"),
             playlist("other", "Tanaka Zen", ""),
-        ]}});
+        ];
         let ids = |term| playlists_about(&page, term).1;
         assert_eq!(playlists_about(&page, "jun tanaka").0, 1.0);
         assert_eq!(playlists_about(&page, "jun quiet").0, 0.5);
@@ -584,7 +574,7 @@ mod tests {
         assert_eq!(ids("tanaka jun"), ["own", "fan"]);
         assert_eq!(ids("quiet"), ["radio", "own", "fan", "other"]);
         assert_eq!(playlists_about(&page, "quiet").0, 0.0);
-        assert!(playlists_about(&json!({}), "quiet").1.is_empty());
+        assert!(playlists_about(&[], "quiet").1.is_empty());
     }
 
     #[test]
@@ -619,16 +609,29 @@ mod tests {
 
     #[test]
     fn misspelled_artists_are_found() {
-        let artist = |name: &str| json!({"name": name, "uri": name});
-        let mut page = json!({"artists":{"items":[artist("Slowdive Tribute"), artist("Slowdive"), artist("Björk"), artist("Blondie")]}});
-        let some = |same, name: &str| Some((same, name.to_owned()));
+        let artist = |name: &str| Profile {
+            id: name.into(),
+            name: name.into(),
+        };
+        let artists = ["Slowdive Tribute", "Slowdive", "Björk", "Blondie"];
+        let mut page = SearchResults {
+            artists: artists.map(artist).into(),
+            ..SearchResults::default()
+        };
+        let some = |same, name: &str| Some((same, format!("spotify:artist:{name}")));
         assert_eq!(artist_called(&page, "slowdive"), some(true, "Slowdive"));
         assert_eq!(artist_called(&page, "bjork"), some(true, "Björk"));
         assert_eq!(artist_called(&page, "slodive"), some(false, "Slowdive"));
         assert_eq!(artist_called(&page, "slow"), None);
         assert_eq!(artist_called(&page, "blonde"), some(false, "Blondie"));
-        page["albums"] =
-            json!({"items":[{"name": "Blonde", "artists": [{"name": "Frank Ocean"}]}]});
+        page.albums = vec![Album {
+            name: "Blonde".into(),
+            artists: vec![ArtistRef {
+                id: None,
+                name: "Frank Ocean".into(),
+            }],
+            ..Album::default()
+        }];
         assert_eq!(artist_called(&page, "blonde"), None);
     }
 }

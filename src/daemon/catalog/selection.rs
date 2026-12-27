@@ -1,6 +1,10 @@
 //! Selection summaries avoid transferring every song through the MPD socket.
-use super::*;
-use std::collections::HashSet;
+use super::{Catalog, TrackInfo, find::prefer_local_tracks, insert_named, path_label};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 type Info = Vec<(String, String)>;
 const LIBRARY_PREFIX: &str = "rspc://library/";
@@ -12,11 +16,16 @@ pub(super) fn library_target(path: &str) -> Result<Option<(&str, String)>> {
     let (kind, rest) = path.split_once('/').context("missing library kind")?;
     ensure!(matches!(kind, "album" | "artist"), "unknown library kind");
     let encoded = rest.split('/').next().context("missing library name")?;
-    let name = url::form_urlencoded::parse(encoded.as_bytes())
-        .next()
-        .map(|(name, _)| name.into_owned())
-        .context("missing library name")?;
+    let name = decoded(encoded).context("missing library name")?;
     Ok(Some((kind, name)))
+}
+/// A name as one part of a path that rspc reads again.
+pub(super) fn encoded(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes()).collect()
+}
+pub(super) fn decoded(part: &str) -> Option<String> {
+    let (name, _) = url::form_urlencoded::parse(part.as_bytes()).next()?;
+    Some(name.into_owned())
 }
 
 fn count(label: &str, kind: &str, total: usize) -> Info {
@@ -69,10 +78,7 @@ fn songs<'a>(tracks: impl IntoIterator<Item = &'a TrackInfo>) -> Info {
 
 impl Catalog {
     pub async fn library_tracks(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
-        if self.demo {
-            return self.liked().await;
-        }
-        let album_tracks = async { self.album_tracks_many(&self.saved_albums().await?).await };
+        let album_tracks = async { self.songs_on(self.saved_albums().await?).await };
         let (liked, albums, local) = tokio::join!(self.liked(), album_tracks, self.local.all());
         let mut tracks = match (liked, albums) {
             (Ok(mut liked), Ok(albums)) => {
@@ -96,18 +102,14 @@ impl Catalog {
                 .as_ref()
                 .is_some_and(|uri| seen.insert(uri.clone()))
         });
-        Ok(prefer_local_tracks(
-            tracks,
-            local.map_or_else(|_| Vec::new(), |tracks| tracks.as_ref().clone()),
-        ))
+        let local = local.unwrap_or_default();
+        Ok(prefer_local_tracks(tracks, local.as_ref().clone()))
     }
 
     pub fn library_directories(kind: &str, names: Vec<String>) -> Vec<String> {
         let mut labels = BTreeMap::new();
         for name in names {
-            let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-            let label = name.replace(['\n', '\r', '\0'], " ").replace('/', "∕");
-            insert_named(&mut labels, label, encoded);
+            insert_named(&mut labels, path_label(&name), encoded(&name));
         }
         labels
             .into_iter()
@@ -152,11 +154,7 @@ impl Catalog {
                 } else {
                     "AlbumArtist"
                 };
-                Ok(songs(
-                    &self
-                        .find(&format!("({tag} == '{}')", escape(value)), false)
-                        .await?,
-                ))
+                Ok(songs(&self.find_tag(tag, value).await?))
             }
             "playlist" => Ok(songs(&self.playlist_tracks(value).await?)),
             "path" => self.path_info(value).await,
@@ -174,20 +172,13 @@ impl Catalog {
             if !visited.insert(path.clone()) {
                 continue;
             }
-            ensure!(visited.len() <= 100_000, "selection has too many folders");
+            ensure!(visited.len() <= 100_000, "too many folders at once");
             match path.as_str() {
                 "" | "/" => tracks.extend(self.library_tracks().await?),
                 "Albums" => {
-                    if self.demo {
-                        tracks.extend(self.liked().await?);
-                    } else {
-                        let spotify = self.album_tracks_many(&self.saved_albums().await?).await?;
-                        let local = self.local.all().await.ok();
-                        tracks.extend(prefer_local_tracks(
-                            spotify,
-                            local.map_or_else(Vec::new, |tracks| tracks.as_ref().clone()),
-                        ));
-                    }
+                    let spotify = self.songs_on(self.saved_albums().await?).await?;
+                    let local = self.local.all().await.unwrap_or_default();
+                    tracks.extend(prefer_local_tracks(spotify, local.as_ref().clone()));
                 }
                 "Artists" => pending.extend(
                     self.tags("Artist", "")
@@ -220,7 +211,7 @@ impl Catalog {
                 }
                 path => tracks.extend(self.resolve(path).await?),
             }
-            ensure!(tracks.len() <= 1_000_000, "selection has too many songs");
+            ensure!(tracks.len() <= 1_000_000, "too many songs at once");
         }
         Ok(tracks)
     }
@@ -267,6 +258,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spotify::Account;
 
     #[test]
     fn library_paths_keep_names_separate_from_display_labels() {
@@ -294,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn summaries_cover_virtual_folders_and_curator_profiles() {
-        let catalog = Arc::new(Catalog::new(true));
+        let catalog = Arc::new(Catalog::new(Account::demo(), None));
         for (kind, value, key, expected) in [
             ("path", "Liked Songs", "Songs", "3"),
             ("path", "Recently Played", "Songs", "3"),
@@ -308,13 +300,13 @@ mod tests {
                 "Public playlists",
                 "1",
             ),
-            ("path", "People/playlist/demo/Demo Mix", "Songs", "3"),
+            ("path", "People/playlist/demo1/Demo Mix", "Songs", "3"),
             ("playlist", "Demo Mix", "Songs", "3"),
             ("album", "Example Sessions", "Songs", "3"),
             ("albumartist", "The Example Ensemble", "Songs", "3"),
             ("artist", "The Example Ensemble", "Releases", "1"),
         ] {
-            let info: HashMap<_, _> = catalog
+            let info: BTreeMap<_, _> = catalog
                 .selection_info(kind, value)
                 .await
                 .unwrap()
@@ -330,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn recursive_selection_uses_virtual_paths() {
-        let catalog = Arc::new(Catalog::new(true));
+        let catalog = Arc::new(Catalog::new(Account::demo(), None));
         for path in [
             "Liked Songs",
             "Albums",

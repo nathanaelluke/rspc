@@ -1,30 +1,12 @@
+use super::command_error::CommandError;
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, path::Path};
 
-#[derive(Debug)]
-pub struct MissingQueueId(pub u32);
-impl std::fmt::Display for MissingQueueId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "no such queue ID: {}", self.0)
-    }
-}
-impl std::error::Error for MissingQueueId {}
-
-/// A well-formed argument with an invalid value. Clients receive it as an
-/// argument error.
-#[derive(Debug)]
-pub struct InvalidArgument(pub &'static str);
-impl std::fmt::Display for InvalidArgument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl std::error::Error for InvalidArgument {}
-
-pub const POSITION_OUT_OF_RANGE: InvalidArgument = InvalidArgument("queue position out of range");
-const RANGE_OUT_OF_BOUNDS: InvalidArgument = InvalidArgument("queue range out of bounds");
+pub const POSITION_OUT_OF_RANGE: CommandError =
+    CommandError::argument("queue position out of range");
+const RANGE_OUT_OF_BOUNDS: CommandError = CommandError::argument("queue range out of bounds");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -102,7 +84,7 @@ impl Queue {
         self.entries
             .iter()
             .position(|e| e.id == id)
-            .context(MissingQueueId(id))
+            .with_context(|| CommandError::not_found(format!("no such queue ID: {id}")))
     }
     pub fn cursor(&self) -> Option<usize> {
         self.current.and_then(|id| self.index(id).ok())
@@ -129,6 +111,10 @@ impl Queue {
         }
         false
     }
+    /// Where a command wants to put songs. Without a position, at the end.
+    pub fn position_or_end(&self, text: Option<&String>) -> Result<usize> {
+        text.map_or(Ok(self.entries.len()), |text| self.position(text))
+    }
     pub fn position(&self, text: &str) -> Result<usize> {
         self.position_excluding(text, 0..0)
     }
@@ -141,7 +127,7 @@ impl Queue {
         let current = self.cursor();
         ensure!(
             !current.is_some_and(|index| moving.contains(&index)),
-            InvalidArgument("cannot move the current song relative to itself")
+            CommandError::argument("cannot move the current song relative to itself")
         );
         let remaining = self.entries.len() - moving.len();
         let current = current.map(|index| {
@@ -215,7 +201,7 @@ impl Queue {
 mod tests {
     use super::*;
     fn track() -> TrackInfo {
-        super::super::catalog::demo_tracks().remove(0)
+        crate::spotify::demo::tracks().remove(0)
     }
     #[test]
     fn rejected_batches_do_not_change_the_queue_or_consume_ids() {

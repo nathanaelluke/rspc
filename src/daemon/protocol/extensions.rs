@@ -1,118 +1,82 @@
-//! Commands that only rspc has. The interface uses them for the Spotify library, GX
-//! and the setup.
-use super::*;
+//! What only rspc has: the interface uses it for the Spotify library and the
+//! launcher for the setup.
+use super::{arg, on_one_line, reply::json};
+use crate::{
+    daemon::{command_error::CommandError, engine::Engine},
+    spotify::{CollectionEdit, connection},
+};
+use anyhow::{Result, bail, ensure};
 
-pub(super) async fn run(
+/// The launcher compares the version, because a daemon keeps running during an
+/// upgrade.
+pub fn identity(engine: &Engine) -> String {
+    format!(
+        "name: rspc\nversion: {}\ndemo: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        u8::from(engine.catalog.account.is_demo())
+    )
+}
+
+pub async fn pair(engine: &Engine) -> Result<String> {
+    engine.prepare_audio().await?;
+    let device = engine.catalog.settings.lock().player.device_name.clone();
+    Ok(format!("device: {}\n", on_one_line(&device)))
+}
+
+pub async fn check_spotify(engine: &Engine) -> Result<String> {
+    ensure!(
+        !engine.catalog.account.is_demo(),
+        "The demo has no Spotify login"
+    );
+    connection::check_pairing().await?;
+    Ok(format!("catalog_auth: {}\n", connection::description()))
+}
+
+pub async fn artist_albums(engine: &Engine, args: &[String]) -> Result<String> {
+    let offset = arg(args, 2)?.parse()?;
+    let page = engine
+        .catalog
+        .artist_album_page(arg(args, 1)?, offset)
+        .await?;
+    json("album_page", &page)
+}
+
+pub async fn selection_info(engine: &Engine, args: &[String]) -> Result<String> {
+    let (kind, value) = (arg(args, 1)?, arg(args, 2)?);
+    let info = engine.catalog.selection_info(kind, value).await?;
+    json("selection_info", &info)
+}
+
+pub async fn library_items(engine: &Engine, args: &[String]) -> Result<String> {
+    let (kind, value) = (arg(args, 1)?, arg(args, 2)?);
+    let items = engine.catalog.library_items(kind, value).await?;
+    json("library_items", &items)
+}
+
+/// Like songs or not. Returns how many were added and removed.
+pub async fn edit_liked(
     engine: &Engine,
-    command: &str,
     args: &[String],
-) -> Result<Option<Vec<u8>>> {
-    let text = match command {
-        "rspc_library_add" | "rspc_library_remove" => {
-            let (count, label) = if command == "rspc_library_add" {
-                (engine.catalog.add_liked(&args[1..]).await?, "added")
-            } else {
-                (engine.catalog.remove_liked(&args[1..]).await?, "removed")
-            };
-            if count > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_{label}: {count}\n")
-        }
-        "rspc_library_toggle" => {
-            let (added, removed) = engine.catalog.toggle_liked(&args[1..]).await?;
-            if added + removed > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_added: {added}\nlibrary_removed: {removed}\n")
-        }
-        "rspc_library_items" => {
-            let items = engine
-                .catalog
-                .library_items(arg(args, 1)?, arg(args, 2)?)
-                .await?;
-            json("library_items", &items)?
-        }
-        "rspc_library_update" => {
-            let remove = match arg(args, 2)? {
-                "save" => false,
-                "remove" => true,
-                _ => bail!("Expected save or remove"),
-            };
-            let count = engine
-                .catalog
-                .update_saved_item(arg(args, 1)?, remove)
-                .await?;
-            if count > 0 {
-                engine.changed(vec!["database"]);
-            }
-            format!("library_updated: {count}\n")
-        }
-        "rspc_selection_info" => {
-            let info = engine
-                .catalog
-                .selection_info(arg(args, 1)?, arg(args, 2)?)
-                .await?;
-            json("selection_info", &info)?
-        }
-        "rspc_artist_albums" => {
-            let page = engine
-                .catalog
-                .artist_album_page(arg(args, 1)?, arg(args, 2)?.parse()?)
-                .await?;
-            json("album_page", &page)?
-        }
-        "rspc_gx" => {
-            engine.gx_wanted();
-            format!("gx: {}\n", engine.gx.session_json())
-        }
-        "rspc_gx_stars" => format!("gx_stars: {}\n", engine.gx.stars()),
-        "rspc_gx_set" => {
-            engine.gx_set(arg(args, 1)?, arg(args, 2)?)?;
-            String::new()
-        }
-        "rspc_gx_add" => {
-            let count = args.get(1).map(|count| count.parse()).transpose()?;
-            engine.gx_add(count).await?;
-            String::new()
-        }
-        "rspc_gx_endless" => {
-            engine.gx_endless(arg(args, 1)? == "1").await;
-            String::new()
-        }
-        "rspc_gx_play" => {
-            engine
-                .gx_play(arg(args, 1)?, args.get(2).map_or("", String::as_str))
-                .await?;
-            String::new()
-        }
-        "rspc_gx_reload" => {
-            engine.gx_reload();
-            String::new()
-        }
-        "rspc_diagnostics" => engine.diagnostics().await,
-        "rspc_pair" => {
-            let reply = engine.prepare_audio().await?;
-            let device = engine.catalog.settings.lock().player.device_name.clone();
-            format!("{reply}device: {}\n", clean(&device))
-        }
-        "rspc_login" => engine.login_spotify().await?,
-        "rspc_check_spotify" => {
-            ensure!(
-                !engine.catalog.demo,
-                "Spotify login is unavailable in demo mode"
-            );
-            crate::spotify::connection::check_pairing().await?;
-            format!(
-                "catalog_auth: {}\n",
-                crate::spotify::connection::description()
-            )
-        }
-        "rspc_identity" => format!(
-            "name: rspc\nengine: rspc\nfrontend: rspc-ui\ndemo: {}\n",
-            u8::from(engine.catalog.demo)
-        ),
-        _ => return Ok(None),
+    edit: CollectionEdit,
+) -> Result<(usize, usize)> {
+    let changes = engine.catalog.edit_liked(&args[1..], edit).await?;
+    if changes != (0, 0) {
+        engine.changed(vec!["database"]);
+    }
+    Ok(changes)
+}
+
+/// Save an album, follow an artist, or undo that.
+pub async fn update_saved(engine: &Engine, args: &[String]) -> Result<String> {
+    let remove = match arg(args, 2)? {
+        "save" => false,
+        "remove" => true,
+        _ => bail!(CommandError::argument("expected save or remove")),
     };
-    Ok(Some(text.into_bytes()))
+    let uri = arg(args, 1)?;
+    let count = engine.catalog.update_saved_item(uri, remove).await?;
+    if count > 0 {
+        engine.changed(vec!["database"]);
+    }
+    Ok(format!("library_updated: {count}\n"))
 }

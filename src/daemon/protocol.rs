@@ -1,172 +1,22 @@
 //! MPD protocol server for the shared queue.
+mod commands;
+mod connection;
 mod extensions;
 mod library;
 mod playback;
 mod playlists;
 mod queue;
+mod reply;
 mod server;
 
-use super::{
-    engine::Engine,
-    filter,
-    queue::{Entry, InvalidArgument, MissingQueueId, Queue},
-};
-use crate::playback::Backend;
-use anyhow::{Context, Result, bail, ensure};
-use std::{collections::HashMap, fmt::Write as _, sync::Arc};
-use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-    sync::watch,
-};
+use super::{command_error::CommandError, engine::Engine, gx, queue::Queue};
+use crate::spotify::CollectionEdit;
+use anyhow::{Context, Result, ensure};
+use commands::Command;
+pub use connection::serve;
+use reply::fields;
+pub use reply::{on_one_line, song};
 
-#[derive(Debug)]
-struct UnknownCommand(String);
-impl std::fmt::Display for UnknownCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "unsupported command '{}' for the Spotify backend",
-            self.0
-        )
-    }
-}
-impl std::error::Error for UnknownCommand {}
-
-#[derive(Debug)]
-struct MissingArtwork;
-impl std::fmt::Display for MissingArtwork {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("track has no album artwork")
-    }
-}
-impl std::error::Error for MissingArtwork {}
-
-fn failure(command: &str, index: usize, error: &anyhow::Error) -> String {
-    let code = if error.is::<UnknownCommand>() {
-        5
-    } else if error.is::<MissingQueueId>() || error.is::<MissingArtwork>() {
-        50
-    } else if error.is::<InvalidArgument>()
-        || error.is::<std::num::ParseIntError>()
-        || error.is::<std::num::ParseFloatError>()
-    {
-        2
-    } else {
-        52
-    };
-    format!(
-        "ACK [{code}@{index}] {{{command}}} {}\n",
-        clean(&format!("{error:#}"))
-    )
-}
-
-fn unparsable(index: usize, error: &anyhow::Error) -> String {
-    format!("ACK [2@{index}] {{}} {}\n", clean(&error.to_string()))
-}
-
-const COMMANDS: &[&str] = &[
-    "rspc_identity",
-    "rspc_artist_albums",
-    "rspc_selection_info",
-    "rspc_library_add",
-    "rspc_library_remove",
-    "rspc_library_toggle",
-    "rspc_library_items",
-    "rspc_library_update",
-    "rspc_gx",
-    "rspc_gx_stars",
-    "rspc_gx_set",
-    "rspc_gx_add",
-    "rspc_gx_endless",
-    "rspc_gx_play",
-    "rspc_gx_reload",
-    "rspc_diagnostics",
-    "rspc_pair",
-    "rspc_login",
-    "rspc_check_spotify",
-    "ping",
-    "password",
-    "close",
-    "commands",
-    "notcommands",
-    "binarylimit",
-    "tagtypes",
-    "stringnormalization",
-    "status",
-    "stats",
-    "currentsong",
-    "playlistinfo",
-    "playlistid",
-    "plchanges",
-    "plchangesposid",
-    "add",
-    "addid",
-    "clear",
-    "delete",
-    "deleteid",
-    "move",
-    "moveid",
-    "swap",
-    "swapid",
-    "shuffle",
-    "play",
-    "playid",
-    "pause",
-    "stop",
-    "next",
-    "previous",
-    "seek",
-    "seekid",
-    "seekcur",
-    "setvol",
-    "volume",
-    "getvol",
-    "repeat",
-    "random",
-    "single",
-    "consume",
-    "crossfade",
-    "idle",
-    "noidle",
-    "list",
-    "find",
-    "search",
-    "findadd",
-    "searchadd",
-    "lsinfo",
-    "listall",
-    "listallinfo",
-    "listfiles",
-    "listplaylists",
-    "listplaylist",
-    "listplaylistinfo",
-    "load",
-    "playlistadd",
-    "playlistdelete",
-    "playlistmove",
-    "playlistclear",
-    "save",
-    "rename",
-    "rm",
-    "albumart",
-    "readpicture",
-    "outputs",
-    "decoders",
-    "getpartitions",
-    "listpartitions",
-    "partition",
-    "clearerror",
-    "update",
-    "rescan",
-    "config",
-    "urlhandlers",
-    "channels",
-];
-
-const MAX_COMMAND_BYTES: usize = 65_536;
-const MAX_COMMAND_LIST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_COMMAND_LIST_LENGTH: usize = 10_000;
 const MIN_BINARY_LIMIT: usize = 64;
 const MAX_BINARY_LIMIT: usize = 8_400_896;
 
@@ -184,103 +34,222 @@ impl ClientState {
     }
 
     async fn execute(&mut self, engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
-        if arg(args, 0)? == "binarylimit" {
-            if args.len() != 2 {
-                return Err(InvalidArgument("expected one binary limit").into());
-            }
-            let limit = args[1].parse::<usize>()?;
-            if !(MIN_BINARY_LIMIT..=MAX_BINARY_LIMIT).contains(&limit) {
-                return Err(InvalidArgument("binary limit out of range").into());
-            }
-            self.binary_limit = limit;
-            return Ok(Vec::new());
+        let command = Command::parse(arg(args, 0)?)?;
+        if matches!(command, Command::AlbumArt | Command::ReadPicture) {
+            return library::artwork(engine, args, self.binary_limit).await;
         }
-        if args[0] == "stringnormalization" {
-            return self.string_normalization(&args[1..]);
+        self.execute_text(engine, command, args)
+            .await
+            .map(String::into_bytes)
+    }
+
+    async fn execute_text(
+        &mut self,
+        engine: &Engine,
+        command: Command,
+        args: &[String],
+    ) -> Result<String> {
+        match command {
+            Command::AlbumArt | Command::ReadPicture => unreachable!("they send binary data"),
+            Command::BinaryLimit => return self.set_binary_limit(args).map(|()| String::new()),
+            Command::StringNormalization => return self.string_normalization(&args[1..]),
+            Command::Find | Command::Search | Command::FindAdd | Command::SearchAdd => {
+                return library::find(engine, command, args, self.ignore_diacritics).await;
+            }
+
+            Command::Ping | Command::Password | Command::NoIdle => {}
+            Command::NotCommands | Command::Channels | Command::UrlHandlers => {}
+            Command::Commands => return Ok(fields("command: ", Command::NAMES)),
+            Command::TagTypes => return Ok(server::tag_types(args)),
+            Command::Config => return Ok("music_directory: /rspc\n".into()),
+            Command::Outputs => return Ok(server::OUTPUTS.into()),
+            Command::Decoders => return server::decoders(engine).await,
+            Command::ListPartitions | Command::GetPartitions => {
+                return Ok("partition: default\n".into());
+            }
+            Command::Partition => {
+                ensure!(arg(args, 1)? == "default", "rspc has only one partition");
+            }
+            Command::Shutdown => {
+                anyhow::bail!("rspc_shutdown cannot be part of a command list")
+            }
+            Command::Close | Command::Idle => {
+                return Err(CommandError::unknown_command(&args[0]).into());
+            }
+
+            Command::Status => return Ok(playback::status(engine).await),
+            Command::CurrentSong => return Ok(playback::current_song(engine).await),
+            Command::GetVol => {
+                return Ok(format!("volume: {}\n", engine.playback().await.volume));
+            }
+            Command::ClearError => engine.clear_error().await,
+            Command::Play if args.len() == 1 => engine.pause(Some(false)).await?,
+            Command::Play => engine.play(arg(args, 1)?.parse()?).await?,
+            Command::PlayId => engine.play_id(arg(args, 1)?.parse()?).await?,
+            Command::Pause => playback::pause(engine, args).await?,
+            Command::Stop => engine.stop().await,
+            Command::Next => engine.next(false).await?,
+            Command::Previous => engine.next(true).await?,
+            Command::Seek => {
+                let position = arg(args, 1)?.parse()?;
+                let seconds = arg(args, 2)?.parse()?;
+                engine.seek_position(position, seconds).await?;
+            }
+            Command::SeekId => {
+                let id = arg(args, 1)?.parse()?;
+                let seconds = arg(args, 2)?.parse()?;
+                engine.seek_id(id, seconds).await?;
+            }
+            Command::SeekCur => {
+                let time = arg(args, 1)?;
+                let relative = time.starts_with(['+', '-']);
+                engine.seek(time.parse()?, relative).await?;
+            }
+            Command::SetVol => engine.volume(arg(args, 1)?.parse()?, false).await,
+            Command::Volume => engine.volume(arg(args, 1)?.parse()?, true).await,
+            Command::Repeat | Command::Random | Command::Single | Command::Consume => {
+                playback::set_mode(engine, command, arg(args, 1)?).await?;
+            }
+            Command::Crossfade => {
+                let seconds: u32 = arg(args, 1)?.parse()?;
+                engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
+            }
+
+            Command::Stats => return Ok(queue::stats(engine).await),
+            Command::PlaylistInfo | Command::PlaylistId => {
+                return queue::songs(engine, command, args).await;
+            }
+            Command::PlChanges => return Ok(queue::all_songs(engine).await),
+            Command::PlChangesPosId => return Ok(queue::all_ids(engine).await),
+            Command::Add => {
+                queue::add(engine, args).await?;
+            }
+            Command::AddId => return queue::add_id(engine, args).await,
+            Command::Clear => engine.clear_queue().await,
+            Command::Delete => queue::delete(engine, args, false).await?,
+            Command::DeleteId => queue::delete(engine, args, true).await?,
+            Command::Move => queue::move_songs(engine, args, false).await?,
+            Command::MoveId => queue::move_songs(engine, args, true).await?,
+            Command::Swap => queue::swap(engine, args, false).await?,
+            Command::SwapId => queue::swap(engine, args, true).await?,
+            Command::Shuffle => queue::shuffle(engine, args).await?,
+
+            Command::List => return library::tags(engine, args).await,
+            Command::LsInfo | Command::ListFiles | Command::ListAll | Command::ListAllInfo => {
+                return library::browse(engine, command, args).await;
+            }
+            Command::Update | Command::Rescan => {
+                return Ok(library::update(engine, &args[0]).await);
+            }
+
+            Command::ListPlaylists => return playlists::names(engine).await,
+            Command::ListPlaylist => {
+                let tracks = engine.catalog.playlist_tracks(arg(args, 1)?).await?;
+                let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
+                return Ok(fields("file: ", uris));
+            }
+            Command::ListPlaylistInfo => return playlists::songs(engine, args).await,
+            Command::Load => playlists::load(engine, args).await?,
+            Command::PlaylistAdd
+            | Command::PlaylistDelete
+            | Command::PlaylistMove
+            | Command::PlaylistClear
+            | Command::Save
+            | Command::Rename
+            | Command::Rm => playlists::edit(engine, command, args).await?,
+
+            Command::Identity => return Ok(extensions::identity(engine)),
+            Command::Diagnostics => return Ok(engine.diagnostics().await),
+            Command::Pair => return extensions::pair(engine).await,
+            Command::Login => return engine.login_spotify().await,
+            Command::CheckSpotify => return extensions::check_spotify(engine).await,
+            Command::ArtistAlbums => return extensions::artist_albums(engine, args).await,
+            Command::SelectionInfo => return extensions::selection_info(engine, args).await,
+            Command::LibraryAdd => {
+                let (added, _) = extensions::edit_liked(engine, args, CollectionEdit::Add).await?;
+                return Ok(format!("library_added: {added}\n"));
+            }
+            Command::LibraryRemove => {
+                let edit = CollectionEdit::Remove;
+                let (_, removed) = extensions::edit_liked(engine, args, edit).await?;
+                return Ok(format!("library_removed: {removed}\n"));
+            }
+            Command::LibraryToggle => {
+                let edit = CollectionEdit::Toggle;
+                let (added, removed) = extensions::edit_liked(engine, args, edit).await?;
+                return Ok(format!(
+                    "library_added: {added}\nlibrary_removed: {removed}\n"
+                ));
+            }
+            Command::LibraryItems => return extensions::library_items(engine, args).await,
+            Command::LibraryUpdate => return extensions::update_saved(engine, args).await,
+            Command::Gx => {
+                engine.gx.request_map();
+                return Ok(format!("gx: {}\n", engine.gx.session_json()));
+            }
+            Command::GxStars => return Ok(format!("gx_stars: {}\n", engine.gx.stars())),
+            Command::GxSet => engine.gx.set(arg(args, 1)?, arg(args, 2)?)?,
+            Command::GxAdd => {
+                let count = args.get(1).map(|count| count.parse()).transpose()?;
+                gx::Session::new(engine).add(count).await?;
+            }
+            Command::GxEndless => {
+                let on = arg(args, 1)? == "1";
+                gx::Session::new(engine).set_endless(on).await;
+            }
+            Command::GxPlay => {
+                let region = args.get(2).map_or("", String::as_str);
+                gx::Session::new(engine)
+                    .play_from(arg(args, 1)?, region)
+                    .await?;
+            }
+            Command::GxReload => engine.gx.reload(),
         }
-        execute_command(engine, args, self).await
+        Ok(String::new())
+    }
+
+    fn set_binary_limit(&mut self, args: &[String]) -> Result<()> {
+        let [_, limit] = args else {
+            return Err(CommandError::argument("expected one binary limit").into());
+        };
+        let limit = limit.parse::<usize>()?;
+        ensure!(
+            (MIN_BINARY_LIMIT..=MAX_BINARY_LIMIT).contains(&limit),
+            CommandError::argument("binary limit out of range")
+        );
+        self.binary_limit = limit;
+        Ok(())
     }
 
     /// Which differences between letters a search ignores.
-    fn string_normalization(&mut self, args: &[String]) -> Result<Vec<u8>> {
+    fn string_normalization(&mut self, args: &[String]) -> Result<String> {
         const NAME: &str = "strip_diacritics";
         let Some((action, names)) = args.split_first() else {
             let enabled = self.ignore_diacritics.then_some(NAME);
-            return Ok(fields("stringnormalization: ", enabled).into_bytes());
+            return Ok(fields("stringnormalization: ", enabled));
         };
         let enable = match action.as_str() {
-            "available" => return Ok(fields("stringnormalization: ", [NAME]).into_bytes()),
+            "available" => return Ok(fields("stringnormalization: ", [NAME])),
             "all" | "enable" => true,
             "clear" | "disable" => false,
-            _ => return Err(InvalidArgument("unknown sub command").into()),
+            _ => return Err(CommandError::argument("unknown sub command").into()),
         };
         if matches!(action.as_str(), "enable" | "disable")
             && (names.is_empty() || names.iter().any(|name| name != NAME))
         {
-            return Err(InvalidArgument("unknown string normalization").into());
+            return Err(CommandError::argument("unknown string normalization").into());
         }
         self.ignore_diacritics = enable;
-        Ok(Vec::new())
+        Ok(String::new())
     }
 }
 
-/// MPD's own binary limit cannot be set as low as a client may ask.
-fn limit_binary_response(reply: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
-    let mut start = 0;
-    while let Some(end) = reply[start..].iter().position(|&byte| byte == b'\n') {
-        let end = start + end;
-        if let Some(length) = reply[start..end].strip_prefix(b"binary: ") {
-            let length = std::str::from_utf8(length)?.parse::<usize>()?;
-            let data = &reply[end + 1..];
-            ensure!(
-                length.checked_add(1) == Some(data.len()) && data.last() == Some(&b'\n'),
-                "invalid binary response"
-            );
-            if length <= limit {
-                return Ok(reply);
-            }
-            let mut limited = reply[..start].to_vec();
-            limited.extend_from_slice(format!("binary: {limit}\n").as_bytes());
-            limited.extend_from_slice(&data[..limit]);
-            limited.push(b'\n');
-            return Ok(limited);
-        }
-        start = end + 1;
-    }
-    Ok(reply)
+#[cfg(test)]
+pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
+    ClientState::new().execute(engine, args).await
 }
 
-struct CommandList {
-    separators: bool,
-    bytes: usize,
-    /// A line that cannot be parsed fails only when its turn comes.
-    commands: Vec<Result<Vec<String>>>,
-}
-
-impl CommandList {
-    fn push(&mut self, args: Result<Vec<String>>, bytes: usize) -> Result<()> {
-        ensure!(
-            self.commands.len() < MAX_COMMAND_LIST_LENGTH
-                && self.bytes + bytes <= MAX_COMMAND_LIST_BYTES,
-            "command list too large"
-        );
-        self.bytes += bytes;
-        self.commands.push(args);
-        Ok(())
-    }
-}
-
-/// Read one line. Returns false at the end of the stream, where an unfinished
-/// line must not run: `delete 1` may have been the start of `delete 12`.
-async fn read_command(read: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<bool> {
-    // Keep partial bytes in `line` when an idle event cancels the read. Limit
-    // the read itself so a missing newline cannot grow the buffer indefinitely.
-    let remaining = MAX_COMMAND_BYTES.saturating_sub(line.len()) + 1;
-    read.take(remaining as u64).read_until(b'\n', line).await?;
-    ensure!(line.len() <= MAX_COMMAND_BYTES, "command too long");
-    Ok(line.ends_with(b"\n"))
-}
-
+/// Split a command into its arguments, which can be quoted.
 pub fn words(line: &str) -> Result<Vec<String>> {
     let mut result = Vec::new();
     let mut chars = line.trim().chars().peekable();
@@ -315,91 +284,10 @@ pub fn words(line: &str) -> Result<Vec<String>> {
     }
     Ok(result)
 }
-pub fn clean(value: &str) -> String {
-    value.replace(['\n', '\r', '\0'], " ")
-}
-fn append_field(reply: &mut String, prefix: &str, value: &str) {
-    reply.push_str(prefix);
-    let mut start = 0;
-    for (i, byte) in value.bytes().enumerate() {
-        if matches!(byte, b'\n' | b'\r' | 0) {
-            // These single-byte characters are always UTF-8 boundaries.
-            reply.push_str(&value[start..i]);
-            reply.push(' ');
-            start = i + 1;
-        }
-    }
-    reply.push_str(&value[start..]);
-    reply.push('\n');
-}
-
-fn fields(prefix: &str, values: impl IntoIterator<Item = impl AsRef<str>>) -> String {
-    let mut reply = String::new();
-    for value in values {
-        append_field(&mut reply, prefix, value.as_ref());
-    }
-    reply
-}
-
-pub fn song(entry: &Entry, position: Option<usize>) -> String {
-    let mut reply = String::with_capacity(256);
-    append_song(&mut reply, entry, position);
-    reply
-}
-
-/// Encode directly into the shared response buffer, including for large queues.
-fn append_song(s: &mut String, entry: &Entry, position: Option<usize>) {
-    let t = &entry.track;
-    append_field(s, "file: ", t.uri.as_deref().unwrap_or_default());
-    let date = t.release_date.as_deref().unwrap_or_default();
-    // An empty tag would count as known and hide what a theme shows instead.
-    for (field, value) in [
-        ("Title: ", &*t.name),
-        ("Album: ", &t.album),
-        ("Date: ", date),
-    ] {
-        if !value.is_empty() {
-            append_field(s, field, value);
-        }
-    }
-    if t.track_number > 0 {
-        writeln!(s, "Track: {}", t.track_number).unwrap();
-    }
-    writeln!(
-        s,
-        "Time: {}\nduration: {:.3}",
-        t.duration_ms / 1000,
-        t.duration_ms as f64 / 1000.0
-    )
-    .unwrap();
-    if t.disc_number > 0 {
-        writeln!(s, "Disc: {}", t.disc_number).unwrap();
-    }
-    for artist in &t.artists {
-        append_field(s, "Artist: ", artist);
-    }
-    if let Some(added_at) = t.added_at {
-        writeln!(s, "Added: {}", added_at.to_rfc3339()).unwrap();
-    }
-    for genre in &t.genres {
-        append_field(s, "Genre: ", genre);
-    }
-    for artist in t.album_artists() {
-        append_field(s, "AlbumArtist: ", artist);
-    }
-    for (tag, value) in &t.tags {
-        if !tag.is_empty() && !tag.contains(['\n', '\r', '\0', ':']) {
-            append_field(s, &format!("{tag}: "), value);
-        }
-    }
-    if let Some(position) = position {
-        writeln!(s, "Pos: {position}\nId: {}", entry.id).unwrap();
-    }
-}
 fn arg(args: &[String], n: usize) -> Result<&str> {
     args.get(n)
         .map(String::as_str)
-        .context(InvalidArgument("missing command argument"))
+        .context(CommandError::argument("missing command argument"))
 }
 fn range(text: &str, len: usize) -> Result<(usize, usize)> {
     if let Some((start, end)) = text.split_once(':') {
@@ -411,7 +299,7 @@ fn range(text: &str, len: usize) -> Result<(usize, usize)> {
         let start: usize = text.parse()?;
         let end = start
             .checked_add(1)
-            .context(InvalidArgument("queue position is too large"))?;
+            .context(CommandError::argument("queue position is too large"))?;
         Ok((start, end))
     }
 }
@@ -432,236 +320,6 @@ fn queue_range(queue: &Queue, text: &str, by_id: bool) -> Result<(usize, usize)>
         range(text, queue.entries.len())
     }
 }
-async fn list_songs(engine: &Engine, tracks: Vec<crate::model::TrackInfo>) -> Vec<u8> {
-    let tracks = engine.catalog.remember(tracks).await;
-    let mut reply = String::with_capacity(tracks.len().min(4096) * 256);
-    for track in tracks {
-        append_song(&mut reply, &Entry { id: 0, track }, None);
-    }
-    reply.into_bytes()
-}
 
-#[cfg(test)]
-pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
-    ClientState::new().execute(engine, args).await
-}
-
-/// A reply with a single field that holds JSON.
-fn json(name: &str, value: &impl serde::Serialize) -> Result<String> {
-    Ok(format!("{name}: {}\n", serde_json::to_string(value)?))
-}
-
-async fn execute_command(
-    engine: &Engine,
-    args: &[String],
-    client: &ClientState,
-) -> Result<Vec<u8>> {
-    let command = arg(args, 0)?;
-    if let Some(reply) = playback::run(engine, command, args).await? {
-        return Ok(reply);
-    }
-    if let Some(reply) = queue::run(engine, command, args).await? {
-        return Ok(reply);
-    }
-    if let Some(reply) = playlists::run(engine, command, args).await? {
-        return Ok(reply);
-    }
-    if let Some(reply) = library::run(engine, command, args, client).await? {
-        return Ok(reply);
-    }
-    if let Some(reply) = extensions::run(engine, command, args).await? {
-        return Ok(reply);
-    }
-    if let Some(reply) = server::run(engine, command, args).await? {
-        return Ok(reply);
-    }
-    Err(UnknownCommand(command.to_owned()).into())
-}
-
-/// Run `idle`: wait for a change that the client asked about, or for `noidle`.
-/// Returns false at the end of the stream.
-async fn idle(
-    read: &mut (impl AsyncBufRead + Unpin),
-    write: &mut (impl AsyncWriteExt + Unpin),
-    events: &mut Events,
-    line: &mut Vec<u8>,
-    subsystems: &[String],
-) -> Result<bool> {
-    loop {
-        let changed = events.news(subsystems);
-        if !changed.is_empty() {
-            write
-                .write_all(fields("changed: ", changed).as_bytes())
-                .await?;
-            write.write_all(b"OK\n").await?;
-            return Ok(true);
-        }
-        tokio::select! {
-            result = events.latest.changed() => {
-                if result.is_err() {
-                    return Ok(false);
-                }
-            }
-            complete = read_command(read, line) => {
-                if !complete? {
-                    return Ok(false);
-                }
-                let cancel = std::str::from_utf8(line)?.trim() == "noidle";
-                line.clear();
-                let reply: &[u8] = if cancel {
-                    b"OK\n"
-                } else {
-                    b"ACK [2@0] {idle} expected noidle\n"
-                };
-                write.write_all(reply).await?;
-                return Ok(true);
-            }
-        }
-    }
-}
-
-/// How often each subsystem has changed, and what the client knows of it.
-struct Events {
-    latest: watch::Receiver<HashMap<&'static str, u64>>,
-    seen: HashMap<&'static str, u64>,
-}
-impl Events {
-    fn new(engine: &Engine) -> Self {
-        let mut latest = engine.events.subscribe();
-        let seen = latest.borrow_and_update().clone();
-        Self { latest, seen }
-    }
-    /// The changes since the last call. Without names, all but rspc's own, as
-    /// other clients may not accept unknown ones.
-    fn news(&mut self, names: &[String]) -> Vec<&'static str> {
-        let latest = self.latest.borrow_and_update();
-        let mut changed = Vec::new();
-        for (name, count) in latest.iter() {
-            let wanted = if names.is_empty() {
-                !name.starts_with("rspc_")
-            } else {
-                names.iter().any(|wanted| wanted == name)
-            };
-            if wanted && self.seen.insert(name, *count).unwrap_or(0) != *count {
-                changed.push(*name);
-            }
-        }
-        changed
-    }
-}
-
-/// Run the commands of a list until one fails. Returns false if the client closed
-/// the connection.
-async fn run_list(
-    list: CommandList,
-    client: &mut ClientState,
-    engine: &Engine,
-    write: &mut (impl AsyncWriteExt + Unpin),
-) -> Result<bool> {
-    for (index, args) in list.commands.iter().enumerate() {
-        let args = match args {
-            Ok(args) => args,
-            Err(error) => {
-                write.write_all(unparsable(index, error).as_bytes()).await?;
-                return Ok(true);
-            }
-        };
-        if args[0] == "close" {
-            return Ok(false);
-        }
-        match client.execute(engine, args).await {
-            Ok(reply) => {
-                write.write_all(&reply).await?;
-                if list.separators {
-                    write.write_all(b"list_OK\n").await?;
-                }
-            }
-            Err(error) => {
-                let reply = failure(&args[0], index, &error);
-                write.write_all(reply.as_bytes()).await?;
-                return Ok(true);
-            }
-        }
-    }
-    write.write_all(b"OK\n").await?;
-    Ok(true)
-}
-
-pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
-    write.write_all(b"OK MPD 0.24.0\n").await?;
-    let mut pending: Option<CommandList> = None;
-    let mut client = ClientState::new();
-    let mut events = Events::new(&engine);
-    // Shared with the idle wait so a cancelled read keeps any partial command.
-    let mut line = Vec::new();
-    loop {
-        if !read_command(&mut read, &mut line).await? {
-            return Ok(());
-        }
-        let command_bytes = line.len();
-        let args = words(std::str::from_utf8(&line)?);
-        line.clear();
-        let args = match args {
-            Ok(a) if !a.is_empty() => a,
-            Ok(_) => continue,
-            Err(e) => {
-                match &mut pending {
-                    Some(list) => list.push(Err(e), command_bytes)?,
-                    None => write.write_all(unparsable(0, &e).as_bytes()).await?,
-                }
-                continue;
-            }
-        };
-        let cmd = args[0].as_str();
-        if cmd == "close" && pending.is_none() {
-            return Ok(());
-        }
-        // An event may have completed idle before its cancellation arrives.
-        // MPD ignores noidle in that case; another OK would desynchronize the frontend.
-        if cmd == "noidle" && pending.is_none() {
-            continue;
-        }
-        if cmd == "rspc_shutdown" && pending.is_none() {
-            write.write_all(b"OK\n").await?;
-            engine.shutdown.send_replace(true);
-            return Ok(());
-        }
-        if cmd == "command_list_begin" || cmd == "command_list_ok_begin" {
-            ensure!(pending.is_none(), "nested command list");
-            pending = Some(CommandList {
-                separators: cmd == "command_list_ok_begin",
-                bytes: 0,
-                commands: Vec::new(),
-            });
-            continue;
-        }
-        if cmd == "command_list_end" {
-            let list = pending.take().context("no active command list")?;
-            if !run_list(list, &mut client, &engine, &mut write).await? {
-                return Ok(());
-            }
-            continue;
-        }
-        if let Some(list) = &mut pending {
-            list.push(Ok(args), command_bytes)?;
-            continue;
-        }
-        if cmd == "idle" {
-            if !idle(&mut read, &mut write, &mut events, &mut line, &args[1..]).await? {
-                return Ok(());
-            }
-            continue;
-        }
-        match client.execute(&engine, &args).await {
-            Ok(reply) => {
-                write.write_all(&reply).await?;
-                write.write_all(b"OK\n").await?;
-            }
-            Err(e) => write.write_all(failure(cmd, 0, &e).as_bytes()).await?,
-        }
-    }
-}
 #[cfg(test)]
 mod tests;

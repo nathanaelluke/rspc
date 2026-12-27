@@ -56,7 +56,7 @@ fn install_copies_both_binaries_and_preserves_config() -> Result<()> {
         let file = install.prefix().join("bin").join(name);
         assert!(!file.is_symlink());
         assert_eq!(
-            xtask::capture(&mut Command::new(file), 1024)?,
+            Command::new(file).output()?.stdout,
             format!("{name} test\n").as_bytes()
         );
     }
@@ -136,7 +136,6 @@ fn checkout_private_files_are_not_packaged() -> Result<()> {
     fs::create_dir_all(checkout.join("scripts"))?;
     fs::create_dir_all(checkout.join("config/themes"))?;
     fs::create_dir_all(checkout.join("assets"))?;
-    fs::create_dir_all(checkout.join("packaging"))?;
     for name in [
         "README.md",
         "assets/screenshot.png",
@@ -144,7 +143,6 @@ fn checkout_private_files_are_not_packaged() -> Result<()> {
         "LICENSE-MIT",
         "LICENSE-BSD-3-Clause",
         "LICENSE-librespot",
-        "packaging/LICENSE-GPL-3.0",
         "scripts/install.sh",
         "config/config.ron",
         "config/themes/default.ron",
@@ -190,14 +188,13 @@ fn release_archive_contains_only_player_executables() -> Result<()> {
         &output,
     )?;
     let file = fs::read_dir(&output)?.next().unwrap()?.path();
-    let listing = xtask::capture(Command::new("tar").arg("-tzf").arg(&file), 64 * 1024)?;
+    let listing = Command::new("tar").arg("-tzf").arg(&file).output()?.stdout;
     let listing = String::from_utf8(listing)?;
     assert!(listing.contains("/bin/rspc\n"));
     assert!(listing.contains("/bin/rspc-ui\n"));
     assert!(!listing.lines().any(|line| line.ends_with("/soloist")));
     assert!(listing.contains("/share/doc/rspc/NOTICE"));
     assert!(listing.contains("/share/licenses/rspc/LICENSE-THIRD-PARTY"));
-    assert!(listing.contains("/share/licenses/rspc/LICENSE-GPL-3.0"));
     Ok(())
 }
 
@@ -211,7 +208,7 @@ fn artifacts(path: &Path, version: &str) -> Result<()> {
 
 fn cask(version: &str, assets: &Path) -> Result<String> {
     let output = assets.join("casks");
-    release::cask(&xtask::root(), version, assets, &output)?;
+    release::cask(&xtask::root(), version, assets, None, &output)?;
     let name = release::cask_name(version);
     Ok(fs::read_to_string(output.join(format!("{name}.rb")))?)
 }
@@ -224,10 +221,30 @@ fn the_cask_has_the_checksum_of_every_archive() -> Result<()> {
     assert!(cask.starts_with("cask \"rspc\" do\n  version \"0.2.0\"\n"));
     assert!(!cask.contains("conflicts_with"));
     assert!(!cask.contains("@x86_64") && !cask.contains("@aarch64"));
+    assert!(cask.contains(
+        "/nathanaelluke/rspc/releases/download/v0.2.0/rspc-#{version}-aarch64-apple-darwin.tar.gz"
+    ));
     for target in release::TARGETS {
         let archive = tmp.path().join(format!("rspc-0.2.0-{target}.tar.gz"));
         assert!(cask.contains(&release::digest(&archive)?));
     }
+    Ok(())
+}
+
+#[test]
+fn the_cask_can_install_archives_from_this_machine() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    artifacts(tmp.path(), "0.2.0")?;
+    release::cask(
+        &xtask::root(),
+        "0.2.0",
+        tmp.path(),
+        Some("file:///dist"),
+        tmp.path(),
+    )?;
+    let cask = fs::read_to_string(tmp.path().join("rspc.rb"))?;
+    assert_eq!(cask.matches("url \"file:///dist/rspc-").count(), 3);
+    assert!(!cask.contains("releases/download"));
     Ok(())
 }
 

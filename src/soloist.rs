@@ -1,4 +1,5 @@
 //! Spotify's official Soloist player, controlled over one persistent local socket.
+mod connection;
 pub(crate) mod discovery;
 mod process;
 mod state;
@@ -8,7 +9,7 @@ use crate::{
     playback::{AudioEvent, AudioUpdate},
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures::{SinkExt, StreamExt};
+use connection::{Connection, Request, Socket};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use state::{Ahead, Phase, State, Status};
@@ -23,12 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::TcpStream,
     process::{Child, Command},
     sync::{Notify, mpsc, oneshot},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a pause may go unnoticed before Soloist is asked for its state.
 const PAUSE_UNCONFIRMED: Duration = Duration::from_millis(400);
@@ -38,14 +36,6 @@ const DROPPED: Duration = Duration::from_secs(2);
 /// Spotify restores its own volume shortly after a player becomes active.
 /// Changes after this time are made by the user.
 const VOLUME_REPLACED: Duration = Duration::from_secs(3);
-fn frame(value: &Value) -> Message {
-    Message::Text(value.to_string().into())
-}
-struct Request {
-    value: Value,
-    deadline: Instant,
-    done: oneshot::Sender<Result<()>>,
-}
 /// The state shared with the task that reads the socket.
 #[derive(Default)]
 struct Shared {
@@ -154,8 +144,8 @@ pub(crate) async fn version(executable: &Path) -> Result<String> {
             .output(),
     )
     .await
-    .context("Soloist did not report its version")??;
-    ensure!(output.status.success(), "Cannot query Soloist's version");
+    .context("Soloist does not start")??;
+    ensure!(output.status.success(), "Soloist does not start");
     parse_version(std::str::from_utf8(&output.stdout)?)
         .context("Cannot identify the installed Soloist version")
 }
@@ -291,7 +281,7 @@ impl Soloist {
         let executable = binary();
         ensure!(
             executable.is_file(),
-            "Soloist is missing; install spotify-soloist-bin (AUR), spotify-soloist (Homebrew cask), or use the rspc Nix package. See README.md for source installs."
+            "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is."
         );
         let key = api_key()?;
         let data = crate::paths::state().join("soloist");
@@ -347,7 +337,7 @@ impl Soloist {
                     );
                 }
                 bail!(
-                    "Soloist exited with {status}; check {} (exit 10 means update required)",
+                    "Soloist stopped with {status}; see {}. Status 10 means that it needs an update",
                     log_path.display()
                 );
             }
@@ -371,7 +361,7 @@ impl Soloist {
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(12),
-                "Soloist local API did not become ready; see soloist.log"
+                "Soloist takes too long to start; see soloist.log"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
@@ -404,14 +394,15 @@ impl Soloist {
     ) -> Self {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel(32);
-        let task = tokio::spawn(Self::pump(
+        let connection = Connection {
             epoch,
             socket,
             endpoint,
-            rx,
-            Arc::clone(&shared),
+            shared: Arc::clone(&shared),
             events,
-        ));
+            pending: VecDeque::new(),
+        };
+        let task = tokio::spawn(connection.run(rx));
         Self {
             tx,
             shared,
@@ -424,163 +415,6 @@ impl Soloist {
     #[cfg(test)]
     pub(crate) fn test_connection(socket: Socket, tx: mpsc::UnboundedSender<AudioUpdate>) -> Self {
         Self::from_socket(1, socket, None, None, tx)
-    }
-    async fn pump(
-        epoch: u64,
-        mut socket: Socket,
-        endpoint: Option<String>,
-        mut rx: mpsc::Receiver<Request>,
-        shared: Arc<Shared>,
-        events: mpsc::UnboundedSender<AudioUpdate>,
-    ) {
-        let mut pending: VecDeque<Request> = VecDeque::new();
-        let mut check = tokio::time::interval(Duration::from_secs(1));
-        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let deadline = pending.iter().map(|request| request.deadline).min();
-            let failure = tokio::select! {
-                            request = rx.recv() => {
-                                let Some(request) = request else { break };
-                                if request.done.is_closed() || request.deadline <= Instant::now() {
-                                    let _ = request.done.send(Err(anyhow::anyhow!("Soloist command expired before dispatch")));
-                                    continue;
-                                }
-                                match tokio::time::timeout_at(request.deadline.into(), socket.send(frame(&request.value))).await {
-                                    Ok(Ok(())) => {
-                                        // Its answer is a snapshot instead of a result.
-                                        if request.value["command"] == "get_state" {
-                                            let _ = request.done.send(Ok(()));
-                                        } else {
-                                            pending.push_back(request);
-                                        }
-                                        None
-                                    }
-                                    _ => {
-                                        let reason = "Soloist command could not be sent";
-                                        let _ = request.done.send(Err(anyhow::anyhow!(reason)));
-                                        Some(reason)
-                                    }
-                                }
-                            }
-                            message = socket.next() => match message {
-                                Some(Ok(Message::Text(text))) => {
-                                    let mut failure = None;
-                                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                                        match value["type"].as_str() {
-                                            Some("command_result") => {
-                                                let command = value["command"].as_str();
-                                                let index = pending.iter().position(|request| request.value["command"].as_str() == command);
-                                                if let Some(request) = index.and_then(|index| pending.remove(index)) {
-                                                    let _ = request.done.send(Ok(()));
-                                                }
-                                            }
-                                            Some("error") => {
-                                                let message = value["message"].as_str().unwrap_or("command failed");
-                                                if let Some(request) = pending.pop_front() {
-                                                    let _ = request.done.send(Err(anyhow::anyhow!("Soloist: {message}")));
-                                                } else {
-                                                    let _ = events.send(AudioUpdate::spotify(epoch, AudioEvent::Error(message.into())));
-                                                }
-                                            }
-                                            _ => {
-                                                let refresh = (value["type"] == "auth_state" && value["logged_in"] == true)
-                                                    || (value["type"] == "device_changed" && value["is_active"] == true);
-                                                let (updates, replaced) = shared.update(|state| {
-                                                    match state.replaced_volume(&value) {
-                                                        Some(volume) => (Vec::new(), Some(volume)),
-                                                        None => (state.event(&value), None),
-                                                    }
-                                                });
-                                                for update in updates {
-                                                    let _ = events.send(AudioUpdate::spotify(epoch, update));
-                                                }
-                                                if let Some(volume) = replaced
-                                                    && Self::write(&mut socket, "set_volume", json!({"volume":volume})).await.is_err()
-                                                {
-                                                    failure = Some("Soloist volume could not be restored");
-                                                }
-                                                // Granular login/device events may omit track metadata.
-                                                if refresh && Self::request_state(&mut socket).await.is_err() {
-                                                    failure = Some("Soloist state refresh failed");
-                                                }
-                                            }
-                                        }
-                                    }
-                                    failure
-                                }
-                                Some(Ok(Message::Ping(data))) => {
-                                    match tokio::time::timeout(COMMAND_TIMEOUT, socket.send(Message::Pong(data))).await {
-                                        Ok(Ok(())) => None,
-                                        _ => Some("Soloist ping response failed"),
-                                    }
-                                }
-                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Some("Soloist disconnected"),
-                                _ => None,
-                            },
-                            _ = async {
-                                match deadline {
-                                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                                    None => std::future::pending().await,
-                                }
-                            } => Some("Soloist did not acknowledge command"),
-                            _ = check.tick() => {
-            let near_end = shared.state.lock().is_near_end();
-                                if near_end && Self::request_state(&mut socket).await.is_err() {
-                                    Some("Soloist state refresh failed")
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-            let Some(reason) = failure else { continue };
-            // Results identify only the command name. Once an acknowledgement is
-            // late, reconnect before accepting another result for that command.
-            for request in pending.drain(..) {
-                let _ = request
-                    .done
-                    .send(Err(anyhow::anyhow!("{reason}; retry command")));
-            }
-            match Self::reconnect(endpoint.as_deref()).await {
-                Some(connection) => socket = connection,
-                None => {
-                    shared.close();
-                    let _ = events.send(AudioUpdate::spotify(
-                        epoch,
-                        AudioEvent::Error(
-                            "Soloist disconnected; retry play to restart the player".into(),
-                        ),
-                    ));
-                    break;
-                }
-            }
-        }
-    }
-
-    async fn request_state(socket: &mut Socket) -> Result<()> {
-        Self::write(socket, "get_state", json!({})).await
-    }
-    /// Send a command from the reader itself, without waiting for its result.
-    async fn write(socket: &mut Socket, command: &str, mut fields: Value) -> Result<()> {
-        fields["type"] = json!("command");
-        fields["command"] = json!(command);
-        tokio::time::timeout(COMMAND_TIMEOUT, socket.send(frame(&fields))).await??;
-        Ok(())
-    }
-
-    async fn reconnect(endpoint: Option<&str>) -> Option<Socket> {
-        let endpoint = endpoint?;
-        for delay in [100, 300, 1000] {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            if let Ok(Ok((socket, _))) = tokio::time::timeout(
-                Duration::from_secs(1),
-                tokio_tungstenite::connect_async(endpoint),
-            )
-            .await
-            {
-                return Some(socket);
-            }
-        }
-        None
     }
     pub async fn shutdown(&self) {
         let child = self.child.lock().take();
@@ -622,10 +456,7 @@ impl Soloist {
         Ok(request)
     }
     fn ensure_logged_in(&self) -> Result<()> {
-        ensure!(
-            self.logged_in(),
-            "Spotify audio is not authorized; run rspc login"
-        );
+        ensure!(self.logged_in(), "Spotify is not signed in; run rspc login");
         Ok(())
     }
     async fn send(&self, command: &str, extra: Value) -> Result<()> {
@@ -645,11 +476,11 @@ impl Soloist {
             self.tx
                 .send(request)
                 .await
-                .context("Soloist command channel closed")?;
+                .context("Soloist is not running")?;
             reply.await.context("Soloist disconnected")?
         })
         .await
-        .context("Soloist did not acknowledge command")?
+        .context("Soloist does not react")?
     }
     pub async fn load(&self, uri: &str, volume: Option<u8>) -> Result<()> {
         let (request, duration, active) = {
@@ -826,7 +657,7 @@ impl Soloist {
         {
             ensure!(
                 !self.invalid() && Instant::now() < deadline,
-                "Spotify did not pause before switching to local playback"
+                "Spotify did not pause, so the local song did not start"
             );
             // A player that was not playing yet has nothing to report after
             // the pause, and a song may start in spite of it.

@@ -1,14 +1,13 @@
-//! One Pathfinder response serves all result categories for a search window.
+//! One reply holds the results of all categories.
 use super::super::{
     client::Client,
-    request::{self, Window, parameter},
+    reads::{Search, SearchFor},
+    records::{Playlist, SearchResults},
+    request,
 };
-use super::{
-    entities,
-    records::{self, Page, Podcast, Release},
-};
+use super::entities;
 use librespot_core::error::ErrorKind;
-use librespot_metadata::{Album, Show};
+use librespot_metadata::{Album, Artist};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -29,7 +28,6 @@ const HASHES: &[&str] = &[
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct Key {
     term: String,
-    offset: usize,
     limit: usize,
 }
 type Response = Arc<Mutex<Option<(Instant, Arc<Value>)>>>;
@@ -39,7 +37,8 @@ pub struct SearchCache {
     hash: AtomicUsize,
 }
 
-fn normalized(input: &str) -> String {
+/// Spotify no longer understands fields such as `artist:`.
+fn without_field_names(input: &str) -> String {
     input
         .split_whitespace()
         .map(|word| {
@@ -70,7 +69,7 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
     }
     let variables = json!({
         "searchTerm": key.term,
-        "offset": key.offset,
+        "offset": 0,
         "limit": key.limit,
         "numberOfTopResults": 5,
         "includeAudiobooks": false,
@@ -108,100 +107,67 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
             })
         });
         if !retired {
-            anyhow::bail!("Spotify search returned an invalid response");
+            anyhow::bail!("Spotify's answer to the search makes no sense to rspc");
         }
     }
     anyhow::bail!("Spotify's search query has changed; update rspc")
 }
-fn ids(section: &Value, pointer: &str) -> Vec<String> {
-    section["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            row.pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
+fn items(section: &Value) -> impl Iterator<Item = &Value> {
+    section["items"].as_array().into_iter().flatten()
 }
-fn playlist(item: &Value) -> Option<Value> {
-    let uri = item["uri"].as_str()?;
-    let id = uri.strip_prefix("spotify:playlist:")?;
-    let owner = &item["ownerV2"]["data"];
-    let owner_id = owner["username"].as_str().unwrap_or_default();
-    let images: Vec<Value> = item["images"]["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|image| image["sources"].get(0))
-        .cloned()
-        .collect();
-    Some(
-        json!({"id":id,"uri":uri,"name":item["name"],"description":item["description"],"images":images,"owner":{"id":owner_id,"display_name":owner["name"].as_str().unwrap_or(owner_id)},"items":{"total":0}}),
-    )
+fn uris(section: &Value, pointer: &str) -> Vec<String> {
+    let uri = |row: &Value| Some(row.pointer(pointer)?.as_str()?.to_owned());
+    items(section).filter_map(uri).collect()
 }
-pub async fn search(client: &Client, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let term = normalized(parameter(query, "q").unwrap_or_default());
+fn playlist(row: &Value) -> Option<Playlist> {
+    let row = &row["data"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    Some(Playlist {
+        id: row["uri"]
+            .as_str()?
+            .strip_prefix("spotify:playlist:")?
+            .into(),
+        name: text(&row["name"]),
+        description: text(&row["description"]),
+        owner: text(&row["ownerV2"]["data"]["username"]),
+        collaborative: false,
+    })
+}
+pub async fn search(client: &Client, search: &Search) -> anyhow::Result<SearchResults> {
+    let term = without_field_names(&search.text);
     anyhow::ensure!(!term.is_empty(), "Search text is empty");
-    let requested: Vec<_> = parameter(query, "type")
-        .unwrap_or("track")
-        .split(',')
-        .collect();
-    anyhow::ensure!(
-        requested
-            .iter()
-            .all(|kind| matches!(*kind, "track" | "album" | "artist" | "playlist" | "show")),
-        "Unsupported search category"
-    );
-    let mut window = Window::query(query, 20);
-    window.limit = window.limit.min(50);
-    let result = response(
-        client,
-        &Key {
-            term,
-            offset: window.offset,
-            limit: window.limit,
-        },
-    )
-    .await?;
-    let mut answer = serde_json::Map::new();
-    for kind in requested {
-        let (key, section, pointer) = match kind {
-            "track" => ("tracks", "tracksV2", "/item/data/uri"),
-            "album" => ("albums", "albumsV2", "/data/uri"),
-            "artist" => ("artists", "artists", "/data/uri"),
-            "playlist" => ("playlists", "playlists", "/data/uri"),
-            _ => ("shows", "podcasts", "/data/uri"),
-        };
-        let section = &result[section];
-        let uris = ids(section, pointer);
-        let rows = match kind {
-            "track" => super::full_tracks(client, &uris).await?,
-            "artist" => super::full_artists(client, &uris).await?,
-            "album" => entities::many::<Album>(client, &uris)
-                .await?
-                .into_iter()
-                .flatten()
-                .map(|album| records::value(Release::from(album.as_ref())))
-                .collect(),
-            "show" => entities::many::<Show>(client, &uris)
-                .await?
-                .into_iter()
-                .flatten()
-                .map(|show| records::value(Podcast::from(show.as_ref())))
-                .collect(),
-            _ => section["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| playlist(&row["data"]))
-                .collect(),
-        };
-        let total = section["totalCount"].as_u64().unwrap_or(0) as usize;
-        answer.insert(key.into(), records::value(Page::new(rows, window, total)));
+    let limit = search.limit.clamp(1, 50);
+    let found = response(client, &Key { term, limit }).await?;
+    let everything = search.kind == SearchFor::Everything;
+    let mut results = SearchResults::default();
+    if everything || search.kind == SearchFor::Tracks {
+        let uris = uris(&found["tracksV2"], "/item/data/uri");
+        results.tracks = super::tracks(client, &uris).await?;
     }
-    Ok(Value::Object(answer))
+    if everything || search.kind == SearchFor::Playlists {
+        results.playlists = items(&found["playlists"]).filter_map(playlist).collect();
+    }
+    if everything {
+        let (albums, artists) = (
+            uris(&found["albumsV2"], "/data/uri"),
+            uris(&found["artists"], "/data/uri"),
+        );
+        let (albums, artists) = tokio::try_join!(
+            entities::many::<Album>(client, &albums),
+            entities::many::<Artist>(client, &artists)
+        )?;
+        results.albums = albums
+            .iter()
+            .flatten()
+            .map(|album| album.as_ref().into())
+            .collect();
+        results.artists = artists
+            .iter()
+            .flatten()
+            .map(|artist| artist.as_ref().into())
+            .collect();
+    }
+    Ok(results)
 }
 #[cfg(test)]
 mod tests {
@@ -209,11 +175,11 @@ mod tests {
     #[test]
     fn only_known_field_filters_are_removed() {
         assert_eq!(
-            normalized(r#"track:"A Song" artist:"Someone""#),
+            without_field_names(r#"track:"A Song" artist:"Someone""#),
             "A Song Someone"
         );
         assert_eq!(
-            normalized("isrc:EXAMPLE other:value"),
+            without_field_names("isrc:EXAMPLE other:value"),
             "EXAMPLE other:value"
         );
     }

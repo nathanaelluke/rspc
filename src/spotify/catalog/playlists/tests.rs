@@ -30,14 +30,6 @@ fn folder_rules_apply_to_decoded_paths_and_descendants() {
     assert_eq!(visible(&list, &rules), [0, 7]);
 }
 #[test]
-fn local_track_names_and_duration_are_decoded_without_overflow() {
-    let value = local("spotify:local:An+Artist:Some%3AAlbum:A%2BB:18446744073709551615");
-    assert_eq!(value["artists"][0]["name"], "An Artist");
-    assert_eq!(value["name"], "A+B");
-    assert_eq!(value["album"]["name"], "Some:Album");
-    assert_eq!(value["duration_ms"], u64::MAX);
-}
-#[test]
 fn forbidden_playlists_do_not_shift_folders() {
     let mut list = SelectedListContent::new();
     list.contents = MessageField::some(librespot_protocol::playlist4_external::ListItems {

@@ -1,4 +1,6 @@
-use super::*;
+use super::{connection::frame, *};
+use futures::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
 
 #[test]
 fn packaged_player_precedes_a_legacy_install() {
@@ -400,7 +402,7 @@ fn partial_updates_keep_the_duration() {
     );
 }
 #[test]
-fn setup_snapshots_do_not_take_over() {
+fn setup_snapshots_do_not_change_playback() {
     let mut state = playing();
     state.reserve("spotify:track:a", 8);
     state.phase = Phase::Reserved;
@@ -722,7 +724,7 @@ fn recommendations_do_not_take_over_the_queue() {
 }
 
 #[test]
-fn a_recommendation_that_comes_early_is_the_end_of_the_song() {
+fn early_recommendation_ends_the_song() {
     // After a seek, the next song may be here before the new position is.
     let upcoming = |source: &str| {
         json!({"type":"queue_changed","previous":[],"upcoming":[
@@ -753,7 +755,7 @@ fn a_recommendation_that_comes_early_is_the_end_of_the_song() {
 }
 
 #[test]
-fn an_idle_player_close_to_the_end_is_done() {
+fn idle_player_near_the_end_counts_as_finished() {
     for (position, status, done) in [
         (298_000, "idle", true),
         (291_000, "idle", true),
@@ -773,7 +775,7 @@ fn an_idle_player_close_to_the_end_is_done() {
 }
 
 #[test]
-fn only_a_player_that_stays_idle_has_dropped_the_song() {
+fn song_is_dropped_only_after_staying_idle() {
     let mut state = playing();
     state.reserve("spotify:track:b", 8);
     let later = |state: &mut State| state.at = Instant::now().checked_sub(DROPPED);
@@ -792,7 +794,7 @@ fn only_a_player_that_stays_idle_has_dropped_the_song() {
 }
 
 #[tokio::test]
-async fn a_dropped_song_is_asked_for_once_more() {
+async fn dropped_song_is_requested_once_more() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

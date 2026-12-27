@@ -3,3 +3,4 @@ mod daemon;
 mod live_spotify;
 mod mixed_sources;
 mod support;
+mod terminal;

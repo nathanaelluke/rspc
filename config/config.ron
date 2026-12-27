@@ -10,7 +10,7 @@
     enable_lyrics_index: false,
     enable_lyrics_hot_reload: false,
     spotify: (
-        exclude_folders: ["archive"],
+        exclude_folders: [],
         exclude_playlists: [],
     ),
     tabs: [

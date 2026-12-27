@@ -27,30 +27,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: 2
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
-        if: runner.os == 'Linux'
-      - name: Install Linux test MPD
-        if: runner.os == 'Linux'
-        run: |
-          player=$(nix build '.#mpd^out' --no-link --print-out-paths --max-jobs 1 --cores 1)
-          echo "$player/bin" >> "$GITHUB_PATH"
-          "$player/bin/mpd" --version
-      - name: Install macOS build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          brew install pkgconf openssl@3 mpd
-          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup
       # Distributions ship OpenSSL 3 or 4, so the Linux builds bring their own.
       - name: Link OpenSSL statically
         if: runner.os == 'Linux'
@@ -60,18 +42,14 @@ jobs:
             echo "OPENSSL_INCLUDE_DIR=/usr/include"
             echo "OPENSSL_LIB_DIR=/usr/lib/$(gcc -print-multiarch)"
           } >> "$GITHUB_ENV"
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
       - name: Check tag and build
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
-          cargo build --release --locked -j2 -p rspc -p rspc-ui
-          cargo test --locked -j2 --workspace --lib
-          cargo test --locked -j2 --workspace --bins --test '*' -- --test-threads=1
+          cargo build --release --locked -p rspc -p rspc-ui
+          cargo test --locked --workspace --lib
+          cargo test --locked --workspace --bins --test '*' -- --test-threads=1
           version=$(target/debug/xtask version)
           test -s "release-notes/v$version.md"
           if [ "$RELEASE_REF_TYPE" = tag ] && [ "$RELEASE_TAG" != "v$version" ]; then
@@ -127,10 +105,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          OPENSSL_DIR=$(brew --prefix openssl@3) cargo run --locked -p xtask -- cask --artifacts dist --output casks
+          cargo run --locked -p xtask -- cask --artifacts dist --output casks
           (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS)
           cp casks/*.rb dist/
       - name: Test generated cask on Apple Silicon
+        # The archives are not public yet, so it installs them from this machine.
         run: |
           tap="$RUNNER_TEMP/rspc-tap"
           mkdir -p "$tap/Casks"
@@ -143,19 +122,7 @@ jobs:
           brew tap nathanaelluke/rspc-release-test "$tap"
           tap="$(brew --repository nathanaelluke/rspc-release-test)"
           brew style --cask "nathanaelluke/rspc-release-test/$cask"
-          # Exercise the exact release archive before its download URL is public.
-          python3 - "$tap/Casks/$cask.rb" "$PWD/dist" <<'PY'
-          import pathlib, re, sys
-          cask = pathlib.Path(sys.argv[1])
-          text = cask.read_text()
-          version = re.search(r'^  version "([^"]+)"', text, re.M).group(1)
-          text = re.sub(
-              r'url "https://github.com/nathanaelluke/rspc/releases/download/[^/]+/(rspc-[^"]+)"',
-              lambda match: 'url "' + (pathlib.Path(sys.argv[2]) / match.group(1).replace('#{version}', version)).as_uri() + '"',
-              text,
-          )
-          cask.write_text(text)
-          PY
+          cargo run --locked -p xtask -- cask --artifacts dist --output "$tap/Casks" --downloads "file://$PWD/dist"
           brew install --cask "nathanaelluke/rspc-release-test/$cask"
           rspc --version
           rspc-ui version

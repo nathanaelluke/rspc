@@ -43,7 +43,6 @@ unicase = "2.8.1"
 serde_path_to_error = "0.1.20"
 serde_json = "1.0.147"
 rand = "0.9.2"
-ansi_colours = "1"
 thiserror = "2.0.17"
 parking_lot = { version = "0.12.5", features = [] }
 unicode-segmentation = "1.12.0"

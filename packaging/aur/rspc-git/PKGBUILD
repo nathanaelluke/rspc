@@ -31,7 +31,7 @@ pkgver() {
 build() {
   cd "$srcdir/rspc"
   export CARGO_HOME="$srcdir/cargo-home"
-  cargo build --release --frozen -j1 -p rspc -p rspc-ui
+  cargo build --release --frozen -p rspc -p rspc-ui
 }
 
 package() {

@@ -1,9 +1,12 @@
 //! Cover images survive navigation and daemon restarts without growing the cache indefinitely.
-use super::*;
+use super::{Catalog, bounded::Bounded, views::Gate};
+use crate::{hash::sha256, paths::write_private_file_atomic};
+use anyhow::{Result, ensure};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    sync::Arc,
+    time::SystemTime,
 };
 
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -12,96 +15,67 @@ const MAX_MEMORY_IMAGES: usize = 64;
 const MAX_DISK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DISK_FILES: usize = 512;
 
-#[derive(Default)]
-pub(super) struct Memory {
-    entries: HashMap<String, (Instant, Arc<Vec<u8>>)>,
-    bytes: usize,
-}
-
-impl Memory {
-    fn get(&mut self, uri: &str) -> Option<Arc<Vec<u8>>> {
-        let (used, data) = self.entries.get_mut(uri)?;
-        *used = Instant::now();
-        Some(Arc::clone(data))
-    }
-
-    fn insert(&mut self, uri: String, data: Arc<Vec<u8>>, limit: usize) {
-        if data.len() > limit {
-            return;
-        }
-        if let Some((_, old)) = self.entries.remove(&uri) {
-            self.bytes -= old.len();
-        }
-        while self.bytes + data.len() > limit || self.entries.len() >= MAX_MEMORY_IMAGES {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(uri, _)| uri.clone())
-            else {
-                return;
-            };
-            let (_, old) = self.entries.remove(&oldest).unwrap();
-            self.bytes -= old.len();
-        }
-        self.bytes += data.len();
-        self.entries.insert(uri, (Instant::now(), data));
-    }
+pub(super) type Covers = Bounded<String, Arc<Vec<u8>>>;
+pub(super) fn covers() -> Covers {
+    Bounded::new(MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES)
 }
 
 impl Catalog {
-    pub(super) fn artwork_file(&self, uri: &str) -> PathBuf {
-        self.disk_root
-            .join("artwork")
-            .join(self.disk(uri).with_extension("bin").file_name().unwrap())
+    pub(super) fn artwork_file(&self, uri: &str) -> Option<PathBuf> {
+        let name = format!("{}.bin", sha256(uri.as_bytes()));
+        Some(self.replies.directory()?.join("artwork").join(name))
+    }
+    async fn cover_in_memory(&self, uri: &str) -> Option<Arc<Vec<u8>>> {
+        let mut covers = self.artwork.lock().await;
+        covers.get(&uri.to_owned()).map(|cover| Arc::clone(cover))
     }
 
     pub async fn artwork(self: &Arc<Self>, uri: &str) -> Result<Arc<Vec<u8>>> {
         let url = url::Url::parse(uri)?;
         ensure!(url.scheme() == "https", "artwork must use HTTPS");
-        if let Some(data) = self.artwork.lock().await.get(uri) {
-            return Ok(data);
+        if let Some(cover) = self.cover_in_memory(uri).await {
+            return Ok(cover);
         }
-        let gate = self.request_gate(&format!("artwork:{uri}")).await;
+        let gate = self.gates.get(Gate::Artwork(uri.to_owned())).await;
         let _guard = gate.lock().await;
-        if let Some(data) = self.artwork.lock().await.get(uri) {
-            return Ok(data);
+        if let Some(cover) = self.cover_in_memory(uri).await {
+            return Ok(cover);
         }
         let file = self.artwork_file(uri);
-        let cached = tokio::task::spawn_blocking({
+        let cached = {
             let file = file.clone();
-            move || read_cached(&file)
-        })
-        .await?;
-        let data = match cached {
-            Some(data) => Arc::new(data),
+            tokio::task::spawn_blocking(move || read_cached(&file?)).await?
+        };
+        let cover = match cached {
+            Some(cover) => Arc::new(cover),
             None => {
-                let _foreground = background::ForegroundRequest::new(&self.foreground);
-                let _permit = self.request_permit().await?;
-                let response = crate::spotify::http()
-                    .get(url)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                let data = Arc::new(artwork_bytes(response).await?);
-                let stored = Arc::clone(&data);
-                let _writes = self.disk_writes.lock().await;
-                let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    crate::paths::write_private_file_atomic(&file, stored.as_slice())?;
-                    trim_disk(file.parent().unwrap(), MAX_DISK_BYTES, MAX_DISK_FILES)
-                })
-                .await?;
-                if let Err(error) = result {
-                    log::debug!("could not persist artwork: {error}");
+                let cover = Arc::new(self.download(url).await?);
+                if let Some(file) = file {
+                    self.save_cover(file, Arc::clone(&cover)).await?;
                 }
-                data
+                cover
             }
         };
-        self.artwork
-            .lock()
-            .await
-            .insert(uri.to_owned(), Arc::clone(&data), MAX_MEMORY_BYTES);
-        Ok(data)
+        let mut covers = self.artwork.lock().await;
+        covers.insert(uri.to_owned(), Arc::clone(&cover), cover.len());
+        Ok(cover)
+    }
+    async fn download(&self, url: url::Url) -> Result<Vec<u8>> {
+        let _foreground = self.pace.foreground();
+        let _permit = self.pace.permit().await?;
+        let response = crate::spotify::http().get(url).send().await?;
+        artwork_bytes(response.error_for_status()?).await
+    }
+    async fn save_cover(&self, file: PathBuf, cover: Arc<Vec<u8>>) -> Result<()> {
+        let _writing = self.replies.writing.lock().await;
+        let save = move || -> Result<()> {
+            write_private_file_atomic(&file, cover.as_slice())?;
+            trim_disk(file.parent().unwrap(), MAX_DISK_BYTES, MAX_DISK_FILES)
+        };
+        if let Err(error) = tokio::task::spawn_blocking(save).await? {
+            log::debug!("could not save a cover: {error}");
+        }
+        Ok(())
     }
 }
 
@@ -163,36 +137,23 @@ async fn artwork_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn covers_load_from_disk_after_restart_without_network_access() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::new(false);
-        catalog.disk_root = dir.path().to_owned();
+        let account = crate::spotify::Account::spotify(None);
+        let catalog = Arc::new(Catalog::new(account, Some(dir.path().into())));
         let uri = "https://unreachable.invalid/cover";
-        crate::paths::write_private_file_atomic(&catalog.artwork_file(uri), b"cached cover")
-            .unwrap();
-        let catalog = Arc::new(catalog);
+        let file = catalog.artwork_file(uri).unwrap();
+        write_private_file_atomic(&file, b"cached cover").unwrap();
         let data = tokio::time::timeout(Duration::from_millis(100), catalog.artwork(uri))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(data.as_slice(), b"cached cover");
-        std::fs::remove_file(catalog.artwork_file(uri)).unwrap();
+        std::fs::remove_file(file).unwrap();
         assert!(Arc::ptr_eq(&data, &catalog.artwork(uri).await.unwrap()));
-    }
-
-    #[test]
-    fn memory_eviction_keeps_recent_covers() {
-        let mut cache = Memory::default();
-        cache.insert("first".into(), Arc::new(vec![1; 4]), 8);
-        cache.insert("second".into(), Arc::new(vec![2; 4]), 8);
-        let first = cache.get("first").unwrap();
-        cache.insert("third".into(), Arc::new(vec![3; 4]), 8);
-        assert!(cache.get("second").is_none());
-        assert!(Arc::ptr_eq(&first, &cache.get("first").unwrap()));
-        assert!(cache.get("third").is_some());
-        assert_eq!(cache.bytes, 8);
     }
 
     #[test]

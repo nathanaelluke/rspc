@@ -1,39 +1,114 @@
-use super::*;
-use crate::{model::LibraryItem, spotify::CollectionEdit};
-use std::collections::HashSet;
+//! What the user saved on Spotify, and changing it.
+use super::{Catalog, TrackInfo, check_id, selection, views::KnownAlbum};
+use crate::{
+    model::LibraryItem,
+    spotify::{
+        CollectionEdit,
+        reads::{AlbumById, FollowedArtists, PAGE_SIZE, Resource, SavedAlbums, SongList, Tracks},
+        records::{Album, Profile},
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures::{StreamExt, TryStreamExt, stream};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 impl Catalog {
-    pub(super) async fn refresh_library<'a>(
-        self: &Arc<Self>,
-        resource: &str,
-        removed: Option<impl Iterator<Item = &'a str>>,
-    ) -> Result<()> {
-        self.invalidate_resource(resource)
-            .await
-            .context("Updated Spotify, but could not refresh the local library cache")?;
-        if let Some(removed) = removed {
-            let mut dates = self.library_added.lock().await;
-            for uri in removed {
-                dates.remove(uri);
-            }
-        }
-        self.content_revision.fetch_add(1, Ordering::Relaxed);
-        self.tag_cache.lock().await.clear();
-        Ok(())
+    pub async fn liked(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
+        Ok(self.songs(&SongList::Liked).await?.as_ref().clone())
+    }
+    pub async fn recent(&self) -> Vec<TrackInfo> {
+        self.remember(self.account.recent()).await
+    }
+    pub async fn saved_albums(self: &Arc<Self>) -> Result<Vec<Album>> {
+        let albums = self.all(SavedAlbums).await?;
+        let dates = albums
+            .iter()
+            .filter_map(|album| Some((album.uri(), album.added_at?)));
+        self.views.set_added("spotify:album:", dates).await;
+        self.know_albums(albums.clone()).await;
+        Ok(albums)
+    }
+    pub(super) async fn saved_albums_by(self: &Arc<Self>, artist: &str) -> Result<Vec<Album>> {
+        let mut albums = self.saved_albums().await?;
+        albums.retain(|album| {
+            let mut artists = album.artists.iter();
+            artists.any(|credit| credit.name.eq_ignore_ascii_case(artist))
+        });
+        Ok(albums)
+    }
+    /// The artists that the user follows, by name.
+    pub async fn artists(self: &Arc<Self>) -> Result<Vec<Profile>> {
+        let mut artists = self.all(FollowedArtists).await?;
+        // Pages can overlap if the list changed between them.
+        let mut known = HashSet::new();
+        artists.retain(|artist| known.insert(artist.id.clone()));
+        artists.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(artists)
     }
 
-    pub async fn add_liked(self: &Arc<Self>, uris: &[String]) -> Result<usize> {
-        let (added, _) = self.update_liked(uris, CollectionEdit::Add).await?;
-        Ok(added)
+    pub async fn album_tracks(self: &Arc<Self>, id: &str) -> Result<Vec<TrackInfo>> {
+        let known = |album: &KnownAlbum| album.track_uris.clone();
+        let uris = self.views.albums.lock().await.get(id).map(known);
+        let uris = match uris {
+            Some(uris) => uris,
+            None => self.read(&AlbumById(id.to_owned())).await?.track_uris,
+        };
+        self.album_songs(&uris).await
     }
-    pub async fn remove_liked(self: &Arc<Self>, uris: &[String]) -> Result<usize> {
-        let (_, removed) = self.update_liked(uris, CollectionEdit::Remove).await?;
-        Ok(removed)
+    pub(super) async fn songs_on(self: &Arc<Self>, albums: Vec<Album>) -> Result<Vec<TrackInfo>> {
+        let uris: Vec<_> = albums
+            .into_iter()
+            .flat_map(|album| album.track_uris)
+            .collect();
+        self.album_songs(&uris).await
     }
-    pub async fn toggle_liked(self: &Arc<Self>, uris: &[String]) -> Result<(usize, usize)> {
-        self.update_liked(uris, CollectionEdit::Toggle).await
+    /// Songs by URI, with the date when they or their album were added.
+    async fn album_songs(self: &Arc<Self>, uris: &[String]) -> Result<Vec<TrackInfo>> {
+        let mut songs: HashMap<&str, TrackInfo> = {
+            let known = self.tracks.lock().await;
+            let known = |uri| Some((String::as_str(uri), known.get(uri)?));
+            uris.iter().filter_map(known).collect()
+        };
+        let mut requested = HashSet::new();
+        let missing: Vec<_> = uris
+            .iter()
+            .filter(|uri| !songs.contains_key(uri.as_str()) && requested.insert(uri.as_str()))
+            .filter_map(|uri| uri.strip_prefix("spotify:track:"))
+            .map(str::to_owned)
+            .collect();
+        let replies: Vec<_> = stream::iter(missing.chunks(PAGE_SIZE).map(<[_]>::to_vec))
+            .map(|ids| async move { self.read(&Tracks(ids)).await })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        let mut found: HashMap<_, _> = self
+            .remember(replies.concat())
+            .await
+            .into_iter()
+            .filter_map(|track| Some((track.uri.clone()?, track)))
+            .collect();
+        for uri in uris {
+            if let Some(track) = found.remove(uri) {
+                songs.insert(uri, track);
+            }
+        }
+        // The dates of known songs can be from a playlist, which does not count.
+        let added = self.views.added.lock().await;
+        let with_date = |uri: &String| {
+            let mut track = songs.get(uri.as_str())?.clone();
+            let album = track.album_id.as_ref();
+            let album = album.and_then(|id| added.get(&format!("spotify:album:{id}")));
+            track.added_at = added.get(uri).into_iter().chain(album).min().copied();
+            Some(track)
+        };
+        Ok(uris.iter().filter_map(with_date).collect())
     }
-    async fn update_liked(
+
+    /// Returns how many songs were added and removed.
+    pub async fn edit_liked(
         self: &Arc<Self>,
         uris: &[String],
         edit: CollectionEdit,
@@ -41,93 +116,85 @@ impl Catalog {
         ensure!(!uris.is_empty(), "No songs selected");
         ensure!(
             uris.iter().all(|uri| uri.starts_with("spotify:track:")),
-            "Liked Songs accepts Spotify tracks only"
+            "Only songs from Spotify can be liked"
         );
-        let (added, removed) = if self.demo {
-            let mut tracks = Vec::new();
-            if edit != CollectionEdit::Remove {
-                for uri in uris {
-                    tracks.extend(self.resolve(uri).await?);
-                }
-            }
-            let mut liked = self.demo_liked.lock().await;
-            if !tracks.is_empty() {
-                let mut known: HashSet<_> =
-                    liked.iter().filter_map(|track| track.uri.clone()).collect();
-                tracks.retain(|track| {
-                    track
-                        .uri
-                        .as_ref()
-                        .is_some_and(|uri| known.insert(uri.clone()))
-                });
-                let added_at = chrono::Utc::now();
-                for track in &mut tracks {
-                    track.added_at = Some(added_at);
-                }
-            }
-            let count = tracks.len();
-            let before = liked.len();
-            if edit != CollectionEdit::Add {
-                let uris: HashSet<_> = uris.iter().map(String::as_str).collect();
-                liked.retain(|track| track.uri.as_deref().is_none_or(|uri| !uris.contains(uri)));
-            }
-            let removed = before - liked.len();
-            liked.splice(0..0, tracks);
-            (count, removed)
-        } else {
-            let result = crate::spotify::edit_liked_tracks(uris, edit).await;
-            if result.is_err() {
-                self.expire_resource("me/tracks").await;
-            }
-            result?
-        };
+        let result = self.account.edit_liked(uris, edit).await;
+        let resource = Resource::Songs(SongList::Liked);
+        let (added, removed) = self.or_expire(&resource, result).await?;
         if added + removed > 0 {
-            self.refresh_library(
-                "me/tracks",
-                (removed > 0).then(|| uris.iter().map(String::as_str)),
-            )
-            .await?;
+            let removed = if removed > 0 { uris } else { &[] };
+            self.library_edited(&resource, removed).await?;
         }
         Ok((added, removed))
     }
+    /// Save or remove an album or artist. Returns how many entries changed.
+    pub async fn update_saved_item(self: &Arc<Self>, uri: &str, remove: bool) -> Result<usize> {
+        let resource = if uri.starts_with("spotify:album:") {
+            Resource::SavedAlbums
+        } else if uri.starts_with("spotify:artist:") {
+            Resource::FollowedArtists
+        } else {
+            bail!("Select a Spotify album or artist");
+        };
+        let result = self.account.update_saved(uri, remove).await;
+        let count = self.or_expire(&resource, result).await?;
+        if count > 0 {
+            let uri = [uri.to_owned()];
+            let removed = if remove { &uri[..] } else { &[] };
+            self.library_edited(&resource, removed).await?;
+        }
+        Ok(count)
+    }
+    async fn or_expire<T>(&self, resource: &Resource, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.expire(resource).await;
+        }
+        result
+    }
+    pub(super) async fn library_edited(
+        &self,
+        resource: &Resource,
+        removed: &[String],
+    ) -> Result<()> {
+        self.forget(resource).await.context(
+            "the change was saved, but rspc could not remove its old copy of the library",
+        )?;
+        let mut dates = self.views.added.lock().await;
+        for uri in removed {
+            dates.remove(uri);
+        }
+        drop(dates);
+        self.content_changed();
+        self.views.tags.lock().await.clear();
+        Ok(())
+    }
 
+    /// The albums and artists that belong to a selection, and whether they are
+    /// saved.
     pub async fn library_items(
         self: &Arc<Self>,
         kind: &str,
         value: &str,
     ) -> Result<Vec<LibraryItem>> {
-        let mut items = BTreeMap::new();
-        match kind {
-            "track" if value.starts_with("spotify:track:") => {
-                for track in self.resolve(value).await? {
-                    if track.is_local {
-                        continue;
-                    }
-                    if let Some(id) = track.album_id {
-                        items.insert(format!("spotify:album:{id}"), track.album);
-                    }
-                    for artist in track.artist_refs {
-                        if let Some(id) = artist.id {
-                            items.insert(format!("spotify:artist:{id}"), artist.name);
-                        }
-                    }
-                }
-            }
+        let items: BTreeMap<String, String> = match kind {
+            "track" if value.starts_with("spotify:track:") => self.credits_of(value).await?,
             "album" => {
                 let saved = self.saved_albums().await?;
-                let known = self.albums.lock().await;
-                for album in saved.iter().chain(known.values()) {
-                    if album["name"].as_str() == Some(value)
-                        && let Some(id) = album["id"].as_str()
-                    {
-                        items.insert(format!("spotify:album:{id}"), value.to_owned());
-                    }
-                }
+                let known = self.views.albums.lock().await;
+                let known = known.iter().map(|(id, album)| (id, &album.name));
+                let albums = saved
+                    .iter()
+                    .map(|album| (&album.id, &album.name))
+                    .chain(known);
+                let named = albums.filter(|(_, name)| *name == value);
+                named
+                    .map(|(id, name)| (format!("spotify:album:{id}"), name.clone()))
+                    .collect()
             }
             "artist" | "albumartist" => {
-                if let Some(id) = self.artist_id(value).await? {
-                    items.insert(format!("spotify:artist:{id}"), value.to_owned());
-                }
+                let id = self.artist_id(value).await?;
+                let uri = id.map(|id| format!("spotify:artist:{id}"));
+                uri.into_iter().map(|uri| (uri, value.to_owned())).collect()
             }
             "path" => {
                 if let Some((kind, name)) = selection::library_target(value)? {
@@ -139,149 +206,98 @@ impl Catalog {
                 if let Some(name) = value.strip_prefix("Artists/") {
                     return Box::pin(self.library_items("artist", name)).await;
                 }
-                let uri = if let Some(id) = value
-                    .strip_prefix("rspc://artist-album/spotify/")
-                    .or_else(|| value.strip_prefix("rspc://catalog/release/"))
-                {
-                    format!(
-                        "spotify:album:{}",
-                        id.split(['/', '?']).next().unwrap_or("")
-                    )
-                } else {
-                    value.to_owned()
-                };
-                if let Some(id) = uri.strip_prefix("spotify:album:") {
-                    let album = self.library_album(id).await?;
-                    if let Some(name) = album["name"].as_str() {
-                        items.insert(uri, name.to_owned());
-                    }
-                } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
-                    if let Some((_, name)) =
-                        self.artists().await?.into_iter().find(|(i, _)| i == id)
-                    {
-                        items.insert(uri, name);
-                    } else if let Some(name) = self
-                        .tracks
-                        .lock()
-                        .await
-                        .artists()
-                        .find(|artist| artist.id.as_deref() == Some(id))
-                        .map(|artist| artist.name.clone())
-                    {
-                        items.insert(uri, name);
-                    }
+                self.item_at(value).await?.into_iter().collect()
+            }
+            _ => BTreeMap::new(),
+        };
+        self.with_state(items).await
+    }
+    /// The album and artists of a song.
+    async fn credits_of(self: &Arc<Self>, uri: &str) -> Result<BTreeMap<String, String>> {
+        let mut items = BTreeMap::new();
+        for track in self.resolve(uri).await? {
+            if track.is_local {
+                continue;
+            }
+            if let Some(id) = track.album_id {
+                items.insert(format!("spotify:album:{id}"), track.album);
+            }
+            for artist in track.artist_refs {
+                if let Some(id) = artist.id {
+                    items.insert(format!("spotify:artist:{id}"), artist.name);
                 }
             }
-            _ => {}
         }
-        if items.is_empty() {
-            return Ok(Vec::new());
+        Ok(items)
+    }
+    /// The URI and name of the album or artist with this URI or path.
+    async fn item_at(self: &Arc<Self>, path: &str) -> Result<Option<(String, String)>> {
+        let release = path
+            .strip_prefix("rspc://artist-album/spotify/")
+            .or_else(|| path.strip_prefix("rspc://catalog/release/"));
+        let release = release.and_then(|rest| rest.split(['/', '?']).next());
+        if let Some(id) = release.or_else(|| path.strip_prefix("spotify:album:")) {
+            let name = self.album_name(id).await?;
+            return Ok(Some((format!("spotify:album:{id}"), name)));
         }
+        let Some(id) = path.strip_prefix("spotify:artist:") else {
+            return Ok(None);
+        };
+        let followed = self.artists().await?;
+        let followed = followed.into_iter().find(|artist| artist.id == id);
+        let name = match followed {
+            Some(artist) => Some(artist.name),
+            None => {
+                let tracks = self.tracks.lock().await;
+                let credit = tracks
+                    .artists()
+                    .find(|artist| artist.id.as_deref() == Some(id));
+                credit.map(|artist| artist.name.clone())
+            }
+        };
+        Ok(name.map(|name| (path.to_owned(), name)))
+    }
+    async fn album_name(self: &Arc<Self>, id: &str) -> Result<String> {
+        check_id(id)?;
+        let known = |album: &KnownAlbum| album.name.clone();
+        let name = self.views.albums.lock().await.get(id).map(known);
+        match name {
+            Some(name) => Ok(name),
+            None => Ok(self.read(&AlbumById(id.to_owned())).await?.name),
+        }
+    }
+    /// Only loads the parts of the library that these items could be in.
+    async fn with_state(
+        self: &Arc<Self>,
+        items: BTreeMap<String, String>,
+    ) -> Result<Vec<LibraryItem>> {
+        let any = |prefix: &str| items.keys().any(|uri| uri.starts_with(prefix));
         let albums = async {
-            if items.keys().any(|uri| uri.starts_with("spotify:album:")) {
+            if any("spotify:album:") {
                 self.saved_albums().await
             } else {
                 Ok(Vec::new())
             }
         };
         let artists = async {
-            if items.keys().any(|uri| uri.starts_with("spotify:artist:")) {
+            if any("spotify:artist:") {
                 self.artists().await
             } else {
                 Ok(Vec::new())
             }
         };
         let (albums, artists) = tokio::try_join!(albums, artists)?;
-        let known: HashSet<_> = albums
+        let artists = artists
             .iter()
-            .filter_map(|album| album["id"].as_str())
-            .map(|id| format!("spotify:album:{id}"))
-            .chain(
-                artists
-                    .into_iter()
-                    .map(|(id, _)| format!("spotify:artist:{id}")),
-            )
-            .collect();
+            .map(|artist| format!("spotify:artist:{}", artist.id));
+        let saved: HashSet<_> = albums.iter().map(Album::uri).chain(artists).collect();
         Ok(items
             .into_iter()
             .map(|(uri, name)| LibraryItem {
-                saved: known.contains(&uri),
+                saved: saved.contains(&uri),
                 uri,
                 name,
             })
             .collect())
-    }
-
-    async fn library_album(self: &Arc<Self>, id: &str) -> Result<Value> {
-        ensure!(
-            self.demo || !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()),
-            "Invalid Spotify album ID"
-        );
-        if let Some(album) = self.albums.lock().await.get(id).cloned() {
-            return Ok(album);
-        }
-        if self.demo {
-            if let Some(album) = demo_albums().into_iter().find(|album| album["id"] == id) {
-                return Ok(album);
-            }
-            return self
-                .tracks
-                .lock()
-                .await
-                .on_album(id)
-                .map(|track| json!({"id":id,"name":track.album,"artists":track.artist_refs}))
-                .context("Album not found");
-        }
-        self.get(&format!("albums/{id}"), &[]).await
-    }
-
-    pub async fn update_saved_item(self: &Arc<Self>, uri: &str, remove: bool) -> Result<usize> {
-        let resource = if uri.starts_with("spotify:album:") {
-            "me/albums"
-        } else if uri.starts_with("spotify:artist:") {
-            "me/following"
-        } else {
-            bail!("Select a Spotify album or artist");
-        };
-        let count = if self.demo {
-            let item = self
-                .library_items("path", uri)
-                .await?
-                .into_iter()
-                .next()
-                .context("Album or artist not found")?;
-            if let Some(id) = uri.strip_prefix("spotify:album:") {
-                let album = self.library_album(id).await?;
-                let mut saved = self.demo_saved_albums.lock().await;
-                if saved.iter().any(|album| album["id"].as_str() == Some(id)) != remove {
-                    return Ok(0);
-                }
-                saved.retain(|album| album["id"].as_str() != Some(id));
-                if !remove {
-                    saved.push(album);
-                }
-            } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
-                let mut artists = self.demo_followed_artists.lock().await;
-                if artists.iter().any(|(artist, _)| artist == id) != remove {
-                    return Ok(0);
-                }
-                artists.retain(|(artist, _)| artist != id);
-                if !remove {
-                    artists.push((id.to_owned(), item.name));
-                }
-            }
-            1
-        } else {
-            let result = crate::spotify::update_saved_item(uri, remove).await;
-            if result.is_err() {
-                self.expire_resource(resource).await;
-            }
-            result?
-        };
-        if count > 0 {
-            self.refresh_library(resource, remove.then(|| std::iter::once(uri)))
-                .await?;
-        }
-        Ok(count)
     }
 }

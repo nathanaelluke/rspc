@@ -1,118 +1,54 @@
-//! Playback, volume and playback modes.
-use super::*;
+//! Playback and its modes.
+use super::{Command, on_one_line, song};
+use crate::{
+    daemon::{command_error::CommandError, engine::Engine},
+    playback::Backend,
+};
+use anyhow::{Result, bail};
 
-pub(super) async fn run(
-    engine: &Engine,
-    command: &str,
-    args: &[String],
-) -> Result<Option<Vec<u8>>> {
-    let text = match command {
-        "status" => status(engine).await,
-        "getvol" => format!("volume: {}\n", engine.playback().await.volume),
-        "currentsong" => {
-            let p = engine.player.lock().await;
-            p.queue
-                .cursor()
-                .map(|i| song(&p.queue.entries[i], Some(i)))
-                .unwrap_or_default()
-        }
-        "play" | "playid" => {
-            if command == "play" && args.len() == 1 {
-                engine.pause(Some(false)).await?;
-                return Ok(Some(Vec::new()));
-            }
-            if command == "playid" {
-                engine.play_id(arg(args, 1)?.parse()?).await?;
-            } else {
-                engine.play(arg(args, 1)?.parse()?).await?;
-            }
-            String::new()
-        }
-        "pause" => {
-            let paused = match args.get(1).map(String::as_str) {
-                None => None,
-                Some("0") => Some(false),
-                Some("1") => Some(true),
-                Some(_) => bail!(InvalidArgument("expected 0 or 1")),
-            };
-            engine.pause(paused).await?;
-            String::new()
-        }
-        "stop" => {
-            engine.stop().await;
-            String::new()
-        }
-        "next" | "previous" => {
-            engine.next(command == "previous").await?;
-            String::new()
-        }
-        "seekcur" => {
-            let value = arg(args, 1)?;
-            engine
-                .seek(
-                    value.parse()?,
-                    value.starts_with('+') || value.starts_with('-'),
-                )
-                .await?;
-            String::new()
-        }
-        "seek" | "seekid" => {
-            let seconds = arg(args, 2)?.parse()?;
-            if command == "seekid" {
-                engine.seek_id(arg(args, 1)?.parse()?, seconds).await?;
-            } else {
-                engine
-                    .seek_position(arg(args, 1)?.parse()?, seconds)
-                    .await?;
-            }
-            String::new()
-        }
-        "setvol" | "volume" => {
-            engine
-                .volume(arg(args, 1)?.parse()?, command == "volume")
-                .await;
-            String::new()
-        }
-        "repeat" | "random" | "single" | "consume" => {
-            let mode = match arg(args, 1)? {
-                "0" => 0,
-                "1" => 1,
-                "oneshot" if matches!(command, "single" | "consume") => 2,
-                _ => bail!(InvalidArgument("invalid playback mode")),
-            };
-            {
-                let mut p = engine.player.lock().await;
-                match command {
-                    "repeat" => p.repeat = mode != 0,
-                    "random" => p.random = mode != 0,
-                    "single" => p.single = mode,
-                    "consume" => {
-                        p.queue.consume = mode != 0;
-                        p.queue.consume_oneshot = mode == 2;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            engine.sync_pending().await;
-            engine.mark_dirty();
-            engine.changed(vec!["options"]);
-            String::new()
-        }
-        "crossfade" => {
-            let seconds: u32 = arg(args, 1)?.parse()?;
-            engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
-            String::new()
-        }
-        "clearerror" => {
-            engine.clear_error().await;
-            String::new()
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(text.into_bytes()))
+pub async fn current_song(engine: &Engine) -> String {
+    let player = engine.player.lock().await;
+    let queue = &player.queue;
+    let index = queue.cursor();
+    index.map_or_else(String::new, |i| song(&queue.entries[i], Some(i)))
 }
 
-async fn status(engine: &Engine) -> String {
+/// Without an argument, playing and paused take turns.
+pub async fn pause(engine: &Engine, args: &[String]) -> Result<()> {
+    let paused = match args.get(1).map(String::as_str) {
+        None => None,
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        Some(_) => bail!(CommandError::argument("expected 0 or 1")),
+    };
+    engine.pause(paused).await
+}
+
+pub async fn set_mode(engine: &Engine, command: Command, value: &str) -> Result<()> {
+    let mode = match value {
+        "0" => 0,
+        "1" => 1,
+        "oneshot" if matches!(command, Command::Single | Command::Consume) => 2,
+        _ => bail!(CommandError::argument("invalid playback mode")),
+    };
+    let mut player = engine.player.lock().await;
+    match command {
+        Command::Repeat => player.repeat = mode != 0,
+        Command::Random => player.random = mode != 0,
+        Command::Single => player.single = mode,
+        _ => {
+            player.queue.consume = mode != 0;
+            player.queue.consume_oneshot = mode == 2;
+        }
+    }
+    drop(player);
+    engine.sync_pending().await;
+    engine.mark_dirty();
+    engine.changed(vec!["options"]);
+    Ok(())
+}
+
+pub async fn status(engine: &Engine) -> String {
     let format = engine.local_format();
     let p = engine.player.lock().await;
     let state = p.playback();
@@ -162,7 +98,7 @@ async fn status(engine: &Engine) -> String {
         .filter(|error| !error.is_empty())
         .or_else(|| engine.catalog.notice());
     if let Some(error) = error {
-        s.push_str(&format!("error: {}\n", clean(&error)));
+        s.push_str(&format!("error: {}\n", on_one_line(&error)));
     }
     s
 }

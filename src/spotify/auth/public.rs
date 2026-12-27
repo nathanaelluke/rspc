@@ -52,7 +52,7 @@ impl PublicSession {
         }
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
             return Err(Error::unavailable(
-                "Public Spotify catalog login is waiting before retrying",
+                "Spotify cannot be reached; rspc tries again in a moment",
             ));
         }
         let check_disk = !state.disk_checked;

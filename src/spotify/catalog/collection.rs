@@ -2,15 +2,14 @@
 use super::super::{
     client::Client,
     protocol::collection::{CollectionItem, WriteRequest},
-    request::{self, Window, parameter},
+    records::{Album, Page, Profile},
+    request::{self, Window},
 };
-use super::{
-    entities,
-    records::{self, Page, Release, Song},
-};
+use super::entities;
+use crate::model::TrackInfo;
 use anyhow::Context;
-use librespot_metadata::{Album, Track};
-use serde_json::{Value, json};
+use chrono::{DateTime, Utc};
+use librespot_metadata::{Album as SpotifyAlbum, Artist, Track};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -94,7 +93,7 @@ fn distinct<'a>(uris: &'a [String], kind: &str) -> anyhow::Result<HashSet<&'a st
     for uri in uris {
         let id = uri
             .strip_prefix(&prefix)
-            .ok_or_else(|| anyhow::anyhow!("Liked Songs accepts Spotify tracks only"))?;
+            .ok_or_else(|| anyhow::anyhow!("Only songs from Spotify can be liked"))?;
         librespot_core::SpotifyId::from_base62(id)
             .with_context(|| format!("Invalid Spotify {kind} ID"))?;
         unique.insert(uri.as_str());
@@ -192,83 +191,72 @@ async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<Col
     *slot = Some((Instant::now(), Arc::clone(&entries)));
     Ok(entries)
 }
-fn timestamp(seconds: i32) -> String {
-    chrono::DateTime::from_timestamp(i64::from(seconds), 0)
-        .unwrap_or_default()
-        .to_rfc3339()
+fn date(seconds: i32) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(i64::from(seconds), 0).filter(|_| seconds > 0)
 }
-async fn saved(client: &Client, window: Window, albums: bool) -> anyhow::Result<Value> {
-    let snapshot = load(client, "collection").await?;
-    let prefix = if albums {
-        "spotify:album:"
-    } else {
-        "spotify:track:"
-    };
-    let entries: Vec<_> = snapshot
+/// One page of a collection's entries of this type, together with the length of
+/// the whole list.
+async fn entries(
+    client: &Client,
+    kind: CollectionKind,
+    window: Window,
+) -> anyhow::Result<(Vec<CollectionItem>, usize)> {
+    let prefix = format!("spotify:{}:", kind.name());
+    let entries = load(client, kind.set()).await?;
+    let entries: Vec<_> = entries
         .iter()
-        .filter(|row| row.uri.starts_with(prefix))
+        .filter(|entry| entry.uri.starts_with(&prefix))
         .collect();
     let selected = window.select(&entries);
-    let ids: Vec<_> = selected.iter().map(|row| row.uri.clone()).collect();
-    let values = if albums {
-        entities::many::<Album>(client, &ids)
-            .await?
-            .into_iter()
-            .map(|album| album.map(|album| records::value(Release::from(album.as_ref()))))
-            .collect::<Vec<_>>()
-    } else {
-        entities::many::<Track>(client, &ids)
-            .await?
-            .into_iter()
-            .map(|track| track.map(|track| records::value(Song::from(track.as_ref()))))
-            .collect::<Vec<_>>()
-    };
-    let key = if albums { "album" } else { "track" };
-    let rows: Vec<_> = selected
-        .iter()
-        .zip(values)
-        .filter_map(|(entry, value)| {
-            value.map(|value| {
-                let mut row = json!({"added_at":timestamp(entry.added_at)});
-                row[key] = value;
-                row
-            })
-        })
-        .collect();
-    Ok(records::value(Page::new(rows, window, entries.len())))
+    Ok((
+        selected.iter().map(|entry| (*entry).clone()).collect(),
+        entries.len(),
+    ))
 }
-pub async fn saved_tracks(client: &Client, window: Window) -> anyhow::Result<Value> {
-    saved(client, window, false).await
-}
-pub async fn saved_albums(client: &Client, window: Window) -> anyhow::Result<Value> {
-    saved(client, window, true).await
+fn uris(entries: &[CollectionItem]) -> Vec<String> {
+    entries.iter().map(|entry| entry.uri.clone()).collect()
 }
 
-pub async fn followed_artists(client: &Client, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let entries = load(client, "artist").await?;
-    let artists: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.uri.starts_with("spotify:artist:"))
-        .collect();
-    let offset = parameter(query, "after")
-        .and_then(|id| {
-            artists
-                .iter()
-                .position(|row| row.uri.strip_prefix("spotify:artist:") == Some(id))
+pub async fn saved_tracks(
+    client: &Client,
+    window: Window,
+) -> anyhow::Result<Page<Option<TrackInfo>>> {
+    let (entries, total) = entries(client, CollectionKind::Track, window).await?;
+    let tracks = entities::many::<Track>(client, &uris(&entries)).await?;
+    let rows = entries.iter().zip(tracks).map(|(entry, track)| {
+        Some(TrackInfo {
+            added_at: date(entry.added_at),
+            ..track?.as_ref().into()
         })
-        .map_or(0, |n| n + 1);
-    let window = Window {
-        offset,
-        limit: Window::query(query, 20).limit,
-    };
-    let selected = window.select(&artists);
-    let ids: Vec<_> = selected.iter().map(|row| row.uri.clone()).collect();
-    let rendered = super::full_artists(client, &ids).await?;
-    let cursor = selected
-        .last()
-        .and_then(|row| row.uri.strip_prefix("spotify:artist:"));
-    let page = Page::new(rendered, window, artists.len());
-    let mut result = records::value(page);
-    result["cursors"] = json!({"after":cursor});
-    Ok(json!({"artists":result}))
+    });
+    Ok(Page {
+        items: rows.collect(),
+        total,
+    })
+}
+pub async fn saved_albums(client: &Client, window: Window) -> anyhow::Result<Page<Album>> {
+    let (entries, total) = entries(client, CollectionKind::Album, window).await?;
+    let albums = entities::many::<SpotifyAlbum>(client, &uris(&entries)).await?;
+    let rows = entries.iter().zip(albums).filter_map(|(entry, album)| {
+        Some(Album {
+            added_at: date(entry.added_at),
+            ..album?.as_ref().into()
+        })
+    });
+    Ok(Page {
+        items: rows.collect(),
+        total,
+    })
+}
+pub async fn followed_artists(client: &Client, window: Window) -> anyhow::Result<Page<Profile>> {
+    let (entries, total) = entries(client, CollectionKind::Artist, window).await?;
+    let artists = entities::many::<Artist>(client, &uris(&entries)).await?;
+    Ok(Page {
+        items: artists
+            .iter()
+            .flatten()
+            .map(|artist| artist.as_ref().into())
+            .collect(),
+        total,
+    })
 }

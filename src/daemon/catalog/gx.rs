@@ -1,7 +1,15 @@
 //! The library as GX sees it, and access to its Spotify requests.
-use super::*;
-use crate::daemon::gx::song_key;
-use std::{collections::HashSet, future::Future};
+use super::{Catalog, TrackInfo};
+use crate::{
+    daemon::gx::song_key,
+    spotify::reads::{Playlists, Search, SearchFor, SongList},
+};
+use anyhow::Result;
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+};
 
 /// The first year Spotify published a Top Songs playlist.
 const FIRST_YEAR: i32 = 2016;
@@ -57,39 +65,27 @@ impl Catalog {
         let years = (FIRST_YEAR..=this_year).rev().step_by(2);
         let titles = years.map(|year| format!("Your Top Songs {year}"));
         let titles = titles.chain(["On Repeat".into(), "Repeat Rewind".into()]);
-        let searches = titles.map(|title| async move {
-            let query = [
-                ("q", title),
-                ("type", "playlist".into()),
-                ("limit", "10".into()),
-            ];
-            let page = self.get("personal-search", &query).await;
-            or_nothing("top songs", page)
+        let searches = titles.map(|text| async move {
+            let search = Search {
+                text,
+                kind: SearchFor::Playlists,
+                limit: 10,
+            };
+            or_nothing("top songs", self.read(&search).await).playlists
         });
-        let mut found: HashMap<String, Played> = HashMap::new();
-        for page in futures::future::join_all(searches).await {
-            for playlist in page["playlists"]["items"].as_array().into_iter().flatten() {
-                // Titles are not unique, so check that Spotify owns the playlist.
-                if playlist["owner"]["id"] == "spotify"
-                    && let Some(id) = playlist["id"].as_str()
-                    && let Some(played) =
-                        Played::read(playlist["name"].as_str().unwrap_or(""), this_year)
-                {
-                    found.insert(id.to_owned(), played);
-                }
-            }
-        }
+        let playlists = futures::future::join_all(searches).await.concat();
+        // Titles are not unique, so check that Spotify owns the playlist.
+        let personal = playlists.into_iter().filter(|list| list.owner == "spotify");
+        let found: HashMap<_, _> = personal
+            .filter_map(|list| Some((list.id, Played::read(&list.name, this_year)?)))
+            .collect();
         let lists = found.into_iter().map(|(id, played)| async move {
-            let tracks = self.playlist_view(&format!("playlists/{id}/tracks")).await;
-            let tracks = or_nothing("top songs", tracks);
+            let tracks = or_nothing("top songs", self.songs(&SongList::Playlist(id)).await);
             let songs = tracks.iter().map(|track| (track.clone(), played));
             songs.collect::<Vec<_>>()
         });
         let mut songs = futures::future::join_all(lists).await.concat();
-        songs.retain(|(track, _)| {
-            let uri = track.uri.as_ref();
-            !track.name.is_empty() && uri.is_some_and(|uri| uri.starts_with("spotify:track:"))
-        });
+        songs.retain(|(track, _)| !track.name.is_empty());
         songs
     }
 
@@ -97,13 +93,13 @@ impl Catalog {
     /// error.
     pub async fn gx_library(self: &Arc<Self>) -> Result<GxLibrary> {
         let mut library = GxLibrary::default();
-        let albums = async { self.album_tracks_many(&self.saved_albums().await?).await };
+        let albums = async { self.songs_on(self.saved_albums().await?).await };
         let (liked, albums, recent, local, playlists, played) = tokio::join!(
             self.liked(),
             albums,
             self.recent(),
             self.local.all(),
-            self.pages("me/playlists"),
+            self.all(Playlists),
             self.played()
         );
         library.played = played;
@@ -113,19 +109,15 @@ impl Catalog {
             Err(error) => problem = Some(error),
         }
         library.saved.extend(or_nothing("saved albums", albums));
-        library.saved.extend(or_nothing("recent songs", recent));
+        library.saved.extend(recent);
         let local = or_nothing("local files", local);
         library.saved.extend(local.iter().cloned());
         let user = crate::spotify::discover::username().await.map(Some);
         let user = or_nothing("user name", user);
         for playlist in or_nothing("playlists", playlists) {
-            let Some(id) = playlist["id"].as_str() else {
-                continue;
-            };
-            let own = playlist["collaborative"] == true
-                || user.is_some() && playlist["owner"]["id"].as_str() == user.as_deref();
-            let tracks = self.playlist_view(&format!("playlists/{id}/tracks")).await;
-            let tracks = or_nothing("playlist", tracks);
+            let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
+            let list = SongList::Playlist(playlist.id.clone());
+            let tracks = or_nothing("playlist", self.songs(&list).await);
             if tracks.is_empty() {
                 continue;
             }
@@ -133,7 +125,7 @@ impl Catalog {
                 .iter()
                 .filter_map(|track| Some(song_key(&track.name, track.artists.first()?)))
                 .collect();
-            library.playlists.push((id.to_owned(), keys));
+            library.playlists.push((playlist.id, keys));
             if own {
                 library.saved.extend(tracks.iter().cloned());
             } else {
@@ -161,33 +153,9 @@ impl Catalog {
         }
     }
 
-    /// Run a GX request when the interface has no requests waiting.
+    /// Make a request for GX when the interface has none waiting.
     pub async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        let resting = || async {
-            self.cooldown
-                .lock()
-                .await
-                .is_some_and(|until| until > std::time::Instant::now())
-        };
-        ensure!(!self.demo, "demo backend has no Spotify connection");
-        ensure!(!resting().await, "Spotify is cooling down");
-        let _permit = self.discovery.acquire().await?;
-        // Let interactive requests go first.
-        while self.foreground.load(Ordering::Relaxed) > 0 || self.limit.available_permits() < 2 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        ensure!(!resting().await, "Spotify is cooling down");
-        let result = tokio::time::timeout(Duration::from_secs(20), request)
-            .await
-            .context("Spotify did not answer in time")?;
-        if let Err(error) = &result
-            && error
-                .downcast_ref::<crate::spotify::ApiError>()
-                .is_some_and(|error| error.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
-        {
-            *self.cooldown.lock().await = Some(std::time::Instant::now() + Duration::from_secs(30));
-        }
-        result
+        self.pace.discover(request).await
     }
 }
 

@@ -30,9 +30,23 @@ pub fn diagnostics() -> String {
     )
 }
 
+/// Which servers get the requests.
+struct Servers {
+    /// Everything but searches. Without one, librespot knows the nearest.
+    catalog: Option<String>,
+    search: String,
+}
+impl Servers {
+    fn spotify(catalog: Option<&str>) -> Self {
+        Self {
+            catalog: catalog.map(str::to_owned),
+            search: "https://api-partner.spotify.com/pathfinder/v2/query".into(),
+        }
+    }
+}
+
 pub struct Client {
-    #[cfg(test)]
-    fixture_endpoint: Option<String>,
+    servers: Servers,
     auth: Authentication,
     pub(super) entities: super::catalog::entities::EntityCache,
     pub(super) collections: super::catalog::collection::CollectionCache,
@@ -51,22 +65,24 @@ struct Fallback {
 impl Client {
     #[cfg(test)]
     pub(super) fn fixture(endpoint: String) -> Self {
-        let mut client = Self::new(Session::new(Default::default(), None));
-        client.fixture_endpoint = Some(endpoint);
-        client
+        let servers = Servers {
+            search: format!("{endpoint}/pathfinder"),
+            catalog: Some(endpoint),
+        };
+        Self::with_auth(Authentication::Fixture, servers)
     }
     pub fn new(session: Session) -> Self {
-        Self::with_auth(Authentication::Catalog(session))
+        Self::with_auth(Authentication::Catalog(session), Servers::spotify(None))
     }
 
     pub(super) fn paired(auth: SoloistAuth) -> Self {
-        Self::with_auth(Authentication::Soloist(Box::new(auth)))
+        let servers = Servers::spotify(Some("https://spclient.wg.spotify.com"));
+        Self::with_auth(Authentication::Soloist(Box::new(auth)), servers)
     }
 
-    fn with_auth(auth: Authentication) -> Self {
+    fn with_auth(auth: Authentication, servers: Servers) -> Self {
         Self {
-            #[cfg(test)]
-            fixture_endpoint: None,
+            servers,
             auth,
             entities: Default::default(),
             collections: Default::default(),
@@ -89,23 +105,18 @@ impl Client {
         }
     }
     pub fn username(&self) -> String {
-        #[cfg(test)]
-        if self.fixture_endpoint.is_some() {
-            return "fixture-user".into();
-        }
         match &self.auth {
+            #[cfg(test)]
+            Authentication::Fixture => "fixture-user".into(),
             Authentication::Catalog(session) => session.username(),
             Authentication::Soloist(auth) => auth.username().to_owned(),
         }
     }
     async fn base_url(&self) -> Result<String, Error> {
-        #[cfg(test)]
-        if let Some(endpoint) = &self.fixture_endpoint {
-            return Ok(endpoint.clone());
-        }
-        match &self.auth {
-            Authentication::Catalog(session) => session.spclient().base_url().await,
-            Authentication::Soloist(_) => Ok("https://spclient.wg.spotify.com".into()),
+        match (&self.servers.catalog, &self.auth) {
+            (Some(server), _) => Ok(server.clone()),
+            (None, Authentication::Catalog(session)) => session.spclient().base_url().await,
+            (None, _) => Err(Error::unavailable("Spotify's server is not known")),
         }
     }
     pub async fn prepare(&self) -> Result<(), Error> {
@@ -288,16 +299,10 @@ impl Client {
             "operationName": name, "variables": variables,
             "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}},
         }))?;
-        let endpoint = "https://api-partner.spotify.com/pathfinder/v2/query".to_owned();
-        #[cfg(test)]
-        let endpoint = self
-            .fixture_endpoint
-            .as_ref()
-            .map_or(endpoint.clone(), |base| format!("{base}/pathfinder"));
         let bytes = self
             .send(
                 Method::POST,
-                &endpoint,
+                &self.servers.search,
                 "application/json;charset=UTF-8",
                 body,
                 true,
@@ -318,7 +323,7 @@ impl Client {
         let body = bytes::Bytes::from(body);
         let credentials = match &self.auth {
             #[cfg(test)]
-            _ if self.fixture_endpoint.is_some() => RequestAuth {
+            Authentication::Fixture => RequestAuth {
                 access: "fixture-access".into(),
                 client: None,
                 source: Source::Catalog,
@@ -337,7 +342,9 @@ impl Client {
                 }
             }
             Authentication::Soloist(_) if following_list(url) => {
-                let session = self.fallback().await?.ok_or_else(|| Error::permission_denied("Spotify's following list needs an optional catalog login; playlist creators remain available"))?;
+                let session = self.fallback().await?.ok_or_else(|| {
+                    Error::permission_denied("Run rspc login --catalog to see who you follow")
+                })?;
                 Self::catalog_auth(&session).await?
             }
             Authentication::Soloist(auth) => auth.private(self).await?,
@@ -409,7 +416,7 @@ impl Client {
         cache.retry_at = Some(Instant::now() + Duration::from_secs(30));
         cache.session = super::connection::catalog_fallback(&self.username())
             .await
-            .map_err(|_| Error::unavailable("Optional catalog login could not connect"))?;
+            .map_err(|_| Error::unavailable("The login for the library could not connect"))?;
         Ok(cache.session.clone())
     }
 
@@ -457,7 +464,7 @@ impl Client {
             .is_some_and(|until| Instant::now() < until)
         {
             return Err(Error::resource_exhausted(
-                "Spotify request cooldown is active",
+                "Spotify is limiting requests; try again in a moment",
             ));
         }
         Ok(())
@@ -616,6 +623,17 @@ pub(super) fn error_kind(status: StatusCode) -> ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        config::PlaylistExclusions,
+        spotify::{
+            Account,
+            reads::{
+                AlbumById, ArtistAlbums, FollowedArtists, List, PageOf, Playlists, PublicPlaylists,
+                Read, SavedAlbums, Search, SearchFor,
+            },
+        },
+    };
+    use anyhow::Context;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     async fn response(reply: &'static str) -> (String, tokio::task::JoinHandle<()>) {
@@ -717,29 +735,28 @@ mod tests {
         assert_eq!(retry_after("not a deadline"), None);
     }
 
+    fn first_page<L: List>(list: L) -> PageOf<L> {
+        PageOf { list, offset: 0 }
+    }
+    fn bach() -> Search {
+        Search {
+            text: "Bach".into(),
+            kind: SearchFor::Tracks,
+            limit: 1,
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires a saved Spotify login and network; reads catalog only"]
     async fn live_catalog_smoke() -> anyhow::Result<()> {
-        super::super::connection::ALLOW_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
-        let rules = crate::config::PlaylistExclusions::default();
-        for path in ["me/playlists", "me/albums", "me/following"] {
-            let page = super::super::get(path, &[("limit", "1".into())], &rules).await?;
-            anyhow::ensure!(page.is_object(), "catalog response is not an object");
-        }
-        let page = super::super::get(
-            "search",
-            &[
-                ("q", "Bach".into()),
-                ("type", "track".into()),
-                ("limit", "1".into()),
-            ],
-            &rules,
-        )
-        .await?;
-        anyhow::ensure!(
-            page["tracks"]["items"].is_array(),
-            "search did not return tracks"
-        );
+        super::super::connection::enable();
+        let account = Account::spotify(None);
+        let rules = PlaylistExclusions::default();
+        account.read(&first_page(Playlists), &rules).await?;
+        account.read(&first_page(SavedAlbums), &rules).await?;
+        account.read(&first_page(FollowedArtists), &rules).await?;
+        let found = account.read(&bach(), &rules).await?;
+        anyhow::ensure!(!found.tracks.is_empty(), "search did not return tracks");
         Ok(())
     }
 
@@ -754,58 +771,22 @@ mod tests {
         // prove the new path works even when old credentials are present.
         client.fallback.lock().await.retry_at = Some(Instant::now() + Duration::from_secs(3600));
         client.prepare().await?;
-        let paging = super::super::request::Window {
-            offset: 0,
-            limit: 1,
-        };
-        let rules = crate::config::PlaylistExclusions::default();
-        let playlists =
-            super::super::playlists::user_playlists(&client, &[("limit", "1".into())], &rules)
-                .await?;
-        anyhow::ensure!(playlists["items"].is_array(), "invalid playlist page");
-        let albums = super::super::library::saved_albums(&client, paging).await?;
-        anyhow::ensure!(albums["items"].is_array(), "invalid saved album page");
-        let artists =
-            super::super::library::followed_artists(&client, &[("limit", "1".into())]).await?;
-        anyhow::ensure!(
-            artists["artists"]["items"].is_array(),
-            "invalid followed artist page"
-        );
-        let search = super::super::search::search(
-            &client,
-            &[
-                ("q", "Bach".into()),
-                ("type", "track".into()),
-                ("limit", "1".into()),
-            ],
-        )
-        .await?;
-        let track = search["tracks"]["items"]
-            .as_array()
-            .and_then(|items| items.first())
-            .ok_or_else(|| anyhow::anyhow!("public search returned no actual tracks"))?;
-        let album_id = track["album"]["id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("search track has no album"))?;
-        let tracks = super::super::catalog::album_tracks(&client, album_id, paging).await?;
-        anyhow::ensure!(
-            tracks["items"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty()),
-            "full album returned no tracks"
-        );
-        let artist_id = track["artists"][0]["id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("search track has no artist"))?;
-        let releases = super::super::catalog::artist_albums(&client, artist_id, paging).await?;
-        anyhow::ensure!(
-            releases["items"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty()),
-            "full artist returned no releases"
-        );
-        let profile = super::super::people::profile(&client, &client.username()).await?;
-        anyhow::ensure!(profile["uri"].is_string(), "public profile returned no URI");
+        let rules = PlaylistExclusions::default();
+        first_page(Playlists).send(&client, &rules).await?;
+        first_page(SavedAlbums).send(&client, &rules).await?;
+        first_page(FollowedArtists).send(&client, &rules).await?;
+        let found = bach().send(&client, &rules).await?;
+        let song = found.tracks.first().context("search returned no songs")?;
+        let album = song.album_id.clone().context("the song has no album")?;
+        let album = AlbumById(album).send(&client, &rules).await?;
+        anyhow::ensure!(!album.track_uris.is_empty(), "the album has no songs");
+        let artist = song.artist_refs[0].id.clone();
+        let releases = ArtistAlbums(artist.context("the song has no artist")?);
+        let releases = first_page(releases).send(&client, &rules).await?;
+        anyhow::ensure!(!releases.items.is_empty(), "the artist has no releases");
+        PublicPlaylists(client.username())
+            .send(&client, &rules)
+            .await?;
         Ok(())
     }
 
@@ -857,11 +838,7 @@ mod tests {
             client.fallback().await?.is_some(),
             "No matching optional catalog login"
         );
-        let following = super::super::people::following(&client).await?;
-        anyhow::ensure!(
-            following["items"].is_array(),
-            "Followed profiles did not return a list"
-        );
+        super::super::people::following(&client).await?;
         Ok(())
     }
 }

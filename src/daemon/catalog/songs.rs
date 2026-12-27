@@ -1,7 +1,11 @@
 //! Every song seen so far. A library easily has tens of thousands, and those
 //! on one album repeat most of their text, so songs share it here.
-use super::*;
-use std::collections::HashSet;
+use crate::model::{ArtistRef, TrackInfo};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    sync::Arc,
+};
 
 #[derive(PartialEq, Eq, Hash)]
 struct Album {
@@ -196,13 +200,6 @@ impl Songs {
         self.credits.iter().flat_map(|credits| &credits.refs)
     }
 
-    pub(super) fn on_album(&self, id: &str) -> Option<TrackInfo> {
-        self.songs
-            .iter()
-            .find(|(_, song)| song.album.id.as_deref() == Some(id))
-            .map(|(uri, song)| song.track(uri))
-    }
-
     pub(super) fn len(&self) -> usize {
         self.songs.len()
     }
@@ -274,8 +271,6 @@ mod tests {
             );
         }
         assert_eq!(songs.get("spotify:track:unknown"), None);
-        assert_eq!(songs.on_album("album").unwrap().album, "Album");
-        assert!(songs.on_album("other").is_none());
     }
 
     #[test]

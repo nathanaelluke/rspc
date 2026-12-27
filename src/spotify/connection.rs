@@ -3,7 +3,10 @@ use super::{client::Client, login};
 use anyhow::{Context, Result};
 use librespot_core::{authentication::Credentials, config::SessionConfig, session::Session};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -90,21 +93,13 @@ impl std::fmt::Display for PremiumRequired {
 }
 impl std::error::Error for PremiumRequired {}
 
-#[cfg(test)]
-pub(super) static ALLOW_IN_TESTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-fn enabled() -> bool {
-    #[cfg(test)]
-    {
-        ALLOW_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Let this process use the saved login. Only the daemon does.
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
 }
 pub async fn current() -> Result<Arc<Client>, Unavailable> {
-    if !enabled() {
+    if !ENABLED.load(Ordering::Relaxed) {
         return Err(Unavailable::NoLogin);
     }
     let mut state = manager().lock().await;
@@ -161,7 +156,7 @@ async fn open_catalog(credentials: Credentials) -> Result<Client> {
     };
     let result = tokio::time::timeout(Duration::from_secs(18), ready)
         .await
-        .context("Spotify connection timed out")
+        .context("Spotify does not answer")
         .and_then(|result| result);
     match result {
         Ok(kind) if kind == "premium" => Ok(Client::new(native)),
@@ -192,11 +187,11 @@ pub(crate) async fn catalog_for_pairing() -> Result<Session> {
     }
     let credential = login::cache()?
         .credentials()
-        .context("Run rspc login to authorize Spotify")?;
+        .context("Spotify is not signed in; run rspc login")?;
     let client = state.publish(open_catalog(credential).await.map(Some))?;
     client
         .catalog_session()
-        .context("Catalog connection is unavailable")
+        .context("Spotify cannot be reached")
 }
 pub(crate) async fn maintain() -> Result<()> {
     if let Ok(client) = current().await {
@@ -225,7 +220,7 @@ pub(crate) async fn check_pairing() -> Result<()> {
 fn check_accounts(paired: Option<&str>, catalog: Option<&Credentials>) -> Result<()> {
     let user = paired
         .filter(|user| !user.is_empty())
-        .context("Soloist has not saved its pairing yet")?;
+        .context("Soloist has not saved its login yet")?;
     anyhow::ensure!(
         catalog.is_none_or(|credentials| credentials.username.as_deref() == Some(user)),
         "Soloist and the catalog need a matching Spotify login"

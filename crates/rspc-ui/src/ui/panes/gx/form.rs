@@ -8,8 +8,8 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    look::{Look, fit, put, rule},
     map::View,
+    styles::{GxStyles, draw_rule, draw_text, fit_width},
 };
 use crate::{
     ctx::Ctx,
@@ -23,23 +23,24 @@ use crate::{
     },
 };
 
-/// The most songs that the player adds at once.
+/// The player adds at most this many songs at once.
 const MAX_SONGS: usize = 500;
-/// The row to begin with.
-const FIRST_BOX: usize = 2;
+/// The row that is focused at first.
+const FIRST_FIELD: usize = 2;
 
 #[derive(Debug)]
 pub struct Field {
-    /// Its name in the protocol.
+    /// The name in the protocol.
     pub name: &'static str,
     label: &'static str,
     buffer: BufferId,
-    /// What happens while it is empty. The number of songs is in the config.
-    empty: &'static str,
+    /// Shows the default while the field is empty. The number of songs comes
+    /// from the config instead.
+    placeholder: &'static str,
 }
 
 impl Field {
-    /// What the player gets to know.
+    /// The text as the player receives it.
     pub fn value(&self, ctx: &Ctx) -> String {
         ctx.input.value(self.buffer).trim().to_owned()
     }
@@ -49,14 +50,14 @@ impl Field {
 pub enum Action {
     /// Add songs to the queue.
     Add,
-    /// Never let the queue end, or let it.
+    /// Turn endless mode on or off.
     Endless,
     Reset,
 }
 
 #[derive(Debug)]
 pub enum Row {
-    /// What the galaxy shows.
+    /// The view of the map.
     View,
     Field(Field),
     Button(Action),
@@ -73,14 +74,14 @@ pub struct Form {
 
 impl Form {
     pub fn new(ctx: &Ctx) -> Self {
-        let field = |name, label, empty| {
+        let field = |name, label, placeholder| {
             let buffer = BufferId::new();
             ctx.input.create_buffer(buffer, "");
             Row::Field(Field {
                 name,
                 label,
                 buffer,
-                empty,
+                placeholder,
             })
         };
         let rows = vec![
@@ -102,7 +103,7 @@ impl Form {
         ];
         Self {
             rows,
-            focused: FIRST_BOX,
+            focused: FIRST_FIELD,
             offset: 0,
             area: Rect::default(),
         }
@@ -123,7 +124,7 @@ impl Form {
         &self.rows[self.focused]
     }
 
-    /// The box that typing goes to.
+    /// The input buffer of the focused field.
     pub fn buffer(&self) -> Option<BufferId> {
         match self.focused() {
             Row::Field(field) => Some(field.buffer),
@@ -131,7 +132,7 @@ impl Form {
         }
     }
 
-    /// Focus the row at this place, if there is one.
+    /// Focus the row at this position. Returns false if there is none.
     pub fn focus_at(&mut self, at: Position) -> bool {
         if !self.area.contains(at) {
             return false;
@@ -155,7 +156,7 @@ impl Form {
         self.focused = self.rows.len() - 1;
     }
 
-    pub fn step(&mut self, down: bool, wrap: bool) {
+    pub fn move_focus(&mut self, down: bool, wrap: bool) {
         let count = self.rows.len();
         let mut at = self.focused;
         loop {
@@ -172,8 +173,8 @@ impl Form {
         self.focused = at;
     }
 
-    /// Show what the player knows, except where the user is typing.
-    pub fn fill(&self, ctx: &Ctx, session: &GxSession) {
+    /// Show the texts of the session, except in the field that is being edited.
+    pub fn update(&self, ctx: &Ctx, session: &GxSession) {
         for field in self.fields() {
             if ctx.input.is_active(field.buffer) {
                 continue;
@@ -192,7 +193,7 @@ impl Form {
         ctx: &Ctx,
         session: &GxSession,
         view: View,
-        look: &Look,
+        styles: &GxStyles,
     ) {
         let rows = area.height.min(self.rows.len() as u16);
         self.area = Rect {
@@ -212,21 +213,25 @@ impl Form {
             .max()
             .unwrap_or(0)
             .min(usize::from(area.width.saturating_sub(11)));
-        // The label, a colon and two spaces.
+        // After the label come a colon and two spaces.
         let start = (area.x + label_width as u16 + 3).min(area.right());
         let values = area.right() - start;
 
         for (index, y) in (self.offset..self.rows.len()).zip(0..rows) {
             let focused = index == self.focused;
             let line = Rect::new(area.x, area.y + y, area.width, 1);
-            let style = if focused { look.selected } else { look.text };
+            let style = if focused {
+                styles.selected
+            } else {
+                styles.text
+            };
             let place = |x: u16, width: u16| Rect {
                 x: x.min(area.right()),
                 width: width.min(area.right().saturating_sub(x)),
                 ..line
             };
             match &self.rows[index] {
-                Row::Rule => rule(buf, line, 0, look.line),
+                Row::Rule => draw_rule(buf, line, 0, styles.line),
                 Row::View => {
                     let label = aligned_label("Map", label_width);
                     button(&format!("{label}  {}", view.name()), line, buf, style);
@@ -234,13 +239,13 @@ impl Form {
                 Row::Field(field) => {
                     let label = aligned_label(field.label, label_width);
                     let typing = ctx.input.is_active(field.buffer);
-                    let head = if typing { look.active } else { style };
+                    let head = if typing { styles.active } else { style };
                     let head_area = place(line.x, start - line.x);
                     buf.set_style(head_area, head);
-                    put(buf, head_area, 0, &label, head);
-                    render_box(field, place(start, values), buf, ctx, style, look);
+                    draw_text(buf, head_area, 0, &label, head);
+                    render_field(field, place(start, values), buf, ctx, style, styles);
                     if session.problems.contains_key(field.name) && !typing && line.width > 1 {
-                        put(buf, place(line.right() - 1, 1), 0, "!", look.selected);
+                        draw_text(buf, place(line.right() - 1, 1), 0, "!", styles.selected);
                     }
                 }
                 Row::Button(Action::Endless) => {
@@ -264,31 +269,38 @@ fn button(label: &str, area: Rect, buf: &mut Buffer, style: Style) {
         .render(area, buf);
 }
 
-fn render_box(field: &Field, area: Rect, buf: &mut Buffer, ctx: &Ctx, style: Style, look: &Look) {
+fn render_field(
+    field: &Field,
+    area: Rect,
+    buf: &mut Buffer,
+    ctx: &Ctx,
+    style: Style,
+    styles: &GxStyles,
+) {
     let typing = ctx.input.is_active(field.buffer);
-    let style = if typing { look.text } else { style };
+    let style = if typing { styles.text } else { style };
     if area.is_empty() {
         return;
     }
     buf.set_style(area, style);
     let text = ctx.input.value(field.buffer);
     if !typing && !text.is_empty() {
-        // The beginning says more than the end, where the cursor was.
-        put(buf, area, 0, &fit(&text, area.width.into()), style);
+        // Show the beginning. The input widget would scroll to the cursor.
+        draw_text(buf, area, 0, &fit_width(&text, area.width.into()), style);
         return;
     }
     let songs = format!("<{}>", ctx.config.gx.songs.clamp(1, MAX_SONGS));
-    let empty = if field.name == "songs" {
+    let placeholder = if field.name == "songs" {
         &songs
     } else {
-        field.empty
+        field.placeholder
     };
     Input::builder()
         .ctx(ctx)
         .buffer_id(field.buffer)
         .borderless(true)
         .label("")
-        .placeholder(empty)
+        .placeholder(placeholder)
         .focused(typing)
         .input_style(style)
         .build()

@@ -1,5 +1,6 @@
 //! Fixtures exercise the real catalog transport and protobuf codecs, without accounts.
 use super::*;
+use crate::spotify::reads::{Search, SearchFor};
 use collection::CollectionEdit;
 use librespot_protocol::{
     entity_extension_data::EntityExtensionData, extended_metadata as extended,
@@ -9,6 +10,11 @@ use protobuf::{EnumOrUnknown, Message, MessageField};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+};
+
+const EVERYTHING: Window = Window {
+    offset: 0,
+    limit: 100,
 };
 
 struct Request {
@@ -289,7 +295,7 @@ async fn library_writes_reject_invalid_ids_early() {
     for (uris, expected) in [
         (
             vec!["mpd:file.flac".into()],
-            "Liked Songs accepts Spotify tracks only",
+            "Only songs from Spotify can be liked",
         ),
         (
             vec!["spotify:track:invalid".into()],
@@ -403,12 +409,12 @@ async fn rootlist_metadata_stays_aligned() {
         (200, second.write_to_bytes().unwrap()),
     ])
     .await;
-    let result = playlists::user_playlists(&client, &[], &Default::default())
+    let result = playlists::user_playlists(&client, EVERYTHING, &Default::default())
         .await
         .unwrap();
-    assert_eq!(result["items"][0]["id"], "first");
-    assert_eq!(result["items"][0]["name"], "");
-    assert_eq!(result["items"][1]["name"], "Second playlist");
+    assert_eq!(result.items[0].id, "first");
+    assert_eq!(result.items[0].name, "");
+    assert_eq!(result.items[1].name, "Second playlist");
     assert_eq!(task.await.unwrap().len(), 2);
 }
 
@@ -417,19 +423,18 @@ async fn a_new_playlist_is_private_and_listed() {
     use librespot_protocol::playlist4_external::ListChanges;
     let empty = playlist_page(0, 1, &[]).write_to_bytes().unwrap();
     let (client, task) = server(vec![(200, empty); 4]).await;
-    let id = playlists::create(&client, "A mix").await.unwrap();
-    playlists::user_playlists(&client, &[], &Default::default())
+    playlists::create_with(&client, "A mix", Vec::new())
+        .await
+        .unwrap();
+    playlists::user_playlists(&client, EVERYTHING, &Default::default())
         .await
         .unwrap();
     let requests = task.await.unwrap();
-    assert!(
-        requests[0]
-            .path
-            .contains(&format!("/playlist/{id}/changes"))
-    );
     let root = ListChanges::parse_from_bytes(&requests[2].body).unwrap();
     let item = &root.deltas[0].ops[0].add.items[0];
-    assert_eq!(item.uri(), format!("spotify:playlist:{id}"));
+    let id = item.uri().strip_prefix("spotify:playlist:").unwrap();
+    let changes = format!("/playlist/{id}/changes");
+    assert!(requests[0].path.contains(&changes));
     assert_eq!(item.attributes.public, Some(false));
     assert!(requests[3].path.contains("/rootlist?"));
 }
@@ -636,10 +641,9 @@ async fn parallel_metadata_reads_share_a_batch_and_keep_input_order() {
         a[0].as_ref().unwrap(),
         b[0].as_ref().unwrap()
     ));
-    let value = records::value(Song::from(a[0].as_deref().unwrap()));
-    assert_eq!(value["artists"][0]["name"], "Track artist");
-    assert_eq!(value["album"]["artists"][0]["name"], "Album artist");
-    assert!(value["album"].get("rspc_track_uris").is_none());
+    let song = TrackInfo::from(a[0].as_deref().unwrap());
+    assert_eq!(song.artists, ["Track artist"]);
+    assert_eq!(song.album_artists, ["Album artist"]);
     let requests = task.await.unwrap();
     assert!(requests[0].path.contains("/extended-metadata/"));
     let decoded = extended::BatchedEntityRequest::parse_from_bytes(&requests[0].body).unwrap();
@@ -672,27 +676,11 @@ async fn saved_albums_exclude_liked_tracks() {
         ),
     ])
     .await;
-    let page = collection::saved_albums(
-        &client,
-        Window {
-            offset: 0,
-            limit: 10,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(page["total"], 1);
-    assert_eq!(page["items"][0]["album"]["name"], "A saved release");
-    assert!(page["items"][0]["added_at"].is_string());
-    let repeated = collection::saved_albums(
-        &client,
-        Window {
-            offset: 0,
-            limit: 10,
-        },
-    )
-    .await
-    .unwrap();
+    let page = collection::saved_albums(&client, EVERYTHING).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].name, "A saved release");
+    assert!(page.items[0].added_at.is_some());
+    let repeated = collection::saved_albums(&client, EVERYTHING).await.unwrap();
     assert_eq!(page, repeated);
     assert_eq!(task.await.unwrap().len(), 2);
 }
@@ -706,36 +694,30 @@ async fn a_repeated_cursor_is_an_error() {
     .write_to_bytes()
     .unwrap();
     let (client, task) = server(vec![(200, page.clone()), (200, page)]).await;
-    assert!(
-        collection::saved_tracks(
-            &client,
-            Window {
-                offset: 0,
-                limit: 10
-            }
-        )
-        .await
-        .is_err()
-    );
+    assert!(collection::saved_tracks(&client, EVERYTHING).await.is_err());
     assert_eq!(task.await.unwrap().len(), 2);
 }
 #[tokio::test]
 async fn search_categories_share_one_response_and_keep_owner_identity() {
     let body = serde_json::json!({"data":{"searchV2":{"playlists":{"totalCount":1,"items":[{"data":{"uri":"spotify:playlist:fixture","name":"An owner's mix","ownerV2":{"data":{"username":"fixture-owner","name":"A curator"}}}}]},"artists":{"totalCount":0,"items":[]}}}});
     let (client, task) = server(vec![(200, serde_json::to_vec(&body).unwrap())]).await;
-    let playlists = [("q", "one query".into()), ("type", "playlist".into())];
-    let artists = [("q", "one query".into()), ("type", "artist".into())];
+    let query = |kind| Search {
+        text: "one query".into(),
+        kind,
+        limit: 10,
+    };
+    let playlists = query(SearchFor::Playlists);
+    let everything = query(SearchFor::Everything);
     let (a, b) = tokio::join!(
         search::search(&client, &playlists),
-        search::search(&client, &artists)
+        search::search(&client, &everything)
     );
-    assert_eq!(
-        a.unwrap()["playlists"]["items"][0]["owner"]["id"],
-        "fixture-owner"
-    );
-    assert_eq!(b.unwrap()["artists"]["items"].as_array().unwrap().len(), 0);
+    assert_eq!(a.unwrap().playlists[0].owner, "fixture-owner");
+    let everything = b.unwrap();
+    assert_eq!(everything.playlists.len(), 1);
+    assert!(everything.artists.is_empty());
     let captured = task.await.unwrap();
-    let request: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
     assert_eq!(request["operationName"], "searchDesktop");
 }
 #[tokio::test]

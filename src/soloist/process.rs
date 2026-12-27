@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_player_outlives_the_thread_that_asked_for_it() {
+    async fn player_outlives_the_thread_that_started_it() {
         let runtime = tokio::runtime::Handle::current();
         let asked = tokio::task::spawn_blocking(move || {
             let asking = std::thread::spawn(move || {

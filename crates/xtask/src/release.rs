@@ -64,11 +64,21 @@ pub fn cask_name(version: &str) -> &'static str {
 }
 
 /// Fill in the Homebrew cask for the archives of a release.
-pub fn cask(root: &Path, version: &str, artifacts: &Path, output: &Path) -> Result<()> {
+///
+/// `downloads` is where Homebrew finds the archives, by default the release on GitHub.
+pub fn cask(
+    root: &Path,
+    version: &str,
+    artifacts: &Path,
+    downloads: Option<&str>,
+    output: &Path,
+) -> Result<()> {
+    let release = format!("https://github.com/nathanaelluke/rspc/releases/download/v{version}");
     let name = cask_name(version);
     let mut cask = fs::read_to_string(root.join("packaging/homebrew/rspc.rb"))?
         .replace("@NAME@", name)
-        .replace("@VERSION@", version);
+        .replace("@VERSION@", version)
+        .replace("@DOWNLOADS@", downloads.unwrap_or(&release));
     for target in TARGETS {
         let hash = digest(&artifacts.join(format!("rspc-{version}-{target}.tar.gz")))?;
         cask = cask.replace(&format!("@{target}@"), &hash);

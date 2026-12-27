@@ -4,7 +4,8 @@ use super::super::{
     protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
-use super::{collection, records};
+use super::collection;
+use crate::model::TrackInfo;
 use librespot_core::SpotifyUri;
 use librespot_metadata::{Album, Artist, Metadata, Track};
 use librespot_protocol::{
@@ -12,7 +13,6 @@ use librespot_protocol::{
     extension_kind::ExtensionKind,
 };
 use protobuf::{EnumOrUnknown, Message};
-use serde_json::Value;
 use std::collections::HashMap;
 
 /// The most songs or artists for one request.
@@ -26,8 +26,7 @@ const REPUTATION: i32 = ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT as i32;
 
 /// A song with its genres and popularity.
 pub struct Facts {
-    /// In the format of `track_from_json`.
-    pub song: Value,
+    pub song: TrackInfo,
     /// Total plays. Spotify reports 0 below 1,000.
     pub plays: Option<u64>,
     /// Genres and moods with their weights, strongest first.
@@ -94,7 +93,7 @@ pub async fn facts(client: &Client, uris: &[String]) -> anyhow::Result<HashMap<S
         match kind {
             TRACK => {
                 if let Some(track) = entity::<Track>(&uri, &data) {
-                    songs.insert(uri, records::value(records::Song::from(&track)));
+                    songs.insert(uri, TrackInfo::from(&track));
                 }
             }
             DESCRIPTORS => {
@@ -166,7 +165,6 @@ pub async fn neighbors(
 /// Monthly listeners, if known, and related artists.
 pub type Circle = (Option<u64>, Vec<String>);
 
-/// The path to the artist list in the response.
 pub async fn circles(
     client: &Client,
     artists: &[String],

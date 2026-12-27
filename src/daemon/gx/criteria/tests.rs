@@ -5,7 +5,7 @@ fn now() -> DateTime<Utc> {
 }
 
 #[test]
-fn empty_boxes_ask_for_nothing() {
+fn empty_boxes_set_no_criteria() {
     let (criteria, problems) = read(&Inputs::default(), now());
     assert_eq!(criteria, Criteria::default());
     assert!(problems.is_empty());
@@ -201,7 +201,7 @@ fn shares_and_counts_accept_words_and_numbers() {
 }
 
 #[test]
-fn every_box_forgives() {
+fn boxes_accept_other_spellings_and_spaces() {
     let mut inputs = Inputs::default();
     for (name, text) in [
         ("released", " 88-95"),
@@ -223,7 +223,7 @@ fn every_box_forgives() {
 }
 
 #[test]
-fn boxes_say_it_better_than_the_vibe() {
+fn boxes_take_precedence_over_the_vibe() {
     let mut inputs = Inputs::default();
     assert!(inputs.set("sound", "obscure 80s jazz i've never heard, no rap"));
     let (criteria, _) = read(&inputs, now());
@@ -245,7 +245,7 @@ fn boxes_say_it_better_than_the_vibe() {
 }
 
 #[test]
-fn no_text_breaks_anything() {
+fn arbitrary_text_does_not_panic() {
     use rand::{Rng, SeedableRng, rngs::SmallRng, seq::IndexedRandom};
     let parts = [
         "-",

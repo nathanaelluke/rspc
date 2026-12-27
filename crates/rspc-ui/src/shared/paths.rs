@@ -63,7 +63,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "rspc directory must be owned by the current user and not be a symlink",
+            "rspc's folders must belong to you and not be links",
         ));
     }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))

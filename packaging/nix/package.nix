@@ -7,12 +7,10 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol
       (lib.fileset.difference ../../crates (lib.fileset.maybeMissing ../../crates/rspc-ui/target))
-      # Both configuration parsers test examples from the documentation.
-      (lib.fileset.difference ../../website/src/content/docs ../../website/src/content/docs/assets)
       ../../config ../../assets ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
       ../../packaging/aur ../../packaging/soloist-sources.json ../../packaging/rspc.service
-      ../../packaging/homebrew ../../packaging/LICENSE-GPL-3.0
+      ../../packaging/homebrew
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
@@ -21,10 +19,8 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [mpd git];
   cargoBuildFlags = ["-p" "rspc" "-p" "rspc-ui"];
   cargoTestFlags = ["--workspace"];
-  enableParallelBuilding = false;
-  env.CARGO_BUILD_JOBS = "1";
-  # Nix's Rust hook passes -j explicitly, overriding CARGO_BUILD_JOBS.
-  preBuild = ''export NIX_BUILD_CORES=1'';
+  # These read the website, which is not part of the package.
+  checkFlags = ["--skip=website_"];
   preCheck = ''
     export RUST_TEST_THREADS=1
     export RSPC_TEST_BINARY="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/rspc"

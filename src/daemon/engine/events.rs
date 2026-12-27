@@ -134,7 +134,7 @@ impl Engine {
             {
                 drop(p);
                 if let Err(error) = self.finish_queue().await {
-                    self.fail_inner(format!("{error:#}")).await;
+                    self.fail(format!("{error:#}")).await;
                     return Err(error);
                 }
             }
@@ -227,8 +227,8 @@ impl Engine {
         drop(p);
         self.record_listening(left);
         self.catalog.remember(vec![entry.track.clone()]).await;
-        if first && playing && !self.catalog.demo {
-            Self::record_play(entry.track);
+        if first && playing {
+            self.record_play(entry.track);
         }
         if selected || queue_changed {
             self.mark_dirty();
@@ -265,8 +265,8 @@ impl Engine {
             p.set_playing(playing);
         }
         drop(p);
-        if let Some(track) = started.filter(|_| !self.catalog.demo) {
-            Self::record_play(track);
+        if let Some(track) = started {
+            self.record_play(track);
         }
         self.changed(vec!["player"]);
     }
@@ -291,7 +291,7 @@ impl Engine {
                     tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
                 }
                 match self
-                    .play_inner_at(PlayTarget::Id(entry.id), state.position_ms)
+                    .start(PlayTarget::Id(entry.id), state.position_ms)
                     .await
                 {
                     Ok(()) => return,
@@ -310,9 +310,7 @@ impl Engine {
         p.set_position(state.position_ms);
         p.release(Phase::Paused);
         p.error = if state.playing {
-            format!(
-                "Local MPD could not reconnect; playback is paused at its last position. Resume to retry. {error}"
-            )
+            format!("MPD is gone, so the song is paused where it was. Resume to retry. {error}")
         } else {
             String::new()
         };
@@ -329,13 +327,13 @@ impl Engine {
         };
         if let Some(entry) = playback.entry.filter(|_| died) {
             // That is not the fault of the song.
-            self.gx_interrupted(entry.id, playback.position_ms);
+            self.gx.song_interrupted(entry.id, playback.position_ms);
         }
         let name = match backend {
             Backend::Spotify => "Soloist",
             Backend::Mpd => "MPD",
         };
-        self.fail_inner(format!("{name}: {error}")).await;
+        self.fail(format!("{name}: {error}")).await;
         if backend == Backend::Spotify {
             // A new player may be starting without the control lock.
             let _setup = self.spotify.starting.lock().await;

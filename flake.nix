@@ -26,7 +26,6 @@
       default = pkgs.mkShell {
         packages = with pkgs; [cargo rustc clippy rustfmt pkg-config mpd git cargo-about];
         buildInputs = [pkgs.openssl];
-        CARGO_BUILD_JOBS = "1";
       };
     });
     formatter = forAllSystems (system: (packagesFor system).alejandra);

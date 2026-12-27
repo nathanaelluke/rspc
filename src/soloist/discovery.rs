@@ -45,9 +45,7 @@ pub(crate) fn port(pid: u32) -> Result<u16> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn port(_: u32) -> Result<u16> {
-    anyhow::bail!(
-        "Automatic Soloist authorization supports Linux and macOS; use manual pairing on this platform"
-    )
+    anyhow::bail!("rspc login works on Linux and macOS only; run rspc pair instead")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -62,7 +60,7 @@ fn macos_listener(output: &str) -> Result<u16> {
     ports.dedup();
     ensure!(
         ports.len() == 1,
-        "Cannot identify Soloist's Connect listener"
+        "Cannot find out how to reach Soloist; run rspc pair instead"
     );
     Ok(ports[0])
 }
@@ -100,7 +98,7 @@ fn listener(table: &str, sockets: &HashSet<u64>) -> Result<u16> {
     }
     ensure!(
         ports.len() == 1,
-        "Cannot identify Soloist's Connect listener"
+        "Cannot find out how to reach Soloist; run rspc pair instead"
     );
     Ok(ports[0])
 }

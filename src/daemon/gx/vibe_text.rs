@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn some_names_have_commas() {
+    fn artist_names_with_commas_stay_whole() {
         for (text, expected) in [
             ("Tyler,  the creator", &["tyler", "the creator"][..]),
             ("Tyler, The Creator", &["tyler, the creator"]),
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_wanted_can_be_said_in_many_ways() {
+    fn exclusions_accept_many_phrasings() {
         for (text, wanted, without) in [
             ("sad but not country", &["sad"][..], &["country"][..]),
             ("rock, no metal", &["rock"], &["metal"]),
@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_may_say_what_other_boxes_ask() {
+    fn vibe_sentences_can_set_other_criteria() {
         let parsed = VibeText::read("obscure 80s jazz I've never heard");
         assert_eq!(parsed.vibes, ["jazz"]);
         assert_eq!(parsed.released, Some((1980, 1989)));

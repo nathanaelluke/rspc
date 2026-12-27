@@ -1,5 +1,21 @@
-use super::player::{Lease, PlayerState};
-use super::*;
+use super::{
+    player::{Lease, PlayerState},
+    wire::*,
+    *,
+};
+use crate::playback::AudioEvent;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufStream},
+    net::UnixStream,
+    sync::{Mutex, mpsc, watch},
+};
 
 #[tokio::test]
 async fn response_limit_covers_unterminated_lines_and_binary_data() {
@@ -47,7 +63,7 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
 /// A player that has lost its connection and finds no MPD to connect to.
 pub(in crate::daemon) fn unreachable_player(directory: &Path) -> Arc<Player> {
     let lease = directory.join("lease.json");
-    Arc::new(expired_player(Settings::unconfigured(), lease, false))
+    Arc::new(expired_player(Settings::none(), lease, false))
 }
 
 fn scripted_peer(
@@ -198,7 +214,7 @@ async fn reads_reconnect_but_writes_are_not_replayed() {
             .await
             .unwrap_err()
             .to_string()
-            .contains("may have applied")
+            .contains("Check whether it was made")
     );
     applied.await.unwrap();
     assert!(library.wire.lock().await.is_none());
@@ -250,7 +266,7 @@ async fn a_refused_library_request_keeps_the_connection() {
 }
 
 #[tokio::test]
-async fn only_changed_files_drop_the_listing() {
+async fn library_listing_is_dropped_only_after_changes() {
     for (reply, files_changed) in [
         ("changed: database\nOK\n", true),
         ("changed: update\nOK\n", true),
@@ -286,7 +302,7 @@ async fn only_changed_files_drop_the_listing() {
 #[tokio::test]
 async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
     let directory = tempfile::tempdir().unwrap();
-    let library = Library::with_settings(Settings::unconfigured());
+    let library = Library::with_settings(Settings::none());
     let path = directory.path().join("one\nTitle: two.flac");
     std::fs::write(&path, b"").unwrap();
     let url = url::Url::from_file_path(&path).unwrap();
@@ -694,164 +710,154 @@ async fn startup_volume_stops_retrying_if_the_mixer_never_opens() {
     task.await.unwrap();
 }
 
-// Exercise the complete load sequence without touching a real MPD or audio
-// device. The server checks which volume gets applied and when it is applied.
-async fn check_load_volume(
-    previous_status: Option<&str>,
-    volume_before_play: Option<u8>,
-    deferred: Option<&str>,
+/// The volume commands that belong to loading a song. The other commands of the
+/// sequence are always the same.
+#[derive(Default)]
+struct VolumeCase {
+    /// MPD's status during the song before.
+    previous_status: Option<&'static str>,
+    /// The volume to set, if any.
+    volume: Option<u8>,
+    /// Set if the mixer refuses the volume until playback has started.
+    refusal: Option<&'static str>,
+    /// MPD goes back to an old volume when playback starts.
+    mixer_forgets: bool,
     position_ms: u64,
-    restores_old_volume: bool,
-) {
-    let (client, server) = UnixStream::pair().unwrap();
-    let observed_volume = volume_before_play.unwrap_or(73);
-    let mut commands = vec![("ping".to_owned(), "OK\n".to_owned())];
-    if let Some(status) = previous_status {
-        commands.push(("status".into(), format!("{status}OK\n")));
-    }
-    commands.extend([
-        ("partition \"rspc\"".into(), "OK\n".into()),
-        ("moveoutput \"fixture\"".into(), "OK\n".into()),
-        (
-            "outputs".into(),
-            "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n".into(),
-        ),
-        ("enableoutput 0".into(), "OK\n".into()),
-    ]);
-    for command in [
-        "stop",
-        "clear",
-        "repeat 0",
-        "random 0",
-        "single 1",
-        "consume 0",
-        "addid \"next.flac\"",
-    ] {
-        commands.push((command.into(), "OK\n".into()));
-    }
-    if let Some(volume) = volume_before_play {
-        commands.push((
-            format!("setvol {volume}"),
-            deferred.unwrap_or("OK\n").into(),
-        ));
-    }
-    commands.push((
-        if position_ms == 0 {
-            "play 0".into()
-        } else {
-            format!("seek 0 {:.3}", position_ms as f64 / 1000.0)
-        },
-        "OK\n".into(),
-    ));
-    if deferred.is_some() {
-        commands.push((
-            format!("setvol {}", volume_before_play.unwrap()),
-            "OK\n".into(),
-        ));
-    }
-    if let Some(volume) = volume_before_play {
-        if restores_old_volume {
-            commands.extend([
-                ("status".into(), "state: play\nOK\n".into()),
-                ("status".into(), "volume: 64\nstate: play\nOK\n".into()),
-                (format!("setvol {volume}"), "OK\n".into()),
-            ]);
-        } else {
-            commands.push((
-                "status".into(),
-                format!("volume: {volume}\nstate: play\nOK\n"),
-            ));
+}
+
+impl VolumeCase {
+    /// Everything MPD should be asked, in order, with its replies.
+    fn expected_commands(&self) -> Vec<(String, String)> {
+        let mut commands = Vec::new();
+        let mut expect = |command: &str, reply: &str| {
+            commands.push((command.to_owned(), format!("{reply}OK\n")));
+        };
+        expect("ping", "");
+        if let Some(status) = self.previous_status {
+            expect("status", status);
         }
-    }
-    commands.extend([
-        ("ping".into(), "OK\n".into()),
-        (
-            "status".into(),
-            format!("volume: {observed_volume}\nstate: play\nelapsed: 1.000\nOK\n"),
-        ),
-        (
-            "currentsong".into(),
-            "file: next.flac\nTitle: Next\nOK\n".into(),
-        ),
-    ]);
-    let task = tokio::spawn(async move {
-        let mut server = BufStream::new(server);
-        for (expected, reply) in commands {
-            let mut command = String::new();
-            server.read_line(&mut command).await.unwrap();
-            assert_eq!(command.trim_end(), expected);
-            server.write_all(reply.as_bytes()).await.unwrap();
-            server.flush().await.unwrap();
+        expect("partition \"rspc\"", "");
+        expect("moveoutput \"fixture\"", "");
+        expect(
+            "outputs",
+            "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\n",
+        );
+        for command in [
+            "enableoutput 0",
+            "stop",
+            "clear",
+            "repeat 0",
+            "random 0",
+            "single 1",
+            "consume 0",
+            "addid \"next.flac\"",
+        ] {
+            expect(command, "");
         }
-    });
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (done, _) = watch::channel(false);
-    let directory = tempfile::tempdir().unwrap();
-    let player = Player {
-        settings: Settings::unconfigured(),
-        state: Mutex::new(PlayerState {
-            wire: Wire::new(Box::new(client)),
-            lease: Some(Lease {
-                name: "fixture".into(),
-                origin: "default".into(),
-                enabled: true,
-                volume: None,
-            }),
-            current: previous_status.map(|_| "mpd:previous.flac".into()),
-            observed: false,
-            ended: false,
-        }),
-        generation: AtomicU64::new(1),
-        format: parking_lot::Mutex::default(),
-        closed: AtomicBool::new(false),
-        tx,
-        done,
-        lease_path: directory.path().join("lease.json"),
-    };
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        player.load("mpd:next.flac", 2, Some(40), position_ms),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    task.await.unwrap();
-    assert!(
-        std::iter::from_fn(|| rx.try_recv().ok()).any(|update| update.epoch == 2
-            && matches!(update.event, AudioEvent::Volume { value, .. } if value == observed_volume))
-    );
+        let play = match self.position_ms {
+            0 => "play 0".to_owned(),
+            position => format!("seek 0 {:.3}", position as f64 / 1000.0),
+        };
+        let Some(volume) = self.volume else {
+            expect(&play, "");
+            return commands;
+        };
+        let set = format!("setvol {volume}");
+        let done = format!("volume: {volume}\nstate: play\n");
+        expect(&set, "");
+        expect(&play, "");
+        if let Some(refusal) = self.refusal {
+            let first = commands.len() - 2;
+            commands[first].1 = refusal.to_owned();
+            commands.push((set, "OK\n".into()));
+            commands.push(("status".into(), format!("{done}OK\n")));
+        } else if self.mixer_forgets {
+            expect("status", "state: play\n");
+            expect("status", "volume: 64\nstate: play\n");
+            expect(&set, "");
+        } else {
+            expect("status", &done);
+        }
+        commands
+    }
+
+    /// Load a song and check every command, without a real MPD or audio device.
+    async fn check(self) {
+        let volume = self.volume.unwrap_or(73);
+        let mut commands = self.expected_commands();
+        // The player then follows the song.
+        let status = format!("volume: {volume}\nstate: play\nelapsed: 1.000\nOK\n");
+        let song = "file: next.flac\nTitle: Next\nOK\n";
+        commands.extend([
+            ("ping".into(), "OK\n".into()),
+            ("status".into(), status),
+            ("currentsong".into(), song.into()),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        let (mut player, server) = connected_player(commands, directory.path().join("lease.json"));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        player.tx = tx;
+        let state = player.state.get_mut();
+        state.current = self.previous_status.map(|_| "mpd:previous.flac".into());
+        state.observed = false;
+        let load = player.load("mpd:next.flac", 2, Some(40), self.position_ms);
+        tokio::time::timeout(Duration::from_secs(5), load)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        let mut updates = std::iter::from_fn(|| events.try_recv().ok());
+        assert!(updates.any(|update| {
+            let reported =
+                matches!(update.event, AudioEvent::Volume { value, .. } if value == volume);
+            update.epoch == 2 && reported
+        }));
+    }
 }
 
 #[tokio::test]
-async fn first_local_load_defers_volume_until_hardware_mixer_opens() {
-    for response in [
+async fn volume_is_set_again_if_the_mixer_opens_with_playback() {
+    for refusal in [
         "ACK [5@0] {setvol} All outputs are disabled\n",
         "ACK [5@0] {setvol} Failed to set mixer for \"Fixture output\"; disconnected\n",
     ] {
-        check_load_volume(None, Some(40), Some(response), 0, false).await;
+        let case = VolumeCase {
+            volume: Some(40),
+            refusal: Some(refusal),
+            ..Default::default()
+        };
+        case.check().await;
     }
 }
 
 #[tokio::test]
 async fn track_changes_keep_volume_and_offset() {
-    check_load_volume(
-        Some("volume: 73\nstate: pause\n"),
-        Some(73),
-        None,
-        1234,
-        false,
-    )
-    .await;
+    let case = VolumeCase {
+        previous_status: Some("volume: 73\nstate: pause\n"),
+        volume: Some(73),
+        position_ms: 1234,
+        ..Default::default()
+    };
+    case.check().await;
 }
 
 #[tokio::test]
 async fn natural_track_end_does_not_restore_stale_engine_volume() {
-    check_load_volume(Some("volume: -1\nstate: stop\n"), None, None, 0, false).await;
+    let case = VolumeCase {
+        previous_status: Some("volume: -1\nstate: stop\n"),
+        ..Default::default()
+    };
+    case.check().await;
 }
 
 #[tokio::test]
 async fn a_restored_mixer_level_is_replaced_at_start() {
-    check_load_volume(None, Some(40), None, 0, true).await;
+    let case = VolumeCase {
+        volume: Some(40),
+        mixer_forgets: true,
+        ..Default::default()
+    };
+    case.check().await;
 }
 
 #[test]
@@ -936,8 +942,8 @@ const FOREIGN_OUTPUT: &str =
     "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 0\nOK\n";
 const NO_OUTPUT: &str = "ACK [50@0] {moveoutput} No such output\n";
 
-fn connected_player(
-    commands: Vec<(&'static str, &'static str)>,
+fn connected_player<Text: AsRef<str> + Send + 'static>(
+    commands: Vec<(Text, Text)>,
     lease_path: PathBuf,
 ) -> (Player, tokio::task::JoinHandle<()>) {
     let (client, server) = UnixStream::pair().unwrap();
@@ -946,12 +952,12 @@ fn connected_player(
         for (expected, reply) in commands {
             let mut command = String::new();
             server.read_line(&mut command).await.unwrap();
-            assert_eq!(command.trim_end(), expected);
-            server.write_all(reply.as_bytes()).await.unwrap();
+            assert_eq!(command.trim_end(), expected.as_ref());
+            server.write_all(reply.as_ref().as_bytes()).await.unwrap();
             server.flush().await.unwrap();
         }
     });
-    let mut player = expired_player(Settings::unconfigured(), lease_path, true);
+    let mut player = expired_player(Settings::none(), lease_path, true);
     player.state.get_mut().wire = Wire::new(Box::new(client));
     (player, task)
 }
@@ -1058,7 +1064,7 @@ fn the_rspc_config_overrides_the_mpd_server_that_was_found() {
 }
 
 #[test]
-fn everything_mpd_knows_about_a_file_reaches_the_interface() {
+fn all_mpd_tags_are_forwarded() {
     let tracks = tracks(
         b"file: a.flac\nLast-Modified: 2020-01-02T03:04:05Z\nFormat: 44100:16:2\nTitle: A\n\
         OriginalDate: 1970\nComposer: One\nComposer: Two\nduration: 3.5\nPos: 4\nId: 9\n",

@@ -1,9 +1,9 @@
 //! Build revision-checked playlist transactions. Writes are sent once.
 use super::super::super::{PlaylistChange, request};
-use super::{Client, Item, ListAttributes, Target, complete, root};
+use super::{Client, Item, Target, complete, root};
 use anyhow::{Context, Result, ensure};
 use librespot_core::SpotifyId;
-use librespot_protocol::playlist4_external::{self as wire, op::Kind};
+use librespot_protocol::playlist4_external::{self as wire, ListAttributes, op::Kind};
 use protobuf::MessageField;
 use std::collections::BTreeMap;
 
@@ -28,7 +28,7 @@ fn new_items(uris: Vec<String>, now: i64) -> Result<Vec<Item>> {
                     librespot_core::SpotifyUri::Track { .. }
                         | librespot_core::SpotifyUri::Episode { .. }
                 ),
-                "Only tracks and episodes can be added to Spotify playlists"
+                "Only songs and episodes from Spotify can be added to its playlists"
             );
             Ok(stamped(uri, now, None))
         })
@@ -102,7 +102,7 @@ fn selected(rows: &[Item], entries: Vec<(usize, String)>) -> Result<BTreeMap<usi
         let item = rows
             .get(position)
             .filter(|item| item.uri() == uri)
-            .context("Playlist changed; reopen it before editing")?;
+            .context("Someone changed the playlist. Open it again first")?;
         ensure!(
             chosen.insert(position, item.clone()).is_none(),
             "A playlist position was selected twice"
@@ -142,7 +142,7 @@ fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Resul
         PlaylistChange::Add { uris, position } => {
             ensure!(
                 position.is_none_or(|at| at <= length),
-                "Playlist destination is out of range"
+                "The playlist has no such position"
             );
             let items = new_items(uris, now)?;
             if items.is_empty() {
@@ -167,7 +167,7 @@ fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Resul
             let chosen = selected(rows, entries)?;
             ensure!(
                 to <= rows.len() - chosen.len(),
-                "Playlist destination is out of range"
+                "The playlist has no such position"
             );
             let mut operations = removals(&chosen)?;
             if !chosen.is_empty() {
@@ -226,7 +226,7 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
     }
     Ok(())
 }
-pub async fn create(client: &Client, name: &str) -> Result<String> {
+async fn create(client: &Client, name: &str) -> Result<String> {
     let _edit = client.playlists.edits.lock().await;
     let id = SpotifyId::from_raw(uuid::Uuid::new_v4().as_bytes())?.to_base62()?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -247,6 +247,23 @@ pub async fn create(client: &Client, name: &str) -> Result<String> {
     );
     send(client, Target::Root, &changes).await?;
     Ok(id)
+}
+/// Create a playlist with these songs, or none at all if they cannot be added.
+pub async fn create_with(client: &Client, name: &str, uris: Vec<String>) -> Result<()> {
+    // Do not start with songs that cannot be added.
+    new_items(uris.clone(), 0)?;
+    let id = create(client, name).await?;
+    if uris.is_empty() {
+        return Ok(());
+    }
+    let position = None;
+    let added = edit(client, &id, PlaylistChange::Add { uris, position }).await;
+    if added.is_err()
+        && let Err(error) = unlist(client, &format!("spotify:playlist:{id}")).await
+    {
+        log::warn!("could not remove the unfinished playlist: {error:#}");
+    }
+    added
 }
 pub async fn unlist(client: &Client, uri: &str) -> Result<()> {
     let _edit = client.playlists.edits.lock().await;

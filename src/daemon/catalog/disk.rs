@@ -1,7 +1,11 @@
 //! Bound the catalog in memory and its pages on disk. Every page is rewritten
 //! when it is refreshed, so its modification time says when it was last useful.
-use super::*;
-use std::{path::Path, time::SystemTime};
+use super::{Catalog, replies::VERSIONS};
+use anyhow::Result;
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -11,7 +15,11 @@ impl Catalog {
     /// Drop prepared views that are too old to be shown again, and return the
     /// memory that preparing the library needed for a moment.
     pub async fn trim_memory(&self) {
-        self.drop_expired_artist_views().await;
+        self.views
+            .artists
+            .lock()
+            .await
+            .retain(|view| view.is_fresh());
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let _ = tokio::task::spawn_blocking(|| {
             // SAFETY: malloc_trim is thread-safe and takes only a padding size.
@@ -23,15 +31,15 @@ impl Catalog {
     /// Remove pages nobody has needed for a month, and caches of accounts that
     /// are no longer used.
     pub async fn trim_cache(&self) {
-        if self.demo {
+        let Some(root) = self.replies.directory().cloned() else {
             return;
-        }
-        let root = self.disk_root.clone();
-        let _writes = self.disk_writes.lock().await;
+        };
+        let _writing = self.replies.writing.lock().await;
         let result = tokio::task::spawn_blocking(move || {
             let now = SystemTime::now();
             trim_pages(&root, now, MAX_BYTES)?;
-            trim_accounts(&root, now)
+            trim_accounts(&root, now)?;
+            remove_old_format(&root)
         })
         .await;
         match result {
@@ -99,7 +107,7 @@ fn trim_accounts(root: &Path, now: SystemTime) -> Result<()> {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // `account_namespace` names directories after a random ID when no account
+        // `account_directory` names directories after a random ID when no account
         // was known. Only that daemon could ever read them again.
         let limit = if uuid::Uuid::parse_str(&name).is_ok() {
             DAY
@@ -117,6 +125,18 @@ fn trim_accounts(root: &Path, now: SystemTime) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Versions up to 0.2.0 kept Spotify's replies in another form.
+fn remove_old_format(root: &Path) -> Result<()> {
+    let caches = root.parent().and_then(Path::parent);
+    let Some(old) = caches.map(|caches| caches.join("catalog-v2")) else {
+        return Ok(());
+    };
+    match std::fs::remove_dir_all(old) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -147,7 +167,7 @@ mod tests {
             ("b.json", 5),
             ("c.json", 9),
             ("old.json", 31),
-            ("catalog-versions.json", 90),
+            (VERSIONS, 90),
             (".rspc-1-x.tmp", 2),
             (".rspc-2-y.tmp", 0),
             ("artwork/cover.bin", 90),
@@ -163,7 +183,7 @@ mod tests {
                 "artwork",
                 "b.json",
                 "c.json",
-                "catalog-versions.json"
+                VERSIONS
             ]
         );
         trim_pages(dir.path(), SystemTime::now(), 15).unwrap();

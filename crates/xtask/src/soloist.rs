@@ -67,14 +67,16 @@ pub async fn update(root: &Path, write: bool, check: bool) -> Result<()> {
             file.write_all(&chunk)?;
         }
         drop(file);
-        let changelog = crate::capture(
-            Command::new("tar")
-                .arg("-xOzf")
-                .arg(&path)
-                .arg("CHANGELOG.md"),
-            64 * 1024,
-        )?;
-        let release = changelog_version(std::str::from_utf8(&changelog)?)?;
+        let changelog = Command::new("tar")
+            .arg("-xOzf")
+            .arg(&path)
+            .arg("CHANGELOG.md")
+            .output()?;
+        ensure!(
+            changelog.status.success(),
+            "The Soloist archive has no changelog"
+        );
+        let release = changelog_version(std::str::from_utf8(&changelog.stdout)?)?;
         if let Some(previous) = &version {
             ensure!(
                 previous == release,

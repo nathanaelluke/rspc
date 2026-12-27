@@ -12,11 +12,7 @@ targets = [
 ]
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
-workarounds = ["ring", "chrono", "rustls", "rustix", "cocoa"]
-
-# This frontend dependency needs its corresponding source supplied with releases.
-[ansi_colours]
-accepted = ["LGPL-3.0-or-later"]
+workarounds = ["chrono", "rustix"]
 
 [exr.clarify]
 license = "BSD-3-Clause"

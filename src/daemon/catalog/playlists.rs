@@ -1,58 +1,47 @@
-use super::*;
+//! Reading and editing playlists, on Spotify and in MPD.
+use super::{Catalog, TrackInfo, insert_named, views::Names};
 use crate::{
-    daemon::{local, queue::InvalidArgument},
-    spotify::PlaylistChange,
+    daemon::{command_error::CommandError, local},
+    spotify::{
+        PlaylistChange,
+        reads::{Playlists, Resource, SongList},
+    },
 };
+use anyhow::{Context, Result, ensure};
+use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveMode {
+pub enum SaveMode {
     Create,
     Replace,
     Append,
 }
+impl std::str::FromStr for SaveMode {
+    type Err = CommandError;
+
+    fn from_str(mode: &str) -> Result<Self, CommandError> {
+        match mode {
+            "create" => Ok(Self::Create),
+            "replace" => Ok(Self::Replace),
+            "append" => Ok(Self::Append),
+            _ => Err(CommandError::argument("invalid playlist save mode")),
+        }
+    }
+}
 
 impl Catalog {
-    pub async fn reload_settings(&self) -> Result<bool> {
-        let changed = self.settings.lock().refresh()?;
-        if changed {
-            self.warming.lock().await.clear();
-            self.playlist_view_epoch.fetch_add(1, Ordering::Relaxed);
-            *self.playlists.lock().await = None;
-            *self.people_cache.lock().await = None;
+    /// The IDs of the user's playlists by the name to show.
+    pub async fn playlist_names(self: &Arc<Self>) -> Result<Names> {
+        if let Some(names) = self.views.playlists().await {
+            return Ok(names);
         }
-        Ok(changed)
-    }
-    pub async fn playlist_names(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
-        if self.demo {
-            let rules = self.settings.lock().rules.clone();
-            return Ok(self
-                .demo_playlists
-                .lock()
-                .await
-                .keys()
-                .filter(|name| !rules.playlist("", name))
-                .map(|name| (name.clone(), name.clone()))
-                .collect());
+        let version = self.views.lists_version.load(Ordering::Relaxed);
+        let mut names = Names::new();
+        for playlist in self.all(Playlists).await? {
+            let name = playlist.name.replace(['/', '\n', '\r', '\0'], " ");
+            insert_named(&mut names, name, playlist.id);
         }
-        if let Some((at, names)) = &*self.playlists.lock().await
-            && at.elapsed() < Duration::from_secs(30)
-        {
-            return Ok(names.clone());
-        }
-        let epoch = self.playlist_view_epoch.load(Ordering::Relaxed);
-        let items = self.pages("me/playlists").await?;
-        let mut names = BTreeMap::new();
-        for item in items {
-            if let (Some(name), Some(id)) = (item["name"].as_str(), item["id"].as_str()) {
-                let clean = name.replace(['/', '\n', '\r', '\0'], " ");
-                insert_named(&mut names, clean, id.into());
-            }
-        }
-        let mut cached = self.playlists.lock().await;
-        // A list requested before an edit must not outlive it.
-        if epoch == self.playlist_view_epoch.load(Ordering::Relaxed) {
-            *cached = Some((std::time::Instant::now(), names.clone()));
-        }
+        self.views.keep_playlists(version, &names).await;
         Ok(names)
     }
     async fn playlist_id(self: &Arc<Self>, name: &str) -> Result<String> {
@@ -66,67 +55,34 @@ impl Catalog {
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
             return Ok(self.remember(self.local.playlist(name).await?).await);
         }
-        if self.demo {
-            return self
-                .demo_playlists
-                .lock()
-                .await
-                .get(name)
-                .cloned()
-                .context("playlist not found");
-        }
-        let id = self.playlist_id(name).await?;
-        Ok(self
-            .playlist_view(&format!("playlists/{id}/tracks"))
-            .await?
-            .as_ref()
-            .clone())
+        let list = SongList::Playlist(self.playlist_id(name).await?);
+        Ok(self.songs(&list).await?.as_ref().clone())
     }
-    pub(super) async fn invalidate_resource(&self, path: &str) -> Result<()> {
-        if self.demo {
-            return Ok(());
-        }
-        {
-            let mut versions = self.versions.lock();
-            let value = versions.entry(path.to_owned()).or_default();
-            *value = value.wrapping_add(1).max(1);
-        }
-        self.invalidate_playlist_view(path).await;
-        self.cache.lock().await.forget(path);
-        let _writes = self.disk_writes.lock().await;
-        self.save_versions().await
-    }
-    /// Refresh a playlist after a failed edit. Spotify may have applied it anyway, or
-    /// the edit used an old revision. The cached rows stay readable offline.
-    pub(super) async fn expire_resource(&self, path: &str) {
-        self.cache.lock().await.expire(path);
-        self.invalidate_playlist_view(path).await;
-    }
-    /// Update the caches after a successful edit.
+    /// Load the edited playlists again.
     async fn playlist_edited(&self, id: Option<&str>, result: Result<()>) -> Result<()> {
-        let tracks = id.map(|id| format!("playlists/{id}/tracks"));
-        let paths = tracks.iter().map(String::as_str).chain(["me/playlists"]);
+        let songs = id.map(|id| Resource::Songs(SongList::Playlist(id.to_owned())));
         let mut refreshed = Ok(());
-        for path in paths {
+        for resource in songs.iter().chain([&Resource::Playlists]) {
             if result.is_ok() {
-                refreshed = refreshed.and(self.invalidate_resource(path).await);
+                refreshed = refreshed.and(self.forget(resource).await);
             } else {
-                self.expire_resource(path).await;
+                self.expire(resource).await;
             }
         }
-        *self.people_cache.lock().await = None;
-        *self.playlists.lock().await = None;
+        self.views.forget_playlists().await;
         result.and(refreshed)
     }
     async fn edit_playlist(&self, id: &str, change: PlaylistChange) -> Result<()> {
-        let result = crate::spotify::edit_playlist(id, change).await;
+        let result = self.account.edit_playlist(id, change).await;
         self.playlist_edited(Some(id), result).await
     }
+    /// The songs of a playlist with their positions, which count rows that are
+    /// not shown.
     pub(super) async fn playlist_positions(
         self: &Arc<Self>,
         name: &str,
     ) -> Result<Vec<(usize, String)>> {
-        if name.starts_with(local::PLAYLISTS) || self.demo {
+        if name.starts_with(local::PLAYLISTS) {
             return Ok(self
                 .playlist_tracks(name)
                 .await?
@@ -136,14 +92,13 @@ impl Catalog {
                 .collect());
         }
         let id = self.playlist_id(name).await?;
-        Ok(self
-            .pages(&format!("playlists/{id}/tracks"))
+        let rows = self
+            .all(SongList::Playlist(id))
             .await?
-            .iter()
-            .enumerate()
-            .filter_map(|(p, item)| {
-                track_from_playlist_item(item).and_then(|t| t.uri.map(|u| (p, u)))
-            })
+            .into_iter()
+            .enumerate();
+        Ok(rows
+            .filter_map(|(position, song)| Some((position, song?.uri?)))
             .collect())
     }
     pub async fn playlist_add(
@@ -156,7 +111,7 @@ impl Catalog {
             let path = local::playlist_uri(uri);
             ensure!(
                 !path.starts_with("spotify:"),
-                "MPD playlists cannot play Spotify URIs"
+                "local playlists cannot contain songs from Spotify"
             );
             let tail = position.map(|p| format!(" {p}")).unwrap_or_default();
             self.local
@@ -170,29 +125,14 @@ impl Catalog {
         }
         ensure!(
             uri.starts_with("spotify:track:"),
-            "Spotify playlists accept Spotify tracks only"
+            "Spotify playlists can only contain songs from Spotify"
         );
-        if self.demo {
-            let mut track = self
-                .resolve(uri)
-                .await?
-                .into_iter()
-                .next()
-                .context("track not found")?;
-            let mut playlists = self.demo_playlists.lock().await;
-            let tracks = playlists.get_mut(name).context("playlist not found")?;
-            let at = position.unwrap_or(tracks.len());
-            ensure!(at <= tracks.len(), "playlist position out of range");
-            track.added_at = Some(chrono::Utc::now());
-            tracks.insert(at, track);
-            return Ok(());
-        }
         let id = self.playlist_id(name).await?;
         let position = if let Some(position) = position {
             let positions = self.playlist_positions(name).await?;
             ensure!(
                 position <= positions.len(),
-                "playlist position out of range"
+                "the playlist has no such position"
             );
             Some(
                 positions
@@ -217,20 +157,10 @@ impl Catalog {
         start: usize,
         end: usize,
     ) -> Result<()> {
-        if self.demo && !name.starts_with(local::PLAYLISTS) {
-            let mut playlists = self.demo_playlists.lock().await;
-            let tracks = playlists.get_mut(name).context("playlist not found")?;
-            ensure!(
-                start <= end && end <= tracks.len(),
-                "playlist range out of bounds"
-            );
-            tracks.drain(start..end);
-            return Ok(());
-        }
         let positions = self.playlist_positions(name).await?;
         ensure!(
             start <= end && end <= positions.len(),
-            "playlist range out of bounds"
+            "the playlist has no such songs"
         );
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
             if start < end {
@@ -259,22 +189,10 @@ impl Catalog {
         end: usize,
         to: usize,
     ) -> Result<()> {
-        if self.demo && !name.starts_with(local::PLAYLISTS) {
-            let mut playlists = self.demo_playlists.lock().await;
-            let tracks = playlists.get_mut(name).context("playlist not found")?;
-            ensure!(
-                from < end && end <= tracks.len() && to <= tracks.len(),
-                "playlist position out of range"
-            );
-            let moving: Vec<_> = tracks.drain(from..end).collect();
-            let at = to.min(tracks.len());
-            tracks.splice(at..at, moving);
-            return Ok(());
-        }
         let positions = self.playlist_positions(name).await?;
         ensure!(
             from < end && end <= positions.len() && to <= positions.len(),
-            "playlist position out of range"
+            "the playlist has no such position"
         );
         let to = to.min(positions.len() - (end - from));
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
@@ -303,15 +221,6 @@ impl Catalog {
                 .await?;
             return Ok(());
         }
-        if self.demo {
-            self.demo_playlists
-                .lock()
-                .await
-                .get_mut(name)
-                .context("playlist not found")?
-                .clear();
-            return Ok(());
-        }
         let id = self.playlist_id(name).await?;
         self.edit_playlist(&id, PlaylistChange::Clear).await
     }
@@ -326,13 +235,6 @@ impl Catalog {
                     local::quote(new)?
                 ))
                 .await?;
-            return Ok(());
-        }
-        if self.demo {
-            let mut playlists = self.demo_playlists.lock().await;
-            ensure!(!playlists.contains_key(new), "playlist already exists");
-            let tracks = playlists.remove(name).context("playlist not found")?;
-            playlists.insert(new.into(), tracks);
             return Ok(());
         }
         ensure!(
@@ -350,33 +252,16 @@ impl Catalog {
                 .await?;
             return Ok(());
         }
-        if self.demo {
-            self.demo_playlists
-                .lock()
-                .await
-                .remove(name)
-                .context("playlist not found")?;
-            return Ok(());
-        }
         let id = self.playlist_id(name).await?;
-        let result = crate::spotify::remove_playlist(&id).await;
+        let result = self.account.remove_playlist(&id).await;
         self.playlist_edited(Some(&id), result).await
     }
-    pub async fn playlist_save(self: &Arc<Self>, name: &str, tracks: Vec<TrackInfo>) -> Result<()> {
-        self.playlist_save_with_mode(name, tracks, "create").await
-    }
-    pub async fn playlist_save_with_mode(
+    pub async fn playlist_save(
         self: &Arc<Self>,
         name: &str,
         tracks: Vec<TrackInfo>,
-        mode: &str,
+        mode: SaveMode,
     ) -> Result<()> {
-        let mode = match mode {
-            "create" => SaveMode::Create,
-            "replace" => SaveMode::Replace,
-            "append" => SaveMode::Append,
-            _ => bail!(InvalidArgument("invalid playlist save mode")),
-        };
         ensure!(!name.is_empty(), "empty playlist name");
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
             ensure!(!name.is_empty(), "empty playlist name");
@@ -384,15 +269,15 @@ impl Catalog {
             let paths = tracks
                 .iter()
                 .map(|track| {
-                    let uri = track.uri.as_deref().context("track has no URI")?;
+                    let uri = track.uri.as_deref().context("this song cannot be played")?;
                     ensure!(
                         uri.starts_with("mpd:"),
-                        "MPD playlists cannot play Spotify entries"
+                        "local playlists cannot contain songs from Spotify"
                     );
                     let path = local::playlist_uri(uri);
                     ensure!(
                         !path.starts_with("spotify:"),
-                        "MPD playlists cannot play Spotify URIs"
+                        "local playlists cannot contain songs from Spotify"
                     );
                     local::quote(&path)
                 })
@@ -426,40 +311,16 @@ impl Catalog {
         }
         let uris = tracks
             .iter()
-            .map(|track| track.uri.clone().context("track has no URI"))
+            .map(|track| track.uri.clone().context("this song cannot be played"))
             .collect::<Result<Vec<_>>>()?;
         ensure!(
             uris.iter().all(|uri| uri.starts_with("spotify:track:")),
             "Spotify playlists cannot contain local files; the shared queue is saved automatically"
         );
-        if self.demo {
-            let mut playlists = self.demo_playlists.lock().await;
-            if mode == SaveMode::Create {
-                ensure!(!playlists.contains_key(name), "playlist already exists");
-                playlists.insert(name.into(), tracks);
-            } else {
-                let playlist = playlists.get_mut(name).context("playlist not found")?;
-                if mode == SaveMode::Replace {
-                    *playlist = tracks;
-                } else {
-                    playlist.extend(tracks);
-                }
-            }
-            return Ok(());
-        }
-        for uri in &uris {
-            ensure!(
-                matches!(
-                    librespot_core::SpotifyUri::from_uri(uri)?,
-                    librespot_core::SpotifyUri::Track { .. }
-                ),
-                "Spotify playlists accept Spotify tracks only"
-            );
-        }
         let id = self.playlist_names().await?.get(name).cloned();
         if mode == SaveMode::Create {
             ensure!(id.is_none(), "playlist already exists");
-            let result = crate::spotify::create_playlist(name, uris).await;
+            let result = self.account.create_playlist(name, uris).await;
             return self.playlist_edited(None, result).await;
         }
         let id = id.context("playlist not found")?;
@@ -478,8 +339,8 @@ impl Catalog {
         if result.is_err() {
             // Long lists are sent in several requests, some of which may have
             // succeeded.
-            let path = format!("playlists/{id}/tracks");
-            if let Err(error) = self.invalidate_resource(&path).await {
+            let songs = Resource::Songs(SongList::Playlist(id));
+            if let Err(error) = self.forget(&songs).await {
                 log::warn!("forgetting the old playlist: {error:#}");
             }
         }

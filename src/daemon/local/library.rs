@@ -1,5 +1,17 @@
 //! Reading and searching MPD's library and playlists.
-use super::*;
+use super::{
+    DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, PLAYLISTS, ROOT, Settings, quote,
+    wire::{Wire, disconnected, fields, status_volume, tracks},
+};
+use crate::config::MpdSettings;
+use crate::model::TrackInfo;
+use crate::playback::{AudioEvent, AudioUpdate, Backend};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, mpsc, watch};
 
 pub struct Browse {
     pub directories: Vec<String>,
@@ -14,7 +26,7 @@ pub struct Library {
 }
 impl Library {
     pub fn new() -> Self {
-        Self::with_settings(Settings::unconfigured())
+        Self::with_settings(Settings::none())
     }
     /// Use the MPD server from the config. Call this before the first request.
     pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) {
@@ -152,7 +164,7 @@ impl Library {
                 *slot = Some(
                     Wire::open(&self.settings())
                         .await
-                        .context("Local MPD unavailable; check mpd.address in the rspc config")?,
+                        .context("MPD does not answer. Check mpd.address in rspc's config")?,
                 );
             }
             let wire = slot.as_mut().unwrap();
@@ -175,7 +187,7 @@ impl Library {
                 }
                 if !read_only && disconnected(error) {
                     return Err(anyhow::anyhow!(
-                        "MPD disconnected during an edit; it may have applied. Refresh before retrying: {error:#}"
+                        "the connection to MPD broke during the change. Check whether it was made before you try again: {error:#}"
                     ));
                 }
             }
@@ -198,7 +210,7 @@ impl Library {
             }
             match wire.command(&format!("save {name} replace")).await {
                 Err(error) if disconnected(&error) => Err(error.context(
-                    "MPD disconnected while saving the playlist. Refresh before retrying",
+                    "the connection to MPD broke while saving the playlist. Check it before you try again",
                 )),
                 result => result.map(|_| ()),
             }
@@ -236,7 +248,7 @@ impl Library {
             .await
             .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
         {
-            bail!("Local MPD is unavailable");
+            bail!("MPD does not answer");
         }
         match self.request("listallinfo").await {
             Ok(reply) => {
@@ -264,7 +276,7 @@ impl Library {
     }
     pub async fn resolve(&self, uri: &str) -> Result<Vec<TrackInfo>> {
         let file = uri.strip_prefix("mpd:").unwrap_or(uri);
-        ensure!(!file.is_empty(), "empty local file URI");
+        ensure!(!file.is_empty(), "no file given");
         if file.starts_with('/')
             || file.starts_with("file://")
             || file.starts_with("http://")
@@ -273,7 +285,7 @@ impl Library {
             let path = if file.starts_with("file://") {
                 url::Url::parse(file)?
                     .to_file_path()
-                    .map_err(|_| anyhow::anyhow!("invalid file URL"))?
+                    .map_err(|_| anyhow::anyhow!("this is not the address of a file"))?
                     .to_string_lossy()
                     .into_owned()
             } else {
@@ -287,7 +299,7 @@ impl Library {
                         .await
                         .context("local file not found")?
                         .is_file(),
-                    "expected a local audio file"
+                    "this is not a local audio file"
                 );
             }
             if path.starts_with('/')
@@ -303,7 +315,7 @@ impl Library {
         let found = tracks(&reply);
         ensure!(
             !found.is_empty(),
-            "MPD file or directory has no indexed songs"
+            "MPD has no songs there. Its library may need an update"
         );
         Ok(found)
     }

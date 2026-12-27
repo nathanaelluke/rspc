@@ -1,4 +1,10 @@
-use super::*;
+use super::{connection::*, reply::push_field, *};
+use crate::{daemon::queue::Entry, spotify::CollectionEdit};
+use std::sync::Arc;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 
 #[test]
 fn an_oversized_position_returns_an_error_instead_of_wrapping() {
@@ -9,14 +15,17 @@ fn an_oversized_position_returns_an_error_instead_of_wrapping() {
 fn replies_keep_unicode_and_escape_newlines() {
     for value in ["", "𝄞 Björk", "\r\nOK\0", "東京\0🎧\r\n", "a\nb\r"] {
         let mut reply = String::from("preceding\n");
-        append_field(&mut reply, "Artist: ", value);
-        assert_eq!(reply, format!("preceding\nArtist: {}\n", clean(value)));
+        push_field(&mut reply, "Artist: ", value);
+        assert_eq!(
+            reply,
+            format!("preceding\nArtist: {}\n", on_one_line(value))
+        );
     }
 }
 
 #[test]
 fn addition_dates_are_sent_as_standard_mpd_metadata() {
-    let mut track = super::super::catalog::demo_tracks().remove(0);
+    let mut track = crate::spotify::demo::tracks().remove(0);
     track.added_at = Some("2026-11-01T10:00:00Z".parse().unwrap());
     let reply = song(&Entry { id: 1, track }, Some(0));
     assert!(reply.contains("Added: 2026-11-01T10:00:00+00:00\n"));
@@ -27,8 +36,7 @@ fn addition_dates_are_sent_as_standard_mpd_metadata() {
 async fn oversized_commands_are_rejected_early() {
     for idle in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::new(
-            true,
+        let engine = Engine::demo(
             dir.path().join("q.json"),
             tokio::sync::mpsc::unbounded_channel().0,
         )
@@ -72,8 +80,7 @@ fn command_lists_limit_total_bytes_as_well_as_command_count() {
 
 async fn fixture() -> (tempfile::TempDir, Arc<Engine>) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(
-        true,
+    let engine = Engine::demo(
         dir.path().join("q.json"),
         tokio::sync::mpsc::unbounded_channel().0,
     )
@@ -118,6 +125,8 @@ async fn invalid_queue_destinations_leave_the_queue_intact() {
 #[tokio::test]
 async fn legacy_filters_match_exactly_or_ignore_case() {
     let (_dir, engine) = fixture().await;
+    // From here on, all replies have the dates.
+    engine.catalog.liked().await.unwrap();
     let reply = |command: Vec<String>| {
         let engine = &engine;
         async move { String::from_utf8(execute(engine, &command).await.unwrap()).unwrap() }
@@ -493,17 +502,16 @@ async fn invalid_arguments_have_their_own_error() {
 async fn liking_a_song_does_not_disturb_playback() {
     let (_dir, engine) = fixture().await;
     execute(&engine, &words("playid 1").unwrap()).await.unwrap();
-    let mut track = super::super::catalog::demo_tracks().remove(0);
-    track.uri = Some("spotify:track:unliked-demo".into());
-    track.name = "An unliked demo song".into();
-    engine.catalog.remember(vec![track]).await;
+    let song = ["spotify:track:demo2".to_owned()];
+    let unlike = engine.catalog.edit_liked(&song, CollectionEdit::Remove);
+    assert_eq!(unlike.await.unwrap(), (0, 1));
     let mut events = engine.events.subscribe();
     events.borrow_and_update();
-    assert!(COMMANDS.contains(&"rspc_library_add"));
+    assert!(Command::NAMES.contains(&"rspc_library_add"));
     assert_eq!(
         execute(
             &engine,
-            &words("rspc_library_add spotify:track:unliked-demo").unwrap()
+            &words("rspc_library_add spotify:track:demo2").unwrap()
         )
         .await
         .unwrap(),
@@ -516,7 +524,7 @@ async fn liking_a_song_does_not_disturb_playback() {
     assert!(events.borrow_and_update().contains_key("database"));
     execute(
         &engine,
-        &words("rspc_library_add spotify:track:unliked-demo").unwrap(),
+        &words("rspc_library_add spotify:track:demo2").unwrap(),
     )
     .await
     .unwrap();
@@ -530,7 +538,7 @@ async fn liking_a_song_does_not_disturb_playback() {
     assert!(
         String::from_utf8(liked)
             .unwrap()
-            .contains("An unliked demo song")
+            .contains("Title: Second Window")
     );
     let state = engine.playback().await;
     assert!(state.playing);
@@ -553,7 +561,7 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
         .await
         .unwrap();
     let mut events = engine.events.subscribe();
-    for uri in ["spotify:album:demo-album", "spotify:artist:demo-artist"] {
+    for uri in ["spotify:album:demoalbum", "spotify:artist:demoartist"] {
         for action in ["remove", "save"] {
             events.borrow_and_update();
             let command = words(&format!("rspc_library_update {uri} {action}")).unwrap();
@@ -589,7 +597,7 @@ async fn saving_albums_and_following_artists_refresh_the_library_only() {
     assert!(
         execute(
             &engine,
-            &words("rspc_library_update spotify:album:demo-album invalid").unwrap()
+            &words("rspc_library_update spotify:album:demoalbum invalid").unwrap()
         )
         .await
         .is_err()
@@ -623,7 +631,7 @@ async fn unliking_a_song_keeps_queue_and_playlists() {
         .await
         .unwrap();
     let mut events = engine.events.subscribe();
-    assert!(COMMANDS.contains(&"rspc_library_remove"));
+    assert!(Command::NAMES.contains(&"rspc_library_remove"));
     assert!(
         execute(
             &engine,
@@ -779,8 +787,7 @@ async fn extreme_volume_arguments_saturate_instead_of_overflowing() {
 
 async fn idle_cancellation_race(fragmented: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(
-        true,
+    let engine = Engine::demo(
         dir.path().join("q.json"),
         tokio::sync::mpsc::unbounded_channel().0,
     )
@@ -862,13 +869,12 @@ fn command_quoting_preserves_rmpc_filter_expressions() {
     assert_eq!(a[0], "find");
     assert_eq!(a[1], "(Artist == 'John\\'s Band')");
     assert!(words("add \"unterminated").is_err());
-    assert_eq!(clean("title\nOK\r\0"), "title OK  ");
+    assert_eq!(on_one_line("title\nOK\r\0"), "title OK  ");
 }
 #[tokio::test]
 async fn queue_commands_preserve_ids_and_playback_state() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(
-        true,
+    let engine = Engine::demo(
         dir.path().join("q.json"),
         tokio::sync::mpsc::unbounded_channel().0,
     )
@@ -894,8 +900,7 @@ async fn queue_commands_preserve_ids_and_playback_state() {
 #[tokio::test]
 async fn unknown_commands_have_their_own_error() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(
-        true,
+    let engine = Engine::demo(
         dir.path().join("q.json"),
         tokio::sync::mpsc::unbounded_channel().0,
     )
@@ -1007,7 +1012,15 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
     execute(&engine, &words("save Copy").unwrap())
         .await
         .unwrap();
-    let original = engine.catalog.playlist_tracks("Copy").await.unwrap();
+    let songs = |name: &'static str| {
+        let catalog = &engine.catalog;
+        async move {
+            let tracks = catalog.playlist_tracks(name).await.unwrap();
+            let uris = tracks.into_iter().map(|track| track.uri.unwrap());
+            uris.collect::<Vec<_>>()
+        }
+    };
+    let second = "spotify:track:demo2";
     assert!(
         execute(&engine, &words("save Copy").unwrap())
             .await
@@ -1031,17 +1044,11 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
         .await
         .unwrap();
     assert!(events.borrow_and_update().contains_key("stored_playlist"));
-    assert_eq!(
-        engine.catalog.playlist_tracks("Copy").await.unwrap(),
-        vec![original[1].clone()]
-    );
+    assert_eq!(songs("Copy").await, [second]);
     execute(&engine, &words("save Copy append").unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        engine.catalog.playlist_tracks("Copy").await.unwrap(),
-        vec![original[1].clone(); 2]
-    );
+    assert_eq!(songs("Copy").await, [second; 2]);
     assert_eq!(
         execute(&engine, &words("playlistinfo").unwrap())
             .await
@@ -1051,10 +1058,7 @@ async fn playlist_save_supports_create_replace_and_append_modes() {
     execute(&engine, &words("save Explicit create").unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        engine.catalog.playlist_tracks("Explicit").await.unwrap(),
-        vec![original[1].clone()]
-    );
+    assert_eq!(songs("Explicit").await, [second]);
     execute(&engine, &words("clear").unwrap()).await.unwrap();
     execute(&engine, &words("save Copy replace").unwrap())
         .await

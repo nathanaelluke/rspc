@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::SystemTime};
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct PlaylistExclusions {
     pub exclude_folders: Vec<String>,
@@ -197,13 +197,16 @@ fn parse(text: &str) -> ron::error::SpannedResult<Config> {
     parse_settings(text)
 }
 
-pub(crate) fn parse_settings<T: serde::de::DeserializeOwned>(
-    text: &str,
-) -> ron::error::SpannedResult<T> {
+fn deserializer(text: &str) -> ron::error::SpannedResult<ron::de::Deserializer<'_>> {
     // `crossfade: 6` should not need an extension at the top of the file.
     let options =
         ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
-    let mut de = ron::de::Deserializer::from_str_with_options(text, &options)?;
+    ron::de::Deserializer::from_str_with_options(text, &options)
+}
+pub(crate) fn parse_settings<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> ron::error::SpannedResult<T> {
+    let mut de = deserializer(text)?;
     let value = T::deserialize(&mut de).map_err(|err| de.span_error(err))?;
     // Match the interface's handling of legacy files with trailing text.
     if de.end().is_err() {
@@ -292,66 +295,39 @@ mod tests {
         assert!(config.spotify.exclude_folders.is_empty());
         assert!(config.spotify.exclude_playlists.is_empty());
     }
+    /// The interface tests the other examples, and those of `gx`.
     #[test]
-    fn website_examples_set_the_documented_daemon_options() {
+    fn website_examples_only_use_real_options() {
+        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/website/src/content/docs");
+        let mut wrong = Vec::new();
         let mut checked = 0;
-        for page in [
-            include_str!("../website/src/content/docs/configuration/index.mdx"),
-            include_str!("../website/src/content/docs/configuration/spotify.mdx"),
-            include_str!("../website/src/content/docs/guides/local-music.mdx"),
-            include_str!("../website/src/content/docs/guides/youtube.mdx"),
-        ] {
-            for block in page.split("```ron\n").skip(1) {
-                let example = block.split_once("```").unwrap().0.trim();
-                if !["spotify: (", "mpd: (", "gx: ("]
-                    .iter()
-                    .any(|s| example.contains(s))
-                {
-                    continue;
-                }
-                let file = if example.starts_with('(') {
-                    example.to_owned()
-                } else {
-                    format!("({example})")
-                };
-                let config = parse(&format!(
-                    "#![enable(implicit_some, unwrap_newtypes, unwrap_variant_newtypes)]\n{file}"
-                ))
-                .unwrap_or_else(|e| panic!("{e}\n{example}"));
-                if example.contains("mpd: (") {
-                    assert_eq!(
-                        config.mpd.address.as_deref(),
-                        Some("~/.local/share/mpd/socket")
-                    );
-                    if example.contains("output:") {
-                        assert_eq!(config.mpd.output.as_deref(), Some("Speakers"));
-                        assert_eq!(config.mpd.password.as_deref(), Some("secret"));
+        for page in ["configuration", "guides"] {
+            for page in std::fs::read_dir(format!("{docs}/{page}")).unwrap() {
+                let page = std::fs::read_to_string(page.unwrap().path()).unwrap();
+                for block in page.split("```ron\n").skip(1) {
+                    let example = block.split_once("```").unwrap().0.trim();
+                    if !["spotify: (", "mpd: ("].iter().any(|s| example.contains(s)) {
+                        continue;
                     }
-                } else if example.contains("gx: (") {
-                    assert_eq!(config.gx.songs, 5);
-                    assert!(config.gx.listening_history);
-                } else if example.contains("device_name:") {
-                    let player = PlayerSettings::from(&config.spotify);
-                    assert_eq!(player.device_name, "Living room");
-                    assert_eq!(
-                        player.audio_device.as_deref(),
-                        Some("alsa_output.usb-DAC-00.analog-stereo")
-                    );
-                    assert!(!player.exclusive_output);
-                    assert_eq!(player.normalization, Some(Normalization::Normal));
-                    assert_eq!(player.cache_size_mb, 256);
-                } else {
-                    assert_eq!(config.spotify.crossfade, Some(6));
-                    if example.starts_with('(') {
-                        assert_eq!(config.spotify.exclude_folders, ["archive"]);
-                        assert_eq!(config.spotify.exclude_playlists, ["Old Mix"]);
-                        assert_eq!(config.spotify.normalization, Some(Normalization::Normal));
-                    }
+                    let file = if example.starts_with('(') {
+                        example.to_owned()
+                    } else {
+                        format!("({example})")
+                    };
+                    checked += 1;
+                    let mut ron = deserializer(&file).unwrap();
+                    serde_ignored::deserialize::<_, _, Config>(&mut ron, |path| {
+                        let path = path.to_string();
+                        if path.starts_with("spotify.") || path.starts_with("mpd.") {
+                            wrong.push(path);
+                        }
+                    })
+                    .unwrap_or_else(|error| panic!("{error}\n{example}"));
                 }
-                checked += 1;
             }
         }
-        assert_eq!(checked, 7, "check any new or removed daemon examples");
+        assert!(checked > 0, "no examples in {docs}");
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

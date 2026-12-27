@@ -2,7 +2,7 @@
 use super::super::{client::Client, request};
 use futures::{StreamExt, TryStreamExt, stream};
 use librespot_core::SpotifyUri;
-use librespot_metadata::{Album, Artist, Episode, Metadata, Show, Track};
+use librespot_metadata::{Album, Artist, Metadata, Track};
 use librespot_protocol::{
     extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
     extension_kind::ExtensionKind,
@@ -38,8 +38,6 @@ pub struct EntityCache {
     tracks: Store<Track>,
     albums: Store<Album>,
     artists: Store<Artist>,
-    episodes: Store<Episode>,
-    shows: Store<Show>,
 }
 pub trait Entity: Metadata + Send + Sync {
     const KIND: ExtensionKind;
@@ -58,8 +56,6 @@ macro_rules! entity {
 entity!(Track, tracks, TRACK_V4);
 entity!(Album, albums, ALBUM_V4);
 entity!(Artist, artists, ARTIST_V4);
-entity!(Episode, episodes, EPISODE_V4);
-entity!(Show, shows, SHOW_V4);
 
 impl<T> Store<T> {
     fn lookup(&self, ids: &[String]) -> (Vec<Option<Arc<T>>>, Vec<String>) {
@@ -152,10 +148,7 @@ pub async fn one<T: Entity>(client: &Client, id: &str) -> anyhow::Result<Arc<T>>
         .next()
         .flatten()
         .ok_or_else(|| {
-            request::failure(
-                reqwest::StatusCode::NOT_FOUND,
-                "Catalog entity is unavailable",
-            )
+            request::failure(reqwest::StatusCode::NOT_FOUND, "Spotify has nothing there")
         })
 }
 async fn fetch<T: Entity>(

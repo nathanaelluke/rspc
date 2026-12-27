@@ -1,5 +1,5 @@
-//! Braille dots, eight to a cell. A cell has one color: that of its most
-//! important dot.
+//! Draws stars as Braille characters, which have 2 by 4 dots per cell. All dots of
+//! a cell share one color, which is that of the star with the highest priority.
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -8,39 +8,46 @@ use ratatui::{
 
 pub type Point = (f64, f64);
 
-const BITS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
+/// The bit of every dot in a Braille character, by row and column.
+const BRAILLE_BITS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
+const FIRST_BRAILLE: u32 = 0x2800;
 
-/// How far a place is from the left and from the top; 0 to 1 is inside.
-fn part((x, y): Point) -> Point {
+/// Convert a projected point to a part of the width and height, from the top left.
+/// Points outside of 0 to 1 are not visible.
+fn to_fraction((x, y): Point) -> Point {
     (0.5 + x / 2.1, 0.5 - y / 2.1)
 }
 
-/// How many cells a place is from the middle of a cell, counted in rows.
-pub fn rows_between(at: Point, cell: Position, area: Rect) -> f64 {
-    let (x, y) = part(at);
+fn is_visible((x, y): Point) -> bool {
+    (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)
+}
+
+/// The distance between a point and the center of a cell, in rows.
+pub fn distance_in_rows(point: Point, cell: Position, area: Rect) -> f64 {
+    let (x, y) = to_fraction(point);
     let x = x * f64::from(area.width) - f64::from(cell.x - area.x) - 0.5;
     let y = y * f64::from(area.height) - f64::from(cell.y - area.y) - 0.5;
     // A cell is twice as high as it is wide.
     (x / 2.0).hypot(y)
 }
 
-/// The cell of a place, or the nearest one.
-pub fn nearest(at: Point, area: Rect) -> Position {
-    let (x, y) = part(at);
-    let place = |part: f64, size: u16| {
+/// The cell of a point. For points outside the area, the nearest one.
+pub fn nearest_cell(point: Point, area: Rect) -> Position {
+    let (x, y) = to_fraction(point);
+    let clamped = |part: f64, size: u16| {
         let last = f64::from(size.saturating_sub(1));
         (part * f64::from(size)).clamp(0.0, last) as u16
     };
     Position {
-        x: area.x + place(x, area.width),
-        y: area.y + place(y, area.height),
+        x: area.x + clamped(x, area.width),
+        y: area.y + clamped(y, area.height),
     }
 }
 
-/// The cell of a place.
-pub fn cell(at: Point, area: Rect) -> Option<Position> {
-    let (x, y) = part(at);
-    if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) || area.is_empty() {
+/// The cell of a point, if it is inside the area.
+pub fn cell(point: Point, area: Rect) -> Option<Position> {
+    let (x, y) = to_fraction(point);
+    if !is_visible((x, y)) || area.is_empty() {
         return None;
     }
     Some(Position {
@@ -51,9 +58,10 @@ pub fn cell(at: Point, area: Rect) -> Option<Position> {
 
 #[derive(Clone, Copy)]
 struct Cell {
-    owner: usize,
+    /// The star that gave the cell its color.
+    star: usize,
     bits: u8,
-    rank: f64,
+    priority: f64,
     color: Color,
 }
 
@@ -65,9 +73,9 @@ pub struct Dots {
 impl Dots {
     pub fn new(area: Rect) -> Self {
         let empty = Cell {
-            owner: 0,
+            star: 0,
             bits: 0,
-            rank: f64::MIN,
+            priority: f64::MIN,
             color: Color::Reset,
         };
         Self {
@@ -76,91 +84,72 @@ impl Dots {
         }
     }
 
-    /// Dots from left to right and from top to bottom.
-    fn size(&self) -> (usize, usize) {
-        (
-            usize::from(self.area.width) * 2,
-            usize::from(self.area.height) * 4,
-        )
-    }
-
-    /// Fill one dot. `rank` says which color wins in a cell.
-    fn fill(&mut self, index: usize, x: usize, y: usize, color: Color, rank: f64) {
-        let (width, height) = self.size();
-        if x >= width || y >= height {
+    /// Draw a star as a single dot.
+    pub fn draw(&mut self, star: usize, at: Point, color: Color, priority: f64) {
+        let at = to_fraction(at);
+        if !is_visible(at) {
             return;
         }
-        let cell = &mut self.cells[y / 4 * (width / 2) + x / 2];
-        cell.bits |= BITS[y % 4][x % 2];
-        if rank >= cell.rank {
-            cell.owner = index;
-            cell.rank = rank;
+        let columns = usize::from(self.area.width);
+        let x = (at.0 * (columns * 2) as f64) as usize;
+        let y = (at.1 * f64::from(self.area.height) * 4.0) as usize;
+        let Some(cell) = self.cells.get_mut(y / 4 * columns + x / 2) else {
+            return;
+        };
+        cell.bits |= BRAILLE_BITS[y % 4][x % 2];
+        if priority >= cell.priority {
+            cell.star = star;
+            cell.priority = priority;
             cell.color = color;
         }
     }
 
-    fn place(&self, at: Point) -> Point {
-        let (x, y) = part(at);
-        let (width, height) = self.size();
-        (x * width as f64, y * height as f64)
-    }
-
-    /// The star that supplied each visible cell's color.
-    pub fn visible(&self) -> impl Iterator<Item = usize> + '_ {
+    /// The star that gave each visible cell its color.
+    pub fn visible_stars(&self) -> impl Iterator<Item = usize> + '_ {
         self.cells
             .iter()
             .filter(|cell| cell.bits != 0)
-            .map(|cell| cell.owner)
-    }
-
-    pub fn star(&mut self, index: usize, at: Point, color: Color, rank: f64) {
-        let (x, y) = self.place(at);
-        if x >= 0.0 && y >= 0.0 {
-            self.fill(index, x as usize, y as usize, color, rank);
-        }
+            .map(|cell| cell.star)
     }
 
     pub fn render(&self, buf: &mut Buffer) {
-        let width = usize::from(self.area.width).max(1);
-        for (index, cell) in self.cells.iter().enumerate().filter(|(_, c)| c.bits > 0) {
-            let (x, y) = ((index % width) as u16, (index / width) as u16);
-            let symbol = char::from_u32(0x2800 + u32::from(cell.bits)).unwrap_or(' ');
-            buf[(self.area.x + x, self.area.y + y)]
-                .set_char(symbol)
-                .set_fg(cell.color);
+        for (at, cell) in self.area.positions().zip(&self.cells) {
+            if cell.bits > 0 {
+                let symbol = char::from_u32(FIRST_BRAILLE + u32::from(cell.bits));
+                buf[at].set_char(symbol.unwrap_or(' ')).set_fg(cell.color);
+            }
         }
     }
 }
 
-/// How crowded the plane is, on a grid. The usual peak is 1.
-pub struct Crowd {
+/// How many stars are around each cell. The busiest cells have about 1.
+pub struct Density {
     width: usize,
     height: usize,
     values: Vec<f64>,
 }
 
-impl Crowd {
-    /// `blur` is how far a star reaches, in fields of the grid.
+impl Density {
+    /// Every star counts for the cells around it, by a bell curve of this width
+    /// and height.
     pub fn new(
-        places: impl Iterator<Item = Point>,
+        points: impl Iterator<Item = Point>,
         (width, height): (usize, usize),
-        blur: (f64, f64),
+        spread: (f64, f64),
     ) -> Self {
         let mut values = vec![0.0; width * height];
-        for at in places {
-            let (x, y) = part(at);
-            if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
-                let (column, row) = (x * width as f64, y * height as f64);
-                values[row as usize * width + column as usize] += 1.0;
-            }
+        for (x, y) in points.map(to_fraction).filter(|at| is_visible(*at)) {
+            let (column, row) = (x * width as f64, y * height as f64);
+            values[row as usize * width + column as usize] += 1.0;
         }
-        let values = smooth(&values, width, height, blur.0, true);
-        let mut values = smooth(&values, width, height, blur.1, false);
-        // One dense spot must not leave everything else dark.
-        let mut some: Vec<f64> = values.iter().copied().filter(|v| *v > 1e-9).collect();
-        if !some.is_empty() {
-            let at = (some.len() * 199 / 200).min(some.len() - 1);
-            let peak = *some.select_nth_unstable_by(at, f64::total_cmp).1;
+        let values = blur(&values, width, height, spread.0, true);
+        let mut values = blur(&values, width, height, spread.1, false);
+        // Scale by a high percentile instead of the maximum, so that one dense spot
+        // does not leave everything else dark.
+        let mut used: Vec<f64> = values.iter().copied().filter(|v| *v > 1e-9).collect();
+        if !used.is_empty() {
+            let at = (used.len() * 199 / 200).min(used.len() - 1);
+            let peak = *used.select_nth_unstable_by(at, f64::total_cmp).1;
             for value in &mut values {
                 *value /= peak;
             }
@@ -172,37 +161,45 @@ impl Crowd {
         }
     }
 
-    pub fn at(&self, x: usize, y: usize) -> f64 {
+    pub fn at_cell(&self, x: usize, y: usize) -> f64 {
         self.values.get(y * self.width + x).copied().unwrap_or(0.0)
     }
 
-    pub fn near(&self, at: Point) -> f64 {
-        let (x, y) = part(at);
-        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+    pub fn at(&self, point: Point) -> f64 {
+        let (x, y) = to_fraction(point);
+        if !is_visible((x, y)) {
             return 0.0;
         }
-        self.at(
+        self.at_cell(
             (x * self.width as f64) as usize,
             (y * self.height as f64) as usize,
         )
     }
 }
 
-/// Spread every value over its neighbors in one direction.
-fn smooth(values: &[f64], width: usize, height: usize, reach: f64, across: bool) -> Vec<f64> {
-    let radius = (reach * 3.0).ceil() as usize;
-    let bell: Vec<f64> = (0..=radius)
-        .map(|d| (-0.5 * (d as f64 / reach.max(1e-6)).powi(2)).exp())
+/// A Gaussian blur in one direction.
+fn blur(values: &[f64], width: usize, height: usize, sigma: f64, horizontal: bool) -> Vec<f64> {
+    let radius = (sigma * 3.0).ceil() as usize;
+    let kernel: Vec<f64> = (0..=radius)
+        .map(|distance| (-0.5 * (distance as f64 / sigma.max(1e-6)).powi(2)).exp())
         .collect();
-    let sum: f64 = bell[0] + 2.0 * bell[1..].iter().sum::<f64>();
-    let mut out = vec![0.0; values.len()];
-    let (step, count) = if across { (1, width) } else { (width, height) };
+    let sum: f64 = kernel[0] + 2.0 * kernel[1..].iter().sum::<f64>();
+    let mut blurred = vec![0.0; values.len()];
+    let (stride, count) = if horizontal {
+        (1, width)
+    } else {
+        (width, height)
+    };
     for (index, value) in values.iter().enumerate().filter(|(_, v)| **v > 0.0) {
-        let place = if across { index % width } else { index / width };
-        let first = index - place * step;
+        let place = if horizontal {
+            index % width
+        } else {
+            index / width
+        };
+        let first = index - place * stride;
         for to in place.saturating_sub(radius)..(place + radius + 1).min(count) {
-            out[first + to * step] += value * bell[to.abs_diff(place)] / sum;
+            blurred[first + to * stride] += value * kernel[to.abs_diff(place)] / sum;
         }
     }
-    out
+    blurred
 }

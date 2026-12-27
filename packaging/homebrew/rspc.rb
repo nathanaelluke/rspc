@@ -4,7 +4,7 @@ cask "@NAME@" do
   on_macos do
     sha256 "@aarch64-apple-darwin@"
 
-    url "https://github.com/nathanaelluke/rspc/releases/download/v@VERSION@/rspc-#{version}-aarch64-apple-darwin.tar.gz"
+    url "@DOWNLOADS@/rspc-#{version}-aarch64-apple-darwin.tar.gz"
 
     depends_on arch: :arm64
     depends_on formula: "openssl@3"
@@ -13,11 +13,11 @@ cask "@NAME@" do
   on_linux do
     on_arm do
       sha256 "@aarch64-unknown-linux-gnu@"
-      url "https://github.com/nathanaelluke/rspc/releases/download/v@VERSION@/rspc-#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      url "@DOWNLOADS@/rspc-#{version}-aarch64-unknown-linux-gnu.tar.gz"
     end
     on_intel do
       sha256 "@x86_64-unknown-linux-gnu@"
-      url "https://github.com/nathanaelluke/rspc/releases/download/v@VERSION@/rspc-#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      url "@DOWNLOADS@/rspc-#{version}-x86_64-unknown-linux-gnu.tar.gz"
     end
   end
 

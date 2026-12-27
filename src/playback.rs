@@ -15,7 +15,7 @@ impl Backend {
         } else if uri.starts_with("mpd:") {
             Ok(Self::Mpd)
         } else {
-            bail!("unsupported playback URI")
+            bail!("rspc cannot play this")
         }
     }
 }

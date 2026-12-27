@@ -1,0 +1,38 @@
+name: Set up
+description: Install Rust, OpenSSL and an MPD to test against
+inputs:
+  nix-flags:
+    description: More arguments for building MPD on Linux
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy,rustfmt
+        rustup default stable
+    - name: Install OpenSSL
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+    - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
+      if: runner.os == 'Linux'
+    # Ubuntu's own MPD is too old.
+    - name: Install MPD
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        NIX_FLAGS: ${{ inputs.nix-flags }}
+      run: |
+        player=$(nix build '.#mpd^out' --no-link --print-out-paths $NIX_FLAGS)
+        echo "$player/bin" >> "$GITHUB_PATH"
+        "$player/bin/mpd" --version
+    - name: Install OpenSSL and MPD
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install pkgconf openssl@3 mpd
+        echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"

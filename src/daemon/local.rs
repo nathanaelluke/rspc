@@ -3,32 +3,15 @@ mod library;
 mod player;
 mod wire;
 
-use crate::{
-    config::MpdSettings,
-    model::TrackInfo,
-    playback::{AudioEvent, AudioUpdate, Backend},
-};
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
-    net::{TcpStream, UnixStream},
-    sync::{Mutex, mpsc, watch},
-};
+use crate::config::MpdSettings;
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
 
 pub use library::Library;
 pub use player::Player;
+#[cfg(test)]
 pub use wire::tracks;
-use wire::*;
 
 pub const ROOT: &str = "Local Files";
 pub const PLAYLISTS: &str = "Local Playlists/";
@@ -57,19 +40,15 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    // Keep real defaults for parsing, but never connect unit tests to the user's MPD.
-    fn unconfigured() -> Self {
-        let mut settings = Self::default();
-        if cfg!(test) {
-            settings.address = format!("/tmp/rspc-offline-{}.sock", uuid::Uuid::new_v4());
+    /// No server, until `Library::configure` was called.
+    fn none() -> Self {
+        Self {
+            address: String::new(),
+            ..Self::default()
         }
-        settings
     }
     /// The environment comes first, then rspc's own config, then rmpc's.
     fn discover(config: &MpdSettings, config_file: Option<&Path>) -> Self {
-        if cfg!(test) {
-            return Self::unconfigured();
-        }
         let file = config_file
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("RSPC_MPD_CONFIG").map(PathBuf::from))

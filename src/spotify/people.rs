@@ -1,7 +1,12 @@
-//! Listener profiles are separate from music artists and saved collections.
-use super::{client::Client, request};
+//! Listeners and the playlists on their profiles.
+use super::{
+    client::Client,
+    records::{Playlist, Profile},
+    request,
+};
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
+
 fn profile_path(username: &str) -> String {
     format!(
         "/user-profile-view/v3/profile/{}",
@@ -14,71 +19,96 @@ async fn fetch(client: &Client, path: &str) -> Result<Value> {
         .map_err(request::upstream)?;
     Ok(serde_json::from_slice(&body)?)
 }
-pub async fn following(client: &Client) -> Result<Value> {
-    let result = fetch(
-        client,
-        &format!("{}/following", profile_path(&client.username())),
-    )
-    .await?;
-    let profiles = result
+fn text(value: &Value) -> Option<String> {
+    Some(value.as_str()?.to_owned())
+}
+pub async fn following(client: &Client) -> Result<Vec<Profile>> {
+    let path = format!("{}/following", profile_path(&client.username()));
+    let reply = fetch(client, &path).await?;
+    let profiles = reply
         .get("profiles")
-        .or_else(|| result.get("following"))
+        .or_else(|| reply.get("following"))
         .and_then(Value::as_array)
         .context("Following response has no profiles")?;
-    let listeners: Vec<_> = profiles
-        .iter()
-        .filter(|profile| {
-            profile["uri"]
-                .as_str()
-                .is_some_and(|uri| uri.starts_with("spotify:user:"))
+    // Artists are in the same list.
+    let listener = |profile: &Value| {
+        let id = profile["uri"].as_str()?.strip_prefix("spotify:user:")?;
+        let name = text(&profile["name"]).or_else(|| text(&profile["display_name"]));
+        Some(Profile {
+            id: id.into(),
+            name: name.unwrap_or_else(|| id.into()),
         })
-        .cloned()
-        .collect();
-    Ok(json!({"items":listeners}))
+    };
+    Ok(profiles.iter().filter_map(listener).collect())
 }
-/// `segment` is the user ID as it appears in a catalog path, already encoded.
-fn segment_path(segment: &str) -> String {
-    let username = url::form_urlencoded::parse(segment.as_bytes())
-        .next()
-        .map(|(name, _)| name.into_owned())
-        .unwrap_or_default();
-    profile_path(&username)
-}
-pub async fn profile(client: &Client, segment: &str) -> Result<Value> {
-    let path = segment_path(segment);
-    let first = fetch(
-        client,
-        &format!("{path}?playlist_limit=1000&artist_limit=0"),
-    )
-    .await?;
-    let count = first["total_public_playlists"]
-        .as_u64()
-        .unwrap_or(0)
-        .min(100_000);
+pub async fn public_playlists(client: &Client, username: &str) -> Result<Vec<Playlist>> {
+    let path = profile_path(username);
+    let request = |limit: u64| format!("{path}?playlist_limit={limit}&artist_limit=0");
+    let mut profile = fetch(client, &request(1000)).await?;
+    let count = profile["total_public_playlists"].as_u64().unwrap_or(0);
     if count > 1000 {
-        fetch(
-            client,
-            &format!("{path}?playlist_limit={count}&artist_limit=0"),
-        )
-        .await
-    } else {
-        Ok(first)
+        profile = fetch(client, &request(count.min(100_000))).await?;
     }
+    playlists_on(&profile, username)
+}
+fn playlists_on(profile: &Value, username: &str) -> Result<Vec<Playlist>> {
+    let playlists = &profile["public_playlists"];
+    // Profiles without public playlists leave the field out.
+    if playlists.is_null() {
+        return Ok(Vec::new());
+    }
+    let playlists = playlists
+        .as_array()
+        .or_else(|| playlists["items"].as_array())
+        .context("Spotify returned an invalid public playlist list")?;
+    let playlist = |playlist: &Value| {
+        let id = playlist["uri"]
+            .as_str()?
+            .strip_prefix("spotify:playlist:")?;
+        Some(Playlist {
+            id: id.into(),
+            name: text(&playlist["name"]).unwrap_or_else(|| "Untitled playlist".into()),
+            owner: username.into(),
+            ..Playlist::default()
+        })
+    };
+    Ok(playlists.iter().filter_map(playlist).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn profile_ids_are_encoded_once() {
-        for name in ["plain123", "josé", "a.b+c", "50%", "a/b?c&d=e"] {
-            let segment: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-            assert_eq!(segment_path(&segment), profile_path(name), "{name}");
+    fn user_names_are_encoded_as_one_path_segment() {
+        for (name, path) in [
+            ("plain123", "plain123"),
+            ("josé", "jos%C3%A9"),
+            ("a/b?c d", "a%2Fb%3Fc%20d"),
+        ] {
+            assert_eq!(
+                profile_path(name),
+                format!("/user-profile-view/v3/profile/{path}")
+            );
         }
-        assert_eq!(
-            segment_path("jos%C3%A9"),
-            "/user-profile-view/v3/profile/jos%C3%A9"
-        );
+    }
+
+    #[test]
+    fn both_forms_of_public_playlists_are_read() {
+        let list = json!([{"uri":"spotify:playlist:one","name":"One"}, {"uri":"spotify:playlist:two"}, {"name":"No URI"}]);
+        for profile in [
+            json!({"public_playlists": list}),
+            json!({"public_playlists": {"items": list}}),
+        ] {
+            let playlists = playlists_on(&profile, "alice").unwrap();
+            let names: Vec<_> = playlists
+                .iter()
+                .map(|list| (&*list.id, &*list.name))
+                .collect();
+            assert_eq!(names, [("one", "One"), ("two", "Untitled playlist")]);
+        }
+        assert!(playlists_on(&json!({}), "alice").unwrap().is_empty());
+        assert!(playlists_on(&json!({"public_playlists": 3}), "alice").is_err());
     }
 }

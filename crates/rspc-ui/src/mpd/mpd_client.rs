@@ -15,7 +15,7 @@ use super::{
     commands::{
         IdleEvent, LsInfo, Mounts, Playlist, Song, Status, Update, Volume,
         decoders::Decoders,
-        gx::{GxSession, GxStars},
+        gx::{GxMap, GxSession},
         library::LibraryItem,
         list::MpdList,
         list_playlist::FileList,
@@ -207,7 +207,7 @@ pub trait MpdClient: Sized {
 
     fn gx_session(&mut self) -> MpdResult<GxSession>;
 
-    fn gx_stars(&mut self) -> MpdResult<GxStars>;
+    fn gx_map(&mut self) -> MpdResult<GxMap>;
 
     /// Runs `rspc_gx_<action>`, such as `add` with a count or `set` with a box
     /// and its text.
@@ -395,7 +395,7 @@ impl MpdClient for Client<'_> {
         read_json(self)
     }
 
-    fn gx_stars(&mut self) -> MpdResult<GxStars> {
+    fn gx_map(&mut self) -> MpdResult<GxMap> {
         self.execute("rspc_gx_stars")?;
         read_json(self)
     }

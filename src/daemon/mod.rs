@@ -1,4 +1,5 @@
 mod catalog;
+mod command_error;
 mod crossfade;
 mod engine;
 mod filter;
@@ -8,7 +9,10 @@ mod local;
 mod options;
 mod protocol;
 mod queue;
+
+use crate::spotify::Account;
 use anyhow::{Context, Result};
+use catalog::Catalog;
 use engine::Engine;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -64,7 +68,7 @@ async fn remove_stale_socket(path: &Path) -> Result<()> {
     };
     anyhow::ensure!(
         metadata.file_type().is_socket(),
-        "refusing to replace a non-socket path"
+        "there is already a file in place of the socket"
     );
     match tokio::time::timeout(
         Duration::from_secs(1),
@@ -73,19 +77,16 @@ async fn remove_stale_socket(path: &Path) -> Result<()> {
     .await
     {
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
-        Ok(Ok(_)) => anyhow::bail!("socket is already in use: {}", path.display()),
-        Ok(Err(error)) => return Err(error).context("could not verify whether socket is stale"),
-        Err(_) => anyhow::bail!(
-            "timed out checking whether socket is in use: {}",
-            path.display()
-        ),
+        Ok(Ok(_)) => anyhow::bail!("another program already uses {}", path.display()),
+        Ok(Err(error)) => return Err(error).context("could not check who uses the socket"),
+        Err(_) => anyhow::bail!("the program that uses {} does not answer", path.display()),
     }
     let current = std::fs::symlink_metadata(path)?;
     anyhow::ensure!(
         current.file_type().is_socket()
             && current.dev() == metadata.dev()
             && current.ino() == metadata.ino(),
-        "socket changed while checking whether it is stale"
+        "another rspc started at the same time"
     );
     std::fs::remove_file(path)?;
     Ok(())
@@ -150,7 +151,7 @@ async fn open_socket(path: &Path) -> Result<(std::fs::File, UnixListener, Socket
         .truncate(false)
         .mode(0o600)
         .open(lock_path(path))?;
-    lock.try_lock().context("rspc daemon is already running")?;
+    lock.try_lock().context("rspc is already running")?;
     remove_stale_socket(path).await?;
     let listener = UnixListener::bind(path)?;
     let guard = SocketGuard::new(path.to_owned())?;
@@ -169,7 +170,9 @@ fn configure(engine: &Engine, explicit: Option<&Path>) {
         // settings load as soon as the file is fixed.
         log::warn!("the config is not used until it is fixed: {error:#}");
     }
-    engine.catalog.local.configure(&settings.mpd, explicit);
+    if !engine.catalog.account.is_demo() {
+        engine.catalog.local.configure(&settings.mpd, explicit);
+    }
     engine.gx.configure(settings.gx);
 }
 
@@ -352,14 +355,23 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     log::set_max_level(log::LevelFilter::Info);
     let (lock, listener, socket) = open_socket(&options.socket).await?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let engine = Engine::new(options.demo, options.queue, tx).await?;
+    let engine = if options.demo {
+        Engine::demo(options.queue, tx).await?
+    } else {
+        crate::spotify::connection::enable();
+        let recent = crate::paths::state().join("recent.json");
+        let account = Account::spotify(Some(recent));
+        let catalog = Catalog::new(account, Some(catalog::directory()));
+        let gx = gx::Files::next_to(&options.queue);
+        Engine::new(catalog, Some(gx), options.queue, tx).await?
+    };
     configure(&engine, options.config.as_deref());
     let mut tasks = JoinSet::new();
     if !options.demo {
         start_background_work(&engine, &mut tasks);
     }
-    tasks.spawn(gx::keep_running(Arc::clone(&engine), Engine::gx_feeder));
-    tasks.spawn(gx::keep_running(Arc::clone(&engine), Engine::gx_mapper));
+    tasks.spawn(gx::keep_running(Arc::clone(&engine), gx::keep_queue_filled));
+    tasks.spawn(gx::keep_running(Arc::clone(&engine), gx::keep_map_current));
     let (stop_saving, stopped) = tokio::sync::oneshot::channel();
     let saving = tokio::spawn(save_changes(Arc::clone(&engine), stopped));
     let updates = Arc::clone(&engine);
@@ -444,7 +456,7 @@ mod startup_socket_tests {
         let error = run_daemon(options(dir.path(), "mpd.sock"))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("socket is already in use"));
+        assert!(error.to_string().contains("another program already uses"));
         assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
         assert!(tokio::net::UnixStream::connect(&path).await.is_ok());
         drop(listener);

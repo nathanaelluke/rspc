@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::{catalog::demo_tracks, queue::Queue};
+use crate::daemon::queue::Queue;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -111,7 +111,7 @@ impl Fixture {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q.json");
-        let template = demo_tracks().remove(0);
+        let template = crate::spotify::demo::tracks().remove(0);
         let mut tracks = vec![template; uris.len()];
         for (track, uri) in tracks.iter_mut().zip(uris) {
             track.uri = Some((*uri).into());
@@ -123,7 +123,7 @@ impl Fixture {
         queue.add(tracks, 0).unwrap();
         queue.save(&path).unwrap();
         let (tx, mut updates) = mpsc::unbounded_channel();
-        let engine = Engine::new(false, path, tx.clone()).await.unwrap();
+        let engine = Engine::offline(path, tx.clone()).await.unwrap();
         // Connections are numbered, and this one stands in for the first.
         engine.expect_soloist(1);
         let soloist = Arc::new(Soloist::test_connection(socket, tx));
@@ -248,7 +248,7 @@ async fn a_queue_edited_too_late_still_plays_the_right_song() {
 }
 
 #[tokio::test]
-async fn skipping_leaves_nothing_behind_in_spotify_s_queue() {
+async fn skipping_removes_the_song_queued_for_crossfade() {
     // Next is the song that waits already.
     let f = Fixture::new(&[A, B, C], None, 6).await;
     f.go_to(LENGTH - 15_000).await;

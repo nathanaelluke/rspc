@@ -1,7 +1,7 @@
 //! The similarity space. Each song has a direction from its links, plus release
 //! year, plays, listeners and last listen. The map is a projection of this
 //! space.
-use super::{DAY, links::Direction, tags::is_mood};
+use super::{DAY, links::Direction, tags::is_mood, tsne};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::collections::HashMap;
 
@@ -225,10 +225,11 @@ pub fn arrange(spots: &[&Position], known: &[Option<Point>]) -> Vec<Point> {
                 .collect();
         }
         let points: Vec<_> = placed.iter().map(|&i| spots[i]).collect();
+        let distance = |a: usize, b: usize| (1.0 - points[a].similarity(points[b])).max(0.0);
         placed
             .iter()
             .copied()
-            .zip(spread(embed(&points, &mut rng)))
+            .zip(spread(tsne::embed(points.len(), distance, &mut rng)))
             .collect()
     };
     let mut places = vec![None; spots.len()];
@@ -284,119 +285,6 @@ fn between_neighbors(
         (at[0] / sum + scatter()).clamp(-1.0, 1.0),
         (at[1] / sum + scatter()).clamp(-1.0, 1.0),
     ]
-}
-
-/// t-SNE, which preserves local neighborhoods.
-fn embed(spots: &[&Position], rng: &mut SmallRng) -> Vec<Point> {
-    let n = spots.len();
-    if n < 3 {
-        return (0..n).map(|i| [i as f32, 0.0]).collect();
-    }
-    let mut distances = vec![0.0_f32; n * n];
-    for i in 0..n {
-        for j in 0..i {
-            let distance = (1.0 - spots[i].similarity(spots[j])).max(0.0);
-            distances[i * n + j] = distance;
-            distances[j * n + i] = distance;
-        }
-    }
-    let wanted = (28.0_f32).min((n - 1) as f32 / 3.0).max(1.5).ln();
-    let mut attraction = vec![0.0_f32; n * n];
-    for i in 0..n {
-        let row = &distances[i * n..(i + 1) * n];
-        let (mut low, mut high, mut beta) = (0.0_f32, f32::INFINITY, 1.0_f32);
-        for _ in 0..40 {
-            let (mut sum, mut weighted) = (f32::MIN_POSITIVE, 0.0);
-            for (j, d) in row.iter().enumerate() {
-                if j != i {
-                    let p = (-d * beta).exp();
-                    sum += p;
-                    weighted += d * p;
-                }
-            }
-            let entropy = sum.ln() + beta * weighted / sum;
-            if (entropy - wanted).abs() < 1e-3 {
-                break;
-            }
-            if entropy > wanted {
-                low = beta;
-                beta = if high.is_finite() {
-                    (low + high) / 2.0
-                } else {
-                    beta * 2.0
-                };
-            } else {
-                high = beta;
-                beta = (low + high) / 2.0;
-            }
-        }
-        let mut sum = f32::MIN_POSITIVE;
-        for (j, d) in row.iter().enumerate() {
-            if j != i {
-                attraction[i * n + j] = (-d * beta).exp();
-                sum += attraction[i * n + j];
-            }
-        }
-        for value in &mut attraction[i * n..(i + 1) * n] {
-            *value /= sum;
-        }
-    }
-    for i in 0..n {
-        for j in 0..i {
-            let mean = (attraction[i * n + j] + attraction[j * n + i]) / (2 * n) as f32;
-            attraction[i * n + j] = mean.max(1e-12);
-            attraction[j * n + i] = mean.max(1e-12);
-        }
-    }
-    let mut at: Vec<Point> = (0..n)
-        .map(|_| [rng.random_range(-1e-2..1e-2), rng.random_range(-1e-2..1e-2)])
-        .collect();
-    let mut speed = vec![[0.0_f32; 2]; n];
-    let mut gain = vec![[1.0_f32; 2]; n];
-    let mut closeness = vec![0.0_f32; n * n];
-    let rate = (n as f32 / 12.0).max(50.0);
-    const ITERATIONS: usize = 450;
-    for step in 0..ITERATIONS {
-        let early = step < 120;
-        let pull = if early { 10.0 } else { 1.0 };
-        let momentum = if early { 0.5 } else { 0.8 };
-        let mut total = 0.0;
-        for i in 0..n {
-            for j in 0..i {
-                let (x, y) = (at[i][0] - at[j][0], at[i][1] - at[j][1]);
-                let close = 1.0 / (1.0 + x * x + y * y);
-                closeness[i * n + j] = close;
-                closeness[j * n + i] = close;
-                total += 2.0 * close;
-            }
-        }
-        for i in 0..n {
-            let mut force = [0.0_f32; 2];
-            for j in 0..n {
-                if j != i {
-                    let close = closeness[i * n + j];
-                    let f = (pull * attraction[i * n + j] - close / total) * close * 4.0;
-                    force[0] += f * (at[i][0] - at[j][0]);
-                    force[1] += f * (at[i][1] - at[j][1]);
-                }
-            }
-            for axis in 0..2 {
-                let same = (force[axis] > 0.0) == (speed[i][axis] > 0.0);
-                gain[i][axis] = if same {
-                    gain[i][axis] * 0.8
-                } else {
-                    gain[i][axis] + 0.2
-                }
-                .max(0.01);
-                speed[i][axis] = momentum * speed[i][axis] - rate * gain[i][axis] * force[axis];
-            }
-        }
-        for (place, speed) in at.iter_mut().zip(&speed) {
-            place[0] += speed[0];
-            place[1] += speed[1];
-        }
-    }
-    at
 }
 
 /// Scale to the unit square, clipping outliers.
@@ -491,19 +379,19 @@ mod tests {
         names.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect()
     }
 
-    /// Songs that only their tags tie together.
+    /// Songs that are linked by their tags only.
     fn spots(songs: &[Vec<(String, f32)>]) -> (Vocabulary, Vec<Position>) {
         let words = Vocabulary::new(songs.iter().map(Vec::as_slice));
-        let mut ties = LinkSet::new(1.0, songs.len());
+        let mut links = LinkSet::new(1.0, songs.len());
         for (tag, name) in words.names().iter().enumerate() {
-            let tied: Vec<_> = (songs.iter().enumerate())
-                .flat_map(|(song, tags)| words.weights(tags).map(move |tie| (song, tie)))
-                .filter(|(_, tie)| tie.0 == tag)
-                .map(|(song, tie)| (song, tie.1))
+            let members: Vec<_> = (songs.iter().enumerate())
+                .flat_map(|(song, tags)| words.weights(tags).map(move |tag| (song, tag)))
+                .filter(|(_, (other, _))| *other == tag)
+                .map(|(song, (_, weight))| (song, weight))
                 .collect();
-            ties.link(name.clone(), &tied);
+            links.link(name.clone(), &members);
         }
-        let spots = links::directions(songs.len(), vec![ties])
+        let spots = links::directions(songs.len(), vec![links])
             .into_iter()
             .zip(songs)
             .map(|(direction, tags)| {
@@ -514,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn every_dimension_moves_songs_apart() {
+    fn every_dimension_affects_similarity() {
         let songs = ["folk", "folk", "house", "house"].map(|name| tags(&[(name, 0.9)]));
         let (_, spots) = spots(&songs);
         let folk = &spots[0];
@@ -569,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn genres_gather_and_known_places_stay() {
+    fn genres_form_clusters_and_known_positions_are_kept() {
         let genres = ["folk", "house", "jazz"];
         let songs: Vec<_> = (0..90)
             .map(|i| tags(&[(genres[i % 3], 0.9), ("calm", 0.1 * (i % 7) as f32)]))
@@ -613,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn few_or_unknown_songs_still_get_a_place() {
+    fn small_or_unlinked_libraries_can_be_arranged() {
         let words = Vocabulary::new([]);
         assert!(words.sound(&tags(&[("folk", 1.0)])).is_empty());
         let silent = Position::default();

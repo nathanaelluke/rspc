@@ -294,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_have_many_spellings() {
+    fn artist_names_match_across_spellings() {
         for (a, b) in [
             ("The Beatles", "beatles"),
             ("Björk", "bjork"),

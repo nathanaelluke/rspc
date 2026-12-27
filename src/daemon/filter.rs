@@ -211,7 +211,7 @@ mod tests {
     }
     #[test]
     fn diacritics_are_ignored_when_asked_for() {
-        let mut track = super::super::catalog::demo_tracks().remove(0);
+        let mut track = crate::spotify::demo::tracks().remove(0);
         track.name = "Jóga".into();
         let found = |query: &str, ignore: bool, insensitive: bool| {
             let mut filters = parse(query).unwrap();
@@ -227,7 +227,7 @@ mod tests {
     }
     #[test]
     fn search_is_insensitive_and_multiple_filters_are_anded() {
-        let track = super::super::catalog::demo_tracks().remove(0);
+        let track = crate::spotify::demo::tracks().remove(0);
         assert!(matches(
             &track,
             &parse("(Title contains 'morning')").unwrap(),

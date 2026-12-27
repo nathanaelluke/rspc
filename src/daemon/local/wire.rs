@@ -1,5 +1,13 @@
 //! A connection to MPD, and what its replies contain.
-use super::*;
+use super::{
+    DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, MAX_RESPONSE_BYTES, PARTITION, Settings, quote,
+};
+use crate::model::TrackInfo;
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream};
+use tokio::net::{TcpStream, UnixStream};
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -62,6 +70,7 @@ impl Wire {
     }
     pub(super) async fn open(settings: &Settings) -> Result<Self> {
         let address = &settings.address;
+        ensure!(!address.is_empty(), "no MPD server is configured");
         let connect = async {
             let stream: Box<dyn Io> = if address.starts_with('/') {
                 Box::new(UnixStream::connect(address).await?)
@@ -72,7 +81,7 @@ impl Wire {
         };
         let stream = tokio::time::timeout(Duration::from_secs(2), connect)
             .await
-            .context("MPD connection timed out")??;
+            .context("MPD does not answer")??;
         let mut wire = Self::new(stream);
         let mut hello = String::new();
         tokio::time::timeout(
@@ -82,12 +91,12 @@ impl Wire {
         .await??;
         ensure!(
             hello.starts_with("OK MPD ") && hello.ends_with('\n'),
-            "server is not an MPD instance"
+            "the server at mpd.address is not MPD"
         );
         if let Some(password) = &settings.password {
             wire.command(&format!("password {}", quote(password)?))
                 .await
-                .context("MPD authentication failed")?;
+                .context("MPD refused the password")?;
         }
         Ok(wire)
     }
@@ -113,7 +122,7 @@ impl Wire {
         if !self.synchronized {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
-                "MPD connection needs to be re-established",
+                "the connection to MPD is broken",
             )
             .into());
         }
@@ -125,7 +134,7 @@ impl Wire {
             self.response().await
         })
         .await
-        .context("MPD request timed out")
+        .context("MPD does not answer")
         .and_then(|result| result);
         self.synchronized = result.is_ok()
             || result
@@ -199,7 +208,7 @@ impl Wire {
             if line.last() != Some(&b'\n') {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "MPD disconnected",
+                    "MPD closed the connection",
                 )
                 .into());
             }

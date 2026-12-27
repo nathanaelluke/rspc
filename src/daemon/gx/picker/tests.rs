@@ -112,7 +112,7 @@ fn share(batches: &[Batch], what: impl Fn(&Pick) -> bool) -> f32 {
 }
 
 #[test]
-fn empty_boxes_mix_new_and_old_in_batches_of_five_similar_songs() {
+fn default_batches_mix_known_and_new_similar_songs() {
     let galaxy = galaxy();
     let batches = batches(&galaxy, &Criteria::default(), 20);
     assert_eq!(batches.len(), 20);
@@ -142,7 +142,7 @@ fn empty_boxes_mix_new_and_old_in_batches_of_five_similar_songs() {
 }
 
 #[test]
-fn long_lists_stay_similar_and_go_on_where_they_stopped() {
+fn long_lists_stay_similar_and_can_be_continued() {
     let galaxy = galaxy();
     let everything = Criteria::default();
     for seed in 0..5 {
@@ -181,7 +181,7 @@ fn long_lists_stay_similar_and_go_on_where_they_stopped() {
 }
 
 #[test]
-fn what_is_not_wanted_never_comes() {
+fn excluded_words_are_never_picked() {
     let mut galaxy = galaxy();
     for (i, star) in galaxy.stars.iter_mut().enumerate() {
         if i % 9 == 0 {
@@ -228,7 +228,7 @@ fn what_is_not_wanted_never_comes() {
 }
 
 #[test]
-fn hits_are_no_news_unless_they_are_wanted() {
+fn hits_are_rare_unless_requested() {
     let mut galaxy = galaxy();
     for (i, star) in galaxy.stars.iter_mut().enumerate() {
         star.plays = Some([2_000_000, 1_500_000_000][i / 6 % 4 / 2]);
@@ -247,7 +247,7 @@ fn hits_are_no_news_unless_they_are_wanted() {
 }
 
 #[test]
-fn genres_rarely_come_twice_in_a_row() {
+fn consecutive_batches_rarely_share_a_genre() {
     let galaxy = galaxy();
     // One run says little: rounding differs between processors, and with it
     // every choice that follows. Blind choice would repeat 16 times.
@@ -263,7 +263,7 @@ fn genres_rarely_come_twice_in_a_row() {
 }
 
 #[test]
-fn none_and_all_hold_when_few_songs_fit() {
+fn shares_of_zero_and_all_are_strict() {
     let galaxy = galaxy();
     for (share, heard) in [("none", false), ("all", true)] {
         let criteria = criteria(&[("sound", "jazz"), ("plays", "to 400k"), ("heard", share)]);
@@ -346,7 +346,7 @@ fn typed_limits_hold_for_every_pick() {
 }
 
 #[test]
-fn a_vibe_can_be_an_artist() {
+fn vibe_can_name_an_artist() {
     let galaxy = galaxy();
     let by = |pick: &Pick| star(&galaxy, pick).artist == "opera4";
     for text in ["Opera 4", "the OPERA-4"] {
@@ -366,7 +366,7 @@ fn a_vibe_can_be_an_artist() {
 }
 
 #[test]
-fn a_vibe_can_be_what_was_found_for_it() {
+fn vibe_can_match_search_results() {
     let mut galaxy = galaxy();
     let metal = galaxy.stars.iter().filter(|star| star.tags[0].0 == "metal");
     let about = VibeResult {
@@ -393,7 +393,7 @@ fn a_vibe_can_be_what_was_found_for_it() {
 }
 
 #[test]
-fn small_selections_repeat_and_impossible_ones_end() {
+fn small_selections_repeat_and_empty_ones_give_no_batch() {
     let galaxy = galaxy();
     let small = criteria(&[
         ("sound", "folk"),
@@ -440,7 +440,7 @@ fn small_selections_repeat_and_impossible_ones_end() {
 }
 
 #[test]
-fn recent_plays_rest_and_heard_new_songs_are_not_new_again() {
+fn recently_played_songs_are_not_picked() {
     let galaxy = galaxy();
     let mut history = History::default();
     for star in galaxy.stars.iter().filter(|star| star.tags[0].0 == "folk") {
@@ -491,7 +491,7 @@ fn skipped_songs_may_come_back_later() {
 }
 
 #[test]
-fn artists_of_every_size_get_their_share() {
+fn new_songs_cover_all_artist_sizes() {
     let mut galaxy = galaxy();
     // Most of what is there is popular, as in what Spotify offers.
     for (i, star) in galaxy.stars.iter_mut().enumerate() {
@@ -516,11 +516,11 @@ fn artists_of_every_size_get_their_share() {
 }
 
 #[test]
-fn known_artists_do_not_take_over_small_selections() {
+fn known_artists_do_not_dominate_small_selections() {
     let mut galaxy = galaxy();
     // Only trap has known songs and artists small enough.
     for star in &mut galaxy.stars {
-        let known = galaxy.fondness.contains_key(&star.artist);
+        let known = galaxy.artist_taste.contains_key(&star.artist);
         let small = star.tags[0].0 == "trap" || star.tags[0].0 == "jazz" && !known;
         star.listeners = Some(if small { 5_000 } else { 5_000_000 });
     }

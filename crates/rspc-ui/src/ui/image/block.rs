@@ -1,4 +1,3 @@
-use ansi_colours::ansi256_from_rgb;
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color};
@@ -75,7 +74,7 @@ impl Data {
                 if truecolor {
                     Color::Rgb(pixel[0], pixel[1], pixel[2])
                 } else {
-                    Color::Indexed(ansi256_from_rgb((pixel[0], pixel[1], pixel[2])))
+                    Color::Indexed(nearest_indexed_color([pixel[0], pixel[1], pixel[2]]))
                 }
             };
             buffer[position]
@@ -83,6 +82,35 @@ impl Data {
                 .set_fg(color(bottom))
                 .set_bg(color(top));
         }
+    }
+}
+
+/// The closest colour of the 256 colour palette, from its 6x6x6 cube or its 24 greys.
+/// The first 16 colours are left out because every terminal theme changes them.
+fn nearest_indexed_color(rgb: [u8; 3]) -> u8 {
+    const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let distance = |color: [u8; 3]| -> u32 {
+        rgb.iter()
+            .zip(color)
+            .map(|(a, b)| u32::from(a.abs_diff(b)).pow(2))
+            .sum()
+    };
+
+    let steps = rgb.map(|channel| {
+        (0u8..6)
+            .min_by_key(|&step| CUBE_LEVELS[usize::from(step)].abs_diff(channel))
+            .unwrap_or_default()
+    });
+    let cube = steps.map(|step| CUBE_LEVELS[usize::from(step)]);
+
+    let average = rgb.iter().map(|&channel| u16::from(channel)).sum::<u16>() / 3;
+    let step = (average.saturating_sub(3) / 10).min(23) as u8;
+    let grey = [8 + 10 * step; 3];
+
+    if distance(grey) < distance(cube) {
+        232 + step
+    } else {
+        16 + 36 * steps[0] + 6 * steps[1] + steps[2]
     }
 }
 
@@ -166,5 +194,15 @@ mod tests {
         data.render(&mut buffer);
         assert_ne!(buffer[(0, 0)].fg, Color::Indexed(16));
         assert_eq!(buffer[(0, 0)].fg, buffer[(3, 1)].fg);
+    }
+
+    #[test]
+    fn indexed_colors_come_from_the_cube_or_the_greys() {
+        assert_eq!(nearest_indexed_color([0, 0, 0]), 16);
+        assert_eq!(nearest_indexed_color([255, 255, 255]), 231);
+        assert_eq!(nearest_indexed_color([250, 5, 3]), 196);
+        assert_eq!(nearest_indexed_color([128, 128, 128]), 244);
+        assert_eq!(nearest_indexed_color([239, 239, 239]), 255);
+        assert_eq!(nearest_indexed_color([96, 134, 176]), 67);
     }
 }

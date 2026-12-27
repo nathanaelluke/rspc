@@ -8,10 +8,7 @@ use super::{
     picker::Filter,
     space::Position,
 };
-use crate::{
-    daemon::catalog::{Catalog, track_from_json},
-    spotify::discover,
-};
+use crate::{daemon::catalog::Catalog, spotify::discover};
 use anyhow::Result;
 use futures::{StreamExt, stream};
 use rand::{Rng, seq::SliceRandom};
@@ -67,11 +64,8 @@ pub async fn load_metadata(
         match facts {
             Ok(facts) => {
                 for (uri, facts) in facts {
-                    let Some(track) = track_from_json(&facts.song) else {
-                        continue;
-                    };
                     let known = Metadata {
-                        track: Arc::new(track),
+                        track: Arc::new(facts.song),
                         plays: facts.plays,
                         tags: Arc::new(facts.tags),
                         at: None,
@@ -530,9 +524,7 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
         if !facts.tags.is_empty() {
             known.tags = Arc::new(facts.tags);
         }
-        if let Some(track) = track_from_json(&facts.song) {
-            known.track = Arc::new(track);
-        }
+        known.track = Arc::new(facts.song);
     }
     for (uri, (listeners, related)) in circles.into_iter().flatten() {
         if listeners.is_some() {
@@ -808,12 +800,12 @@ pub fn drop_unused_metadata(store: &mut Store, collection: &Collection) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::gx::galaxy::tests as fixtures;
+    use crate::{daemon::gx::galaxy::tests as fixtures, spotify::Account};
 
     #[tokio::test]
-    async fn finds_stay_when_only_some_details_could_be_loaded() {
+    async fn known_songs_are_kept_when_metadata_requests_fail() {
         // Without a connection, nothing new can be learned.
-        let catalog = Catalog::new(true);
+        let catalog = Catalog::new(Account::demo(), None);
         let mut store = Store::default();
         let known = fixtures::track("known", "Known", "One");
         fixtures::remember(&mut store, known, "folk", None);
@@ -833,7 +825,7 @@ mod tests {
 
     #[tokio::test]
     async fn playlist_metadata_supplies_a_song() {
-        let catalog = Catalog::new(true);
+        let catalog = Catalog::new(Account::demo(), None);
         let mut store = Store::default();
         let mut finds = Found::default();
         for id in ["playable", "unavailable"] {
@@ -911,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn what_was_typed_lately_keeps_its_songs() {
+    fn songs_of_recent_vibe_texts_are_kept() {
         let mut store = Store::default();
         for (term, at, count) in [("old", 1, 2000), ("new", 2, 1000), ("newer", 3, 2000)] {
             let about = crate::daemon::gx::vibe::VibeResult {
@@ -927,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn what_lost_its_songs_is_searched_for_again() {
+    fn vibe_texts_without_songs_can_be_searched_again() {
         let mut store = Store::default();
         for (term, songs) in [("kept", ["a", "b", "c"]), ("lost", ["c", "d", "e"])] {
             let about = crate::daemon::gx::vibe::VibeResult {
@@ -948,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_share_the_room_and_leave_none_empty() {
+    fn unused_places_go_to_other_artist_sizes() {
         let items = |sizes: [usize; 3]| {
             (0..3).flat_map(move |size| std::iter::repeat_n((size, size), sizes[size]))
         };

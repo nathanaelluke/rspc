@@ -33,7 +33,7 @@ pub fn remember(store: &mut Store, track: TrackInfo, genre: &str, origin: Option
 }
 
 #[test]
-fn songs_known_in_any_way_are_never_new() {
+fn known_songs_are_never_offered_as_new() {
     let mut store = Store::default();
     for (id, title, artist) in [
         ("a", "Liked", "One"),
@@ -90,7 +90,7 @@ fn songs_known_in_any_way_are_never_new() {
     assert_eq!(names(true), ["Skipped", "Unheard"]);
     assert_eq!(names(false), ["Liked", "Played", "Saved"]);
     assert_eq!(galaxy.unheard(), 2);
-    assert!(galaxy.fondness["one"] > galaxy.fondness["two"]);
+    assert!(galaxy.artist_taste["one"] > galaxy.artist_taste["two"]);
     // Places survive for the next start.
     let again = Galaxy::assemble(&collection, &mut store, NOW);
     let place = |galaxy: &Galaxy| {
@@ -104,7 +104,7 @@ fn songs_known_in_any_way_are_never_new() {
 }
 
 #[test]
-fn every_artist_of_a_song_counts() {
+fn all_artists_of_a_song_are_known_artists() {
     let mut store = Store::default();
     let together = |id: &str, artists: &[&str]| {
         let mut song = track(id, id, artists[0]);
@@ -154,7 +154,7 @@ fn every_artist_of_a_song_counts() {
 }
 
 #[test]
-fn what_was_played_elsewhere_is_known() {
+fn songs_from_yearly_playlists_are_known() {
     let mut store = Store::default();
     for id in ["a", "b", "c"] {
         remember(
@@ -212,7 +212,7 @@ fn own_files_replace_the_stream_and_keep_its_dates() {
 }
 
 #[test]
-fn songs_without_genres_get_a_place_from_their_company() {
+fn songs_without_genres_are_placed_by_their_playlists() {
     let mut store = Store::default();
     let mut tracks = Vec::new();
     for i in 0..40 {
@@ -311,7 +311,7 @@ fn recent_signs_count_more_and_skips_never_count() {
 }
 
 #[test]
-fn a_store_from_an_older_version_starts_over() {
+fn stores_of_older_versions_are_discarded() {
     let old: Store = serde_json::from_str(r#"{"explored":5}"#).unwrap();
     let store = old.current();
     assert_eq!(store.explored, 0);

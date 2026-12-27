@@ -23,20 +23,18 @@ The logs are in `~/.local/state/rspc/`. `daemon.log` is the one you usually want
 
 ## Problems
 
-### "The running rspc daemon is older than this build"
+### After an upgrade, rspc says that another version is still running
 
-The daemon from before the upgrade is still running. Stopping it also stops the music:
+The daemon from before the upgrade keeps running until you stop it, which also stops the music:
 
 ```sh
 rspc stop
 rspc
 ```
 
-### Soloist is missing, expired, or older than 1.4
+### Soloist is missing or expired
 
-Soloist builds expire 90 days after their release. Update it with `brew reinstall --cask spotify-soloist`, from the AUR or with a new download from Spotify.
-
-`soloist --version` shows which one you have. Versions before `1.4` work, but other users on the same machine can see your API key.
+Soloist builds only work for a few months, so [update Soloist](/rspc/spotify-setup/#soloist-versions).
 
 If rspc cannot find Soloist, set `RSPC_SOLOIST_PATH=/path/to/soloist`.
 
@@ -50,7 +48,7 @@ Use `rspc login --new-key` for a different Soloist API key. If you have `RSPC_SO
 
 ### Spotify tracks start slowly
 
-`rspc doctor` shows how long the last track took to start. `last_spotify_setup_ms` is the time rspc needed to prepare it and `last_spotify_load_ms` the time until Soloist said it was playing. The sound itself can come a bit later.
+`rspc doctor` shows how long the last track took to start: first the time rspc needed to prepare it, then the time until Soloist said it was playing. The sound itself can come a bit later.
 
 ### Local files are missing or do not play
 

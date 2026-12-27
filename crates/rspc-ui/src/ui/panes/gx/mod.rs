@@ -1,8 +1,8 @@
-//! GX: a galaxy of songs you know and songs you have never heard, from which the
-//! rspc player adds songs to the queue.
+//! The GX tab: a map of known and new songs, and a form that tells the rspc player
+//! which of them to add to the queue.
 mod form;
-mod look;
 mod map;
+mod styles;
 
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,8 @@ use ratatui::{Frame, layout::Rect};
 
 use self::{
     form::{Action, Form, Row},
-    look::{Look, put},
     map::{Map, Scene, View},
+    styles::{GxStyles, draw_text},
 };
 use super::Pane;
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     mpd::{
         commands::{
             State,
-            gx::{GxRegion, GxSession, GxStars},
+            gx::{GxMap, GxRegion, GxSession},
         },
         mpd_client::MpdClient,
     },
@@ -42,13 +42,13 @@ use crate::{
 };
 
 const SESSION: &str = "gx_session";
-const STARS: &str = "gx_stars";
+const MAP: &str = "gx_map";
 /// Columns of the form next to the map.
-const FORM: u16 = 36;
-/// Too narrow for a map next to the form.
-const NARROW: u16 = 78;
+const FORM_WIDTH: u16 = 36;
+/// The tab only shows the form if it is narrower than this.
+const MIN_WIDTH_WITH_MAP: u16 = 78;
 
-/// The daemon keeps this many characters of a box.
+/// The daemon shortens the text of a box to this many characters.
 const MAX_TEXT: usize = 200;
 
 #[derive(Debug)]
@@ -57,23 +57,23 @@ pub struct GxPane {
     map: Map,
     view: View,
     form: Form,
-    /// The box that was changed last and its text; a problem with it is told once.
+    /// The box that was changed last and its text. If the player reports a problem
+    /// with it, it is shown once.
     changed: Option<(&'static str, String)>,
     form_area: Rect,
-    /// When the map moves on.
-    next: Option<Instant>,
+    /// When the next frame of the map is due.
+    next_frame: Option<Instant>,
 }
 
-/// Whether to wake up after this time. Not if that happens before anyway:
-/// everything that draws the map would otherwise start one more timer that
-/// never ends.
-fn wake(next: &mut Option<Instant>, now: Instant, time: Duration) -> bool {
-    let due = now + time;
-    let wake = next.is_none_or(|next| next <= now || next > due);
-    if wake {
-        *next = Some(due);
+/// Whether a timer for the next frame is needed. Every redraw asks for one, also
+/// those after a key press, so without this check more and more would run.
+fn needs_timer(next_frame: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
+    let due = now + interval;
+    let needed = next_frame.is_none_or(|next| next <= now || next > due);
+    if needed {
+        *next_frame = Some(due);
     }
-    wake
+    needed
 }
 
 impl GxPane {
@@ -85,7 +85,7 @@ impl GxPane {
             form: Form::new(ctx),
             changed: None,
             form_area: Rect::default(),
-            next: None,
+            next_frame: None,
         }
     }
 
@@ -113,7 +113,7 @@ impl GxPane {
         }
     }
 
-    /// Tell the player what is in a box if that is news.
+    /// Send the text of a box to the player if it has changed.
     fn set(&mut self, name: &'static str, value: &str, ctx: &Ctx) {
         let value = value.trim().to_owned();
         let known = self.session.inputs.entry(name.to_owned()).or_default();
@@ -131,8 +131,8 @@ impl GxPane {
         }
     }
 
-    /// End typing because the user went somewhere else.
-    fn leave_box(&mut self, ctx: &Ctx) {
+    /// Stop typing, because the user clicked somewhere else or left the tab.
+    fn stop_typing(&mut self, ctx: &Ctx) {
         if ctx.input.is_insert_mode() {
             ctx.input.normal_mode();
             self.commit(ctx);
@@ -144,7 +144,7 @@ impl GxPane {
         for name in names {
             self.set(name, "", ctx);
         }
-        self.form.fill(ctx, &self.session);
+        self.form.update(ctx, &self.session);
     }
 
     fn activate(&mut self, ctx: &Ctx) {
@@ -165,12 +165,12 @@ impl GxPane {
                 );
             }
             Row::Button(Action::Reset) => self.reset(ctx),
-            Row::View => self.view = self.view.step(true),
+            Row::View => self.view = self.view.next(),
             Row::Field(_) | Row::Rule => {}
         }
     }
 
-    /// Type what asks for a region, or take it out again.
+    /// Select a region with the text boxes, or deselect it.
     fn toggle(&mut self, region: &GxRegion, ctx: &Ctx) {
         if region.input == "sound" {
             self.toggle_genre(&region.text, ctx);
@@ -178,13 +178,13 @@ impl GxPane {
         }
         let field = self.form.fields().find(|field| field.name == region.input);
         if let Some(name) = field.map(|field| field.name) {
-            let asked = map::asked(&self.session, region);
-            self.set(name, if asked { "" } else { &region.text }, ctx);
-            self.form.fill(ctx, &self.session);
+            let selected = map::is_selected(&self.session, region);
+            self.set(name, if selected { "" } else { &region.text }, ctx);
+            self.form.update(ctx, &self.session);
         }
     }
 
-    /// Add this name to the genres, or take it out again.
+    /// Add a genre to the Vibe box, or remove it.
     fn toggle_genre(&mut self, name: &str, ctx: &Ctx) {
         let genres = self.session.inputs.get("sound").cloned();
         let genres = genres.unwrap_or_default();
@@ -194,19 +194,19 @@ impl GxPane {
             .filter(|item| !item.is_empty())
             .collect();
         let count = genres.len();
-        genres.retain(|item| !map::has(item, name));
+        genres.retain(|item| !map::list_contains(item, name));
         if genres.len() == count {
             genres.push(name);
         }
         let genres = genres.join(", ");
         self.set("sound", &genres, ctx);
-        self.form.fill(ctx, &self.session);
+        self.form.update(ctx, &self.session);
     }
 
     fn act(&mut self, action: &CommonAction, ctx: &Ctx) -> bool {
         match action {
-            CommonAction::Down => self.form.step(true, ctx.config.wrap_navigation),
-            CommonAction::Up => self.form.step(false, ctx.config.wrap_navigation),
+            CommonAction::Down => self.form.move_focus(true, ctx.config.wrap_navigation),
+            CommonAction::Up => self.form.move_focus(false, ctx.config.wrap_navigation),
             CommonAction::Top => self.form.first(),
             CommonAction::Bottom => self.form.last(),
             CommonAction::Confirm => self.activate(ctx),
@@ -219,7 +219,11 @@ impl GxPane {
                 if !matches!(self.form.focused(), Row::View) {
                     return false;
                 }
-                self.view = self.view.step(matches!(action, CommonAction::Right));
+                self.view = if matches!(action, CommonAction::Right) {
+                    self.view.next()
+                } else {
+                    self.view.previous()
+                };
             }
             CommonAction::Delete => {
                 if let Some(buffer) = self.form.buffer() {
@@ -235,29 +239,29 @@ impl GxPane {
 
 impl Pane for GxPane {
     fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) -> Result<()> {
-        let look = Look::new(&ctx.config.theme);
+        let styles = GxStyles::new(&ctx.config.theme);
         let buf = frame.buffer_mut();
         if !Self::supported(ctx) {
             let text = "GX needs the rspc player. This is another MPD server.";
             let text = format!("{text:^0$}", usize::from(area.width));
-            put(buf, area, area.height / 2, &text, look.dim);
+            draw_text(buf, area, area.height / 2, &text, styles.dim);
             return Ok(());
         }
         let mut map = Rect::default();
         self.form_area = area;
-        if area.width >= NARROW {
-            self.form_area.width = FORM;
+        if area.width >= MIN_WIDTH_WITH_MAP {
+            self.form_area.width = FORM_WIDTH;
             for y in area.top()..area.bottom() {
-                buf.set_string(area.x + FORM + 1, y, "│", look.line);
+                buf.set_string(area.x + FORM_WIDTH + 1, y, "│", styles.line);
             }
             map = Rect {
-                x: area.x + FORM + 3,
-                width: area.width - FORM - 3,
+                x: area.x + FORM_WIDTH + 3,
+                width: area.width - FORM_WIDTH - 3,
                 ..area
             };
         }
         self.form
-            .render(self.form_area, buf, ctx, &self.session, self.view, &look);
+            .render(self.form_area, buf, ctx, &self.session, self.view, &styles);
         let playing = ctx.find_current_song_in_queue().map(|(_, song)| song.id);
         let picks = &self.session.picks;
         let batch = picks
@@ -270,25 +274,24 @@ impl Pane for GxPane {
             .collect();
         let now = Instant::now();
         let speed = ctx.config.gx.rotation_speed;
-        let again = self.map.render(
+        let next_frame = self.map.render(
             map,
             buf,
             &Scene {
                 session: &self.session,
                 batch: &batch,
                 playing,
-                // A galaxy that stands still has no reason to be drawn again.
-                lively: ctx.status.state == State::Play && speed > 0.0,
+                rotating: ctx.status.state == State::Play && speed > 0.0,
                 speed,
                 view: self.view,
-                look: &look,
+                styles: &styles,
                 now,
             },
         );
-        if let Some(time) = again
-            && wake(&mut self.next, now, time)
+        if let Some(interval) = next_frame
+            && needs_timer(&mut self.next_frame, now, interval)
         {
-            ctx.scheduler.schedule(time, |(events, _)| {
+            ctx.scheduler.schedule(interval, |(events, _)| {
                 events.send(AppEvent::RequestRender)?;
                 Ok(())
             });
@@ -302,16 +305,16 @@ impl Pane for GxPane {
     }
 
     fn on_hide(&mut self, ctx: &Ctx) -> Result<()> {
-        self.leave_box(ctx);
+        self.stop_typing(ctx);
         Ok(())
     }
 
     fn on_event(&mut self, event: &mut UiEvent, is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
-            // A hidden map is brought up to date when it is shown.
+            // A hidden tab is refreshed when it is shown.
             UiEvent::Gx if is_visible => self.refresh(ctx),
             UiEvent::Reconnected => {
-                // Another player counts its maps from the start.
+                // The version numbers of another player process start again.
                 self.map.version = None;
                 if is_visible {
                     self.refresh(ctx);
@@ -337,13 +340,13 @@ impl Pane for GxPane {
                 let Ok(session) = data.downcast::<GxSession>() else {
                     return Ok(());
                 };
-                // An answer from before the change says nothing about it.
+                // Ignore replies that were sent before the change.
                 let arrived = self.changed.as_ref().is_some_and(|(name, value)| {
                     let received = session.inputs.get(*name).map_or("", String::as_str);
                     value.chars().take(MAX_TEXT).eq(received.chars())
                 });
                 self.session = *session;
-                self.form.fill(ctx, &self.session);
+                self.form.update(ctx, &self.session);
                 if arrived
                     && let Some((name, _)) = self.changed.take()
                     && let Some(problem) = self.session.problems.get(name)
@@ -352,17 +355,17 @@ impl Pane for GxPane {
                 }
                 if self.session.ready && self.map.version != Some(self.session.version) {
                     ctx.query()
-                        .id(STARS)
-                        .replace_id(STARS)
+                        .id(MAP)
+                        .replace_id(MAP)
                         .target(PaneType::Gx)
-                        .query(|client| Ok(MpdQueryResult::Any(Box::new(client.gx_stars()?))));
+                        .query(|client| Ok(MpdQueryResult::Any(Box::new(client.gx_map()?))));
                 }
             }
-            STARS => {
-                let Ok(stars) = data.downcast::<GxStars>() else {
+            MAP => {
+                let Ok(map) = data.downcast::<GxMap>() else {
                     return Ok(());
                 };
-                self.map.load(*stars);
+                self.map.load(*map);
             }
             _ => return Ok(()),
         }
@@ -384,9 +387,8 @@ impl Pane for GxPane {
         {
             match action {
                 GxActions::Reset => self.reset(ctx),
-                GxActions::NextView | GxActions::PreviousView => {
-                    self.view = self.view.step(action == GxActions::NextView);
-                }
+                GxActions::NextView => self.view = self.view.next(),
+                GxActions::PreviousView => self.view = self.view.previous(),
             }
             ctx.render()?;
             return Ok(());
@@ -410,14 +412,14 @@ impl Pane for GxPane {
         match event.kind {
             MouseEventKind::LeftClick | MouseEventKind::DoubleClick => {
                 let double = matches!(event.kind, MouseEventKind::DoubleClick);
-                self.leave_box(ctx);
+                self.stop_typing(ctx);
                 if self.form.focus_at(event.into()) {
                     if double {
                         self.activate(ctx);
                     }
                 } else if !double {
                     let at = event.into();
-                    if let Some(region) = self.map.name_at(at).cloned() {
+                    if let Some(region) = self.map.label_at(at).cloned() {
                         self.toggle(&region, ctx);
                     } else if let Some(region) = self.map.region_at(at).map(ToOwned::to_owned) {
                         let view = self.map.view().id();
@@ -428,9 +430,9 @@ impl Pane for GxPane {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
                 if self.form_area.contains(event.into()) =>
             {
-                self.leave_box(ctx);
+                self.stop_typing(ctx);
                 let down = matches!(event.kind, MouseEventKind::ScrollDown);
-                self.form.step(down, false);
+                self.form.move_focus(down, false);
             }
             _ => return Ok(()),
         }

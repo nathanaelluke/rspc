@@ -1,6 +1,11 @@
+mod client;
+mod default_config;
+mod doctor;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rspc::paths::{ensure_private_dir, write_private_file_atomic, xdg};
+use client::{ensure_same_version, identity, request};
+use rspc::paths::{ensure_private_dir, xdg};
 use std::{
     ffi::OsString,
     fs,
@@ -10,10 +15,6 @@ use std::{
     process::{Command, ExitCode, ExitStatus, Stdio},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
 
 #[derive(Parser)]
 #[command(
@@ -21,45 +22,44 @@ use tokio::{
     about = "A terminal player for Spotify, local music and streams"
 )]
 struct Args {
-    #[arg(
-        long,
-        global = true,
-        help = "Use the isolated offline demonstration backend"
-    )]
+    /// Try rspc with a few made-up songs, without Spotify and MPD.
+    #[arg(long, global = true)]
     demo: bool,
-    #[arg(
-        long,
-        global = true,
-        help = "Use your existing MPD and rmpc configuration for local files"
-    )]
+    /// Control your own MPD directly, with the config of rmpc and without Spotify.
+    #[arg(long, global = true)]
     local: bool,
-    #[arg(long, global = true, help = "Path to the daemon's socket")]
+    /// Use this socket to reach the part of rspc that runs in the background.
+    #[arg(long, global = true, value_name = "FILE")]
     socket: Option<PathBuf>,
-    #[arg(
-        short,
-        long,
-        global = true,
-        help = "Path to the RON configuration file"
-    )]
+    /// Use this config instead of ~/.config/rspc/config.ron.
+    #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    #[arg(long, global = true, help = "Path to the rspc-ui executable")]
+    /// Open this program instead of the rspc-ui next to rspc.
+    #[arg(long, global = true, value_name = "FILE")]
     frontend: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
-    #[arg(last = true, help = "Arguments forwarded to rspc-ui")]
+    /// Commands and options for the interface, see `rspc -- --help`.
+    #[arg(last = true, value_name = "ARGUMENTS")]
     frontend_args: Vec<OsString>,
 }
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the Spotify engine in the foreground (also used by systemd).
+    /// Play in the foreground, without the interface. This is what a systemd
+    /// service runs.
     Daemon,
-    /// Print daemon playback status without starting it.
+    /// Show what is playing, like MPD's `status` command.
     Status,
-    /// Report direct audio output counters and backend errors.
-    Doctor,
-    /// Start Soloist and wait for Spotify Connect pairing.
+    /// Show whether Soloist, the Spotify library, MPD and GX work.
+    Doctor {
+        /// Show everything rspc knows, for a bug report.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Sign in by picking rspc from the devices in a Spotify app on the same
+    /// network.
     Pair,
-    /// Stop the background engine and its playback.
+    /// Stop the music and the part of rspc that runs in the background.
     Stop,
     /// Add your past plays to GX from Spotify's data download. They stay on
     /// this computer.
@@ -67,16 +67,16 @@ enum Commands {
         /// The downloaded zip file, or the folder with its contents.
         path: PathBuf,
     },
-    /// Sign in to Spotify for library access and playback. Opening rspc for the
-    /// first time does the same.
+    /// Sign in to Spotify in the browser. Opening rspc for the first time does
+    /// the same.
     Login {
-        /// Authorize only the catalog, without setting up the audio player.
+        /// Only sign in to the library, without setting up Soloist.
         #[arg(long)]
         catalog: bool,
-        /// Restart the player and renew its authorization; stops playback.
+        /// Restart Soloist and sign it in again. This stops the music.
         #[arg(long, conflicts_with = "catalog")]
         repair: bool,
-        /// Enter a different Soloist API key; stops playback.
+        /// Enter a different Soloist API key. This stops the music.
         #[arg(long, conflicts_with = "catalog")]
         new_key: bool,
     },
@@ -86,10 +86,10 @@ impl Args {
     fn validate_mode(&self) -> Result<()> {
         match self.command {
             Some(Commands::Login { .. } | Commands::Pair) if self.demo => {
-                bail!("Spotify login is unavailable in demo mode")
+                bail!("The demo has no Spotify login")
             }
             Some(Commands::History { .. }) if self.demo => {
-                bail!("History import is unavailable in demo mode")
+                bail!("The demo has no listening history")
             }
             _ => Ok(()),
         }
@@ -102,44 +102,6 @@ struct Paths {
     queue: PathBuf,
     log: PathBuf,
 }
-/// A file that could not be written completely must not stay behind, because it
-/// would count as the user's own from then on.
-fn install_if_absent(path: &Path, content: &str) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_private_file_atomic(path, content.as_bytes())
-        }
-        found => Ok(found.map(|_| ())?),
-    }
-}
-/// SHA-256 of the default configurations of earlier versions. Add the current
-/// one here before changing it.
-const OLD_CONFIGS: [&str; 6] = [
-    "ecae725b3dc952d726678284817d268ea76bd79d111a74d9cd5c611fc0f539f6",
-    "662e33cf93b53afa8b33acefb876936312b8237cdbcf8ee68e49b17817d91820",
-    "293e4c358d8b62788201a77c0c9e851372e2e71eb0ffc8069d0de6a816da825d",
-    "81e6f8a68bdf561c5429fba02ae5aed6a13a24aeea3efcf5430b585d92369868",
-    "72802b3bfba30e52a68134aaa3d172abaf58aca1c9e525f262d6273048d24d24",
-    "31ac6d31f98a1438b9fd29dd61b822b9cc74027b137e9b75f81fc6497a36b774",
-];
-/// Bring a configuration that was never edited up to date, so that it gets new
-/// tabs. Edited files and links to files elsewhere stay as they are. The old
-/// one is kept for going back to an earlier version.
-fn update_untouched(path: &Path, content: &str) -> Result<()> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Ok(());
-    }
-    let old = fs::read(path)?;
-    let digest: String = openssl::sha::sha256(&old)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if OLD_CONFIGS.contains(&digest.as_str()) {
-        write_private_file_atomic(&path.with_extension("ron.old"), &old)?;
-        write_private_file_atomic(path, content.as_bytes())?;
-    }
-    Ok(())
-}
 impl Paths {
     fn new(args: &Args) -> Result<Self> {
         let config_dir = xdg("XDG_CONFIG_HOME", ".config").join("rspc");
@@ -148,17 +110,10 @@ impl Paths {
         for dir in [&config_dir, &state_dir, &cache_dir] {
             ensure_private_dir(dir)?;
         }
-        ensure_private_dir(&config_dir.join("themes"))?;
-        install_if_absent(
-            &config_dir.join("themes/default.ron"),
-            include_str!("../config/themes/default.ron"),
-        )?;
+        let themes = config_dir.join("themes");
+        ensure_private_dir(&themes)?;
         let config = config_dir.join("config.ron");
-        let default_config = include_str!("../config/config.ron");
-        install_if_absent(&config, default_config)?;
-        if let Err(error) = update_untouched(&config, default_config) {
-            eprintln!("Cannot update {}: {error:#}", config.display());
-        }
+        default_config::install(&config, &themes, &state_dir)?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -180,70 +135,22 @@ impl Paths {
         })
     }
 }
-async fn request(socket: &Path, command: &str) -> Result<String> {
-    tokio::time::timeout(Duration::from_secs(45), request_reply(socket, command))
-        .await
-        .context("rspc daemon response timed out")?
-}
-async fn request_reply(socket: &Path, command: &str) -> Result<String> {
-    const MAX_REPLY: usize = 1024 * 1024;
-    let stream = UnixStream::connect(socket)
-        .await
-        .context("rspc daemon is not running")?;
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
-    let mut greeting = String::new();
-    (&mut read).take(128).read_line(&mut greeting).await?;
-    anyhow::ensure!(
-        greeting.starts_with("OK MPD ") && greeting.ends_with('\n'),
-        "invalid rspc daemon handshake"
-    );
-    write.write_all(format!("{command}\n").as_bytes()).await?;
-    let mut output = String::new();
-    loop {
-        let mut line = String::new();
-        anyhow::ensure!(
-            (&mut read)
-                .take((MAX_REPLY - output.len() + 1) as u64)
-                .read_line(&mut line)
-                .await?
-                > 0,
-            "daemon disconnected"
-        );
-        anyhow::ensure!(
-            output.len() + line.len() <= MAX_REPLY && line.ends_with('\n'),
-            "rspc daemon response exceeded its limit"
-        );
-        if line == "OK\n" {
-            break;
-        }
-        if line.starts_with("ACK ") {
-            bail!("{}", line.trim());
-        }
-        output.push_str(&line);
-    }
-    Ok(output)
-}
-async fn daemon_identity(socket: &Path) -> Option<String> {
-    match tokio::time::timeout(Duration::from_secs(1), request(socket, "rspc_identity")).await {
-        Ok(Ok(reply)) if reply.contains("name: rspc\n") => Some(reply),
-        _ => None,
-    }
-}
-
+/// Whether a daemon is ready. It has to be of the same kind and version.
 async fn daemon_ready(socket: &Path, demo: bool) -> Result<bool> {
-    let Some(identity) = daemon_identity(socket).await else {
+    let Some(identity) = identity(socket).await else {
         return Ok(false);
     };
     anyhow::ensure!(
-        identity.contains(&format!("demo: {}\n", u8::from(demo))),
-        "socket belongs to a different rspc mode; choose another socket"
+        identity.is_set("demo") == demo,
+        "{} is already used by rspc {} --demo; choose another --socket",
+        socket.display(),
+        if demo { "without" } else { "with" }
     );
+    ensure_same_version(&identity)?;
     Ok(true)
 }
 async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     if daemon_ready(&paths.socket, args.demo).await? {
-        ensure_daemon_compatible(&paths.socket).await?;
         return Ok(());
     }
     let log = fs::OpenOptions::new()
@@ -282,24 +189,14 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            bail!("daemon exited with {status}; see {}", paths.log.display());
+            bail!(
+                "rspc could not start ({status}); see {}",
+                paths.log.display()
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("daemon did not become ready; see {}", paths.log.display())
-}
-async fn ensure_daemon_compatible(socket: &Path) -> Result<()> {
-    let commands = request(socket, "commands").await?;
-    // The newest commands. Without them, new features would silently be missing.
-    anyhow::ensure!(
-        ["rspc_library_toggle", "rspc_gx", "crossfade"]
-            .iter()
-            .all(|command| commands
-                .lines()
-                .any(|line| line.strip_prefix("command: ") == Some(*command))),
-        "The running rspc daemon is older than this build. Run `rspc stop`, then reopen rspc to load the updated daemon."
-    );
-    Ok(())
+    bail!("rspc takes too long to start; see {}", paths.log.display())
 }
 fn frontend(args: &Args) -> Result<PathBuf> {
     let path = match &args.frontend {
@@ -308,7 +205,7 @@ fn frontend(args: &Args) -> Result<PathBuf> {
     };
     anyhow::ensure!(
         path.is_file(),
-        "Frontend missing: {}. Build with `cargo build -p rspc -p rspc-ui`.",
+        "{} is missing. It belongs next to rspc, or choose it with --frontend.",
         path.display()
     );
     Ok(path)
@@ -341,7 +238,7 @@ fn frontend_exit(status: ExitStatus) -> Result<ExitCode> {
 async fn local(args: &Args) -> Result<ExitCode> {
     anyhow::ensure!(
         args.command.is_none(),
-        "--local forwards frontend commands after --"
+        "--local has no commands of its own; commands for the interface go after --"
     );
     let config = args
         .config
@@ -392,32 +289,37 @@ async fn run(args: Args) -> Result<ExitCode> {
             new_key,
             ..
         }) => {
-            if repair && daemon_identity(&paths.socket).await.is_some() {
+            if repair && identity(&paths.socket).await.is_some() {
                 stop(&paths).await?;
             }
             login(&args, &paths, new_key, false).await.map(|_| ())
         }
-        Some(Commands::Doctor) => {
-            print!("{}", request(&paths.socket, "rspc_diagnostics").await?);
+        Some(Commands::Doctor { raw }) => {
+            let state = request(&paths.socket, "rspc_diagnostics").await?;
+            if raw {
+                print!("{}", state.text());
+            } else {
+                print!("{}", doctor::report(&state));
+            }
             Ok(())
         }
         Some(Commands::Status) => {
-            print!("{}", request(&paths.socket, "status").await?);
+            print!("{}", request(&paths.socket, "status").await?.text());
             Ok(())
         }
         Some(Commands::Stop) => stop(&paths).await,
         Some(Commands::History { path }) => {
             let count = rspc::import_history(&path)?;
             println!("Added {count} plays to your listening history.");
-            if daemon_identity(&paths.socket).await.is_some() {
+            if identity(&paths.socket).await.is_some() {
                 request(&paths.socket, "rspc_gx_reload").await?;
             }
             Ok(())
         }
         Some(Commands::Login { catalog: true, .. }) => {
             anyhow::ensure!(
-                daemon_identity(&paths.socket).await.is_none(),
-                "Stop the daemon with `rspc stop` before changing the Spotify login."
+                identity(&paths.socket).await.is_none(),
+                "Run `rspc stop` first, which also stops the music."
             );
             rspc::setup::catalog().await
         }
@@ -445,35 +347,30 @@ async fn stop(paths: &Paths) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         if !paths.socket.exists() {
-            println!("rspc daemon stopped");
+            println!("rspc stopped");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    bail!("rspc daemon is still stopping; see {}", paths.log.display())
+    bail!("rspc is still stopping; see {}", paths.log.display())
 }
 
 async fn pair(args: &Args, paths: &Paths) -> Result<()> {
     rspc::setup::player_key(false, false)?;
     start_daemon(args, paths).await?;
     let reply = request(&paths.socket, "rspc_pair").await?;
-    let name = reply
-        .lines()
-        .find_map(|line| line.strip_prefix("device: "))
-        .unwrap_or("rspc");
+    let name = reply.get("device").unwrap_or("rspc");
     println!("Select {name} in Spotify's device menu if it is not paired yet.");
     for _ in 0..300 {
-        if request(&paths.socket, "rspc_diagnostics")
-            .await?
-            .contains("logged_in: 1\n")
-        {
+        let state = request(&paths.socket, "rspc_diagnostics").await?;
+        if state.is_set("logged_in") {
             request(&paths.socket, "rspc_check_spotify").await?;
-            println!("Spotify playback paired.");
+            println!("Signed in to Spotify.");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    bail!("Soloist is still waiting for pairing; select {name} in Spotify and run rspc doctor.")
+    bail!("Nobody selected {name} in Spotify within five minutes. Run rspc pair to try again.")
 }
 
 /// Offer the Spotify sign-in before the interface opens, so that a new user
@@ -495,19 +392,14 @@ async fn first_launch(args: &Args, paths: &Paths) -> Result<()> {
 
 /// Returns false if the user chose to continue without Spotify.
 async fn login(args: &Args, paths: &Paths, new_key: bool, optional: bool) -> Result<bool> {
-    if daemon_identity(&paths.socket).await.is_some() {
-        anyhow::ensure!(
-            request(&paths.socket, "commands")
-                .await?
-                .contains("command: rspc_login\n"),
-            "The running daemon needs an update: run rspc stop, then rspc login."
-        );
+    if let Some(identity) = identity(&paths.socket).await {
+        ensure_same_version(&identity)?;
     }
     if !rspc::setup::sign_in(new_key, optional).await? {
         return Ok(false);
     }
     println!("Connecting the player...");
-    if new_key && daemon_identity(&paths.socket).await.is_some() {
+    if new_key && identity(&paths.socket).await.is_some() {
         // The running player keeps the previous key until it restarts.
         stop(paths).await?;
     }
@@ -540,129 +432,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn defaults_are_installed_whole_and_never_over_an_existing_file() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.ron");
-        install_if_absent(&path, "default").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "default");
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        install_if_absent(&path, "other").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "default");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-
-        // The target may only be missing for now, such as on an unmounted disk.
-        let link = directory.path().join("link.ron");
-        symlink("missing.ron", &link).unwrap();
-        install_if_absent(&link, "default").unwrap();
-        assert!(link.is_symlink());
-    }
-
-    #[test]
-    fn only_an_untouched_configuration_is_brought_up_to_date() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.ron");
-        let old = include_str!("../config/config.ron")
-            .replace("    modal_max_aspect_ratio: Some(2.0),\n", "")
-            .replace(
-                r#"        (
-            name: "GX",
-            pane: Split(direction: Vertical, panes: [
-                (size: "100%", pane: Pane(GX)),
-            ]),
-        ),
-"#,
-                "",
-            );
-        fs::write(&path, &old).unwrap();
-        update_untouched(&path, "new").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        let kept = directory.path().join("config.ron.old");
-        assert_eq!(fs::read_to_string(kept).unwrap(), old);
-
-        let edited = old.replace("volume_step: 5", "volume_step: 2");
-        fs::write(&path, &edited).unwrap();
-        update_untouched(&path, "new").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
-
-        let target = directory.path().join("dotfiles.ron");
-        fs::write(&target, &old).unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-        update_untouched(&path, "new").unwrap();
-        assert_eq!(fs::read_to_string(&target).unwrap(), old);
-    }
-    #[tokio::test]
-    async fn launcher_rejects_an_oversized_daemon_greeting() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = stream.write_all(&vec![b'x'; 512]).await;
-        });
-        assert!(request(&socket, "status").await.is_err());
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn launcher_bounds_unterminated_daemon_responses() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            stream.write_all(b"OK MPD 0.24.0\n").await.unwrap();
-            let mut read = BufReader::new(stream);
-            let mut line = String::new();
-            read.read_line(&mut line).await.unwrap();
-            let _ = read.get_mut().write_all(&vec![b'x'; 1024 * 1024 + 1]).await;
-        });
-        assert!(request(&socket, "status").await.is_err());
-        server.await.unwrap();
-    }
-    #[tokio::test]
-    async fn launcher_detects_stale_daemons_before_opening_the_interface() {
-        for (commands, supported) in [
-            ("command: status\n", false),
-            (
-                "command: rspc_library_add\ncommand: rspc_library_remove\n",
-                false,
-            ),
-            (
-                "command: rspc_library_add\ncommand: rspc_library_remove\ncommand: rspc_library_toggle\n",
-                false,
-            ),
-            (
-                "command: crossfade\ncommand: rspc_gx\ncommand: rspc_library_toggle\n",
-                true,
-            ),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let socket = directory.path().join("daemon.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let server = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                stream.write_all(b"OK MPD 0.24.0\n").await.unwrap();
-                let mut read = BufReader::new(stream);
-                let mut line = String::new();
-                read.read_line(&mut line).await.unwrap();
-                assert_eq!(line, "commands\n");
-                read.get_mut()
-                    .write_all(format!("{commands}OK\n").as_bytes())
-                    .await
-                    .unwrap();
-            });
-            let result = ensure_daemon_compatible(&socket).await;
-            if supported {
-                result.unwrap();
-            } else {
-                assert!(result.unwrap_err().to_string().contains("rspc stop"));
-            }
-            server.await.unwrap();
-        }
-    }
     #[test]
     fn demo_cannot_change_credentials_or_import_history() {
         for command in [

@@ -57,6 +57,18 @@ pub(super) struct Ahead {
     pub listed: bool,
 }
 
+/// Where the player was when an event arrived.
+struct Before {
+    position: u64,
+    /// 0 if it is not known.
+    duration: u64,
+}
+impl Before {
+    fn is_near_end(&self, margin: u64) -> bool {
+        self.duration > 0 && self.position.saturating_add(margin) >= self.duration
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub logged_in: bool,
@@ -186,32 +198,35 @@ impl State {
             self.follow_external();
         }
     }
-    pub fn event(&mut self, v: &Value) -> Vec<AudioEvent> {
+    pub fn event(&mut self, event: &Value) -> Vec<AudioEvent> {
         let mut out = Vec::new();
-        let kind = v["type"].as_str().unwrap_or("");
-        if kind == "auth_state" {
-            self.received_auth = true;
-            self.logged_in = v["logged_in"].as_bool().unwrap_or(false);
-            self.set_active(v["is_active"].as_bool().unwrap_or(false));
-            if self.logged_in {
-                out.push(AudioEvent::Authenticated);
+        match event["type"].as_str().unwrap_or("") {
+            "auth_state" => self.auth_event(event, &mut out),
+            "volume_changed" => out.extend(self.volume_event(event)),
+            "queue_changed" => {
+                let upcoming = event["upcoming"].as_array();
+                let upcoming = upcoming.map_or(&[][..], Vec::as_slice);
+                self.queue_event(upcoming, &mut out);
             }
-            if !self.active {
-                out.push(AudioEvent::Inactive);
-            }
-            return out;
+            kind => self.playback_event(kind, event, &mut out),
         }
-        if kind == "volume_changed" {
-            out.extend(self.volume_event(v));
-            return out;
+        out
+    }
+    fn auth_event(&mut self, event: &Value, out: &mut Vec<AudioEvent>) {
+        self.received_auth = true;
+        self.logged_in = event["logged_in"].as_bool().unwrap_or(false);
+        self.set_active(event["is_active"].as_bool().unwrap_or(false));
+        if self.logged_in {
+            out.push(AudioEvent::Authenticated);
         }
-        if kind == "queue_changed" {
-            let upcoming = v["upcoming"].as_array().map_or(&[][..], Vec::as_slice);
-            self.queue_event(upcoming, &mut out);
-            return out;
+        if !self.active {
+            out.push(AudioEvent::Inactive);
         }
-        if (kind == "device_changed" || kind == "playback_state")
-            && let Some(active) = v["is_active"].as_bool()
+    }
+    fn playback_event(&mut self, kind: &str, event: &Value, out: &mut Vec<AudioEvent>) {
+        let snapshot = kind == "playback_state";
+        if (snapshot || kind == "device_changed")
+            && let Some(active) = event["is_active"].as_bool()
         {
             self.set_active(active);
             if !active {
@@ -221,165 +236,182 @@ impl State {
         // Configuration/activation can replay the restored Spotify context.
         // Those snapshots do not acknowledge the track the queue selected.
         if self.phase == Phase::Reserved {
-            return out;
+            return;
         }
-        let observe_volume = kind == "playback_state"
-            && (self.phase != Phase::Requested
-                || v["item"]["uri"].as_str() == Some(self.requested.as_str()));
-        let old_position = self.position();
-        let old_duration = self.duration;
-        let mut track_changed = false;
-        if (kind == "playback_state" || kind == "track_changed")
-            && let Some(uri) = v["item"]["uri"].as_str().filter(|uri| !uri.is_empty())
+        let uri = event["item"]["uri"].as_str();
+        let volume_counts =
+            snapshot && (self.phase != Phase::Requested || uri == Some(self.requested.as_str()));
+        let before = Before {
+            position: self.position(),
+            duration: self.duration,
+        };
+        let mut new_song = false;
+        if (snapshot || kind == "track_changed")
+            && let Some(uri) = uri.filter(|uri| !uri.is_empty())
         {
             // A delayed snapshot for the old track must not replace a new
             // queue selection while its play command is still loading.
             if self.phase == Phase::Requested && uri != self.requested {
-                return out;
+                return;
             }
-            track_changed = uri != self.uri;
-            let handed_over = track_changed && self.is_ahead(uri);
-            if track_changed {
-                self.arrived = None;
+            new_song = uri != self.uri;
+            if new_song {
+                self.leave_song(uri, &before, out);
             }
-            if handed_over {
-                self.ahead = None;
-            }
-            if track_changed && self.phase == Phase::Confirmed {
-                // The position may be out of date, for example after a seek.
-                let margin = (old_duration / 10)
-                    .min(2000)
-                    .max(self.fade.saturating_add(2000 * u64::from(self.fade > 0)));
-                let near_end =
-                    old_duration > 0 && old_position.saturating_add(margin) >= old_duration;
-                if handed_over {
-                    self.arrived = Some(uri.to_owned());
-                }
-                if handed_over || near_end || self.recommended.iter().any(|next| next == uri) {
-                    self.hand_over(&mut out);
-                } else {
-                    self.follow_external();
-                }
-            } else if track_changed && self.phase == Phase::Stopped {
-                self.follow_external();
-            }
-            self.uri = uri.to_owned();
-            self.track = track_from_entity(&v["item"]);
-            if let Some(duration) = v["item"]["decorations"]["playback"]["duration_ms"]
-                .as_u64()
-                .filter(|n| *n > 0)
-            {
-                self.duration = duration;
-            } else if track_changed && uri != self.requested {
-                self.duration = 0;
-            }
-            if uri == self.requested && self.phase == Phase::Requested {
-                self.phase = Phase::Confirmed;
-            }
-            if track_changed {
-                self.position = 0;
-                self.at = Some(Instant::now());
-            }
+            self.song_event(uri, &event["item"], new_song);
         }
-        if let Some(position) = v["position"].as_object() {
-            self.position = position
-                .get("position_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            self.speed = position.get("speed").and_then(Value::as_f64).unwrap_or(0.0);
-            let timestamp = position
-                .get("timestamp_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-            let lag = now.saturating_sub(timestamp);
-            if timestamp != 0 && lag < 86_400_000 {
-                self.position = self
-                    .position
-                    .saturating_add((lag as f64 * self.speed.max(0.0)) as u64);
-            }
-            self.at = Some(Instant::now());
-            if self.phase == Phase::Confirmed || self.phase == Phase::External && self.active {
-                out.push(AudioEvent::Position {
-                    request: self.request,
-                    position: self.position,
-                });
-            }
+        let has_position = event["position"].is_object();
+        if has_position {
+            self.position_event(&event["position"], out);
         }
-        if let Some(status) = v["status"].as_str().map(Status::parse) {
-            if self.phase == Phase::Stopped
-                && self.status == Status::Paused
-                && status == Status::Playing
-            {
-                // Playback resumed from Spotify after an MPD stop.
-                self.follow_external();
-            }
-            // The player only becomes idle at the end of a song. That can happen early
-            // after a seek.
-            let close = match status {
-                Status::Idle => (old_duration / 10).clamp(250, 10_000),
-                Status::Paused if !self.manual_pause => 250,
-                _ => 0,
-            };
-            if self.phase == Phase::Confirmed
-                && close > 0
-                && old_duration > 0
-                && old_position.saturating_add(close) >= old_duration
-            {
-                self.hand_over(&mut out);
-            }
-            if v.get("position").is_none() {
-                if !track_changed {
-                    self.position = old_position;
+        if let Some(status) = event["status"].as_str() {
+            let status = Status::parse(status);
+            self.note_the_end(status, &before, out);
+            if event.get("position").is_none() {
+                if !new_song {
+                    self.position = before.position;
                 }
                 self.at = Some(Instant::now());
                 if status == Status::Playing {
                     self.speed = 1.0;
                 }
             }
-            // A natural end may be followed by Spotify recommendation events
-            // before the daemon loads its next queue entry or pauses at the end.
-            // Only a confirmed pause completes that handoff.
-            if self.phase == Phase::Finished && self.manual_pause && status.is_quiet() {
-                self.phase = Phase::Stopped;
-            }
-            self.status = status;
-            if status != Status::Playing {
-                self.speed = 0.0;
-            }
+            self.set_status(status);
         }
-        if self.phase == Phase::Confirmed
-            && self.active
-            && (kind == "playback_state" || kind == "playback_changed" || kind == "track_changed")
-        {
-            out.push(AudioEvent::State {
-                request: self.request,
-                position: self.position(),
-                playing: self.status == Status::Playing,
-            });
-        } else if self.phase == Phase::External
-            && self.active
-            && matches!(
-                kind,
-                "playback_state" | "playback_changed" | "track_changed"
-            )
-            && let Some(track) = &self.track
-        {
-            out.push(AudioEvent::ExternalState {
-                track: track.clone(),
-                position: self.position(),
-                playing: self.status == Status::Playing,
-                stopped: self.status == Status::Idle,
-            });
+        if matches!(
+            kind,
+            "playback_state" | "playback_changed" | "track_changed"
+        ) {
+            out.extend(self.report());
         }
-        if observe_volume && let Some(update) = self.volume_event(v) {
+        if volume_counts && let Some(volume) = self.volume_event(event) {
+            // The volume of another device's song belongs to that song.
             if matches!(out.last(), Some(AudioEvent::ExternalState { .. })) {
-                out.push(update);
+                out.push(volume);
             } else {
-                out.insert(0, update);
+                out.insert(0, volume);
             }
         }
-        out
+    }
+    /// Decide what it means that `next` replaces the current song: that it ended,
+    /// or that someone chose another one on another device.
+    fn leave_song(&mut self, next: &str, before: &Before, out: &mut Vec<AudioEvent>) {
+        let handed_over = self.is_ahead(next);
+        self.arrived = None;
+        if handed_over {
+            self.ahead = None;
+        }
+        match self.phase {
+            Phase::Confirmed => {
+                // The position may be out of date, for example after a seek.
+                let fade = match self.fade {
+                    0 => 0,
+                    fade => fade.saturating_add(2000),
+                };
+                let margin = (before.duration / 10).min(2000).max(fade);
+                if handed_over {
+                    self.arrived = Some(next.to_owned());
+                }
+                if handed_over
+                    || before.is_near_end(margin)
+                    || self.recommended.iter().any(|uri| uri == next)
+                {
+                    self.hand_over(out);
+                } else {
+                    self.follow_external();
+                }
+            }
+            Phase::Stopped => self.follow_external(),
+            _ => {}
+        }
+    }
+    fn song_event(&mut self, uri: &str, item: &Value, new: bool) {
+        self.uri = uri.to_owned();
+        self.track = track_from_entity(item);
+        let duration = item["decorations"]["playback"]["duration_ms"].as_u64();
+        if let Some(duration) = duration.filter(|duration| *duration > 0) {
+            self.duration = duration;
+        } else if new && uri != self.requested {
+            self.duration = 0;
+        }
+        if uri == self.requested && self.phase == Phase::Requested {
+            self.phase = Phase::Confirmed;
+        }
+        if new {
+            self.position = 0;
+            self.at = Some(Instant::now());
+        }
+    }
+    fn position_event(&mut self, event: &Value, out: &mut Vec<AudioEvent>) {
+        self.position = event["position_ms"].as_u64().unwrap_or(0);
+        self.speed = event["speed"].as_f64().unwrap_or(0.0);
+        let measured_at = event["timestamp_ms"].as_u64().unwrap_or(0);
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let age = now.saturating_sub(measured_at);
+        // Without a time, or with one that cannot be right, it counts as new.
+        if measured_at != 0 && age < 86_400_000 {
+            let since = (age as f64 * self.speed.max(0.0)) as u64;
+            self.position = self.position.saturating_add(since);
+        }
+        self.at = Some(Instant::now());
+        if self.phase == Phase::Confirmed || self.phase == Phase::External && self.active {
+            out.push(AudioEvent::Position {
+                request: self.request,
+                position: self.position,
+            });
+        }
+    }
+    /// Soloist does not say that a song ended, only that the player stopped.
+    fn note_the_end(&mut self, status: Status, before: &Before, out: &mut Vec<AudioEvent>) {
+        let margin = match status {
+            // The player only becomes idle at the end of a song. That can happen
+            // early after a seek.
+            Status::Idle => (before.duration / 10).clamp(250, 10_000),
+            Status::Paused if !self.manual_pause => 250,
+            _ => return,
+        };
+        if self.phase == Phase::Confirmed && before.is_near_end(margin) {
+            self.hand_over(out);
+        }
+    }
+    fn set_status(&mut self, status: Status) {
+        let resumed = self.status == Status::Paused && status == Status::Playing;
+        if self.phase == Phase::Stopped && resumed {
+            // Playback resumed from Spotify after an MPD stop.
+            self.follow_external();
+        }
+        // A natural end may be followed by Spotify recommendation events
+        // before the daemon loads its next queue entry or pauses at the end.
+        // Only a confirmed pause completes that handoff.
+        if self.phase == Phase::Finished && self.manual_pause && status.is_quiet() {
+            self.phase = Phase::Stopped;
+        }
+        self.status = status;
+        if status != Status::Playing {
+            self.speed = 0.0;
+        }
+    }
+    /// What is playing now, for the queue or as the choice of another device.
+    fn report(&self) -> Option<AudioEvent> {
+        if !self.active {
+            return None;
+        }
+        let position = self.position();
+        let playing = self.status == Status::Playing;
+        match self.phase {
+            Phase::Confirmed => Some(AudioEvent::State {
+                request: self.request,
+                position,
+                playing,
+            }),
+            Phase::External => Some(AudioEvent::ExternalState {
+                track: self.track.clone()?,
+                position,
+                playing,
+                stopped: self.status == Status::Idle,
+            }),
+            _ => None,
+        }
     }
     pub fn follow_external(&mut self) {
         self.request = 0;

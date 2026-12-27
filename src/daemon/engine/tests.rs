@@ -13,7 +13,7 @@ impl Engine {
         let _control = self.control.lock().await;
         let result = self.finish_queue().await;
         if let Err(error) = &result {
-            self.fail_inner(format!("{error:#}")).await;
+            self.fail(format!("{error:#}")).await;
         }
         result
     }
@@ -24,7 +24,7 @@ impl Engine {
 
 async fn fixture() -> (tempfile::TempDir, Arc<Engine>) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::new(true, dir.path().join("q.json"), mpsc::unbounded_channel().0)
+    let engine = Engine::demo(dir.path().join("q.json"), mpsc::unbounded_channel().0)
         .await
         .unwrap();
     (dir, engine)
@@ -79,7 +79,7 @@ async fn deferred_seeks_leave_spotify_untouched() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (tx, _updates) = mpsc::unbounded_channel();
-    let engine = Engine::new(true, dir.path().join("q.json"), tx.clone())
+    let engine = Engine::demo(dir.path().join("q.json"), tx.clone())
         .await
         .unwrap();
     engine.play(0).await.unwrap();
@@ -187,7 +187,7 @@ async fn failed_queue_save_is_retried_without_another_queue_change() {
     std::fs::write(&parent, b"not a directory").unwrap();
     let path = parent.join("queue.json");
     let (tx, _) = mpsc::unbounded_channel();
-    let engine = Engine::new(true, path.clone(), tx).await.unwrap();
+    let engine = Engine::demo(path.clone(), tx).await.unwrap();
     engine.mark_dirty();
     assert!(engine.flush().await.is_err());
     std::fs::remove_file(&parent).unwrap();
@@ -249,7 +249,7 @@ async fn slow_playback_controls_leave_player_state_readable() {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (tx, _updates) = mpsc::unbounded_channel();
-        let engine = Engine::new(true, dir.path().join("q.json"), tx.clone())
+        let engine = Engine::demo(dir.path().join("q.json"), tx.clone())
             .await
             .unwrap();
         engine.play(0).await.unwrap();
@@ -297,14 +297,14 @@ async fn failed_handoff_stops_without_skipping() {
     assert!(engine.finished().await.is_err());
     let state = engine.playback().await;
     assert!(state.stopped);
-    assert!(state.error.contains("unsupported playback URI"));
+    assert!(state.error.contains("rspc cannot play this"));
     assert_eq!(engine.player.lock().await.queue.current, id);
     assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
 }
 #[tokio::test]
 async fn late_events_do_not_reach_the_player() {
     let (_dir, engine) = fixture().await;
-    let mut track = super::super::catalog::demo_tracks().remove(0);
+    let mut track = crate::spotify::demo::tracks().remove(0);
     track.uri = Some("mpd:fixture.wav".into());
     track.duration_ms = 0;
     {
@@ -458,7 +458,7 @@ async fn mixer_reports_do_not_replace_a_newer_volume() {
 }
 
 #[tokio::test]
-async fn a_late_report_does_not_bring_back_a_song_that_was_cleared() {
+async fn late_reports_do_not_restore_a_cleared_song() {
     let (_dir, engine) = fixture().await;
     engine.play(0).await.unwrap();
     let song = engine.player.lock().await.queue.entries[0].track.clone();
@@ -479,7 +479,7 @@ async fn remote_snapshot_updates_status_and_keeps_the_queue() {
     engine.spotify.epoch.store(1, Ordering::Relaxed);
     engine.player.lock().await.error = "old pairing error".into();
     let original = engine.player.lock().await.queue.clone();
-    let mut track = super::super::catalog::demo_tracks().remove(0);
+    let mut track = crate::spotify::demo::tracks().remove(0);
     track.uri = Some("spotify:track:phone".into());
     track.name = "Phone song".into();
     engine
@@ -533,7 +533,7 @@ async fn remote_snapshot_updates_status_and_keeps_the_queue() {
     assert_eq!(engine.playback().await.entry.unwrap().id, id);
     assert_eq!(engine.player.lock().await.queue.version, version);
     engine.flush().await.unwrap();
-    let mut again = super::super::catalog::demo_tracks().remove(0);
+    let mut again = crate::spotify::demo::tracks().remove(0);
     again.uri = Some("spotify:track:phone".into());
     engine
         .soloist_event(1, external(again, false))
@@ -551,7 +551,7 @@ async fn remote_snapshot_updates_status_and_keeps_the_queue() {
 #[tokio::test]
 async fn remote_sync_keeps_a_duplicate_id() {
     let (_dir, engine) = fixture().await;
-    let track = super::super::catalog::demo_tracks().remove(0);
+    let track = crate::spotify::demo::tracks().remove(0);
     let id = engine
         .player
         .lock()
@@ -575,7 +575,7 @@ async fn remote_sync_keeps_a_duplicate_id() {
 async fn stale_snapshots_do_not_replace_the_selection() {
     let (_dir, engine) = fixture().await;
     engine.spotify.epoch.store(2, Ordering::Relaxed);
-    let track = super::super::catalog::demo_tracks().remove(0);
+    let track = crate::spotify::demo::tracks().remove(0);
     engine
         .soloist_event(1, external(track.clone(), true))
         .await
@@ -636,10 +636,10 @@ async fn unpaired_play_keeps_queue_and_publishes_login_instructions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.json");
     let mut queue = Queue::default();
-    queue.add(super::super::catalog::demo_tracks(), 0).unwrap();
+    queue.add(crate::spotify::demo::tracks(), 0).unwrap();
     queue.save(&path).unwrap();
     let (tx, _) = mpsc::unbounded_channel();
-    let engine = Engine::new(false, path, tx.clone()).await.unwrap();
+    let engine = Engine::offline(path, tx.clone()).await.unwrap();
     *engine.spotify.player.write().await = Some(Arc::new(Soloist::test_connection(socket, tx)));
     let error = engine.play(0).await.unwrap_err();
     assert!(error.to_string().contains("rspc login"));
@@ -1042,7 +1042,7 @@ async fn real_engine(
     uris: [&str; 2],
 ) -> (Arc<Engine>, mpsc::UnboundedReceiver<AudioUpdate>) {
     let path = dir.path().join("q.json");
-    let mut tracks = super::super::catalog::demo_tracks();
+    let mut tracks = crate::spotify::demo::tracks();
     tracks.truncate(uris.len());
     for (track, uri) in tracks.iter_mut().zip(uris) {
         track.uri = Some(uri.into());
@@ -1051,7 +1051,7 @@ async fn real_engine(
     queue.add(tracks, 0).unwrap();
     queue.save(&path).unwrap();
     let (tx, updates) = mpsc::unbounded_channel();
-    (Engine::new(false, path, tx).await.unwrap(), updates)
+    (Engine::offline(path, tx).await.unwrap(), updates)
 }
 
 #[tokio::test]
@@ -1112,7 +1112,7 @@ async fn a_failed_handoff_pause_stops_playback() {
 }
 
 #[tokio::test]
-async fn a_player_that_is_silent_for_20_seconds_can_still_go_on() {
+async fn slow_player_start_does_not_fail_playback() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
     let waited = async |seconds| {
@@ -1178,14 +1178,14 @@ async fn next_begins_with_the_first_song_when_none_was_selected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn editing_a_stopped_queue_does_not_make_an_endless_one_play() {
+async fn editing_a_stopped_endless_queue_starts_nothing() {
     let (_dir, engine) = fixture().await;
     let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(Arc::clone(&engine).gx_feeder());
-    tasks.spawn(Arc::clone(&engine).gx_mapper());
+    tasks.spawn(gx::keep_queue_filled(Arc::clone(&engine)));
+    tasks.spawn(gx::keep_map_current(Arc::clone(&engine)));
     engine.play(0).await.unwrap();
     engine.stop().await;
-    engine.gx_endless(true).await;
+    gx::Session::new(&engine).set_endless(true).await;
     let longer_than = async |count: usize| {
         for _ in 0..6000 {
             let queue = &engine.player.lock().await.queue;
@@ -1214,7 +1214,7 @@ async fn editing_a_stopped_queue_does_not_make_an_endless_one_play() {
 async fn playback_settings_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.json");
-    let new = || Engine::new(true, path.clone(), mpsc::unbounded_channel().0);
+    let new = || Engine::demo(path.clone(), mpsc::unbounded_channel().0);
     let engine = new().await.unwrap();
     // The placeholder volume is not a setting, so it must never be saved.
     shuffle_option(&engine, "repeat", "1").await;
@@ -1235,7 +1235,7 @@ async fn playback_settings_survive_a_restart() {
 }
 
 #[tokio::test]
-async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
+async fn unused_volume_is_not_saved_or_sent() {
     let dir = tempfile::tempdir().unwrap();
     let new = |name: &str, volume, mpd_volume| {
         let path = dir.path().join(name);
@@ -1246,7 +1246,7 @@ async fn only_a_volume_in_use_is_kept_or_sent_to_a_player() {
         }
         .save(&options::path(&path))
         .unwrap();
-        Engine::new(true, path, mpsc::unbounded_channel().0)
+        Engine::demo(path, mpsc::unbounded_channel().0)
     };
     let report = |value| AudioEvent::Volume {
         value,

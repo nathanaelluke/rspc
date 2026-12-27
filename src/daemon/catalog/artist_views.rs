@@ -1,92 +1,38 @@
-//! Prepared discographies for the followed-artists browser.
-use super::*;
-use futures::{StreamExt, TryStreamExt, stream};
-use std::time::Instant;
+//! All songs of an artist.
+use super::{
+    Catalog, TrackInfo,
+    views::{Gate, Prepared},
+};
+use crate::spotify::reads::ArtistAlbums;
+use anyhow::Result;
+use std::sync::{Arc, atomic::Ordering};
 
-const FRESH_FOR: Duration = Duration::from_secs(300);
-const MAX_VIEWS: usize = 64;
-const MAX_TRACKS: usize = 40_000;
-
-pub(super) struct ArtistView {
-    id: String,
+pub(super) struct ArtistTracks {
+    /// The artist's ID.
+    pub(super) id: String,
     tracks: Arc<Vec<TrackInfo>>,
-    fetched: Instant,
-    used: Instant,
 }
 
 impl Catalog {
-    pub(super) async fn invalidate_artist_view(&self, path: &str) {
-        if let Some(id) = path
-            .strip_prefix("artists/")
-            .and_then(|path| path.strip_suffix("/albums"))
-        {
-            self.artist_view_epoch.fetch_add(1, Ordering::Relaxed);
-            self.artist_views
-                .lock()
-                .await
-                .retain(|_, view| view.id != id);
-            self.artist_pages
-                .lock()
-                .await
-                .retain(|_, view| view.id != id);
-        }
-    }
-
-    pub(super) async fn drop_expired_artist_views(&self) {
-        self.artist_views
-            .lock()
-            .await
-            .retain(|_, view| view.fetched.elapsed() < FRESH_FOR);
-    }
-
+    /// Find an artist by name, first among those that the user follows.
     pub(super) async fn artist_id(self: &Arc<Self>, name: &str) -> Result<Option<String>> {
-        let id = self
-            .artists()
-            .await?
-            .into_iter()
-            .find(|(_, artist)| artist == name)
-            .map(|(id, _)| id);
-        // Explicit tag queries can also refer to a credited, unfollowed artist.
-        let id = match id {
-            Some(id) => Some(id),
-            None => self
-                .tracks
-                .lock()
-                .await
-                .artists()
-                .find(|artist| artist.name == name)
-                .and_then(|artist| artist.id.clone()),
-        };
-        Ok(id)
+        let artists = self.artists().await?;
+        if let Some(artist) = artists.into_iter().find(|artist| artist.name == name) {
+            return Ok(Some(artist.id));
+        }
+        let tracks = self.tracks.lock().await;
+        let credited = tracks.artists().find(|artist| artist.name == name);
+        Ok(credited.and_then(|artist| artist.id.clone()))
     }
 
     pub(super) async fn cached_artist_tracks(&self, name: &str) -> Option<Arc<Vec<TrackInfo>>> {
-        let mut views = self.artist_views.lock().await;
-        let view = views.get_mut(name)?;
-        if view.fetched.elapsed() >= FRESH_FOR {
-            return None;
-        }
-        view.used = Instant::now();
-        Some(Arc::clone(&view.tracks))
+        let mut views = self.views.artists.lock().await;
+        let view = views.get(&name.to_owned()).filter(|view| view.is_fresh())?;
+        Some(Arc::clone(&view.value.tracks))
     }
 
-    async fn release_tracks(self: &Arc<Self>, releases: Vec<Value>) -> Result<Vec<TrackInfo>> {
-        let albums: Vec<_> = stream::iter(releases)
-            .map(|album| async move {
-                // Caches from earlier versions can list releases without their songs.
-                match album["id"].as_str() {
-                    Some(id) if album["rspc_partial"] == true => self.whole_album(id).await,
-                    _ => Ok(album),
-                }
-            })
-            .buffered(4)
-            .try_collect()
-            .await?;
-        self.album_tracks_many(&albums).await
-    }
-
-    /// The songs on one release. Loading a whole artist can need one request per
-    /// release.
+    /// The songs on one release. Loading everything by the artist can take many
+    /// more requests.
     pub(super) async fn artist_release_tracks(
         self: &Arc<Self>,
         name: &str,
@@ -98,53 +44,34 @@ impl Catalog {
         let Some(id) = self.artist_id(name).await? else {
             return Ok(Vec::new());
         };
-        let mut releases = self.pages(&format!("artists/{id}/albums")).await?;
-        releases.retain(|release| release["name"] == album);
-        self.release_tracks(releases).await
+        let mut releases = self.all(ArtistAlbums(id)).await?;
+        releases.retain(|release| release.name == album);
+        self.songs_on(releases).await
     }
 
     pub(super) async fn artist_tracks(self: &Arc<Self>, name: &str) -> Result<Arc<Vec<TrackInfo>>> {
         if let Some(tracks) = self.cached_artist_tracks(name).await {
             return Ok(tracks);
         }
-        let gate = self.request_gate(&format!("artist-view:{name}")).await;
+        let gate = self.gates.get(Gate::ArtistTracks(name.into())).await;
         let _guard = gate.lock().await;
         if let Some(tracks) = self.cached_artist_tracks(name).await {
             return Ok(tracks);
         }
-        let epoch = self.artist_view_epoch.load(Ordering::Relaxed);
-        let id = self.artist_id(name).await?;
-        let Some(id) = id else {
+        let version = self.views.artists_version.load(Ordering::Relaxed);
+        let Some(id) = self.artist_id(name).await? else {
             return Ok(Arc::new(Vec::new()));
         };
-        let releases = self.pages(&format!("artists/{id}/albums")).await?;
-        let tracks = Arc::new(self.release_tracks(releases).await?);
-        let mut views = self.artist_views.lock().await;
-        if tracks.len() <= MAX_TRACKS && epoch == self.artist_view_epoch.load(Ordering::Relaxed) {
-            views.remove(name);
-            views.retain(|_, view| view.fetched.elapsed() < FRESH_FOR);
-            while views.len() >= MAX_VIEWS
-                || views.values().map(|view| view.tracks.len()).sum::<usize>() + tracks.len()
-                    > MAX_TRACKS
-            {
-                let oldest = views
-                    .iter()
-                    .min_by_key(|(_, view)| view.used)
-                    .map(|(name, _)| name.clone());
-                if let Some(oldest) = oldest {
-                    views.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
+        let releases = self.all(ArtistAlbums(id.clone())).await?;
+        let tracks = Arc::new(self.songs_on(releases).await?);
+        let mut views = self.views.artists.lock().await;
+        if version == self.views.artists_version.load(Ordering::Relaxed) {
+            let count = tracks.len();
+            let tracks = Arc::clone(&tracks);
             views.insert(
-                name.to_owned(),
-                ArtistView {
-                    id,
-                    tracks: Arc::clone(&tracks),
-                    fetched: background::assembled_at(),
-                    used: Instant::now(),
-                },
+                name.into(),
+                Prepared::new(ArtistTracks { id, tracks }),
+                count,
             );
         }
         Ok(tracks)

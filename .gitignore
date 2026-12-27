@@ -1,52 +1,14 @@
-# Build and development files
-target/
-/.cargo/*
-!/.cargo/audit.toml
-/.direnv/
+# Builds
+/target/
+/crates/rspc-ui/target/
+/dist/
 /result
 /result-*
-/dist/
-/package-recipes/
 /packaging/aur/*/src/
 /packaging/aur/*/pkg/
 /packaging/aur/*/*.pkg.tar.*
-__pycache__/
-*.pyc
-*.swp
-*.swo
 
-# Local configuration and runtime data
+# Keys and sign-ins. .gitleaks.toml looks for them in commits too.
 .env
-.env.*
-!.env.example
-*.local.ron
-*.log
-*.log.old
-*.sock
-*.pid
 credentials.json
-soloist-api-key
-soloist-api-key.*
-queue.json
-demo-queue.json
-recent.json
-plays.jsonl
-gx.json
-queue.gx.json
-queue.gx-queue.json
-spotify-app.json
-mpd-output-lease.json
-catalog-versions.json
-spotify-public-session.json
-soloist-refresh-recovery.json
-.device_id
-dbrts
-soloist/
-!/src/soloist/
-streaming_cache/
-catalog-v2/
-soloist-package
-soloist-install/
-*.tar.gz
-*.pem
-*.key
+soloist-api-key*

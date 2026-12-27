@@ -8,10 +8,6 @@ pub const DIMENSIONS: usize = 128;
 /// Propagation rounds. Two rounds also bring songs together that are only
 /// linked through a third one.
 const ROUNDS: usize = 2;
-const SIMD_LANES: usize = 8;
-const MAX_THREADS: usize = 4;
-/// Below this, starting another thread costs more than it saves.
-const MIN_SONGS_PER_THREAD: usize = 1000;
 
 type Row = [f32; DIMENSIONS];
 
@@ -29,14 +25,17 @@ impl Direction {
         let (Some(a), Some(b)) = (&self.0, &other.0) else {
             return 0.0;
         };
-        let (a, b) = (a.as_chunks::<SIMD_LANES>().0, b.as_chunks::<SIMD_LANES>().0);
-        let mut lanes = [0.0_f32; SIMD_LANES];
+        // Sum in groups, which compiles to vector instructions. The compiler may
+        // not reorder a plain sum of floats, so that would take twice as long.
+        const GROUP: usize = 8;
+        let (a, b) = (a.as_chunks::<GROUP>().0, b.as_chunks::<GROUP>().0);
+        let mut sums = [0.0_f32; GROUP];
         for (a, b) in a.iter().zip(b) {
-            for ((sum, a), b) in lanes.iter_mut().zip(a).zip(b) {
+            for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
                 *sum += a * b;
             }
         }
-        lanes.iter().sum()
+        sums.iter().sum()
     }
     pub fn mean<'a>(directions: impl IntoIterator<Item = &'a Self>) -> Self {
         Self::unit(&Self::sum(directions))
@@ -114,9 +113,9 @@ impl LinkSet {
     }
     /// Normalize, so that songs with many links do not count more.
     fn normalize_members(&mut self) {
-        for ties in &mut self.songs {
-            let length = ties.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
-            for (_, weight) in ties {
+        for links in &mut self.songs {
+            let length = links.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
+            for (_, weight) in links {
                 *weight *= self.weight / length.max(1e-6);
             }
         }
@@ -147,27 +146,15 @@ pub fn directions(songs: usize, mut kinds: Vec<LinkSet>) -> Vec<Direction> {
         rows.push(kind.names.iter().map(|name| random(name)).collect());
     }
     let mut total = vec![[0.0; DIMENSIONS]; songs];
-    // Rows are independent, so the number of threads does not change the
-    // result.
-    let part = songs
-        .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS)))
-        .max(MIN_SONGS_PER_THREAD);
     for step in 0..ROUNDS {
         let mut places = vec![[0.0; DIMENSIONS]; songs];
-        std::thread::scope(|scope| {
-            for (index, places) in places.chunks_mut(part).enumerate() {
-                let (kinds, rows) = (&kinds, &rows);
-                scope.spawn(move || {
-                    for (kind, rows) in kinds.iter().zip(rows) {
-                        for (place, ties) in places.iter_mut().zip(&kind.songs[index * part..]) {
-                            for (tie, weight) in ties {
-                                add(place, &rows[*tie], *weight);
-                            }
-                        }
-                    }
-                });
+        for (kind, rows) in kinds.iter().zip(&rows) {
+            for (place, links) in places.iter_mut().zip(&kind.songs) {
+                for (link, weight) in links {
+                    add(place, &rows[*link], *weight);
+                }
             }
-        });
+        }
         center(&mut places, &kinds);
         for (total, place) in total.iter_mut().zip(&places) {
             add(total, place, 1.0);
@@ -175,37 +162,32 @@ pub fn directions(songs: usize, mut kinds: Vec<LinkSet>) -> Vec<Direction> {
         if step + 1 == ROUNDS {
             break;
         }
-        std::thread::scope(|scope| {
-            for (kind, rows) in kinds.iter().zip(&mut rows) {
-                let places = &places;
-                scope.spawn(move || {
-                    rows.fill([0.0; DIMENSIONS]);
-                    for (place, ties) in places.iter().zip(&kind.songs) {
-                        for (tie, weight) in ties {
-                            add(&mut rows[*tie], place, *weight);
-                        }
-                    }
-                    for row in rows {
-                        normalize(row);
-                    }
-                });
+        for (kind, rows) in kinds.iter().zip(&mut rows) {
+            rows.fill([0.0; DIMENSIONS]);
+            for (place, links) in places.iter().zip(&kind.songs) {
+                for (link, weight) in links {
+                    add(&mut rows[*link], place, *weight);
+                }
             }
-        });
+            for row in rows {
+                normalize(row);
+            }
+        }
     }
     total.iter().map(Direction::unit).collect()
 }
 
 /// Subtract the average, which carries no information about a single song.
 fn center(places: &mut [Row], kinds: &[LinkSet]) {
-    let tied = |song: usize| kinds.iter().any(|kind| !kind.songs[song].is_empty());
+    let linked = |song: usize| kinds.iter().any(|kind| !kind.songs[song].is_empty());
     let mut mean = [0.0; DIMENSIONS];
     let mut count = 0.0;
-    for (_, place) in places.iter().enumerate().filter(|(song, _)| tied(*song)) {
+    for (_, place) in places.iter().enumerate().filter(|(song, _)| linked(*song)) {
         add(&mut mean, place, 1.0);
         count += 1.0;
     }
     for (song, place) in places.iter_mut().enumerate() {
-        if tied(song) {
+        if linked(song) {
             add(place, &mean, -1.0 / count);
             if !normalize(place) {
                 *place = [0.0; DIMENSIONS];
@@ -223,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn songs_with_common_ties_point_the_same_way() {
+    fn songs_with_common_links_point_the_same_way() {
         let mut genres = LinkSet::new(1.0, 41);
         let mut lists = LinkSet::new(1.0, 41);
         for genre in 0..4 {
@@ -251,12 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn tiny_libraries_do_not_break() {
+    fn directions_of_tiny_libraries_are_empty() {
         assert!(directions(0, vec![LinkSet::new(1.0, 0)]).is_empty());
-        let mut ties = LinkSet::new(1.0, 2);
-        ties.link("both".into(), &members([0, 1]));
+        let mut links = LinkSet::new(1.0, 2);
+        links.link("both".into(), &members([0, 1]));
         // Nothing tells them apart, so there are no directions.
-        assert!(directions(2, vec![ties]).iter().all(Direction::is_empty));
+        assert!(directions(2, vec![links]).iter().all(Direction::is_empty));
         assert!(Direction::mean([]).is_empty());
     }
 }

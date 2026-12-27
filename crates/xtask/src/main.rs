@@ -28,6 +28,9 @@ enum Action {
         artifacts: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Download the archives from here instead of from the release on GitHub.
+        #[arg(long)]
+        downloads: Option<String>,
     },
     /// Refresh Nix's checksums from Spotify's official archives.
     UpdateSoloist {
@@ -36,15 +39,6 @@ enum Action {
         /// Fail if the pinned archives differ from the current ones.
         #[arg(long, conflicts_with = "write")]
         check: bool,
-    },
-    /// Temporarily allow manual phone pairing on NixOS.
-    PairOnLan {
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        interface: Option<String>,
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=600))]
-        timeout: u64,
     },
 }
 
@@ -58,17 +52,20 @@ async fn main() -> Result<()> {
             build_dir,
             output,
         } => xtask::release::archive(&root, &target, &build_dir, &output)?,
-        Action::Cask { artifacts, output } => {
-            xtask::release::cask(&root, xtask::release::VERSION, &artifacts, &output)?
-        }
+        Action::Cask {
+            artifacts,
+            output,
+            downloads,
+        } => xtask::release::cask(
+            &root,
+            xtask::release::VERSION,
+            &artifacts,
+            downloads.as_deref(),
+            &output,
+        )?,
         Action::UpdateSoloist { write, check } => {
             xtask::soloist::update(&root, write, check).await?
         }
-        Action::PairOnLan {
-            dry_run,
-            interface,
-            timeout,
-        } => xtask::pairing::pair(&root, dry_run, interface.as_deref(), timeout).await?,
     }
     Ok(())
 }

@@ -203,7 +203,7 @@ pub struct Galaxy {
     pub labels: Vec<Label>,
     pub words: Vocabulary,
     /// How much the user listens to each artist.
-    pub fondness: HashMap<String, f32>,
+    pub artist_taste: HashMap<String, f32>,
     /// Search data shared by all filters on this map.
     locations: OnceLock<HashMap<String, usize>>,
     divisions: [OnceLock<super::regions::Division>; 4],
@@ -324,160 +324,30 @@ fn year(track: &TrackInfo) -> Option<i32> {
 impl Galaxy {
     /// Build the map. Positions are saved in the store.
     pub fn assemble(collection: &Collection, store: &mut Store, now: i64) -> Self {
-        let Collection {
-            heard,
-            seen,
-            history,
-            playlists,
-        } = collection;
-        let banned = |track: &TrackInfo| {
-            track
-                .uri
-                .as_ref()
-                .is_some_and(|uri| store.banned.contains(uri))
-                || artist_uris(track).any(|uri| store.banned.contains(&uri))
-        };
-        let met: HashSet<String> = (heard.values())
-            .flat_map(|(track, _)| &track.artists)
-            .map(|artist| folded(artist))
-            .collect();
-        let star = |key: String, uri: &str, own: Option<&TrackInfo>, heard: Option<KnownSong>| {
-            let known = store.songs.get(uri);
-            let mut track = match (known, own) {
-                (Some(known), _) => Arc::clone(&known.track),
-                (None, own) => Arc::new(own?.clone()),
-            };
-            if let Some(own) = own
-                && track.added_at != own.added_at
-            {
-                Arc::make_mut(&mut track).added_at = own.added_at;
-            }
-            if banned(&track) || !track.is_playable {
-                return None;
-            }
-            let tags = match known {
-                Some(known) if !known.tags.is_empty() => Arc::clone(&known.tags),
-                _ => Arc::new(
-                    track
-                        .genres
-                        .iter()
-                        .flat_map(|genres| genres.split([';', ',', '/']))
-                        .map(|genre| (genre.trim().to_lowercase(), 0.8))
-                        .filter(|(genre, _)| !genre.is_empty())
-                        .collect(),
-                ),
-            };
-            Some(Star {
-                key,
-                artist: folded(track.artists.first().map_or("", String::as_str)),
-                names: track.artists.iter().map(|name| plain(name)).collect(),
-                tags,
-                spot: Position::default(),
-                at: known.and_then(|known| known.at).unwrap_or([f32::NAN; 2]),
-                year: year(&track),
-                plays: known.and_then(|known| known.plays),
-                listeners: store.listeners(&track),
-                known_artist: track.artists.iter().any(|name| met.contains(&folded(name))),
-                heard,
-                origin: store.found.get(uri).cloned(),
-                track,
-            })
-        };
-        let mut stars: Vec<Star> = heard
-            .iter()
-            .filter_map(|(key, (track, heard))| {
-                star(
-                    key.clone(),
-                    track.uri.as_ref()?,
-                    Some(track),
-                    Some(heard.clone()),
-                )
-            })
-            .collect();
-        let mut taken: HashSet<String> = stars.iter().map(|star| star.key.clone()).collect();
-        let with_genres: HashSet<String> = store
-            .songs
-            .values()
-            .filter(|known| !known.tags.is_empty())
-            .filter_map(|known| artist_uri(&known.track))
-            .collect();
-        // Audiobooks have no genre and no related artists. Skip them.
-        let spoken = |known: &Metadata| {
-            known.checked != 0
-                && known.tags.is_empty()
-                && artist_uri(&known.track)
-                    .and_then(|artist| store.related.get(&artist))
-                    .is_some_and(|related| !related.iter().any(|uri| with_genres.contains(uri)))
-        };
-        let mut found: Vec<_> = store.found.keys().collect();
-        found.sort_unstable();
-        for uri in found {
-            let Some(known) = store.songs.get(uri) else {
-                continue;
-            };
-            let Some(artist) = known.track.artists.first() else {
-                continue;
-            };
-            if spoken(known) {
-                continue;
-            }
-            let key = key(&known.track.name, artist);
-            if heard.contains_key(&key)
-                || seen.contains(&key)
-                || history.heard(&key)
-                || !taken.insert(key.clone())
-            {
-                continue;
-            }
-            stars.extend(star(key, uri, None, None));
-        }
+        let builder = StarBuilder::new(collection, store);
+        let mut stars = builder.known_songs();
+        let new = builder.new_songs(&stars);
+        stars.extend(new);
         // Sort, so that the same library always gives the same map.
         stars.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let words = Vocabulary::new(stars.iter().map(|star| star.tags.as_slice()));
-        let directions = directions(&stars, &words, playlists, store);
-        for (star, direction) in stars.iter_mut().zip(directions) {
-            star.spot = Position::new(
-                direction,
-                words.sound(&star.tags),
-                star.year,
-                star.plays,
-                star.listeners,
-                star.heard.as_ref().and_then(KnownSong::last),
-            );
-        }
-        let known: Vec<_> = stars
-            .iter()
-            .map(|star| Some(star.at).filter(|at| at[0].is_finite()))
-            .collect();
-        let spots: Vec<_> = stars.iter().map(|star| &star.spot).collect();
-        let places = space::arrange(&spots, &known);
-        for (star, at) in stars.iter_mut().zip(places) {
-            star.at = at;
-            if let Some(known) = star
-                .track
-                .uri
-                .as_ref()
-                .and_then(|uri| store.songs.get_mut(uri))
-            {
-                known.at = Some(at);
-            }
-        }
-        let regions: Vec<_> = stars
+        locate(&mut stars, &words, &collection.playlists, store);
+        let sounds: Vec<_> = stars
             .iter()
             .map(|star| (&star.spot.sound, star.at))
             .collect();
-        let labels = space::labels(&words, &regions);
-        let mut fondness: HashMap<String, f32> = HashMap::new();
+        let labels = space::labels(&words, &sounds);
+        let mut artist_taste: HashMap<String, f32> = HashMap::new();
         for star in &stars {
             if let Some(heard) = &star.heard {
-                *fondness.entry(star.artist.clone()).or_default() += heard.taste(now);
+                *artist_taste.entry(star.artist.clone()).or_default() += heard.taste(now);
             }
         }
         Self {
             stars,
             labels,
             words,
-            fondness,
+            artist_taste,
             about: store.about.clone(),
             ..Default::default()
         }
@@ -555,6 +425,175 @@ impl Galaxy {
     }
 }
 
+/// Turns songs into stars that have no place on the map yet.
+struct StarBuilder<'a> {
+    collection: &'a Collection,
+    store: &'a Store,
+    /// Normalized names of all artists of known songs.
+    known_artists: HashSet<String>,
+    /// Artists with at least one song that has a genre.
+    artists_with_genres: HashSet<String>,
+}
+impl<'a> StarBuilder<'a> {
+    fn new(collection: &'a Collection, store: &'a Store) -> Self {
+        Self {
+            collection,
+            store,
+            known_artists: (collection.heard.values())
+                .flat_map(|(track, _)| &track.artists)
+                .map(|artist| folded(artist))
+                .collect(),
+            artists_with_genres: (store.songs.values())
+                .filter(|known| !known.tags.is_empty())
+                .filter_map(|known| artist_uri(&known.track))
+                .collect(),
+        }
+    }
+
+    fn known_songs(&self) -> Vec<Star> {
+        (self.collection.heard.iter())
+            .filter_map(|(key, (track, heard))| {
+                let uri = track.uri.as_ref()?;
+                self.star(key.clone(), uri, Some(track), Some(heard.clone()))
+            })
+            .collect()
+    }
+
+    /// Songs from searches, without those that the user knows in some version.
+    fn new_songs(&self, known: &[Star]) -> Vec<Star> {
+        let Collection {
+            heard,
+            seen,
+            history,
+            ..
+        } = self.collection;
+        let mut taken: HashSet<String> = known.iter().map(|star| star.key.clone()).collect();
+        let mut found: Vec<_> = self.store.found.keys().collect();
+        found.sort_unstable();
+        found
+            .into_iter()
+            .filter_map(|uri| {
+                let song = self.store.songs.get(uri)?;
+                let key = key(&song.track.name, song.track.artists.first()?);
+                let familiar =
+                    heard.contains_key(&key) || seen.contains(&key) || history.heard(&key);
+                if familiar || self.is_spoken(song) || !taken.insert(key.clone()) {
+                    return None;
+                }
+                self.star(key, uri, None, None)
+            })
+            .collect()
+    }
+
+    /// Whether this is an audiobook, which has no genre and no related musicians.
+    fn is_spoken(&self, song: &Metadata) -> bool {
+        song.checked != 0
+            && song.tags.is_empty()
+            && artist_uri(&song.track)
+                .and_then(|artist| self.store.related.get(&artist))
+                .is_some_and(|related| {
+                    let mut related = related.iter();
+                    !related.any(|uri| self.artists_with_genres.contains(uri))
+                })
+    }
+
+    fn is_banned(&self, track: &TrackInfo) -> bool {
+        let banned = &self.store.banned;
+        track.uri.as_ref().is_some_and(|uri| banned.contains(uri))
+            || artist_uris(track).any(|uri| banned.contains(&uri))
+    }
+
+    fn star(
+        &self,
+        key: String,
+        uri: &str,
+        own: Option<&TrackInfo>,
+        heard: Option<KnownSong>,
+    ) -> Option<Star> {
+        let known = self.store.songs.get(uri);
+        let mut track = match (known, own) {
+            (Some(known), _) => Arc::clone(&known.track),
+            (None, own) => Arc::new(own?.clone()),
+        };
+        if let Some(own) = own
+            && track.added_at != own.added_at
+        {
+            Arc::make_mut(&mut track).added_at = own.added_at;
+        }
+        if self.is_banned(&track) || !track.is_playable {
+            return None;
+        }
+        let tags = match known {
+            Some(known) if !known.tags.is_empty() => Arc::clone(&known.tags),
+            _ => Arc::new(file_tags(&track)),
+        };
+        let mut names = track.artists.iter();
+        Some(Star {
+            key,
+            artist: folded(track.artists.first().map_or("", String::as_str)),
+            names: names.clone().map(|name| plain(name)).collect(),
+            tags,
+            spot: Position::default(),
+            at: known.and_then(|known| known.at).unwrap_or(NO_PLACE),
+            year: year(&track),
+            plays: known.and_then(|known| known.plays),
+            listeners: self.store.listeners(&track),
+            known_artist: names.any(|name| self.known_artists.contains(&folded(name))),
+            heard,
+            origin: self.store.found.get(uri).cloned(),
+            track,
+        })
+    }
+}
+
+/// The genres in the tags of a local file.
+fn file_tags(track: &TrackInfo) -> Vec<(String, f32)> {
+    /// Files have no weights, so use a typical one of Spotify's.
+    const WEIGHT: f32 = 0.8;
+    (track.genres.iter())
+        .flat_map(|genres| genres.split([';', ',', '/']))
+        .map(|genre| (genre.trim().to_lowercase(), WEIGHT))
+        .filter(|(genre, _)| !genre.is_empty())
+        .collect()
+}
+
+/// The place of a star that is not on the map yet.
+const NO_PLACE: Point = [f32::NAN; 2];
+
+/// Find the position of every star in the similarity space and on the map. Places
+/// on the map are saved in the store.
+fn locate(
+    stars: &mut [Star],
+    words: &Vocabulary,
+    playlists: &[(String, Vec<String>)],
+    store: &mut Store,
+) {
+    let directions = directions(stars, words, playlists, store);
+    for (star, direction) in stars.iter_mut().zip(directions) {
+        star.spot = Position::new(
+            direction,
+            words.sound(&star.tags),
+            star.year,
+            star.plays,
+            star.listeners,
+            star.heard.as_ref().and_then(KnownSong::last),
+        );
+    }
+    let known: Vec<_> = stars
+        .iter()
+        .map(|star| Some(star.at).filter(|at| at[0].is_finite()))
+        .collect();
+    let spots: Vec<_> = stars.iter().map(|star| &star.spot).collect();
+    let places = space::arrange(&spots, &known);
+    for (star, at) in stars.iter_mut().zip(places) {
+        star.at = at;
+        let uri = star.track.uri.as_ref();
+        if let Some(song) = uri.and_then(|uri| store.songs.get_mut(uri)) {
+            song.at = Some(at);
+        }
+    }
+}
+
 /// Compute the direction of every song from its links.
 fn directions(
     stars: &[Star],
@@ -607,12 +646,12 @@ fn directions(
     let by_uri: HashMap<&str, usize> = (stars.iter().enumerate())
         .filter_map(|(song, star)| Some((star.track.uri.as_deref()?, song)))
         .collect();
-    let together = |ties: &mut LinkSet, name: String, mut songs: Vec<usize>| {
+    let together = |links: &mut LinkSet, name: String, mut songs: Vec<usize>| {
         songs.sort_unstable();
         songs.dedup();
         let strength = links::rarity(count, songs.len());
         let songs: Vec<_> = songs.into_iter().map(|song| (song, strength)).collect();
-        ties.link(name, &songs);
+        links.link(name, &songs);
     };
     let mut by_playlist = LinkSet::new(PLAYLIST_WEIGHT, count);
     for (id, keys) in playlists {

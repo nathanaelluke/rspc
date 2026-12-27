@@ -44,7 +44,7 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
     }
     if !spotify::login::catalog_available()? {
         catalog().await.context(
-            "Browser login failed. For playback, run rspc pair and select rspc in Spotify's device menu",
+            "The login in the browser failed. You can also run rspc pair and select rspc in Spotify's device menu",
         )?;
     }
     Ok(true)
@@ -54,7 +54,7 @@ pub async fn sign_in(replace_key: bool, optional: bool) -> Result<bool> {
 pub fn player_key(replace_key: bool, optional: bool) -> Result<bool> {
     ensure!(
         soloist::binary().is_file(),
-        "Soloist is missing; install spotify-soloist-bin (AUR), spotify-soloist (Homebrew cask), or use the rspc Nix package. See README.md for source installs."
+        "Soloist is missing. Install spotify-soloist-bin (AUR) or spotify-soloist (Homebrew), or set RSPC_SOLOIST_PATH to where it is."
     );
     ensure!(
         !replace_key || std::env::var_os("RSPC_SOLOIST_API_KEY").is_none(),
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn pasted_keys_lose_only_their_wrapping() {
+    fn pasted_keys_are_trimmed_and_unquoted() {
         assert_eq!(clean("  key-1_a \r\n").as_str(), "key-1_a");
         assert_eq!(clean("\x1b[200~key\x1b[201~").as_str(), "key");
         assert!(clean(" \n").is_empty());
