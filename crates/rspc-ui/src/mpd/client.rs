@@ -432,6 +432,36 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_playlist_keeps_literal_paths_and_existing_uris() {
+        let (mut client, mut peer) = pair();
+        peer.write_all(b"OK\n").expect("one answer for the list");
+        client
+            .create_playlist(
+                "mix",
+                vec![
+                    "/music/été #1 100%.flac".into(),
+                    "file:///music/b.flac".into(),
+                    "mpd:/music/c.flac".into(),
+                    "album/d.flac".into(),
+                ],
+            )
+            .expect("create playlist");
+        drop(client);
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert_eq!(
+            sent,
+            concat!(
+                "command_list_begin\nsave \"mix\"\nplaylistclear \"mix\"\n",
+                "playlistadd \"mix\" \"file:///music/été #1 100%.flac\"\n",
+                "playlistadd \"mix\" \"file:///music/b.flac\"\n",
+                "playlistadd \"mix\" \"mpd:/music/c.flac\"\n",
+                "playlistadd \"mix\" \"album/d.flac\"\ncommand_list_end\n"
+            )
+        );
+    }
+
+    #[test]
     fn a_rejected_command_abandons_its_command_list() {
         let (mut client, mut peer) = pair();
         client

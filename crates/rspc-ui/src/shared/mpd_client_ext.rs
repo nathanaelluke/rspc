@@ -258,10 +258,7 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         }
 
         self.send_start_cmd_list()?;
-        for mut path in song_paths {
-            if path.starts_with('/') {
-                path.insert_str(0, "file://");
-            }
+        for path in song_paths {
             self.send_add_to_playlist(playlist_name, &path)?;
         }
         self.send_execute_cmd_list()?;

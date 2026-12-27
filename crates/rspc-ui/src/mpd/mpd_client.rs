@@ -1325,6 +1325,12 @@ impl<T: SocketClient> MpdCommand for T {
     }
 
     fn send_add_to_playlist(&mut self, playlist_name: &str, uri: &str) -> MpdResult<()> {
+        // MPD needs file:// followed by the literal path for files outside its library.
+        let uri = if uri.starts_with('/') {
+            Cow::Owned(format!("file://{uri}"))
+        } else {
+            Cow::Borrowed(uri)
+        };
         self.execute(&format!(
             "playlistadd {} {}",
             playlist_name.quote_and_escape(),

@@ -153,7 +153,7 @@ impl Catalog {
         position: Option<usize>,
     ) -> Result<()> {
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
-            let path = local::playlist_uri(uri)?;
+            let path = local::playlist_uri(uri);
             ensure!(
                 !path.starts_with("spotify:"),
                 "MPD playlists cannot play Spotify URIs"
@@ -389,7 +389,7 @@ impl Catalog {
                         uri.starts_with("mpd:"),
                         "MPD playlists cannot play Spotify entries"
                     );
-                    let path = local::playlist_uri(uri)?;
+                    let path = local::playlist_uri(uri);
                     ensure!(
                         !path.starts_with("spotify:"),
                         "MPD playlists cannot play Spotify URIs"

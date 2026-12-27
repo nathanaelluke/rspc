@@ -51,7 +51,7 @@ fn expired_mpd_connections_recover_on_the_first_browse_control_and_handoff() -> 
 #[test]
 fn files_added_by_their_path_play_from_inside_and_outside_the_library() -> Result<()> {
     let h = Harness::mixed()?;
-    let outside = h.path("outside.wav");
+    let outside = h.path("été #1 100%.wav");
     std::fs::copy(h.path("music/long.wav"), &outside)?;
     let inside = h.path("music/long.wav");
     h.raw("clear")?;
@@ -61,6 +61,18 @@ fn files_added_by_their_path_play_from_inside_and_outside_the_library() -> Resul
     let queue = h.queue()?;
     assert_eq!(queue[0]["file"], "mpd:long.wav");
     assert_eq!(queue[1]["file"], format!("mpd:{}", outside.display()));
+    h.raw("save \"Local Playlists/Outside\"")?;
+    let uri = format!("mpd:{}", outside.display());
+    h.raw(&format!(
+        "playlistadd \"Local Playlists/Outside\" {}",
+        support::quote(&uri)
+    ))?;
+    let saved = h.raw("listplaylistinfo \"Local Playlists/Outside\"")?;
+    let files: Vec<_> = saved
+        .lines()
+        .filter_map(|line| line.strip_prefix("file: "))
+        .collect();
+    assert_eq!(files, ["mpd:long.wav", uri.as_str(), uri.as_str()]);
     for (index, song) in queue.as_array().unwrap().iter().enumerate() {
         assert_eq!(song["duration"]["secs"], 30, "{song}");
         h.raw(&format!("play {index}"))?;
@@ -856,7 +868,12 @@ fn local_mode_shows_which_outputs_another_partition_uses() -> Result<()> {
     wait(|| Ok(state_is(&h.status()?, "play")))?;
     let mpd = h.path("mpd.sock");
     let engine = std::mem::replace(&mut h.socket, mpd);
-    h.extra = vec!["--local".into()];
+    // Exercise the same installed config even when testing a debug frontend.
+    h.extra = vec![
+        "--local".into(),
+        "--config".into(),
+        h.path("config/rspc/config.ron").into_os_string(),
+    ];
     h.ready = "1 tracks";
     let screen = h.tui_steps(
         &[

@@ -111,16 +111,14 @@ pub fn quote(text: &str) -> Result<String> {
         text.replace('\\', "\\\\").replace('"', "\\\"")
     ))
 }
-pub fn playlist_uri(uri: &str) -> Result<String> {
+pub fn playlist_uri(uri: &str) -> String {
     let file = uri.strip_prefix("mpd:").unwrap_or(uri);
-    // playlistadd treats a bare absolute path as a database directory;
-    // unlike addid, it needs the file URL form for files outside the library.
+    // playlistadd treats bare absolute paths as database directories.
+    // MPD reads the path after file:// literally, without percent-decoding.
     if file.starts_with('/') {
-        Ok(url::Url::from_file_path(file)
-            .map_err(|_| anyhow::anyhow!("invalid local file path"))?
-            .into())
+        format!("file://{file}")
     } else {
-        Ok(file.to_owned())
+        file.to_owned()
     }
 }
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
