@@ -330,3 +330,23 @@ fn mpd_database_changes_notify_unified_browser() -> Result<()> {
     wait(|| Ok(h.raw("lsinfo \"Local Files\"")?.contains("mpd:added.wav")))?;
     Ok(())
 }
+
+#[test]
+fn direct_local_file_without_mpd_probes_duration_and_allows_seeking() -> Result<()> {
+    let mut h = Harness::isolated(false)?;
+    h.start()?;
+    let wav = h.path("standalone.wav");
+    support::wav(&wav, 6.0)?;
+    h.cli(&["add", wav.to_str().unwrap()])?;
+    h.raw("play 0")?;
+    wait(|| {
+        let state = h.status()?;
+        Ok(state_is(&state, "play") && state["duration"]["secs"].as_u64().unwrap_or(0) >= 5)
+    })?;
+    h.raw("seekcur 3")?;
+    wait(|| {
+        let state = h.status()?;
+        Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 2.5)
+    })?;
+    Ok(())
+}

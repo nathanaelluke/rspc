@@ -471,4 +471,192 @@ mod tests {
             assert!((s - 0.4).abs() < 0.01, "expected ~0.4, got {s}");
         }
     }
+
+    #[tokio::test]
+    async fn seeking_near_eof_while_draining_restarts_without_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("short_drain.wav");
+        // 600 ms fits entirely inside the 1.5 s ring, so the decoder enters wait_drained quickly.
+        write_test_wav(&wav, (SAMPLE_RATE as usize * 6) / 10, 440.0);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let audio = AudioEngine::open(None, true, tx).unwrap();
+        audio
+            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .unwrap();
+        // Wait for Playing, then let the decoder hit EOF and enter wait_drained.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(u) = rx.recv().await {
+                if matches!(
+                    u.event,
+                    crate::playback::AudioEvent::State { playing: true, .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        audio.seek(0).unwrap();
+
+        let mut saw_seek = false;
+        let mut saw_ended = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !saw_ended {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Some(u)) = tokio::time::timeout(rem, rx.recv()).await {
+                match u.event {
+                    crate::playback::AudioEvent::Position {
+                        request: 1,
+                        position: 0,
+                    } => saw_seek = true,
+                    crate::playback::AudioEvent::Ended { request: 1 } => {
+                        assert!(
+                            saw_seek,
+                            "track ended prematurely instead of restarting seek"
+                        );
+                        saw_ended = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_seek,
+            "expected Position(0) from seek during wait_drained"
+        );
+        assert!(
+            saw_ended,
+            "expected track to finish after restarted playback"
+        );
+        audio.shutdown();
+    }
+
+    #[tokio::test]
+    async fn crossfade_end_to_end_between_two_real_wavs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_test_wav(&first, SAMPLE_RATE as usize * 2, 330.0);
+        write_test_wav(&second, SAMPLE_RATE as usize / 3, 660.0);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let audio = AudioEngine::open(None, true, tx).unwrap();
+        audio
+            .play_local(&format!("mpd:{}", first.display()), 1, 0, None, None)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(u) = rx.recv().await {
+                if matches!(
+                    u.event,
+                    crate::playback::AudioEvent::State {
+                        request: 1,
+                        playing: true,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Crossfade into the second track over 1 second.
+        audio
+            .play_local(&format!("mpd:{}", second.display()), 2, 0, None, Some(1))
+            .unwrap();
+        let mut req2_playing = false;
+        let mut req2_ended = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !req2_ended {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Some(u)) = tokio::time::timeout(rem, rx.recv()).await {
+                match u.event {
+                    crate::playback::AudioEvent::Ended { request: 1 } => {
+                        panic!("outgoing crossfaded track must not emit Ended");
+                    }
+                    crate::playback::AudioEvent::State {
+                        request: 2,
+                        playing: true,
+                        ..
+                    } => req2_playing = true,
+                    crate::playback::AudioEvent::Ended { request: 2 } => req2_ended = true,
+                    crate::playback::AudioEvent::Error(e) => panic!("unexpected error: {e}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(req2_playing, "expected incoming crossfade track to play");
+        assert!(req2_ended, "expected incoming crossfade track to finish");
+        audio.shutdown();
+    }
+
+    #[test]
+    fn shared_mixer_drop_joins_driver_thread_cleanly() {
+        let mixer = SharedMixer::open(None, true).unwrap();
+        let generation = mixer.begin_hard_cut();
+        assert!(mixer.push_f32(generation, &[0.1_f32; 256]));
+        // Drop directly without calling shutdown(); must join cleanly without leaking.
+        drop(mixer);
+    }
+
+    #[tokio::test]
+    async fn http_stream_stop_cancels_cleanly_without_error() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("stream.wav");
+        write_test_wav(&wav, SAMPLE_RATE as usize * 3, 440.0);
+        let body = std::fs::read(&wav).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                for chunk in body.chunks(4096) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let audio = AudioEngine::open(None, true, tx).unwrap();
+        audio
+            .play_local(&format!("http://{addr}/live.wav"), 1, 0, None, None)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(u) = rx.recv().await {
+                if matches!(
+                    u.event,
+                    crate::playback::AudioEvent::State {
+                        request: 1,
+                        playing: true,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        audio.stop();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        while let Ok(u) = rx.try_recv() {
+            assert!(
+                !matches!(u.event, crate::playback::AudioEvent::Error(_)),
+                "stopping HTTP stream must not emit an error: {:?}",
+                u.event
+            );
+        }
+        audio.shutdown();
+        let _ = server.join();
+    }
 }

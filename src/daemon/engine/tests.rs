@@ -628,3 +628,38 @@ async fn crossfade_override_clamps_and_updates_status() {
     engine.set_crossfade(5);
     assert_eq!(engine.crossfade(), Some(5));
 }
+
+#[tokio::test]
+async fn reload_auth_stops_spotify_but_preserves_local_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let engine = Engine::offline(dir.path().join("q.json"), tx)
+        .await
+        .unwrap();
+    let mut track = crate::spotify::demo::tracks().remove(0);
+    track.uri = Some("spotify:track:abc".into());
+    engine.edit_queue(|q| q.add(vec![track], 0)).await.unwrap();
+    {
+        let mut p = engine.player.lock().await;
+        p.queue.current = Some(1);
+        p.phase = Phase::Playing;
+        p.source = requested(Backend::Spotify, 1);
+    }
+    engine.reload_auth().await;
+    assert!(
+        engine.playback().await.stopped,
+        "reload_auth must stop active Spotify playback"
+    );
+
+    {
+        let mut p = engine.player.lock().await;
+        p.queue.current = Some(1);
+        p.phase = Phase::Playing;
+        p.source = requested(Backend::Mpd, 2);
+    }
+    engine.reload_auth().await;
+    assert!(
+        engine.playback().await.playing,
+        "reload_auth must not interrupt local playback"
+    );
+}

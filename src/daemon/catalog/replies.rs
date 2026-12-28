@@ -788,4 +788,72 @@ mod tests {
             .collect();
         assert_eq!(keys, ["fresh"]);
     }
+
+    #[tokio::test]
+    async fn sqlite_migrates_legacy_table_refreshes_lru_and_drops_outdated_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DB_FILE);
+        // Simulate a pre-migration database without `resource` / `version` columns.
+        let k = key(Resource::Album("legacy".into()), 0);
+        let stale_ts = now().saturating_sub(7200) as i64;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE replies (
+                     key TEXT PRIMARY KEY,
+                     fetched INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     payload BLOB NOT NULL
+                 );
+                 CREATE TABLE versions (
+                     resource TEXT PRIMARY KEY,
+                     version INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO replies (key, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![k.db_key(), stale_ts, stale_ts, br#""legacy-ok""#.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let replies = Arc::new(Replies::new(Some(dir.path().to_path_buf())));
+        let hit = replies.get(&k).await.expect("migrated row readable");
+        assert_eq!(hit.value::<String>().unwrap(), "legacy-ok");
+
+        // Verify LRU `updated_at` was refreshed on hit (since it was >1 hour old).
+        let updated: i64 = {
+            let guard = replies.db.lock();
+            guard
+                .as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT updated_at FROM replies WHERE key = ?1",
+                    params![k.db_key()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(
+            updated > stale_ts,
+            "expected LRU touch: {updated} > {stale_ts}"
+        );
+
+        // Save a versioned entry, outdate it, and verify SQLite physically deletes the old row.
+        let liked = Resource::Songs(SongList::Liked);
+        let liked_key = key(liked.clone(), 0);
+        replies.save(&liked_key, 0, reply("v0")).await.unwrap();
+        assert!(replies.has_persisted(&liked_key));
+        replies.outdate(&liked);
+        replies.drop_outdated(&liked).await.unwrap();
+        assert!(!replies.has_persisted(&liked_key));
+
+        // Switch account directory and confirm complete isolation.
+        let dir2 = tempfile::tempdir().unwrap();
+        replies
+            .switch_directory(Some(dir2.path().to_path_buf()))
+            .await;
+        assert!(replies.get(&k).await.is_none());
+    }
 }
