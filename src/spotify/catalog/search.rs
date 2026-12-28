@@ -1,6 +1,7 @@
 //! One reply holds the results of all categories.
 use super::super::{
     client::Client,
+    endpoints::SEARCH_DESKTOP_HASHES as HASHES,
     reads::{Search, SearchFor},
     records::{Playlist, SearchResults},
     request::ApiError,
@@ -19,12 +20,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-// Spotify only accepts stored queries, named by their hash. The older version of
-// `searchDesktop` still works and is the fallback when Spotify retires the first.
-const HASHES: &[&str] = &[
-    "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
-    "fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c",
-];
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct Key {
     term: String,

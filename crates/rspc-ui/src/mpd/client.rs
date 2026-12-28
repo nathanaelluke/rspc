@@ -48,11 +48,11 @@ pub struct Client<'name> {
 
 impl Client<'_> {
     pub(crate) fn is_rspc(&self) -> bool {
-        self.supported_commands.contains("rspc_identity")
+        super::rspc::is_rspc(&self.supported_commands)
     }
 
     pub(crate) fn supports_gx(&self) -> bool {
-        self.supported_commands.contains("rspc_gx")
+        super::rspc::supports_gx(&self.supported_commands)
     }
 }
 

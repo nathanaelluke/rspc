@@ -21,7 +21,6 @@ Usage: rspc [OPTIONS] [COMMAND] [-- <FRONTEND_ARGS>...]
 | `--local` | Only use MPD, [without Spotify](/rspc/guides/local-music/#without-spotify) |
 | `--socket <SOCKET>` | Path of the daemon's Unix socket |
 | `-c, --config <CONFIG>` | Path of the config file |
-| `--frontend <FRONTEND>` | Path of `rspc-ui` |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 
@@ -46,9 +45,9 @@ Usage: rspc [OPTIONS] [COMMAND] [-- <FRONTEND_ARGS>...]
 | `--repair` | Restart Soloist and renew the login. Stops the music. |
 | `--new-key` | Enter a different Soloist API key. Stops the music. |
 
-## `rspc-ui`
+## Player and interface commands
 
-Everything after `--` is passed to `rspc-ui`. Use this in scripts or for keybinds in your window manager:
+Everything after `--` is passed to the terminal interface and its subcommands. Use this in scripts or for keybinds in your window manager:
 
 ```sh
 rspc -- togglepause
@@ -148,7 +147,7 @@ These only work with [`rspc --local`](/rspc/guides/local-music/#without-spotify)
 
 ### `remote`
 
-Controls an `rspc-ui` that is already open. If there are several, all of them do it, unless you pick one with `--pid <PID>`.
+Controls an `rspc` interface window that is already open. If there are several, all of them do it, unless you pick one with `--pid <PID>`.
 
 | Command | Description |
 | --- | --- |

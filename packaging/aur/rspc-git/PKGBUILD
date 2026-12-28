@@ -1,6 +1,6 @@
 # Build the current rspc sources. Soloist stays a separate AUR dependency.
 pkgname=rspc-git
-pkgver=0.2.0
+pkgver=0.3.0beta.1
 pkgrel=1
 pkgdesc='Terminal music player for Spotify, local files and streams'
 arch=('x86_64' 'aarch64')
@@ -31,12 +31,12 @@ pkgver() {
 build() {
   cd "$srcdir/rspc"
   export CARGO_HOME="$srcdir/cargo-home"
-  cargo build --release --frozen -p rspc -p rspc-ui
+  cargo build --release --frozen -p rspc
 }
 
 package() {
   cd "$srcdir/rspc"
   DESTDIR="$pkgdir" ./scripts/install.sh --prefix /usr
-  sed '/^# Install both /d; s|^ExecStart=.*|ExecStart=/usr/bin/rspc daemon|' packaging/rspc.service \
+  sed '/^# Install /d; s|^ExecStart=.*|ExecStart=/usr/bin/rspc daemon|' packaging/rspc.service \
     | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/rspc.service"
 }

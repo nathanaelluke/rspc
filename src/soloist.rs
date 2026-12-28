@@ -81,12 +81,32 @@ impl Shared {
     }
 }
 
+/// Soloist builds expire 90 days after their build date.
+const BUILD_LIFETIME_DAYS: u64 = 90;
+/// Warn at startup when fewer than this many days remain before expiry.
+const EXPIRY_WARN_DAYS: i64 = 14;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BuildInfo {
+    version: String,
+    built: Option<chrono::NaiveDate>,
+}
+impl BuildInfo {
+    fn days_until_expiry(&self, today: chrono::NaiveDate) -> Option<i64> {
+        let expiry = self
+            .built?
+            .checked_add_days(chrono::Days::new(BUILD_LIFETIME_DAYS))?;
+        Some((expiry - today).num_days())
+    }
+}
+
 pub struct Soloist {
     tx: mpsc::Sender<Request>,
     shared: Arc<Shared>,
     request: AtomicU64,
     configured: tokio::sync::OnceCell<()>,
     device_name: String,
+    build: Option<BuildInfo>,
     child: Mutex<Option<Child>>,
     events: tokio::task::JoinHandle<()>,
 }
@@ -140,8 +160,8 @@ fn find_binary(
         .find(executable)
         .unwrap_or_else(|| state.join("soloist-bin/soloist"))
 }
-/// The installed player's version, as it is reported to Spotify.
-pub(crate) async fn version(executable: &Path) -> Result<String> {
+/// The installed player's version and build date, parsed from `soloist --version`.
+async fn build_info(executable: &Path) -> Result<BuildInfo> {
     let output = tokio::time::timeout(
         COMMAND_TIMEOUT,
         Command::new(executable)
@@ -153,14 +173,20 @@ pub(crate) async fn version(executable: &Path) -> Result<String> {
     .await
     .context("Soloist does not start")??;
     ensure!(output.status.success(), "Soloist does not start");
-    parse_version(std::str::from_utf8(&output.stdout)?)
+    parse_build_info(std::str::from_utf8(&output.stdout)?)
         .context("Cannot identify the installed Soloist version")
 }
-fn parse_version(text: &str) -> Option<String> {
-    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+fn parse_build_info(text: &str) -> Option<BuildInfo> {
+    static VERSION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)soloist\s+(\d+(?:\.\d+){2,3})").expect("valid version pattern")
     });
-    PATTERN.captures(text).map(|found| found[1].to_owned())
+    static BUILD_DATE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\((\d{8})\)").expect("valid date pattern"));
+    let version = VERSION.captures(text)?[1].to_owned();
+    let built = BUILD_DATE
+        .captures(text)
+        .and_then(|found| chrono::NaiveDate::parse_from_str(&found[1], "%Y%m%d").ok());
+    Some(BuildInfo { version, built })
 }
 /// Soloist 1.4 added a way to receive the key on standard input.
 fn accepts_private_key(version: &str) -> bool {
@@ -326,7 +352,21 @@ impl Soloist {
             let data = data.clone();
             tokio::task::spawn_blocking(move || process::stop_orphan(&data)).await?;
         }
-        let private_key = accepts_private_key(&version(&executable).await?);
+        let build = build_info(&executable).await?;
+        if let Some(days) = build.days_until_expiry(chrono::Utc::now().date_naive()) {
+            if days <= 0 {
+                log::warn!(
+                    "Soloist {} has passed its {BUILD_LIFETIME_DAYS}-day expiry; update spotify-soloist",
+                    build.version
+                );
+            } else if days <= EXPIRY_WARN_DAYS {
+                log::warn!(
+                    "Soloist {} expires in {days} days; update spotify-soloist soon",
+                    build.version
+                );
+            }
+        }
+        let private_key = accepts_private_key(&build.version);
         if private_key {
             store_key(&executable, &data, &key).await?;
         } else {
@@ -400,6 +440,7 @@ impl Soloist {
             Some(endpoint),
             Some(child),
             options.device_name.clone(),
+            Some(build),
             tx,
         );
         ensure!(
@@ -427,6 +468,7 @@ impl Soloist {
         endpoint: Option<String>,
         child: Option<Child>,
         device_name: String,
+        build: Option<BuildInfo>,
         events: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Self {
         let shared = Arc::new(Shared::default());
@@ -446,13 +488,14 @@ impl Soloist {
             request: AtomicU64::new(0),
             configured: tokio::sync::OnceCell::new(),
             device_name,
+            build,
             child: Mutex::new(child),
             events: task,
         }
     }
     #[cfg(test)]
     pub(crate) fn test_connection(socket: Socket, tx: mpsc::UnboundedSender<AudioUpdate>) -> Self {
-        Self::from_socket(1, socket, None, None, "rspc".into(), tx)
+        Self::from_socket(1, socket, None, None, "rspc".into(), None, tx)
     }
     pub async fn shutdown(&self) {
         self.shared.close();
@@ -761,6 +804,12 @@ impl Soloist {
         fields.add("soloist_request", state.request.id);
         fields.add("soloist_confirmed", u8::from(confirmed));
         fields.add("soloist_ended", u8::from(ended));
+        if let Some(build) = &self.build {
+            fields.add("soloist_version", &build.version);
+            if let Some(days) = build.days_until_expiry(chrono::Utc::now().date_naive()) {
+                fields.add("soloist_expires_in_days", days);
+            }
+        }
     }
 }
 impl Drop for Soloist {

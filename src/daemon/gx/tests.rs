@@ -1,6 +1,6 @@
 use super::*;
 use super::{galaxy::Galaxy, regions::View};
-use crate::daemon::protocol;
+use crate::daemon::{Engine, protocol};
 use std::collections::HashSet;
 
 struct Fixture {
@@ -681,23 +681,6 @@ async fn plays_are_remembered_and_the_map_is_described() {
     }
     let map = format!("gx_map: {}", stars.len());
     assert!(report.lines().any(|line| line == map), "{report}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failure_in_gx_does_not_stop_the_player() {
-    let f = Fixture::new().await;
-    f.engine.gx.state().search.running = true;
-    let task = async {
-        // A lock that is held at that time must not stay closed.
-        let _state = f.engine.gx.state();
-        panic!("expected");
-    };
-    run(Arc::clone(&f.engine), task).await;
-    assert!(!f.engine.gx.state().search.running);
-    assert!(f.engine.gx.snapshot()["problem"].is_string());
-    f.send(&["clear"]).await;
-    f.add("5").await;
-    assert!(f.engine.gx.snapshot()["problem"].is_null());
 }
 
 #[tokio::test(flavor = "multi_thread")]

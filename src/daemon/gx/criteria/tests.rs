@@ -223,25 +223,21 @@ fn boxes_accept_other_spellings_and_spaces() {
 }
 
 #[test]
-fn boxes_take_precedence_over_the_vibe() {
+fn vibe_terms_and_other_boxes_compose() {
     let mut inputs = Inputs::default();
-    assert!(inputs.set("sound", "obscure 80s jazz i've never heard, no rap"));
-    let (criteria, _) = read(&inputs, now());
-    assert_eq!(
-        (criteria.vibes, criteria.without),
-        (vec!["jazz".into()], vec!["rap".into()])
-    );
-    assert_eq!(criteria.released, Some((1980, 1989)));
-    assert_eq!(
-        (criteria.listeners, criteria.heard),
-        (Some((0, 100_000)), Some(0.0))
-    );
+    assert!(inputs.set("sound", "jazz, chill, -rap"));
     for (name, text) in [("released", "90s"), ("plays", "hits"), ("heard", "half")] {
         assert!(inputs.set(name, text));
     }
-    let (criteria, _) = read(&inputs, now());
+    let (criteria, problems) = read(&inputs, now());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        (criteria.vibes, criteria.without),
+        (vec!["jazz".into(), "chill".into()], vec!["rap".into()])
+    );
     assert_eq!(criteria.released, Some((1990, 1999)));
-    assert_eq!((criteria.listeners, criteria.heard), (None, Some(0.5)));
+    assert_eq!(criteria.plays, Some((100_000_000, u64::MAX)));
+    assert_eq!(criteria.heard, Some(0.5));
 }
 
 #[test]

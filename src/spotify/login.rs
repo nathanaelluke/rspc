@@ -18,7 +18,7 @@ pub fn cache() -> Result<Cache> {
     Ok(Cache::new(Some(path), None, None, None)?)
 }
 pub fn available() -> Result<bool> {
-    Ok(audio_available() || catalog_available()?)
+    catalog_available()
 }
 pub fn audio_available() -> bool {
     super::auth::available()
@@ -102,12 +102,12 @@ impl DeviceLogin {
     }
 }
 pub async fn begin_login() -> Result<DeviceLogin> {
-    let oauth = BasicClient::new(ClientId::new(super::DESKTOP_CLIENT_ID.into()))
+    let oauth = BasicClient::new(ClientId::new(super::endpoints::DESKTOP_CLIENT_ID.into()))
         .set_auth_type(AuthType::RequestBody)
         .set_device_authorization_url(DeviceAuthorizationUrl::new(
-            "https://accounts.spotify.com/oauth2/device/authorize".into(),
+            super::endpoints::DEVICE_AUTH_URL.into(),
         )?)
-        .set_token_uri(TokenUrl::new(super::TOKEN_URL.into())?);
+        .set_token_uri(TokenUrl::new(super::endpoints::TOKEN_URL.into())?);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())

@@ -14,11 +14,9 @@ impl Install {
     fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
         fs::create_dir(temp.path().join("build with spaces"))?;
-        for name in ["rspc", "rspc-ui"] {
-            let file = temp.path().join("build with spaces").join(name);
-            fs::write(&file, format!("#!/bin/sh\nprintf '{name} test\\n'\n"))?;
-            fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
-        }
+        let file = temp.path().join("build with spaces").join("rspc");
+        fs::write(&file, "#!/bin/sh\nprintf 'rspc test\\n'\n")?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
         fs::write(
             temp.path()
                 .join("build with spaces")
@@ -47,19 +45,15 @@ impl Install {
 }
 
 #[test]
-fn install_copies_both_binaries_and_preserves_config() -> Result<()> {
+fn install_copies_binary_and_preserves_config() -> Result<()> {
     let install = Install::new()?;
     fs::create_dir(install.prefix())?;
     fs::write(install.prefix().join("config.ron"), "my configuration")?;
     install.install()?;
-    for name in ["rspc", "rspc-ui"] {
-        let file = install.prefix().join("bin").join(name);
-        assert!(!file.is_symlink());
-        assert_eq!(
-            Command::new(file).output()?.stdout,
-            format!("{name} test\n").as_bytes()
-        );
-    }
+    let file = install.prefix().join("bin/rspc");
+    assert!(!file.is_symlink());
+    assert_eq!(Command::new(file).output()?.stdout, b"rspc test\n");
+    assert!(!install.prefix().join("bin/rspc-ui").exists());
     assert_eq!(
         fs::read_to_string(install.prefix().join("config.ron"))?,
         "my configuration"
@@ -104,9 +98,9 @@ fn reinstall_replaces_symlink_without_touching_target() -> Result<()> {
 }
 
 #[test]
-fn missing_frontend_fails_before_any_installation() -> Result<()> {
+fn missing_binary_fails_before_any_installation() -> Result<()> {
     let install = Install::new()?;
-    fs::remove_file(install.temp.path().join("build with spaces/rspc-ui"))?;
+    fs::remove_file(install.temp.path().join("build with spaces/rspc"))?;
     assert!(!install.command().output()?.status.success());
     assert!(!install.prefix().exists());
     Ok(())
@@ -123,7 +117,7 @@ fn staged_prefix_is_respected() -> Result<()> {
             .arg("/usr")
             .env("DESTDIR", &stage),
     )?;
-    assert!(stage.join("usr/bin/rspc-ui").is_file());
+    assert!(stage.join("usr/bin/rspc").is_file());
     assert!(!install.prefix().exists());
     Ok(())
 }
@@ -191,7 +185,7 @@ fn release_archive_contains_only_player_executables() -> Result<()> {
     let listing = Command::new("tar").arg("-tzf").arg(&file).output()?.stdout;
     let listing = String::from_utf8(listing)?;
     assert!(listing.contains("/bin/rspc\n"));
-    assert!(listing.contains("/bin/rspc-ui\n"));
+    assert!(!listing.contains("/bin/rspc-ui\n"));
     assert!(!listing.lines().any(|line| line.ends_with("/soloist")));
     assert!(listing.contains("/share/doc/rspc/NOTICE"));
     assert!(listing.contains("/share/licenses/rspc/LICENSE-THIRD-PARTY"));

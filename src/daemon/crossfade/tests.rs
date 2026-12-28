@@ -231,6 +231,8 @@ async fn songs_fade_into_each_other_without_a_restart() {
     assert!(f.commands().is_empty());
     f.end.send(LENGTH - 6_000).unwrap();
     f.wait_stopped().await;
+    f.wait_until("pause command", || !f.commands.lock().is_empty())
+        .await;
     assert_eq!(f.commands(), ["pause"]);
 }
 

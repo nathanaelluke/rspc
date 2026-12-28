@@ -129,19 +129,19 @@ pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
     ok
 }
 async fn open_cached() -> Result<Option<Client>, OpenError> {
-    if let Some(credentials) = login::cache()?.credentials() {
-        let paired = super::auth::paired_username().await?;
-        if paired
-            .as_deref()
-            .is_some_and(|user| credentials.username.as_deref() != Some(user))
-        {
-            return Err(OpenError::Other(anyhow::anyhow!(
-                "The catalog and Soloist belong to different Spotify accounts"
-            )));
-        }
-        return open_catalog(credentials).await.map(Some);
+    let Some(credentials) = login::cache()?.credentials() else {
+        return Ok(None);
+    };
+    let paired = super::auth::paired_username().await?;
+    if paired
+        .as_deref()
+        .is_some_and(|user| credentials.username.as_deref() != Some(user))
+    {
+        return Err(OpenError::Other(anyhow::anyhow!(
+            "The catalog and Soloist belong to different Spotify accounts"
+        )));
     }
-    Ok(super::auth::SoloistAuth::load().await?.map(Client::paired))
+    open_catalog(credentials).await.map(Some)
 }
 async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
     Ok(Client::new(open_session(credentials).await?))
@@ -186,22 +186,6 @@ async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
         }
     }
 }
-/// Only a saved credential for the paired account may serve a restricted request.
-pub(super) async fn catalog_fallback(username: &str) -> Result<Option<Session>> {
-    let credential = login::cache()?
-        .credentials()
-        .filter(|credential| credential.username.as_deref() == Some(username));
-    match credential {
-        Some(credential) => open_session(credential)
-            .await
-            .map(Some)
-            .map_err(|error| match error {
-                OpenError::NotPremium => anyhow::anyhow!("Spotify Premium is required"),
-                OpenError::Other(error) => error,
-            }),
-        None => Ok(None),
-    }
-}
 pub(crate) async fn catalog_for_pairing() -> Result<Session> {
     let mut state = manager().lock().await;
     if let Some(session) = state.ready().and_then(|client| client.catalog_session()) {
@@ -215,18 +199,11 @@ pub(crate) async fn catalog_for_pairing() -> Result<Session> {
         .catalog_session()
         .context("Spotify cannot be reached")
 }
-pub(crate) async fn maintain() -> Result<()> {
-    if let Ok(client) = current().await {
-        client.prepare().await?;
-    }
-    Ok(())
-}
 pub(crate) fn description() -> &'static str {
     match manager().try_lock() {
         Err(_) => "connecting",
         Ok(state) => match state.ready() {
             None => "not_connected",
-            Some(client) if client.is_paired() => "soloist",
             Some(_) => "catalog",
         },
     }

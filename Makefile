@@ -3,7 +3,7 @@ CARGO ?= cargo
 
 .PHONY: build check install
 build:
-	$(CARGO) build --release --locked -p rspc -p rspc-ui
+	$(CARGO) build --release --locked -p rspc
 
 check:
 	$(CARGO) fmt --all -- --check

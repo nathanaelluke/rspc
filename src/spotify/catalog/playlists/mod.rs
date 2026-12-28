@@ -1,7 +1,7 @@
 //! Playlist reads, folder filtering and account-scoped rootlist caching.
 mod edit;
 use super::super::{
-    client::{Client, Login},
+    client::Client,
     records::{Page, Playlist},
     request::{self, Window},
 };
@@ -52,8 +52,7 @@ async fn fetch(
         window.offset,
         window.limit
     );
-    let body =
-        request::read(|| client.get(&path, "application/x-protobuf", Login::Account)).await?;
+    let body = request::read(|| client.get(&path, "application/x-protobuf")).await?;
     Ok(SelectedListContent::parse_from_bytes(&body)?)
 }
 async fn complete(client: &Client, target: Target<'_>) -> anyhow::Result<SelectedListContent> {

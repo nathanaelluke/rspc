@@ -1,6 +1,6 @@
 //! Authorize Soloist from the catalog session through Spotify's Connect exchange.
 //! The one-use code is bound to the receiver's DPoP key and PKCE challenge.
-use super::{TOKEN_URL, client::read_body, protocol::soloist_session as proto};
+use super::{client::read_body, endpoints::TOKEN_URL, protocol::soloist_session as proto};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use librespot_core::session::Session;

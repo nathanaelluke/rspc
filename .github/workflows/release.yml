@@ -54,7 +54,7 @@ jobs:
             echo 'Tag and Cargo version differ' >&2
             exit 1
           fi
-          cargo build --release --locked -p rspc -p rspc-ui
+          cargo build --release --locked -p rspc
           cargo test --locked --workspace --lib
           cargo test --locked --workspace --bins --test '*' -- --test-threads=1
       - name: Package
@@ -77,7 +77,7 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$unpacked"
           package="$unpacked/rspc-$version"
           "$package/bin/rspc" --version
-          "$package/bin/rspc-ui" version
+          "$package/bin/rspc" -- version
           test -s "$package/share/licenses/rspc/LICENSE-THIRD-PARTY"
           if [ "$RUNNER_OS" = Linux ] && ldd "$package/bin/rspc" | grep -E 'libssl|libcrypto'; then
             echo 'The Linux build must not need a system OpenSSL' >&2
@@ -127,7 +127,7 @@ jobs:
           target/debug/xtask cask --artifacts dist --output "$tap/Casks" --downloads "file://$PWD/dist"
           brew install --cask "nathanaelluke/rspc-release-test/$cask"
           rspc --version
-          rspc-ui version
+          rspc -- version
           soloist --version
           brew uninstall --cask "nathanaelluke/rspc-release-test/$cask"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

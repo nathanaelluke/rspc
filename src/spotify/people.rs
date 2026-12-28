@@ -1,6 +1,6 @@
 //! Listeners and the playlists on their profiles.
 use super::{
-    client::{Client, Login},
+    client::Client,
     records::{Playlist, Profile},
     request,
 };
@@ -13,8 +13,8 @@ fn profile_path(username: &str) -> String {
         request::segment(username)
     )
 }
-async fn fetch(client: &Client, path: &str, login: Login) -> Result<Value> {
-    let body = request::read(|| client.get(path, "application/json", login)).await?;
+async fn fetch(client: &Client, path: &str) -> Result<Value> {
+    let body = request::read(|| client.get(path, "application/json")).await?;
     Ok(serde_json::from_slice(&body)?)
 }
 fn text(value: &Value) -> Option<String> {
@@ -22,7 +22,7 @@ fn text(value: &Value) -> Option<String> {
 }
 pub async fn following(client: &Client) -> Result<Vec<Profile>> {
     let path = format!("{}/following", profile_path(&client.username()));
-    let reply = fetch(client, &path, Login::Library).await?;
+    let reply = fetch(client, &path).await?;
     let profiles = reply
         .get("profiles")
         .or_else(|| reply.get("following"))
@@ -42,10 +42,10 @@ pub async fn following(client: &Client) -> Result<Vec<Profile>> {
 pub async fn public_playlists(client: &Client, username: &str) -> Result<Vec<Playlist>> {
     let path = profile_path(username);
     let request = |limit: u64| format!("{path}?playlist_limit={limit}&artist_limit=0");
-    let mut profile = fetch(client, &request(1000), Login::Public).await?;
+    let mut profile = fetch(client, &request(1000)).await?;
     let count = profile["total_public_playlists"].as_u64().unwrap_or(0);
     if count > 1000 {
-        profile = fetch(client, &request(count.min(100_000)), Login::Public).await?;
+        profile = fetch(client, &request(count.min(100_000))).await?;
     }
     playlists_on(&profile, username)
 }

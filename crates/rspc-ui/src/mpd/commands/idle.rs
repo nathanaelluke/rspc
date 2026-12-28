@@ -45,7 +45,7 @@ impl FromMpd for Vec<IdleEvent> {
             "message" => self.push(IdleEvent::Message),
             "neighbor" => self.push(IdleEvent::Neighbor),
             "mount" => self.push(IdleEvent::Mount),
-            "rspc_gx" => self.push(IdleEvent::RspcGx),
+            crate::mpd::rspc::GX => self.push(IdleEvent::RspcGx),
             _ => return Ok(LineHandled::No { value }),
         }
         Ok(LineHandled::Yes)

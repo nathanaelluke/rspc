@@ -6,6 +6,7 @@ pub mod errors;
 pub mod mpd_client;
 pub mod proto_client;
 mod queue_position;
+pub(crate) mod rspc;
 pub mod version;
 pub use queue_position::QueuePosition;
 

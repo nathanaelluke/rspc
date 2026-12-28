@@ -310,13 +310,13 @@ fn add_liked_song_actions(
     add: Vec<String>,
     remove: Vec<String>,
 ) {
-    if !add.is_empty() && ctx.supported_commands.contains("rspc_library_add") {
+    if !add.is_empty() && ctx.supports_liked_song_add() {
         push_action(items, "Add to Liked Songs", move |ctx| {
             add_to_liked_songs(ctx, move |_| Ok(add));
             Ok(())
         });
     }
-    if !remove.is_empty() && ctx.supported_commands.contains("rspc_library_remove") {
+    if !remove.is_empty() && ctx.supports_liked_song_remove() {
         push_action(items, "Remove from Liked Songs", move |ctx| {
             remove_from_liked_songs(ctx, remove)
         });
@@ -359,7 +359,7 @@ fn liked_song_paths(mut paths: Vec<String>) -> Result<Vec<String>> {
 }
 
 pub fn remove_from_liked_songs(ctx: &Ctx, paths: Vec<String>) -> Result<()> {
-    if !ctx.supported_commands.contains("rspc_library_remove") {
+    if !ctx.supports_liked_song_remove() {
         status_warn!("The connected server does not support removing Spotify Liked Songs");
         return Ok(());
     }

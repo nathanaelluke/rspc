@@ -1,44 +1,20 @@
-//! Parses the Vibe box, for example "sad but not country", "obscure 80s jazz"
-//! or "songs like Slowdive".
+//! Parses the Vibe box as comma- or semicolon-separated terms and exclusions,
+//! for example `jazz, chill, -country` or `"Tyler, The Creator", without vocals`.
 use super::{
-    criteria::decade,
     tags::{is_genre_word, is_mood},
     vibe::{is_misspelling, words},
 };
 use rust_stemmers::{Algorithm, Stemmer};
 use std::sync::LazyLock;
 
-/// The parts of a Vibe text.
+/// Parsed Vibe box terms and exclusions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VibeText {
     pub vibes: Vec<String>,
     pub without: Vec<String>,
-    pub released: Option<(i32, i32)>,
-    /// Only artists with few listeners.
-    pub obscure: bool,
-    /// Only known songs, or only new ones.
-    pub heard: Option<bool>,
 }
 
-/// Artists with a comma in their name. Other such names need quotes.
-const NAMES_WITH_COMMAS: &[&str] = &[
-    "black country, new road",
-    "blood, sweat and tears",
-    "blood, sweat & tears",
-    "crosby, stills and nash",
-    "crosby, stills & nash",
-    "crosby, stills, nash and young",
-    "crosby, stills, nash & young",
-    "earth, wind and fire",
-    "earth, wind & fire",
-    "emerson, lake and palmer",
-    "emerson, lake & palmer",
-    "peter, paul and mary",
-    "peter, paul & mary",
-    "tyler, the creator",
-];
-
-/// Words that start an exclusion anywhere in the text.
+/// Words that start an exclusion anywhere in a term.
 const EXCLUSIONS: &[&str] = &[
     " but not ",
     " but no ",
@@ -47,43 +23,12 @@ const EXCLUSIONS: &[&str] = &[
     " except ",
     " minus ",
 ];
-/// Words that start an exclusion only before a known genre or mood, because of
-/// names such as "No Doubt" and "Me Without You".
+/// Words that start an exclusion only before a known genre or mood, so titles
+/// such as "No Doubt" and "Me Without You" stay intact.
 const GENRE_EXCLUSIONS: &[&str] = &["without ", "nothing ", "not ", "no "];
-/// "without vocals" is read as "instrumental".
+/// "without vocals" is treated as "instrumental".
 const VOCAL_WORDS: &[&str] = &["vocals", "vocal", "lyrics", "words", "singing", "singers"];
-const OBSCURE: &[&str] = &[
-    "obscure",
-    "niche",
-    "underrated",
-    "lesser known",
-    "lesser-known",
-    "little known",
-    "little-known",
-    "hidden gems",
-    "hidden gem",
-];
-const UNHEARD: &[&str] = &[
-    "that i haven't heard",
-    "that i have never heard",
-    "that i've never heard",
-    "that i don't know",
-    "i haven't heard",
-    "i have never heard",
-    "i've never heard",
-    "i don't know",
-    "new to me",
-];
-const FAMILIAR: &[&str] = &[
-    "that i already know",
-    "that i know",
-    "that i like",
-    "i already know",
-    "i know",
-    "i like",
-    "from my library",
-];
-/// Words that carry no musical meaning.
+/// Common filler words ignored when matching freeform keywords against titles.
 const FILLERS: &[&str] = &[
     "a",
     "about",
@@ -154,64 +99,34 @@ const FILLERS: &[&str] = &[
     "you",
 ];
 
-/// Remove filler words.
+/// Remove filler words from a keyword phrase.
 pub fn without_fillers(term: &str) -> String {
-    let gist: Vec<&str> = (term.split_whitespace())
+    let gist: Vec<&str> = term
+        .split_whitespace()
         .filter(|word| !FILLERS.contains(&word.trim_matches(['.', '!', '?'])))
         .collect();
     gist.join(" ")
 }
 
-/// Whether two words share a stem: "driving" and "drive", "rainy" and "rain".
+/// Whether two words share an English stem ("driving" / "drive", "rainy" / "rain").
 pub fn same_stem(a: &str, b: &str) -> bool {
     static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
-    // The stem of "rainy" is "raini".
     a == b || STEMMER.stem(a).trim_end_matches('i') == STEMMER.stem(b).trim_end_matches('i')
 }
 
 fn is_genre_or_mood(text: &str) -> bool {
     text.split_whitespace().any(|word| {
-        // "No Rain" is a song.
+        // "No Rain" is a song title.
         is_genre_word(word) || is_mood(word) && word != "rain" || VOCAL_WORDS.contains(&word)
     })
 }
-/// Remove these phrases from the text. Returns whether any was found.
-fn take(text: &mut String, phrases: &[&str]) -> bool {
-    let padded = format!(" {text} ");
-    let found = (phrases.iter()).find(|phrase| padded.contains(&format!(" {phrase} ")));
-    let Some(phrase) = found else { return false };
-    *text = padded
-        .replace(&format!(" {phrase} "), " ")
-        .trim()
-        .to_owned();
-    true
-}
 
-/// The length of the name with a comma that the text starts with.
-fn name_with_commas(text: &str) -> Option<usize> {
-    NAMES_WITH_COMMAS
-        .iter()
-        .find(|&&name| text.starts_with(name))
-        .map(|name| name.len())
-}
-
-/// Split at commas. The flag marks quoted parts, which are taken literally.
+/// Split on commas and semicolons. Quoted sections stay literal and keep commas.
 fn split(text: &str) -> Vec<(String, bool)> {
     let mut items = vec![(String::new(), false)];
     let mut quoted = false;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
+    for c in text.chars() {
         let item = items.last_mut().expect("there is always one");
-        if item.0.trim().is_empty()
-            && let Some(length) = name_with_commas(rest)
-        {
-            item.0.push_str(&rest[..length]);
-            rest = &rest[length..];
-            if rest.trim_start().is_empty() || rest.trim_start().starts_with([',', ';']) {
-                item.1 = true;
-            }
-            continue;
-        }
         match c {
             '"' | '“' | '”' => {
                 quoted = !quoted;
@@ -220,7 +135,6 @@ fn split(text: &str) -> Vec<(String, bool)> {
             ',' | ';' if !quoted => items.push((String::new(), false)),
             c => item.0.push(c),
         }
-        rest = &rest[c.len_utf8()..];
     }
     items
         .into_iter()
@@ -250,27 +164,6 @@ impl VibeText {
                     parsed.without.push(spelled(unwanted));
                 }
             }
-            // Keep a text such as "I Know", which is also a song title.
-            let title = UNHEARD.iter().chain(FAMILIAR).any(|phrase| *phrase == item);
-            if !title || item == "new to me" {
-                if take(&mut item, UNHEARD) {
-                    parsed.heard = Some(false);
-                    item_changed = true;
-                } else if take(&mut item, FAMILIAR) {
-                    parsed.heard = Some(true);
-                    item_changed = true;
-                }
-            }
-            if take(&mut item, OBSCURE) {
-                parsed.obscure = true;
-                item_changed = true;
-            }
-            let before_years = parsed.released;
-            parsed.take_years(&mut item);
-            item_changed |= parsed.released != before_years;
-            let item = by_name(&item);
-            // Drop a text that has only filler words left, unless it was typed that
-            // way.
             if !item.is_empty() && !(item_changed && without_fillers(&item).is_empty()) {
                 parsed.vibes.push(spelled(item));
             }
@@ -285,7 +178,8 @@ impl VibeText {
         }
         parsed
     }
-    /// Split off the exclusions at the end of the text.
+
+    /// Split off exclusions from a single term (`-rap`, `no metal`, `except Drake`).
     fn unwanted(item: &mut String) -> Vec<String> {
         let mut cut = None;
         if let Some(rest) = item.strip_prefix('-')
@@ -315,14 +209,12 @@ impl VibeText {
         *item = item[..at.saturating_sub(1).min(item.len())]
             .trim()
             .to_owned();
-        // "with no" leaves "with" behind.
         for end in [" with", " and", " but"] {
             if let Some(start) = item.strip_suffix(end) {
                 *item = start.to_owned();
             }
         }
         let parts = rest.split(" or ").flat_map(|part| {
-            // Split "rap and metal", but keep "drum and bass".
             let sides: Vec<&str> = part.split(" and ").collect();
             if part != "drum and bass"
                 && sides.len() > 1
@@ -348,25 +240,6 @@ impl VibeText {
             .filter(|part| !part.is_empty())
             .collect()
     }
-    /// Read "80s" as a release period.
-    fn take_years(&mut self, item: &mut String) {
-        let mut words: Vec<&str> = item.split_whitespace().collect();
-        while let Some((at, count, years)) = (0..words.len()).find_map(|at| {
-            let two = words.get(at..at + 2).map(|two| two.join(" "));
-            let two = two.and_then(|two| decade(&two)).map(|years| (at, 2, years));
-            two.or_else(|| decade(words[at]).map(|years| (at, 1, years)))
-        }) {
-            let mut start = at;
-            while start > 0 && ["the", "from", "in", "of"].contains(&words[start - 1]) {
-                start -= 1;
-            }
-            words.drain(start..at + count);
-            self.released = Some(self.released.map_or(years, |(first, last)| {
-                (first.min(years.0), last.max(years.1))
-            }));
-        }
-        *item = words.join(" ");
-    }
 }
 
 fn spelled(item: String) -> String {
@@ -376,23 +249,7 @@ fn spelled(item: String) -> String {
     }
 }
 
-/// Strip phrases such as "songs like" and "music by".
-fn by_name(item: &str) -> String {
-    let mut rest = item;
-    for word in ["play ", "give me ", "some ", "more "] {
-        rest = rest.strip_prefix(word).unwrap_or(rest);
-    }
-    let what = ["songs ", "music ", "tracks ", "artists ", "bands "];
-    let named = what.iter().find_map(|what| rest.strip_prefix(what));
-    let ways = ["by ", "like ", "similar to ", "in the style of "];
-    let name = named
-        .and_then(|rest| ways.iter().find_map(|way| rest.strip_prefix(way)))
-        .or_else(|| rest.strip_prefix("similar to "))
-        .or_else(|| rest.strip_prefix("in the style of "));
-    name.unwrap_or(item).trim().to_owned()
-}
-
-/// The share of the wanted words that a text contains.
+/// Share of the wanted words that a text contains.
 pub fn overlap(wanted: &str, text: &[String]) -> f32 {
     let wanted = words(wanted);
     let found = wanted.iter().filter(|word| {
@@ -411,14 +268,10 @@ mod tests {
     }
 
     #[test]
-    fn artist_names_with_commas_stay_whole() {
+    fn quoted_names_with_commas_stay_whole() {
         for (text, expected) in [
-            ("Tyler,  the creator", &["tyler", "the creator"][..]),
-            ("Tyler, The Creator", &["tyler, the creator"]),
-            (
-                "jazz, Earth, Wind & Fire;RnB",
-                &["jazz", "earth, wind & fire", "r&b"],
-            ),
+            ("\"Tyler, The Creator\"", &["tyler, the creator"][..]),
+            ("jazz; RnB", &["jazz", "r&b"]),
             ("\"Now, Now\", folk", &["now, now", "folk"]),
             ("“Oh, Sleeper”", &["oh, sleeper"]),
             ("\"open, end", &["open, end"]),
@@ -429,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_accept_many_phrasings() {
+    fn exclusions_accept_common_forms() {
         for (text, wanted, without) in [
             ("sad but not country", &["sad"][..], &["country"][..]),
             ("rock, no metal", &["rock"], &["metal"]),
@@ -471,39 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn vibe_sentences_can_set_other_criteria() {
-        let parsed = VibeText::read("obscure 80s jazz I've never heard");
-        assert_eq!(parsed.vibes, ["jazz"]);
-        assert_eq!(parsed.released, Some((1980, 1989)));
-        assert_eq!((parsed.obscure, parsed.heard), (true, Some(false)));
-        for (text, wanted, years) in [
-            ("songs from the 90s", &[][..], Some((1990, 1999))),
-            ("late 90's rap", &["rap"], Some((1996, 1999))),
-            ("80s, 90s rock", &["rock"], Some((1980, 1999))),
-            ("seventies soul", &["soul"], Some((1970, 1979))),
-            ("1989", &["1989"], None),
-            ("the 1975", &["the 1975"], None),
-            ("something", &["something"], None),
-            ("i know", &["i know"], None),
-        ] {
-            let parsed = VibeText::read(text);
-            assert_eq!(
-                (parsed.vibes.as_slice(), parsed.released),
-                (
-                    &wanted.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()[..],
-                    years
-                ),
-                "{text}"
-            );
-        }
-        assert_eq!(VibeText::read("rap songs i know").heard, Some(true));
-        assert_eq!(vibes("Play some songs like Slowdive"), ["slowdive"]);
-        assert_eq!(vibes("music by the cure"), ["the cure"]);
-        assert_eq!(vibes("like a prayer"), ["like a prayer"]);
-    }
-
-    #[test]
-    fn the_gist_of_a_sentence_is_compared_by_meaning() {
+    fn keywords_match_by_stem_and_overlap() {
         assert_eq!(
             without_fillers("something for driving in the rain"),
             "driving rain"

@@ -7,7 +7,7 @@ import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
 
 rspc runs on Linux (`x86-64` and `AArch64`) and on Apple Silicon Macs with macOS 13 or newer. There is no Windows version and WSL is not tested. Spotify playback does not work on Intel Macs.
 
-These pages cover rspc `0.2.0`. Check your version with `rspc --version`. If your package manager or the latest download still provides an older version, you can build `main` from source or use the Nix flake.
+These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`. If your package manager or the latest download still provides an older version, you can build `main` from source or use the Nix flake.
 
 ## Steps
 
@@ -73,7 +73,7 @@ These pages cover rspc `0.2.0`. Check your version with `rspc --version`. If you
         sha256sum -c SHA256SUMS --ignore-missing
         ```
 
-        Unpack the archive and put `rspc` and `rspc-ui` in the same directory on your `PATH`, for example `~/.local/bin`.
+        Unpack the archive and put `rspc` on your `PATH`, for example in `~/.local/bin`.
 
         You also need:
 
@@ -90,10 +90,10 @@ These pages cover rspc `0.2.0`. Check your version with `rspc --version`. If you
         make build install
         ```
 
-        `make install` puts both `rspc` and `rspc-ui` in `~/.local/bin`. Pass `PREFIX=/your/path` to install somewhere else. Without `make`:
+        `make install` puts `rspc` in `~/.local/bin`. Pass `PREFIX=/your/path` to install somewhere else. Without `make`:
 
         ```sh
-        cargo build --release --locked -p rspc -p rspc-ui
+        cargo build --release --locked -p rspc
         ./scripts/install.sh --prefix "$HOME/.local"
         ```
 

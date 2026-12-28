@@ -1,8 +1,9 @@
-//! Only Spotify session, pairing and catalog protocol code; no application runtime.
+//! Spotify catalog session, pairing handshake, and metadata transport.
 mod account;
 mod auth;
 mod catalog;
 pub mod demo;
+mod endpoints;
 mod protocol {
     include!(concat!(env!("OUT_DIR"), "/spotify-protocol/mod.rs"));
 }
@@ -24,12 +25,6 @@ pub(crate) use catalog::{
 };
 pub(crate) use request::ApiError;
 use std::sync::OnceLock;
-
-const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
-/// Spotify's desktop app, which librespot signs in as to read the catalog.
-const DESKTOP_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
-/// Spotify's Soloist, whose saved login rspc renews when nothing else is signed in.
-const SOLOIST_CLIENT_ID: &str = "334d00fed24f4e7b9abbe02ee28e0b5f";
 
 #[derive(Clone, Debug)]
 pub enum PlaylistChange {
@@ -74,17 +69,7 @@ pub(crate) mod test_http {
 
     pub(crate) struct Captured {
         pub request_line: String,
-        pub headers: Vec<(String, String)>,
         pub body: Vec<u8>,
-    }
-
-    impl Captured {
-        pub(crate) fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_str())
-        }
     }
 
     pub(crate) struct Reply {
@@ -124,7 +109,6 @@ pub(crate) mod test_http {
                 let mut reader = BufReader::new(stream);
                 let mut request_line = String::new();
                 assert_ne!(reader.read_line(&mut request_line).await.unwrap(), 0);
-                let mut headers = Vec::new();
                 let mut length = 0usize;
                 loop {
                     let mut line = String::new();
@@ -132,22 +116,15 @@ pub(crate) mod test_http {
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((key, value)) = line.trim().split_once(':') {
-                        let key = key.trim().to_owned();
-                        let value = value.trim().to_owned();
-                        if key.eq_ignore_ascii_case("content-length") {
-                            length = value.parse().unwrap();
-                        }
-                        headers.push((key, value));
+                    if let Some((key, value)) = line.trim().split_once(':')
+                        && key.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
                     }
                 }
                 let mut body = vec![0u8; length];
                 reader.read_exact(&mut body).await.unwrap();
-                captured.push(Captured {
-                    request_line,
-                    headers,
-                    body,
-                });
+                captured.push(Captured { request_line, body });
                 let head = format!(
                     "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
                     reply.status,

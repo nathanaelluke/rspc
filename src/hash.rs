@@ -1,7 +1,6 @@
-//! SHA-256 as text.
+//! Hex-encoded SHA-256 digests.
+use sha2::{Digest, Sha256};
+
 pub fn sha256(bytes: &[u8]) -> String {
-    openssl::sha::sha256(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(bytes))
 }

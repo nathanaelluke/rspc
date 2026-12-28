@@ -53,6 +53,7 @@ fn expired_player(settings: Settings, lease_path: PathBuf, active: bool) -> Play
         }),
         generation: AtomicU64::new(1),
         format: parking_lot::Mutex::default(),
+        leased_output: parking_lot::Mutex::new(active.then(|| "fixture".into())),
         closed: AtomicBool::new(false),
         tx: mpsc::unbounded_channel().0,
         done: watch::channel(false).0,

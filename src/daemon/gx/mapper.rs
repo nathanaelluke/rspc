@@ -202,7 +202,7 @@ impl<'a> Mapper<'a> {
             let mut state = self.gx.state();
             state.map.plays = state.map.plays.saturating_sub(plays);
         }
-        let galaxy = draw(&collection, &mut store).await;
+        let galaxy = draw(&collection, &mut store).await?;
         let last_search = (store.explored, &store.searched);
         let result = if self.needs_search(last_search, &galaxy, criteria, retry) {
             self.gx.state().search.running = true;
@@ -307,7 +307,7 @@ impl<'a> Mapper<'a> {
             Outcome::Replaced => {}
         }
         // Known songs can play while new ones are out of reach.
-        let mut galaxy = draw(collection, store).await;
+        let mut galaxy = draw(collection, store).await?;
         if matches!(outcome, Outcome::Finished) {
             // Some may be in the queue by now, so count all songs that match.
             if busy(|| picker::count_matching(&galaxy, criteria)) <= matching_before {
@@ -344,8 +344,13 @@ impl<'a> Mapper<'a> {
             () = self.search_replaced(search) => return Outcome::Replaced,
         };
         if store.about != galaxy.about || store.found.len() > found_before {
-            galaxy = Arc::new(draw(collection, store).await);
-            self.gx.publish(Arc::clone(&galaxy));
+            match draw(collection, store).await {
+                Ok(drawn) => {
+                    galaxy = Arc::new(drawn);
+                    self.gx.publish(Arc::clone(&galaxy));
+                }
+                Err(error) => return Outcome::Failed(error),
+            }
         }
         let mut steps = busy(|| {
             explore::Search::new(self.catalog, &galaxy, criteria, &playlists, store, now())
@@ -356,10 +361,10 @@ impl<'a> Mapper<'a> {
                 () = self.search_replaced(search) => return Outcome::Replaced,
             };
             match step {
-                Ok(true) => {
-                    let drawn = draw(collection, store).await;
-                    self.gx.publish(drawn);
-                }
+                Ok(true) => match draw(collection, store).await {
+                    Ok(drawn) => self.gx.publish(drawn),
+                    Err(error) => return Outcome::Failed(error),
+                },
                 // Without an answer to the lookup, the text is still unknown.
                 Ok(false) => return lookup_error.map_or(Outcome::Finished, Outcome::Failed),
                 Err(error) => return Outcome::Failed(error),
@@ -475,14 +480,14 @@ impl<'a> Mapper<'a> {
 }
 
 /// Arrange all songs on a new map. The store keeps their positions.
-async fn draw(collection: &Arc<Collection>, store: &mut Store) -> Galaxy {
+async fn draw(collection: &Arc<Collection>, store: &mut Store) -> Result<Galaxy> {
     let collection = Arc::clone(collection);
     let mut taken = std::mem::take(store);
     let drawn = tokio::task::spawn_blocking(move || {
         let galaxy = Galaxy::assemble(&collection, &mut taken, now());
         (galaxy, taken)
     });
-    let (galaxy, taken) = drawn.await.expect("the map can be drawn");
+    let (galaxy, taken) = drawn.await.context("drawing the GX map failed")?;
     *store = taken;
-    galaxy
+    Ok(galaxy)
 }

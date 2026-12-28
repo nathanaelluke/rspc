@@ -12,9 +12,9 @@ use rspc::{
 use std::{
     ffi::OsString,
     io::{IsTerminal, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{ExitCode, ExitStatus, Stdio},
+    process::{ExitCode, Stdio},
     time::Duration,
 };
 
@@ -36,9 +36,6 @@ struct Args {
     /// Use this config instead of ~/.config/rspc/config.ron.
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Open this program instead of the rspc-ui next to rspc.
-    #[arg(long, global = true, value_name = "FILE")]
-    frontend: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
     /// Commands and options for the interface, see `rspc -- --help`.
@@ -157,26 +154,33 @@ impl Paths {
         Ok(())
     }
 }
-/// Whether a daemon is ready. It has to be of the same kind and version.
-async fn daemon_ready(socket: &Path, demo: bool) -> Result<bool> {
-    let Some(identity) = identity(socket).await else {
+/// Whether a daemon is ready. Restarts an outdated daemon automatically.
+async fn daemon_ready(paths: &Paths, demo: bool) -> Result<bool> {
+    let Some(identity) = identity(&paths.socket).await else {
         return Ok(false);
     };
     anyhow::ensure!(
         identity.is_set("demo") == demo,
         "{} is already used by rspc {} --demo; choose another --socket",
-        socket.display(),
+        paths.socket.display(),
         if demo { "without" } else { "with" }
     );
-    ensure_same_version(&identity)?;
+    if ensure_same_version(&identity).is_err() {
+        eprintln!(
+            "Restarting rspc daemon for {}...",
+            env!("CARGO_PKG_VERSION")
+        );
+        stop(paths).await?;
+        return Ok(false);
+    }
     Ok(true)
 }
 async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
-    if daemon_ready(&paths.socket, args.demo).await? {
+    if daemon_ready(paths, args.demo).await? {
         return Ok(());
     }
     let log = open_private_log(&paths.log)?;
-    let mut child = tokio::process::Command::new(std::env::current_exe()?);
+    let mut child = std::process::Command::new(std::env::current_exe()?);
     child.args([
         OsString::from("--socket"),
         paths.socket.as_os_str().to_owned(),
@@ -204,10 +208,10 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     let mut child = child.spawn()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
-        if daemon_ready(&paths.socket, args.demo).await? {
-            // Reap the child asynchronously if it exits while waiting on rspc-ui.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
+        if daemon_ready(paths, args.demo).await? {
+            // Reap the child if it exits while this process runs the UI.
+            std::thread::spawn(move || {
+                let _ = child.wait();
             });
             return Ok(());
         }
@@ -219,20 +223,9 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = child.kill().await;
+    let _ = child.kill();
+    let _ = child.wait();
     bail!("rspc takes too long to start; see {}", paths.log.display())
-}
-fn frontend(args: &Args) -> Result<PathBuf> {
-    let path = match &args.frontend {
-        Some(path) => path.clone(),
-        None => std::env::current_exe()?.with_file_name("rspc-ui"),
-    };
-    anyhow::ensure!(
-        path.is_file(),
-        "{} is missing. It belongs next to rspc, or choose it with --frontend.",
-        path.display()
-    );
-    Ok(path)
 }
 
 /// Whether the options in front of the command already say which config to use.
@@ -253,17 +246,16 @@ fn chooses_config(frontend_args: &[OsString]) -> bool {
     false
 }
 
-fn frontend_exit(status: ExitStatus) -> Result<ExitCode> {
-    if let Some(code) = status.code() {
-        return Ok(ExitCode::from(u8::try_from(code)?));
-    }
-    if let Some(signal) = status.signal() {
-        return Ok(ExitCode::from(128u8.saturating_add(signal as u8)));
-    }
-    bail!("rspc interface exited with {status}")
+/// Whether the UI subcommand runs locally without needing the playback daemon.
+fn runs_without_daemon(frontend_args: &[OsString]) -> bool {
+    let first = frontend_args.first().and_then(|arg| arg.to_str());
+    matches!(
+        first,
+        Some("--help" | "-h" | "-V" | "--version" | "version" | "config" | "theme" | "remote")
+    )
 }
 
-async fn local(args: &Args) -> Result<ExitCode> {
+fn local(args: &Args) -> Result<ExitCode> {
     anyhow::ensure!(
         args.command.is_none(),
         "--local has no commands of its own; commands for the interface go after --"
@@ -272,31 +264,61 @@ async fn local(args: &Args) -> Result<ExitCode> {
         .config
         .clone()
         .unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron"));
-    let mut command = tokio::process::Command::new(frontend(args)?);
+    let mut ui_args = vec![OsString::from("rspc")];
     if (args.config.is_some() || config.is_file()) && !chooses_config(&args.frontend_args) {
-        command.arg("--config").arg(config);
+        ui_args.push(OsString::from("--config"));
+        ui_args.push(config.into_os_string());
     }
     if let Some(address) = &args.socket {
-        command.arg("--address").arg(address);
+        ui_args.push(OsString::from("--address"));
+        ui_args.push(address.as_os_str().to_owned());
     }
-    let status = command.args(&args.frontend_args).status().await?;
-    frontend_exit(status)
+    ui_args.extend(args.frontend_args.iter().cloned());
+    rspc_ui::run(ui_args)
 }
 
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
     args.validate_mode()?;
-    run(args)
+    if args.local {
+        return local(&args);
+    }
+    let paths = Paths::resolve(&args);
+    if args.command.is_none() {
+        paths.prepare()?;
+        if !runs_without_daemon(&args.frontend_args) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let prepared = runtime.block_on(async {
+                first_launch(&args, &paths).await?;
+                start_daemon(&args, &paths).await
+            });
+            drop(runtime);
+            if let Err(error) = prepared {
+                if error.is::<rspc::setup::Cancelled>() {
+                    return Ok(ExitCode::from(130));
+                }
+                return Err(error);
+            }
+        }
+        let mut ui_args = vec![OsString::from("rspc")];
+        if !chooses_config(&args.frontend_args) {
+            ui_args.push(OsString::from("--config"));
+            ui_args.push(paths.config.as_os_str().to_owned());
+        }
+        ui_args.push(OsString::from("--address"));
+        ui_args.push(paths.socket.as_os_str().to_owned());
+        ui_args.extend(args.frontend_args.iter().cloned());
+        return rspc_ui::run(ui_args);
+    }
+    run_command(args, paths)
 }
 
 #[tokio::main(worker_threads = 2)]
-async fn run(args: Args) -> Result<ExitCode> {
-    if args.local {
-        return local(&args).await;
-    }
-    let paths = Paths::resolve(&args);
-    let result = match args.command {
-        Some(Commands::Daemon) => {
+async fn run_command(mut args: Args, paths: Paths) -> Result<ExitCode> {
+    let result = match args.command.take().expect("handled above") {
+        Commands::Daemon => {
             paths.prepare()?;
             rspc::run_daemon(rspc::DaemonOptions {
                 config: args.config,
@@ -306,16 +328,16 @@ async fn run(args: Args) -> Result<ExitCode> {
             })
             .await
         }
-        Some(Commands::Pair) => {
+        Commands::Pair => {
             paths.prepare()?;
             pair(&args, &paths).await
         }
-        Some(Commands::Login {
+        Commands::Login {
             catalog: false,
             repair,
             new_key,
             ..
-        }) => {
+        } => {
             paths.prepare()?;
             if repair {
                 if identity(&paths.socket).await.is_some() {
@@ -339,7 +361,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             .await
             .map(|_| ())
         }
-        Some(Commands::Doctor { raw }) => {
+        Commands::Doctor { raw } => {
             let state = request(&paths.socket, "rspc_diagnostics").await?;
             if raw {
                 print!("{}", state.text());
@@ -348,12 +370,12 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
             Ok(())
         }
-        Some(Commands::Status) => {
+        Commands::Status => {
             print!("{}", request(&paths.socket, "status").await?.text());
             Ok(())
         }
-        Some(Commands::Stop) => stop(&paths).await,
-        Some(Commands::History { path }) => {
+        Commands::Stop => stop(&paths).await,
+        Commands::History { path } => {
             let count = rspc::import_history(&path)?;
             println!("Added {count} plays to your listening history.");
             if identity(&paths.socket).await.is_some() {
@@ -361,35 +383,13 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
             Ok(())
         }
-        Some(Commands::Login { catalog: true, .. }) => {
+        Commands::Login { catalog: true, .. } => {
             anyhow::ensure!(
                 identity(&paths.socket).await.is_none(),
                 "Run `rspc stop` first, which also stops the music."
             );
             paths.prepare()?;
             rspc::setup::catalog().await
-        }
-        None => {
-            let frontend = frontend(&args)?;
-            paths.prepare()?;
-            if let Err(error) = first_launch(&args, &paths).await {
-                if error.is::<rspc::setup::Cancelled>() {
-                    return Ok(ExitCode::from(130));
-                }
-                return Err(error);
-            }
-            start_daemon(&args, &paths).await?;
-            let mut command = tokio::process::Command::new(frontend);
-            if !chooses_config(&args.frontend_args) {
-                command.arg("--config").arg(&paths.config);
-            }
-            let status = command
-                .arg("--address")
-                .arg(&paths.socket)
-                .args(&args.frontend_args)
-                .status()
-                .await?;
-            return frontend_exit(status);
         }
     };
     match result {

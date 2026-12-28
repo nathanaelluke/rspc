@@ -156,16 +156,6 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
         criteria.plays = None;
         problems.insert("plays", "Spotify only counts from 1,000 plays".to_owned());
     }
-    // The Artist listeners box takes precedence over the Vibe text.
-    if inputs.released.trim().is_empty() {
-        criteria.released = vibe.released;
-    }
-    if vibe.obscure && !criteria.sized() {
-        criteria.listeners = Some((0, ARTIST_SIZES.0));
-    }
-    if inputs.heard.trim().is_empty() {
-        criteria.heard = vibe.heard.map(|heard| f32::from(u8::from(heard)));
-    }
     (criteria, problems)
 }
 
@@ -384,10 +374,6 @@ fn years_of(text: &str) -> Option<(i32, i32)> {
         _ => return None,
     };
     Some((start, start + 9))
-}
-/// Parse "80s", "late 90s" or "seventies".
-pub fn decade(text: &str) -> Option<(i32, i32)> {
-    years_of(text).filter(|(first, last)| first < last)
 }
 fn years(text: &str, this_year: i32) -> Option<(i32, i32)> {
     // Words that can start or end a longer expression.

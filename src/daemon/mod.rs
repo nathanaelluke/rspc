@@ -194,6 +194,10 @@ fn repeat<F: Future<Output = ()> + Send + 'static>(
 
 /// The tasks that need Spotify, MPD or the user's files.
 fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
+    let mpd_settings = engine.catalog.local.settings();
+    tasks.spawn(async move {
+        local::Player::recover_stale_lease(mpd_settings).await;
+    });
     engine.watch_local();
     let mixer = Arc::clone(engine);
     tasks.spawn(async move {
@@ -206,13 +210,6 @@ fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
         }
     });
     tasks.spawn(warm_catalog(Arc::clone(engine)));
-    repeat(tasks, engine, Duration::from_secs(30), async |_| {
-        if crate::credentials_available().unwrap_or(false)
-            && let Err(error) = crate::spotify::connection::maintain().await
-        {
-            log::debug!("Spotify session maintenance: {error}");
-        }
-    });
     repeat(tasks, engine, Duration::from_secs(5 * 60), async |engine| {
         engine.catalog.trim_memory().await;
     });
@@ -376,14 +373,8 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     if !options.demo {
         start_background_work(&engine, &mut tasks);
     }
-    tasks.spawn(gx::run(
-        Arc::clone(&engine),
-        gx::keep_queue_filled(Arc::clone(&engine)),
-    ));
-    tasks.spawn(gx::run(
-        Arc::clone(&engine),
-        gx::keep_map_current(Arc::clone(&engine)),
-    ));
+    tasks.spawn(gx::keep_queue_filled(Arc::clone(&engine)));
+    tasks.spawn(gx::keep_map_current(Arc::clone(&engine)));
     let (stop_saving, stopped) = tokio::sync::oneshot::channel();
     let saving = tokio::spawn(save_changes(Arc::clone(&engine), stopped));
     let updates = Arc::clone(&engine);

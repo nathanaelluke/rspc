@@ -1,6 +1,6 @@
-//! Spotify catalog transport. Reads, edits and search share one authenticated
-//! session, HTTP pool, response limit and rate-limit deadline.
-use super::auth::{Authentication, RequestAuth, SoloistAuth, Source};
+//! Spotify catalog transport. Reads, edits, and search share one authenticated
+//! librespot session, HTTP pool, response limit, and rate-limit cooldown.
+use super::endpoints::SEARCH_URL;
 use super::protocol::collection::{PageRequest, PageResponse, WriteRequest};
 use super::protocol::playback_settings::{
     Field, FieldValue, GetSettingsRequest, GetSettingsResponse, WriteUserSettingValueRequest,
@@ -15,7 +15,6 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 const COLLECTION_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -29,31 +28,28 @@ pub fn diagnostics(fields: &mut Fields) {
     fields.add("spotify_requests_refused", REFUSED.load(Ordering::Relaxed));
 }
 
-/// Which servers get the requests.
+enum Authentication {
+    Catalog(Session),
+    #[cfg(test)]
+    Fixture,
+}
+
+struct RequestAuth {
+    access: String,
+    client: Option<String>,
+}
+
 struct Servers {
-    /// Everything but searches. Without one, librespot knows the nearest.
     catalog: Option<String>,
     search: String,
 }
 impl Servers {
-    fn spotify(catalog: Option<&str>) -> Self {
+    fn spotify() -> Self {
         Self {
-            catalog: catalog.map(str::to_owned),
-            search: "https://api-partner.spotify.com/pathfinder/v2/query".into(),
+            catalog: None,
+            search: SEARCH_URL.into(),
         }
     }
-}
-
-/// Which login a request needs. This only matters if Soloist's is used, which
-/// cannot read everything.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Login {
-    Account,
-    /// The one that `rspc login --catalog` saves.
-    Library,
-    /// None. The web player's works for everyone.
-    Public,
-    Search,
 }
 
 struct Call<'a> {
@@ -61,7 +57,7 @@ struct Call<'a> {
     url: String,
     content_type: &'a str,
     body: bytes::Bytes,
-    login: Login,
+    search: bool,
 }
 
 pub struct Client {
@@ -71,25 +67,13 @@ pub struct Client {
     pub(super) collections: super::catalog::collection::CollectionCache,
     pub(super) playlists: super::catalog::playlists::PlaylistCache,
     pub(super) search: super::catalog::search::SearchCache,
-    fallback: Mutex<Fallback>,
     cooldown: parking_lot::Mutex<Option<Instant>>,
-}
-
-#[derive(Default)]
-struct Fallback {
-    session: Option<Session>,
-    /// Next time to re-probe catalog fallback credentials (after failure or absence).
-    retry_at: Option<Instant>,
-    /// Whether `retry_at` represents a transient connection error (vs no credentials).
-    failed: bool,
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
+        #[cfg_attr(not(test), allow(irrefutable_let_patterns))]
         if let Authentication::Catalog(session) = &self.auth {
-            session.shutdown();
-        }
-        if let Some(session) = self.fallback.get_mut().session.take() {
             session.shutdown();
         }
     }
@@ -105,12 +89,7 @@ impl Client {
         Self::with_auth(Authentication::Fixture, servers)
     }
     pub fn new(session: Session) -> Self {
-        Self::with_auth(Authentication::Catalog(session), Servers::spotify(None))
-    }
-
-    pub(super) fn paired(auth: SoloistAuth) -> Self {
-        let servers = Servers::spotify(Some("https://spclient.wg.spotify.com"));
-        Self::with_auth(Authentication::Soloist(Box::new(auth)), servers)
+        Self::with_auth(Authentication::Catalog(session), Servers::spotify())
     }
 
     fn with_auth(auth: Authentication, servers: Servers) -> Self {
@@ -121,12 +100,8 @@ impl Client {
             collections: Default::default(),
             playlists: Default::default(),
             search: Default::default(),
-            fallback: Mutex::new(Fallback::default()),
             cooldown: parking_lot::Mutex::new(None),
         }
-    }
-    pub fn is_paired(&self) -> bool {
-        matches!(self.auth, Authentication::Soloist(_))
     }
     pub fn is_invalid(&self) -> bool {
         matches!(&self.auth, Authentication::Catalog(session) if session.is_invalid())
@@ -134,7 +109,8 @@ impl Client {
     pub fn catalog_session(&self) -> Option<Session> {
         match &self.auth {
             Authentication::Catalog(session) => Some(session.clone()),
-            _ => None,
+            #[cfg(test)]
+            Authentication::Fixture => None,
         }
     }
     pub fn username(&self) -> String {
@@ -142,38 +118,27 @@ impl Client {
             #[cfg(test)]
             Authentication::Fixture => "fixture-user".into(),
             Authentication::Catalog(session) => session.username(),
-            Authentication::Soloist(auth) => auth.username().to_owned(),
         }
     }
     async fn base_url(&self) -> Result<String, ApiError> {
         match (&self.servers.catalog, &self.auth) {
             (Some(server), _) => Ok(server.clone()),
             (None, Authentication::Catalog(session)) => Ok(session.spclient().base_url().await?),
-            (None, _) => Err(ApiError::unreachable("Spotify's server is not known")),
+            #[cfg(test)]
+            (None, Authentication::Fixture) => {
+                Err(ApiError::unreachable("Spotify's server is not known"))
+            }
         }
-    }
-    pub async fn prepare(&self) -> Result<(), ApiError> {
-        if let Authentication::Soloist(auth) = &self.auth {
-            let (private, public) = tokio::join!(auth.private(self), auth.public(self));
-            private?;
-            public?;
-        }
-        Ok(())
     }
 
-    pub async fn get(
-        &self,
-        path: &str,
-        content_type: &str,
-        login: Login,
-    ) -> Result<Vec<u8>, ApiError> {
+    pub async fn get(&self, path: &str, content_type: &str) -> Result<Vec<u8>, ApiError> {
         let base = self.base_url().await?;
         self.send(Call {
             method: Method::GET,
             url: format!("{base}{path}"),
             content_type,
             body: bytes::Bytes::new(),
-            login,
+            search: false,
         })
         .await
     }
@@ -327,7 +292,7 @@ impl Client {
             url: format!("{base}{path}"),
             content_type,
             body: body.into(),
-            login: Login::Account,
+            search: false,
         })
         .await
     }
@@ -348,7 +313,7 @@ impl Client {
                 url: self.servers.search.clone(),
                 content_type: "application/json;charset=UTF-8",
                 body: body.into(),
-                login: Login::Search,
+                search: true,
             })
             .await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -356,102 +321,27 @@ impl Client {
 
     async fn send(&self, call: Call<'_>) -> Result<Vec<u8>, ApiError> {
         self.check_cooldown()?;
-        let credentials = self.credentials(call.login).await?;
-        let mut result = self.send_as(&call, &credentials).await;
-        // A 401 refuses the login before anything happens, so writes are safe too.
-        if matches!(result, Err(ApiError::Status(StatusCode::UNAUTHORIZED)))
-            && let Authentication::Soloist(auth) = &self.auth
-            && let Some(refreshed) = auth.replace(self, &credentials).await?
-        {
-            result = self.send_as(&call, &refreshed).await;
-        }
-        // A 403 is a definite authorization refusal. Never repeat an ambiguous
-        // write (timeouts, disconnects or server failures) with another grant.
-        if matches!(result, Err(ApiError::Status(StatusCode::FORBIDDEN)))
-            && self.is_paired()
-            && credentials.source != Source::Catalog
-            && call.login != Login::Library
-            && let Ok(Some(session)) = self.fallback().await
-        {
-            let credentials = Self::catalog_auth(&session).await?;
-            return self.send_as(&call, &credentials).await;
-        }
-        result
+        let credentials = self.credentials().await?;
+        self.send_as(&call, &credentials).await
     }
 
-    async fn credentials(&self, login: Login) -> Result<RequestAuth, ApiError> {
-        let auth = match &self.auth {
+    async fn credentials(&self) -> Result<RequestAuth, ApiError> {
+        match &self.auth {
             #[cfg(test)]
-            Authentication::Fixture => {
-                return Ok(RequestAuth {
-                    access: "fixture-access".into(),
-                    client: None,
-                    source: Source::Catalog,
-                });
-            }
-            Authentication::Catalog(session) => return Self::catalog_auth(session).await,
-            Authentication::Soloist(auth) => auth,
-        };
-        match login {
-            Login::Account => auth.private(self).await,
-            Login::Library => {
-                let session = self.fallback().await?.ok_or_else(|| {
-                    ApiError::other("Run rspc login --catalog to see who you follow")
-                })?;
-                Self::catalog_auth(&session).await
-            }
-            Login::Public | Login::Search => match auth.public(self).await {
-                Err(error) if !matches!(error, ApiError::Limited) => match self.fallback().await {
-                    Ok(Some(session)) => Self::catalog_auth(&session).await,
-                    _ => Err(error),
-                },
-                result => result,
-            },
+            Authentication::Fixture => Ok(RequestAuth {
+                access: "fixture-access".into(),
+                client: None,
+            }),
+            Authentication::Catalog(session) => Ok(RequestAuth {
+                access: session.login5().auth_token().await?.access_token,
+                client: session
+                    .spclient()
+                    .client_token()
+                    .await
+                    .inspect_err(|error| log::debug!("Spotify client token: {error}"))
+                    .ok(),
+            }),
         }
-    }
-
-    async fn catalog_auth(session: &Session) -> Result<RequestAuth, ApiError> {
-        Ok(RequestAuth {
-            access: session.login5().auth_token().await?.access_token,
-            client: session
-                .spclient()
-                .client_token()
-                .await
-                .inspect_err(|error| log::debug!("Spotify client token: {error}"))
-                .ok(),
-            source: Source::Catalog,
-        })
-    }
-
-    async fn fallback(&self) -> Result<Option<Session>, ApiError> {
-        let mut cache = self.fallback.lock().await;
-        if let Some(session) = &cache.session
-            && !session.is_invalid()
-        {
-            return Ok(Some(session.clone()));
-        }
-        if cache.retry_at.is_some_and(|at| Instant::now() < at) {
-            return if cache.failed {
-                Err(ApiError::unreachable(
-                    "The login for the library could not connect",
-                ))
-            } else {
-                Ok(None)
-            };
-        }
-        cache.failed = true;
-        cache.retry_at = Some(Instant::now() + Duration::from_secs(30));
-        let session = super::connection::catalog_fallback(&self.username())
-            .await
-            .map_err(|_| ApiError::unreachable("The login for the library could not connect"))?;
-        cache.failed = false;
-        cache.retry_at = session
-            .is_none()
-            .then(|| Instant::now() + Duration::from_secs(30));
-        if let Some(old) = std::mem::replace(&mut cache.session, session) {
-            old.shutdown();
-        }
-        Ok(cache.session.clone())
     }
 
     async fn send_as(&self, call: &Call<'_>, auth: &RequestAuth) -> Result<Vec<u8>, ApiError> {
@@ -464,15 +354,10 @@ impl Client {
         if let Some(token) = &auth.client {
             request = request.header("client-token", confidential(token)?);
         }
-        if call.login == Login::Search {
-            // The search server only answers apps that it knows.
-            let app = match auth.source {
-                Source::Public => "WebPlayer",
-                _ => "Win32_x86_64",
-            };
+        if call.search {
             let version = librespot_core::version::spotify_semantic_version();
             request = request
-                .header("app-platform", app)
+                .header("app-platform", "Win32_x86_64")
                 .header("spotify-app-version", version);
         }
         self.execute(request).await
@@ -626,13 +511,9 @@ mod tests {
         config::PlaylistExclusions,
         spotify::{
             Account,
-            reads::{
-                AlbumById, ArtistAlbums, FollowedArtists, List, PageOf, Playlists, PublicPlaylists,
-                Read, SavedAlbums, Search, SearchFor,
-            },
+            reads::{FollowedArtists, List, PageOf, Playlists, SavedAlbums, Search, SearchFor},
         },
     };
-    use anyhow::Context;
 
     async fn response(reply: &'static str) -> (String, tokio::task::JoinHandle<()>) {
         super::super::test_http::serve_raw("/test", reply).await
@@ -753,36 +634,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "uses Soloist's saved pairing and network; no catalog login, playback controls or playlist edits"]
-    async fn live_single_login() -> anyhow::Result<()> {
-        let auth = SoloistAuth::load()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Soloist needs pairing"))?;
-        let client = Client::paired(auth);
-        // Deliberately disable the optional catalog fallback. This test must
-        // prove the new path works even when old credentials are present.
-        client.fallback.lock().await.retry_at = Some(Instant::now() + Duration::from_secs(3600));
-        client.prepare().await?;
-        let rules = PlaylistExclusions::default();
-        first_page(Playlists).send(&client, &rules).await?;
-        first_page(SavedAlbums).send(&client, &rules).await?;
-        first_page(FollowedArtists).send(&client, &rules).await?;
-        let found = bach().send(&client, &rules).await?;
-        let song = found.tracks.first().context("search returned no songs")?;
-        let album = song.album_id.clone().context("the song has no album")?;
-        let album = AlbumById(album).send(&client, &rules).await?;
-        anyhow::ensure!(!album.track_uris.is_empty(), "the album has no songs");
-        let artist = song.artist_refs[0].id.clone();
-        let releases = ArtistAlbums(artist.context("the song has no artist")?);
-        let releases = first_page(releases).send(&client, &rules).await?;
-        anyhow::ensure!(!releases.items.is_empty(), "the artist has no releases");
-        PublicPlaylists(client.username())
-            .send(&client, &rules)
-            .await?;
-        Ok(())
-    }
-
     #[test]
     fn crossfade_requests_use_spotify_s_field_numbers() {
         assert_eq!(
@@ -808,30 +659,13 @@ mod tests {
     #[ignore = "changes the crossfade of the whole Spotify account to RSPC_TEST_CROSSFADE seconds"]
     async fn live_crossfade() -> anyhow::Result<()> {
         let seconds = std::env::var("RSPC_TEST_CROSSFADE")?.parse()?;
-        let auth = SoloistAuth::load()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Soloist needs pairing"))?;
-        let client = Client::paired(auth);
+        super::super::connection::enable();
+        let client = super::super::connection::current().await?;
         client.set_crossfade(seconds).await?;
         anyhow::ensure!(
             client.crossfade().await? == seconds,
             "the setting was not kept"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires matching Soloist and optional catalog credentials; reads followed profiles only"]
-    async fn live_optional_catalog_fallback() -> anyhow::Result<()> {
-        let auth = SoloistAuth::load()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Soloist needs pairing"))?;
-        let client = Client::paired(auth);
-        anyhow::ensure!(
-            client.fallback().await?.is_some(),
-            "No matching optional catalog login"
-        );
-        super::super::people::following(&client).await?;
         Ok(())
     }
 }

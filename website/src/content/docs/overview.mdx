@@ -25,7 +25,7 @@ rspc is a music player for the terminal. It plays Spotify, your local files and 
 
 This is the Queue tab, which rspc opens with. The other tabs are `Artists`, `Liked Songs`, `Albums`, `Playlists`, `Directories`, `Search` and [`GX`](/rspc/guides/gx/).
 
-Playback runs in a daemon that is separate from the interface (`rspc-ui`), so you can close the window and the music keeps playing. Run `rspc` again to get the interface back.
+Playback runs in a background daemon (`rspc daemon`) separate from the terminal interface, so you can close the window and the music keeps playing. Run `rspc` again to get the interface back.
 
 The daemon speaks the MPD protocol over a Unix socket, so other MPD clients can control it too. The socket is `$XDG_RUNTIME_DIR/rspc/mpd.sock`, or `~/.local/state/rspc/run/rspc/mpd.sock` where that variable is not set, like on macOS.
 

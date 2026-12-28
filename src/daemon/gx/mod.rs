@@ -18,11 +18,10 @@ mod tsne;
 mod vibe;
 mod vibe_text;
 
-use super::{Subsystem, engine::Engine};
+use super::Subsystem;
 use crate::{config::GxSettings, model::TrackInfo, paths::read_json_or_default};
 use anyhow::{Context, Result, ensure};
 use criteria::{Criteria, Inputs};
-use futures::FutureExt;
 use galaxy::Galaxy;
 pub(super) use history::key as song_key;
 use history::{History, Play};
@@ -33,7 +32,6 @@ use serde::{Deserialize, Serialize};
 pub use session::{Session, keep_queue_filled};
 use std::{
     collections::{HashMap, HashSet},
-    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -559,19 +557,6 @@ impl Gx {
             drop(state);
             self.queue_wake.notify_one();
         }
-    }
-}
-
-/// Run a GX task. If it crashes, the music goes on without GX.
-pub async fn run(engine: Arc<Engine>, task: impl Future<Output = ()>) {
-    if AssertUnwindSafe(task).catch_unwind().await.is_err() {
-        {
-            let mut state = engine.gx.state();
-            state.working = false;
-            state.search.running = false;
-            state.problem = Some("GX crashed. Run rspc stop and open rspc again.".into());
-        }
-        engine.gx.notify();
     }
 }
 

@@ -2,7 +2,7 @@
 Description=rspc playback daemon
 
 [Service]
-# Install both rspc and rspc-ui in ~/.local/bin before enabling this unit.
+# Install rspc in ~/.local/bin before enabling this unit.
 ExecStart=%h/.local/bin/rspc daemon
 Restart=on-failure
 RestartSec=3

@@ -2,7 +2,8 @@
 
 I like rmpc's interface, but most of my music is on Spotify. rspc keeps that
 interface and adds Spotify alongside local files and streams from MPD, all in
-one queue.
+one queue. Full documentation lives at
+[nathanaelluke.github.io/rspc](https://nathanaelluke.github.io/rspc/).
 
 ![rspc showing the queue](assets/screenshot.png)
 
@@ -10,10 +11,10 @@ one queue.
 
 Linux (x86-64/AArch64) and Apple Silicon macOS 13+.
 
-| package manager | command                                               |
-| --------------- | ----------------------------------------------------- |
-| Homebrew        | `brew install --cask nathanaelluke/tap/rspc`             |
-| Nix             | `nix profile add github:nathanaelluke/rspc#rspc`        |
+| package manager | command                                          |
+| --------------- | ------------------------------------------------ |
+| Homebrew        | `brew install --cask nathanaelluke/tap/rspc`     |
+| Nix             | `nix profile add github:nathanaelluke/rspc#rspc` |
 
 Both include Spotify's Soloist player. [Prebuilt binaries](https://github.com/nathanaelluke/rspc/releases)
 are also available. Manual installs require
@@ -53,7 +54,8 @@ The GX tab finds new songs that are similar to the ones you play.
 Local files and streams need MPD 0.24 or newer. rspc uses a separate partition.
 Set the server under `mpd` in rspc's config, or with `RSPC_MPD_ADDRESS`,
 `RSPC_MPD_PASSWORD` and `RSPC_MPD_OUTPUT`. Without either, rspc reads
-`~/.config/rmpc/config.ron`. MPD is optional for Spotify-only use. Switching between players has a short gap.
+`~/.config/rmpc/config.ron`. MPD is optional for Spotify-only use. Switching
+between players has a short gap.
 
 ## configuration
 

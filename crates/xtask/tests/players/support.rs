@@ -16,14 +16,12 @@ pub fn root() -> PathBuf {
     xtask::root()
 }
 pub fn executable(name: &str) -> PathBuf {
-    let variable = if name == "rspc" {
-        "RSPC_TEST_BINARY"
-    } else {
-        "RSPC_UI_TEST_BINARY"
-    };
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("target/release").join(name))
+    if name == "rspc"
+        && let Some(path) = std::env::var_os("RSPC_TEST_BINARY")
+    {
+        return PathBuf::from(path);
+    }
+    root().join("target/release").join(name)
 }
 
 pub struct Process(pub Child);
@@ -132,8 +130,8 @@ pub struct Harness {
 impl Harness {
     pub fn isolated(demo: bool) -> Result<Self> {
         ensure!(
-            executable("rspc").is_file() && executable("rspc-ui").is_file(),
-            "Build both player executables first (make build), or set RSPC_TEST_BINARY and RSPC_UI_TEST_BINARY"
+            executable("rspc").is_file(),
+            "Build the rspc executable first (make build), or set RSPC_TEST_BINARY"
         );
         let temp = tempfile::tempdir()?;
         let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
@@ -189,9 +187,7 @@ impl Harness {
             .env_clear()
             .envs(&self.env)
             .arg("--socket")
-            .arg(&self.socket)
-            .arg("--frontend")
-            .arg(executable("rspc-ui"));
+            .arg(&self.socket);
         if self.demo {
             command.arg("--demo");
         }

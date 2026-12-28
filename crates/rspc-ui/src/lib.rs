@@ -1,12 +1,14 @@
 use core::{command::NoResult, config_watcher::ERROR_CONFIG_MODAL_ID, scheduler::Scheduler};
 use std::{
+    ffi::OsString,
     io::{BufRead, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use crossbeam::channel::unbounded;
 use ctx::Ctx;
@@ -65,7 +67,7 @@ mod ui;
 
 fn version() -> String {
     format!(
-        "rspc-ui {}{}",
+        "rspc {}{}",
         env!("CARGO_PKG_VERSION"),
         option_env!("VERGEN_GIT_DESCRIBE")
             .map(|g| format!(" git {g}"))
@@ -74,16 +76,10 @@ fn version() -> String {
 }
 
 /// The path of the config that is in use, for the commands that print it.
-fn current_config_path(path: Option<&Path>) -> PathBuf {
+fn current_config_path(path: Option<&Path>) -> Result<PathBuf> {
     let config_paths = config_paths(path);
-    if config_paths.is_empty() {
-        eprintln!("No available config path");
-        std::process::exit(1);
-    }
-    find_first_existing_path(config_paths).unwrap_or_else(|| {
-        eprintln!("No config file found.");
-        std::process::exit(1);
-    })
+    ensure!(!config_paths.is_empty(), "No available config path");
+    find_first_existing_path(config_paths).context("No config file found.")
 }
 
 /// Copies one answer of MPD, up to and including its final line.
@@ -114,8 +110,16 @@ fn cli_config(path: Option<&Path>, address: Option<String>, password: Option<Str
     })
 }
 
-fn main() -> Result<()> {
-    let mut args = Args::parse();
+/// Run the terminal interface or one of its CLI subcommands using the given argv.
+///
+/// # Errors
+/// Returns an error if config loading, MPD connection, or terminal setup fails.
+pub fn run<I, T>(args: I) -> Result<ExitCode>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut args = Args::parse_from(args);
     match args.command {
         Some(Command::Config { current: false }) => {
             std::io::stdout().write_all(include_bytes!("../assets/example_config.ron"))?;
@@ -124,27 +128,27 @@ fn main() -> Result<()> {
             std::io::stdout().write_all(include_bytes!("../assets/example_theme.ron"))?;
         }
         Some(Command::Config { current: true }) => {
-            std::io::stdout()
-                .write_all(&std::fs::read(current_config_path(args.config.as_deref()))?)?;
+            std::io::stdout().write_all(&std::fs::read(current_config_path(
+                args.config.as_deref(),
+            )?)?)?;
         }
         Some(Command::Theme { current: true }) => {
-            let chosen_config_path = current_config_path(args.config.as_deref());
+            let chosen_config_path = current_config_path(args.config.as_deref())?;
             let config = read_config_file(&chosen_config_path)?;
             let Some(theme_name) = config.theme else {
                 eprintln!(
                     "No theme set in the config file at '{}'. Default theme is used.",
                     chosen_config_path.display()
                 );
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             };
             let theme_paths = theme_paths(args.theme.as_deref(), &chosen_config_path, &theme_name);
             let Some(theme_path) = find_first_existing_path(theme_paths) else {
-                eprintln!(
+                bail!(
                     "Theme '{}' specified in the config file at '{}' was not found",
                     theme_name,
                     chosen_config_path.display()
                 );
-                std::process::exit(1);
             };
 
             std::io::stdout().write_all(&std::fs::read(theme_path)?)?;
@@ -314,8 +318,8 @@ fn main() -> Result<()> {
         Some(Command::Remote { command, pid }) => {
             let pid = pid.or_else(|| std::env::var("PID").ok()?.parse().ok());
 
-            let exit_code = command.handle(pid)?;
-            std::process::exit(exit_code.into());
+            let exit_code: i32 = command.handle(pid)?.into();
+            return Ok(ExitCode::from(u8::try_from(exit_code).unwrap_or(1)));
         }
         Some(cmd) => {
             let _logger = logging::init_console().context("Failed to initialize console logger")?;
@@ -333,7 +337,9 @@ fn main() -> Result<()> {
             client.set_read_timeout(None)?;
             if let Err(err) = result(&mut client) {
                 if let Some(no_result) = err.downcast_ref::<NoResult>() {
-                    std::process::exit(no_result.exit_code);
+                    return Ok(ExitCode::from(
+                        u8::try_from(no_result.exit_code).unwrap_or(1),
+                    ));
                 }
                 return Err(err);
             }
@@ -462,5 +468,5 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

@@ -3,6 +3,23 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 #[test]
+fn parses_soloist_version_and_build_expiry() {
+    let text = "soloist 2.1.1.15 build 1798200080 (20261225) (gf827bc67b2) (linux/x86_64)\n";
+    let build = parse_build_info(text).unwrap();
+    assert_eq!(build.version, "2.1.1.15");
+    assert_eq!(build.built, chrono::NaiveDate::from_ymd_opt(2026, 12, 25));
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+    assert_eq!(build.days_until_expiry(today), Some(87));
+    let expired = chrono::NaiveDate::from_ymd_opt(2027, 4, 1).unwrap();
+    assert!(build.days_until_expiry(expired).unwrap() < 0);
+
+    let without_date = parse_build_info("soloist 1.4.0").unwrap();
+    assert_eq!(without_date.version, "1.4.0");
+    assert_eq!(without_date.built, None);
+    assert_eq!(without_date.days_until_expiry(today), None);
+}
+
+#[test]
 fn packaged_player_precedes_a_legacy_install() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
@@ -63,7 +80,7 @@ where
         .await
         .unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    let soloist = Soloist::from_socket(epoch, socket, None, None, "rspc".into(), tx);
+    let soloist = Soloist::from_socket(epoch, socket, None, None, "rspc".into(), None, tx);
     (soloist, rx, server)
 }
 
@@ -305,6 +322,7 @@ async fn late_ack_cannot_complete_next_command() {
         Some(endpoint),
         None,
         "rspc".into(),
+        None,
         tx,
     ));
     authenticated(&soloist).await;
@@ -873,10 +891,13 @@ fn versions_decide_how_the_key_is_handed_over() {
         ),
         ("soloist 10.0.0", "10.0.0", true),
     ] {
-        assert_eq!(parse_version(text).as_deref(), Some(version));
+        assert_eq!(
+            parse_build_info(text).map(|build| build.version).as_deref(),
+            Some(version)
+        );
         assert_eq!(accepts_private_key(version), private, "{version}");
     }
-    assert_eq!(parse_version("other 2.1.1"), None);
+    assert_eq!(parse_build_info("other 2.1.1"), None);
 }
 
 #[tokio::test]

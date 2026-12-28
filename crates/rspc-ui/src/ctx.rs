@@ -162,29 +162,35 @@ impl Ctx {
     }
 
     pub(crate) fn is_rspc(&self) -> bool {
-        self.supported_commands.contains("rspc_identity")
+        crate::mpd::rspc::is_rspc(&self.supported_commands)
     }
 
     pub(crate) fn supports_gx(&self) -> bool {
-        self.supported_commands.contains("rspc_gx")
+        crate::mpd::rspc::supports_gx(&self.supported_commands)
     }
 
     pub(crate) fn supports_artist_albums(&self) -> bool {
-        self.supported_commands.contains("rspc_artist_albums")
+        crate::mpd::rspc::supports_artist_albums(&self.supported_commands)
     }
 
     pub(crate) fn supports_selection_info(&self) -> bool {
-        self.supported_commands.contains("rspc_selection_info")
+        crate::mpd::rspc::supports_selection_info(&self.supported_commands)
     }
 
     pub(crate) fn supports_liked_songs(&self) -> bool {
-        self.supported_commands.contains("rspc_library_add")
-            || self.supported_commands.contains("rspc_library_remove")
+        crate::mpd::rspc::supports_liked_songs(&self.supported_commands)
+    }
+
+    pub(crate) fn supports_liked_song_add(&self) -> bool {
+        crate::mpd::rspc::supports_liked_song_add(&self.supported_commands)
+    }
+
+    pub(crate) fn supports_liked_song_remove(&self) -> bool {
+        crate::mpd::rspc::supports_liked_song_remove(&self.supported_commands)
     }
 
     pub(crate) fn supports_saved_library(&self) -> bool {
-        self.supported_commands.contains("rspc_library_items")
-            && self.supported_commands.contains("rspc_library_update")
+        crate::mpd::rspc::supports_saved_library(&self.supported_commands)
     }
 
     #[allow(

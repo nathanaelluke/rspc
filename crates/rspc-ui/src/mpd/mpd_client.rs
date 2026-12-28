@@ -46,9 +46,9 @@ pub(crate) enum LikedSongsEdit {
 impl LikedSongsEdit {
     pub(crate) fn command(self) -> &'static str {
         match self {
-            Self::Add => "rspc_library_add",
-            Self::Remove => "rspc_library_remove",
-            Self::Toggle => "rspc_library_toggle",
+            Self::Add => super::rspc::LIBRARY_ADD,
+            Self::Remove => super::rspc::LIBRARY_REMOVE,
+            Self::Toggle => super::rspc::LIBRARY_TOGGLE,
         }
     }
 }
@@ -403,18 +403,19 @@ fn read_json<T: serde::de::DeserializeOwned>(client: &mut Client<'_>) -> MpdResu
 
 impl MpdClient for Client<'_> {
     fn gx_session(&mut self) -> MpdResult<GxSession> {
-        self.execute("rspc_gx")?;
+        self.execute(super::rspc::GX)?;
         read_json(self)
     }
 
     fn gx_map(&mut self) -> MpdResult<GxMap> {
-        self.execute("rspc_gx_stars")?;
+        self.execute(super::rspc::GX_STARS)?;
         read_json(self)
     }
 
     fn gx_set(&mut self, field: &str, value: &str) -> MpdResult<()> {
         self.execute(&format!(
-            "rspc_gx_set {} {}",
+            "{} {} {}",
+            super::rspc::GX_SET,
             field.quote_and_escape(),
             value.quote_and_escape()
         ))
@@ -422,18 +423,20 @@ impl MpdClient for Client<'_> {
     }
 
     fn gx_add(&mut self) -> MpdResult<()> {
-        self.execute("rspc_gx_add").and_then(|()| self.read_ok())
+        self.execute(super::rspc::GX_ADD)
+            .and_then(|()| self.read_ok())
     }
 
     fn gx_set_endless(&mut self, enabled: bool) -> MpdResult<()> {
         let flag = if enabled { "1" } else { "0" };
-        self.execute(&format!("rspc_gx_endless {flag}"))
+        self.execute(&format!("{} {flag}", super::rspc::GX_ENDLESS))
             .and_then(|()| self.read_ok())
     }
 
     fn gx_play(&mut self, view: &str, region: &str) -> MpdResult<()> {
         self.execute(&format!(
-            "rspc_gx_play {} {}",
+            "{} {} {}",
+            super::rspc::GX_PLAY,
             view.quote_and_escape(),
             region.quote_and_escape()
         ))
@@ -447,7 +450,8 @@ impl MpdClient for Client<'_> {
     ) -> MpdResult<Vec<LibraryItem>> {
         self.with_catalog_timeout(|client| {
             client.execute(&format!(
-                "rspc_library_items {} {}",
+                "{} {} {}",
+                super::rspc::LIBRARY_ITEMS,
                 kind.as_str().quote_and_escape(),
                 value.quote_and_escape()
             ))?;
@@ -462,7 +466,8 @@ impl MpdClient for Client<'_> {
         self.with_catalog_timeout(|client| {
             let action = if remove { "remove" } else { "save" };
             client.execute(&format!(
-                "rspc_library_update {} {action}",
+                "{} {} {action}",
+                super::rspc::LIBRARY_UPDATE,
                 uri.quote_and_escape()
             ))?;
             let values: MpdList = client.read_response()?;
@@ -488,7 +493,8 @@ impl MpdClient for Client<'_> {
     ) -> MpdResult<Vec<(String, String)>> {
         self.with_catalog_timeout(|client| {
             client.execute(&format!(
-                "rspc_selection_info {} {}",
+                "{} {} {}",
+                super::rspc::SELECTION_INFO,
                 kind.as_str().quote_and_escape(),
                 value.quote_and_escape()
             ))?;
@@ -824,7 +830,8 @@ impl MpdClient for Client<'_> {
     ) -> MpdResult<super::commands::artist_albums::ArtistAlbumPage> {
         self.with_read_timeout(Some(std::time::Duration::from_secs(20)), |client| {
             client.execute(&format!(
-                "rspc_artist_albums {} {offset}",
+                "{} {} {offset}",
+                super::rspc::ARTIST_ALBUMS,
                 artist.quote_and_escape()
             ))?;
             read_json(client)

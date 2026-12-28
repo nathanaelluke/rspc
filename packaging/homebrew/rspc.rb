@@ -28,7 +28,6 @@ cask "@NAME@" do
 @CONFLICTS@  depends_on cask: "spotify-soloist"
 
   binary "rspc-#{version}/bin/rspc"
-  binary "rspc-#{version}/bin/rspc-ui"
 
   caveats <<~EOS
     Run `rspc` to sign in. Spotify requires your own Soloist API key.

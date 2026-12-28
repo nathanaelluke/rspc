@@ -16,12 +16,11 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [pkg-config makeWrapper];
   buildInputs = [openssl];
   nativeCheckInputs = [mpd git];
-  cargoBuildFlags = ["-p" "rspc" "-p" "rspc-ui"];
+  cargoBuildFlags = ["-p" "rspc"];
   cargoTestFlags = ["--workspace"];
   preCheck = ''
     export RUST_TEST_THREADS=1
     export RSPC_TEST_BINARY="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/rspc"
-    export RSPC_UI_TEST_BINARY="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/rspc-ui"
   '';
   installPhase = ''
     runHook preInstall

@@ -123,7 +123,7 @@ impl TmuxHooks {
 /// shell. Shells and tmux share the rules for single quotes.
 fn hook_command(exe: &str, pid: u32, hook: &str) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-    let command = format!("{} remote --pid {pid} tmux {hook}", quote(exe));
+    let command = format!("{} -- remote --pid {pid} tmux {hook}", quote(exe));
 
     format!("run-shell {}", quote(&command.replace('#', "##")))
 }
@@ -283,12 +283,12 @@ mod tests {
     #[test]
     fn hook_command_quotes_the_executable() {
         assert_eq!(
-            hook_command("/usr/bin/rspc-ui", 7, "client-attached"),
-            r"run-shell ''\''/usr/bin/rspc-ui'\'' remote --pid 7 tmux client-attached'"
+            hook_command("/usr/bin/rspc", 7, "client-attached"),
+            r"run-shell ''\''/usr/bin/rspc'\'' -- remote --pid 7 tmux client-attached'"
         );
         assert_eq!(
             hook_command("/a b/#1", 7, "client-attached"),
-            r"run-shell ''\''/a b/##1'\'' remote --pid 7 tmux client-attached'"
+            r"run-shell ''\''/a b/##1'\'' -- remote --pid 7 tmux client-attached'"
         );
     }
 }

@@ -43,8 +43,34 @@ pub struct Player {
     pub(super) lease_path: PathBuf,
     /// Bitrate and format of what plays, as fields of a status reply.
     pub(super) format: parking_lot::Mutex<String>,
+    /// Currently leased MPD output name, if borrowed from another partition.
+    pub(super) leased_output: parking_lot::Mutex<Option<String>>,
 }
 impl Player {
+    /// Return a leased output left behind by an earlier crashed daemon.
+    pub async fn recover_stale_lease(settings: Settings) {
+        if settings.address.is_empty() {
+            return;
+        }
+        let lease_path = crate::paths::state().join("mpd-output-lease.json");
+        let lease: Option<Lease> = read_json_or_default(&lease_path);
+        let Some(lease) = lease else {
+            return;
+        };
+        let Ok(mut wire) = Wire::open(&settings).await else {
+            return;
+        };
+        if let Err(error) = Self::return_output(&mut wire, &lease).await {
+            log::warn!("recovering stale MPD output lease: {error:#}");
+            return;
+        }
+        if let Err(error) = tokio::fs::remove_file(&lease_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("removing {}: {error}", lease_path.display());
+        }
+    }
+
     pub async fn connect(
         settings: Settings,
         tx: mpsc::UnboundedSender<AudioUpdate>,
@@ -57,7 +83,8 @@ impl Player {
         wire.enter(PARTITION).await?;
         let mut monitor = Wire::open_player(&settings).await?;
         let lease_path = crate::paths::state().join("mpd-output-lease.json");
-        let lease = read_json_or_default(&lease_path);
+        let lease: Option<Lease> = read_json_or_default(&lease_path);
+        let leased_name = lease.as_ref().map(|l| l.name.clone());
         let (done, _) = watch::channel(false);
         let player = Arc::new(Self {
             settings,
@@ -70,6 +97,7 @@ impl Player {
             }),
             generation: AtomicU64::new(0),
             format: parking_lot::Mutex::default(),
+            leased_output: parking_lot::Mutex::new(leased_name),
             closed: AtomicBool::new(false),
             tx,
             done,
@@ -174,6 +202,7 @@ impl Player {
     }
     pub(super) async fn forget_lease(&self, p: &mut PlayerState) {
         p.lease = None;
+        *self.leased_output.lock() = None;
         if let Err(error) = tokio::fs::remove_file(&self.lease_path).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -225,6 +254,7 @@ impl Player {
             .await??;
         let name = lease.name.clone();
         p.lease = Some(lease);
+        *self.leased_output.lock() = Some(name.clone());
         ensure!(
             Self::take_output(&mut p.wire, &name).await?,
             "MPD could not hand its output to rspc"
@@ -446,10 +476,10 @@ impl Player {
             result => result,
         }
     }
-    pub(super) async fn release(&self, p: &mut PlayerState, lease: &Lease) -> Result<()> {
-        p.wire.enter(&lease.origin).await?;
-        if Self::move_output(&mut p.wire, &lease.name).await? {
-            let reply = p.wire.command("outputs").await?;
+    async fn return_output(wire: &mut Wire, lease: &Lease) -> Result<()> {
+        wire.enter(&lease.origin).await?;
+        if Self::move_output(wire, &lease.name).await? {
+            let reply = wire.command("outputs").await?;
             let output = outputs(&reply)
                 .into_iter()
                 .find(|o| o.get("outputname") == Some(&lease.name))
@@ -457,10 +487,10 @@ impl Player {
             if !lease.enabled
                 && let Some(id) = output.get("outputid")
             {
-                p.wire.command(&format!("disableoutput {id}")).await?;
+                wire.command(&format!("disableoutput {id}")).await?;
             }
             if let Some(volume) = lease.volume
-                && let Err(error) = p.wire.command(&format!("setvol {volume}")).await
+                && let Err(error) = wire.command(&format!("setvol {volume}")).await
                 && !mixer_unavailable(&error)
             {
                 return Err(error);
@@ -470,6 +500,10 @@ impl Player {
             // both players until its file was deleted by hand.
             log::warn!("MPD output {:?} no longer exists", lease.name);
         }
+        Ok(())
+    }
+    pub(super) async fn release(&self, p: &mut PlayerState, lease: &Lease) -> Result<()> {
+        Self::return_output(&mut p.wire, lease).await?;
         self.forget_lease(p).await;
         Ok(())
     }
@@ -496,6 +530,11 @@ impl Player {
     pub fn diagnostics(&self, fields: &mut Fields) {
         fields.add("mpd_connected", u8::from(!self.invalid()));
         fields.add("mpd_partition", PARTITION);
+        let leased = self.leased_output.lock().clone();
+        fields.add("mpd_output_leased", u8::from(leased.is_some()));
+        if let Some(name) = leased {
+            fields.add("mpd_output_name", name);
+        }
     }
 }
 impl Drop for Player {
