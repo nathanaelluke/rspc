@@ -142,12 +142,43 @@ pub async fn artwork(engine: &Engine, args: &[String], limit: usize) -> Result<V
     let uri = arg(args, 1)?;
     let offset: usize = arg(args, 2)?.parse()?;
     if let Some(file) = uri.strip_prefix("mpd:") {
-        let reply = engine
+        if let Ok(reply) = engine
             .catalog
             .local
             .artwork(&args[0], file, offset, limit)
-            .await?;
-        return limit_binary_response(reply, limit);
+            .await
+        {
+            return limit_binary_response(reply, limit);
+        }
+        // Fallback: read embedded artwork directly from the local audio file.
+        let local_path = if file.starts_with('/') {
+            Some(std::path::PathBuf::from(file))
+        } else {
+            engine
+                .catalog
+                .local
+                .music_directory()
+                .await
+                .map(|dir| dir.join(file))
+        };
+        if let Some(path) = local_path
+            && let Ok(Some((mime, data))) =
+                tokio::task::spawn_blocking(move || crate::audio::read_local_artwork(&path)).await
+        {
+            ensure!(offset <= data.len(), "artwork offset out of range");
+            let end = (offset + limit.min(MAX_ARTWORK_CHUNK)).min(data.len());
+            let mut reply = format!(
+                "size: {}\ntype: {}\nbinary: {}\n",
+                data.len(),
+                on_one_line(&mime),
+                end - offset
+            )
+            .into_bytes();
+            reply.extend_from_slice(&data[offset..end]);
+            reply.push(b'\n');
+            return Ok(reply);
+        }
+        return Err(CommandError::not_found("this song has no cover").into());
     }
     let tracks = engine.catalog.resolve(uri).await?;
     let track = tracks.first().context("track not found")?;

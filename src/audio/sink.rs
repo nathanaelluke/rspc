@@ -41,6 +41,9 @@ struct MainChannel {
     ring: VecDeque<f32>,
     fade_in_pos: usize,
     fade_in_total: usize,
+    /// Stays false until the incoming track delivers its first PCM frame, so
+    /// network buffering never wastes the fade-in ramp against silence.
+    fade_in_started: bool,
 }
 
 impl Default for MainChannel {
@@ -50,6 +53,7 @@ impl Default for MainChannel {
             ring: VecDeque::with_capacity(MAX_RING_SAMPLES),
             fade_in_pos: 0,
             fade_in_total: 0,
+            fade_in_started: false,
         }
     }
 }
@@ -193,6 +197,7 @@ impl SharedMixer {
         state.main.ring.clear();
         state.main.fade_in_pos = 0;
         state.main.fade_in_total = 0;
+        state.main.fade_in_started = false;
         state.fading = None;
         self.space_avail.notify_all();
         generation
@@ -229,6 +234,7 @@ impl SharedMixer {
             } else {
                 0
             },
+            fade_in_started: false,
         };
         self.space_avail.notify_all();
         generation
@@ -339,10 +345,16 @@ impl SharedMixer {
         let mut should_notify = false;
         for pair in out.as_chunks_mut::<2>().0 {
             let (mut l, mut r) = match (state.main.ring.pop_front(), state.main.ring.pop_front()) {
-                (Some(l), Some(r)) => (l, r),
+                (Some(l), Some(r)) => {
+                    if state.main.fade_in_total > 0 {
+                        state.main.fade_in_started = true;
+                    }
+                    (l, r)
+                }
                 _ => (0.0, 0.0),
             };
-            if state.main.fade_in_total > 0 {
+            let waiting_for_incoming = state.main.fade_in_total > 0 && !state.main.fade_in_started;
+            if state.main.fade_in_total > 0 && state.main.fade_in_started {
                 let alpha =
                     (state.main.fade_in_pos as f32 / state.main.fade_in_total as f32).min(1.0);
                 let in_gain = (alpha * std::f32::consts::FRAC_PI_2).sin();
@@ -352,6 +364,7 @@ impl SharedMixer {
                 if state.main.fade_in_pos >= state.main.fade_in_total {
                     state.main.fade_in_total = 0;
                     state.main.fade_in_pos = 0;
+                    state.main.fade_in_started = false;
                 }
             }
             let mut fade_done = false;
@@ -360,13 +373,20 @@ impl SharedMixer {
                     (Some(fl), Some(fr)) => (fl, fr),
                     _ => (0.0, 0.0),
                 };
-                let alpha = (fading.pos_frames as f32 / fading.total_frames.max(1) as f32).min(1.0);
-                let out_gain = (alpha * std::f32::consts::FRAC_PI_2).cos();
-                l += fl * out_gain;
-                r += fr * out_gain;
-                fading.pos_frames = fading.pos_frames.saturating_add(1);
-                if fading.pos_frames >= fading.total_frames {
-                    fade_done = true;
+                if waiting_for_incoming {
+                    // Keep the outgoing track at full volume until incoming PCM arrives.
+                    l += fl;
+                    r += fr;
+                } else {
+                    let alpha =
+                        (fading.pos_frames as f32 / fading.total_frames.max(1) as f32).min(1.0);
+                    let out_gain = (alpha * std::f32::consts::FRAC_PI_2).cos();
+                    l += fl * out_gain;
+                    r += fr * out_gain;
+                    fading.pos_frames = fading.pos_frames.saturating_add(1);
+                    if fading.pos_frames >= fading.total_frames {
+                        fade_done = true;
+                    }
                 }
             }
             if fade_done {
@@ -492,7 +512,7 @@ impl ResamplerState {
 }
 
 #[inline]
-fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+pub(super) fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     let t2 = t * t;
     let t3 = t2 * t;
     0.5 * ((2.0 * y1)
@@ -501,111 +521,145 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
         + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
 }
 
+fn open_cpal_stream(
+    mixer: &Arc<SharedMixer>,
+    wanted_device: Option<&str>,
+    broken: &Arc<AtomicBool>,
+) -> Result<(cpal::Stream, String)> {
+    let host = cpal::default_host();
+    let device = if let Some(name) = wanted_device {
+        host.output_devices()
+            .context("listing audio output devices")?
+            .find(|dev| dev.name().ok().as_deref() == Some(name))
+            .with_context(|| format!("audio output device {name:?} not found"))?
+    } else {
+        host.default_output_device()
+            .context("no default audio output device available")?
+    };
+    let label = device.name().unwrap_or_else(|_| "default".into());
+    let supported = device
+        .default_output_config()
+        .context("reading default audio output configuration")?;
+    let channels = supported.channels() as usize;
+    ensure!(channels >= 1, "audio device has zero channels");
+    let dst_rate = supported.sample_rate().0;
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+
+    let broken_flag = Arc::clone(broken);
+    let err_fn = move |err| {
+        log::warn!("audio output stream error (reopening): {err}");
+        broken_flag.store(true, Ordering::Release);
+    };
+    let m = Arc::clone(mixer);
+    let mut resampler = ResamplerState::new(dst_rate);
+    let mut scratch = Vec::with_capacity(4096);
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                let frames = data.len() / channels;
+                resampler.fill_stereo(&m, frames, &mut scratch);
+                write_channels(data, &scratch, channels, |s| s);
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::F64 => device.build_output_stream(
+            &config,
+            move |data: &mut [f64], _| {
+                let frames = data.len() / channels;
+                resampler.fill_stereo(&m, frames, &mut scratch);
+                write_channels(data, &scratch, channels, f64::from);
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| {
+                let frames = data.len() / channels;
+                resampler.fill_stereo(&m, frames, &mut scratch);
+                write_channels(data, &scratch, channels, |s| {
+                    (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
+                });
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I32 => device.build_output_stream(
+            &config,
+            move |data: &mut [i32], _| {
+                let frames = data.len() / channels;
+                resampler.fill_stereo(&m, frames, &mut scratch);
+                write_channels(data, &scratch, channels, |s| {
+                    (f64::from(s.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32
+                });
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_output_stream(
+            &config,
+            move |data: &mut [u16], _| {
+                let frames = data.len() / channels;
+                resampler.fill_stereo(&m, frames, &mut scratch);
+                write_channels(data, &scratch, channels, |s| {
+                    ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX)) as u16
+                });
+            },
+            err_fn,
+            None,
+        )?,
+        other => anyhow::bail!("unsupported audio output sample format: {other:?}"),
+    };
+    stream.play().context("starting audio output stream")?;
+    Ok((stream, label))
+}
+
 fn cpal_driver(
     mixer: Arc<SharedMixer>,
     wanted_device: Option<String>,
     ready: std::sync::mpsc::Sender<Result<String>>,
 ) {
-    let setup = (|| -> Result<(cpal::Stream, String)> {
-        let host = cpal::default_host();
-        let device = if let Some(name) = wanted_device {
-            host.output_devices()
-                .context("listing audio output devices")?
-                .find(|dev| dev.name().ok().as_deref() == Some(name.as_str()))
-                .with_context(|| format!("audio output device {name:?} not found"))?
-        } else {
-            host.default_output_device()
-                .context("no default audio output device available")?
-        };
-        let label = device.name().unwrap_or_else(|_| "default".into());
-        let supported = device
-            .default_output_config()
-            .context("reading default audio output configuration")?;
-        let channels = supported.channels() as usize;
-        ensure!(channels >= 1, "audio device has zero channels");
-        let dst_rate = supported.sample_rate().0;
-        let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-
-        let err_fn = |err| log::warn!("audio output stream error: {err}");
-        let m = Arc::clone(&mixer);
-        let mut resampler = ResamplerState::new(dst_rate);
-        let mut scratch = Vec::with_capacity(4096);
-
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    let frames = data.len() / channels;
-                    resampler.fill_stereo(&m, frames, &mut scratch);
-                    write_channels(data, &scratch, channels, |s| s);
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::F64 => device.build_output_stream(
-                &config,
-                move |data: &mut [f64], _| {
-                    let frames = data.len() / channels;
-                    resampler.fill_stereo(&m, frames, &mut scratch);
-                    write_channels(data, &scratch, channels, f64::from);
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::I16 => device.build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    let frames = data.len() / channels;
-                    resampler.fill_stereo(&m, frames, &mut scratch);
-                    write_channels(data, &scratch, channels, |s| {
-                        (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
-                    });
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::I32 => device.build_output_stream(
-                &config,
-                move |data: &mut [i32], _| {
-                    let frames = data.len() / channels;
-                    resampler.fill_stereo(&m, frames, &mut scratch);
-                    write_channels(data, &scratch, channels, |s| {
-                        (f64::from(s.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32
-                    });
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::U16 => device.build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    let frames = data.len() / channels;
-                    resampler.fill_stereo(&m, frames, &mut scratch);
-                    write_channels(data, &scratch, channels, |s| {
-                        ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX)) as u16
-                    });
-                },
-                err_fn,
-                None,
-            )?,
-            other => anyhow::bail!("unsupported audio output sample format: {other:?}"),
-        };
-        stream.play().context("starting audio output stream")?;
-        Ok((stream, label))
-    })();
-
-    match setup {
-        Ok((_stream, label)) => {
+    let broken = Arc::new(AtomicBool::new(false));
+    let mut active_stream = match open_cpal_stream(&mixer, wanted_device.as_deref(), &broken) {
+        Ok((stream, label)) => {
             let _ = ready.send(Ok(label));
-            while !mixer.stopped.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            Some(stream)
         }
         Err(error) => {
             let _ = ready.send(Err(error));
+            return;
         }
+    };
+
+    let mut retry_delay = Duration::from_millis(500);
+    while !mixer.stopped.load(Ordering::Acquire) {
+        if broken.swap(false, Ordering::AcqRel) || active_stream.is_none() {
+            active_stream.take();
+            std::thread::sleep(retry_delay);
+            if mixer.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            match open_cpal_stream(&mixer, wanted_device.as_deref(), &broken) {
+                Ok((stream, label)) => {
+                    *mixer.device_label.lock() = label.clone();
+                    log::info!("reopened audio output ({label})");
+                    active_stream = Some(stream);
+                    retry_delay = Duration::from_millis(500);
+                }
+                Err(error) => {
+                    log::warn!("audio output reopen failed: {error:#}");
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+                }
+            }
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    drop(active_stream);
 }
 
 fn write_channels<T: Copy>(

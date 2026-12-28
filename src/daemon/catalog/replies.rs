@@ -184,8 +184,8 @@ fn load_versions(conn: &Connection) -> HashMap<Resource, u64> {
 
 pub(super) struct Replies {
     memory: Mutex<Memory>,
-    /// Unset in demo mode.
-    directory: Option<PathBuf>,
+    /// Unset in demo mode. Updated when switching Spotify accounts live.
+    directory: parking_lot::Mutex<Option<PathBuf>>,
     /// Serializes disk writes and cache clears.
     pub(super) writing: Mutex<()>,
     db: Arc<parking_lot::Mutex<Option<Connection>>>,
@@ -207,7 +207,7 @@ impl Replies {
         };
         Self {
             memory: Default::default(),
-            directory,
+            directory: parking_lot::Mutex::new(directory),
             writing: Mutex::new(()),
             db: Arc::new(parking_lot::Mutex::new(conn)),
             versions: parking_lot::Mutex::new(versions),
@@ -215,8 +215,35 @@ impl Replies {
             generation: AtomicU64::new(0),
         }
     }
-    pub(super) fn directory(&self) -> Option<&PathBuf> {
-        self.directory.as_ref()
+    pub(super) fn directory(&self) -> Option<PathBuf> {
+        self.directory.lock().clone()
+    }
+    /// Point the cache at a new account directory (after live login/logout).
+    pub(super) async fn switch_directory(&self, next: Option<PathBuf>) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.expired_at.lock().clear();
+        *self.memory.lock().await = Memory::default();
+        let _writing = self.writing.lock().await;
+        *self.directory.lock() = next.clone();
+        let db = Arc::clone(&self.db);
+        let versions = tokio::task::spawn_blocking(move || {
+            let mut guard = db.lock();
+            *guard = None;
+            match next.as_deref() {
+                Some(dir) if dir.join(DB_FILE).is_file() => match open_db(dir) {
+                    Ok(conn) => {
+                        let versions = load_versions(&conn);
+                        *guard = Some(conn);
+                        versions
+                    }
+                    Err(_) => HashMap::new(),
+                },
+                _ => HashMap::new(),
+            }
+        })
+        .await
+        .unwrap_or_default();
+        *self.versions.lock() = versions;
     }
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
@@ -252,7 +279,7 @@ impl Replies {
                 return Some(reply);
             }
         }
-        let directory = self.directory.clone()?;
+        let directory = self.directory()?;
         let db = Arc::clone(&self.db);
         let db_key = key.db_key();
         let row = tokio::task::spawn_blocking(move || -> Option<(u64, Vec<u8>)> {
@@ -341,7 +368,7 @@ impl Replies {
     }
 
     pub(super) async fn save(&self, key: &Key, generation: u64, reply: Arc<Reply>) -> Result<()> {
-        let Some(directory) = self.directory.clone() else {
+        let Some(directory) = self.directory() else {
             return Ok(());
         };
         let _writing = self.writing.lock().await;
@@ -394,7 +421,7 @@ impl Replies {
         drop(memory);
         let _writing = self.writing.lock().await;
         let current_version = self.versions.lock().get(resource).copied().unwrap_or(0);
-        if let Some(directory) = self.directory.clone()
+        if let Some(directory) = self.directory()
             && let Ok(resource_json) = serde_json::to_string(resource)
         {
             let db = Arc::clone(&self.db);
@@ -433,7 +460,7 @@ impl Replies {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.expired_at.lock().clear();
         *self.memory.lock().await = Memory::default();
-        let Some(directory) = self.directory.clone() else {
+        let Some(directory) = self.directory() else {
             return;
         };
         let _writing = self.writing.lock().await;
@@ -465,7 +492,7 @@ impl Replies {
 
     /// Prune expired rows and enforce the total byte budget inside SQLite.
     pub(super) fn trim_db(&self, now_secs: u64, max_age_secs: u64, max_bytes: u64) -> Result<()> {
-        let Some(directory) = &self.directory else {
+        let Some(directory) = self.directory() else {
             return Ok(());
         };
         if !directory.join(DB_FILE).is_file() {
@@ -473,7 +500,7 @@ impl Replies {
         }
         let mut guard = self.db.lock();
         if guard.is_none() {
-            *guard = Some(open_db(directory)?);
+            *guard = Some(open_db(&directory)?);
         }
         let Some(conn) = guard.as_ref() else {
             return Ok(());
@@ -512,7 +539,7 @@ impl Replies {
     }
 
     async fn save_versions(&self) -> Result<()> {
-        let Some(directory) = self.directory.clone() else {
+        let Some(directory) = self.directory() else {
             return Ok(());
         };
         let snapshot: Vec<(String, i64)> = self
@@ -558,10 +585,10 @@ pub(super) fn is_outdated(reply: &Reply, resource: &Resource) -> bool {
 #[cfg(test)]
 impl Replies {
     pub(super) fn seed<R: Read>(&self, read: &R, exclusions: &PlaylistExclusions, reply: &Reply) {
-        let directory = self.directory.as_ref().unwrap();
+        let directory = self.directory().unwrap();
         let mut guard = self.db.lock();
         if guard.is_none() {
-            *guard = Some(open_db(directory).unwrap());
+            *guard = Some(open_db(&directory).unwrap());
         }
         let conn = guard.as_ref().unwrap();
         let key = self.key(read, exclusions).db_key();
@@ -574,7 +601,7 @@ impl Replies {
     }
 
     pub(super) fn has_persisted(&self, key: &Key) -> bool {
-        let Some(directory) = &self.directory else {
+        let Some(directory) = self.directory() else {
             return false;
         };
         if !directory.join(DB_FILE).is_file() {
@@ -582,7 +609,7 @@ impl Replies {
         }
         let mut guard = self.db.lock();
         if guard.is_none() {
-            *guard = open_db(directory).ok();
+            *guard = open_db(&directory).ok();
         }
         let Some(conn) = guard.as_ref() else {
             return false;

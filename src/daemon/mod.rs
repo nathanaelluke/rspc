@@ -368,7 +368,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
             }
         }
     });
-    let tick = Duration::from_millis(if options.demo { 100 } else { 1000 });
+    let tick = Duration::from_millis(if options.demo { 100 } else { 250 });
     repeat(&mut tasks, &engine, tick, async |engine| {
         if let Err(error) = engine.tick().await {
             log::error!("player tick: {error}");

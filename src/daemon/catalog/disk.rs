@@ -24,7 +24,7 @@ impl Catalog {
     /// Prune expired SQLite cache entries, legacy flat files, artwork, and
     /// abandoned account cache directories.
     pub async fn trim_cache(&self) {
-        let Some(root) = self.replies.directory().cloned() else {
+        let Some(root) = self.replies.directory() else {
             return;
         };
         let replies = Arc::clone(&self.replies);

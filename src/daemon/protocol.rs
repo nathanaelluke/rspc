@@ -176,6 +176,7 @@ impl ClientState {
 
             Command::Identity => return Ok(extensions::identity(engine)),
             Command::Diagnostics => return Ok(engine.diagnostics().await),
+            Command::AuthReload => engine.reload_auth().await,
             Command::ArtistAlbums => return extensions::artist_albums(engine, args).await,
             Command::SelectionInfo => return extensions::selection_info(engine, args).await,
             Command::LibraryAdd => {

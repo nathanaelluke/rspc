@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 pub struct SpotifyPlayback {
     player: Arc<Player>,
     session_id: String,
+    normalization: Option<Normalization>,
     generation: Arc<AtomicU64>,
     active_request: Arc<AtomicU64>,
     events: tokio::task::JoinHandle<()>,
@@ -128,8 +129,6 @@ impl SpotifyPlayback {
                         }
                     }
                     PlayerEvent::EndOfTrack { .. } => {
-                        // Wait for SharedMixer's buffered tail to finish playing
-                        // before signaling Ended, so the last ~1.5s is not cut off.
                         let end_gen = gen_slot.load(Ordering::Acquire);
                         let drain_mixer = Arc::clone(&mixer);
                         let drain_tx = tx.clone();
@@ -171,6 +170,7 @@ impl SpotifyPlayback {
         Self {
             player,
             session_id,
+            normalization: settings.normalization,
             generation,
             active_request,
             events,
@@ -183,6 +183,10 @@ impl SpotifyPlayback {
 
     pub fn same_session(&self, session: &Session) -> bool {
         !self.session_id.is_empty() && self.session_id == session.session_id()
+    }
+
+    pub fn normalization(&self) -> Option<Normalization> {
+        self.normalization
     }
 
     pub fn load(&self, uri: &str, request: u64, generation: u64, position_ms: u64) -> Result<()> {
@@ -209,7 +213,6 @@ impl SpotifyPlayback {
         self.player.pause();
     }
 
-    /// Stop emitting events while allowing remaining PCM to fade out smoothly.
     pub fn detach_for_fade(&self) {
         self.active_request.store(0, Ordering::Release);
     }
@@ -219,8 +222,6 @@ impl SpotifyPlayback {
         self.player.stop();
     }
 
-    /// Update the mixer generation BEFORE seeking so post-seek audio packets
-    /// are accepted by [`SharedMixer`].
     pub fn seek(&self, generation: u64, position_ms: u64) {
         self.generation.store(generation, Ordering::Release);
         self.player.seek(position_ms.min(u32::MAX as u64) as u32);

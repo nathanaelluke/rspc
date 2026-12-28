@@ -90,11 +90,6 @@ impl Wire {
         }
         Ok(wire)
     }
-    pub(super) async fn enter(&mut self, partition: &str) -> Result<()> {
-        self.command(&format!("partition {}", quote(partition)?))
-            .await
-            .map(|_| ())
-    }
     pub(super) async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
         self.send_lines(std::slice::from_ref(&command)).await
     }

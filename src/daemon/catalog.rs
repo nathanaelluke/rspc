@@ -128,6 +128,15 @@ impl Catalog {
         self.tracks.lock().await.clear();
         *self.warming.lock().await = Default::default();
     }
+
+    /// Switch the on-disk cache directory and clear in-memory views after login/logout.
+    pub async fn reload_auth(&self, next_directory: Option<PathBuf>) {
+        self.clear_notice();
+        self.replies.switch_directory(next_directory).await;
+        self.views.clear().await;
+        self.tracks.lock().await.clear();
+        *self.warming.lock().await = Default::default();
+    }
     /// Load a resource again that was edited.
     async fn forget(&self, resource: &Resource) -> Result<()> {
         self.replies.outdate(resource);

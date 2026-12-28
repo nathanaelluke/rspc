@@ -25,9 +25,9 @@ pub fn tag_types(args: &[String]) -> String {
     fields("tagtype: ", tags)
 }
 
-/// Supported built-in audio decoders (librespot + Symphonia).
+/// Supported built-in audio decoders (librespot + Symphonia + pure-Rust Opus).
 pub async fn decoders(_engine: &Engine) -> Result<String> {
     Ok(String::from(
-        "plugin: rspc\nsuffix: ogg\nsuffix: flac\nsuffix: mp3\nsuffix: aac\nsuffix: m4a\nsuffix: wav\nmime_type: audio/ogg\nmime_type: audio/flac\nmime_type: audio/mpeg\nmime_type: audio/aac\nmime_type: audio/mp4\nmime_type: audio/wav\n",
+        "plugin: rspc\nsuffix: ogg\nsuffix: opus\nsuffix: webm\nsuffix: mkv\nsuffix: flac\nsuffix: mp3\nsuffix: aac\nsuffix: m4a\nsuffix: alac\nsuffix: wav\nsuffix: aiff\nmime_type: audio/ogg\nmime_type: audio/opus\nmime_type: audio/webm\nmime_type: audio/flac\nmime_type: audio/mpeg\nmime_type: audio/aac\nmime_type: audio/mp4\nmime_type: audio/wav\nmime_type: audio/aiff\n",
     ))
 }

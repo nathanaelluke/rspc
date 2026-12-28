@@ -135,9 +135,20 @@ pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
     let ok = state
         .publish(open_catalog(credentials).await.map(Some))
         .map(|_| ());
-    // Drop the temporary session so CLI login does not keep a connection open.
-    state.client = None;
+    // Shut down and drop the temporary CLI session so it does not linger.
+    if let Some(client) = state.client.take() {
+        client.shutdown();
+    }
     ok
+}
+
+/// Drop the cached Spotify session and backoff state (called on live login/logout).
+pub async fn reset() {
+    let mut state = manager().lock().await;
+    if let Some(client) = state.client.take() {
+        client.shutdown();
+    }
+    state.refusal = None;
 }
 
 async fn open_cached() -> Result<Option<Client>, OpenError> {

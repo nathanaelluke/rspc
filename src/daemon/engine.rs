@@ -776,6 +776,29 @@ impl Engine {
         }
     }
 
+    /// Apply a live Spotify login or logout without restarting the daemon.
+    pub async fn reload_auth(&self) {
+        if self.catalog.account.is_demo() {
+            return;
+        }
+        let _control = self.control.lock().await;
+        let playing_spotify = self.player.lock().await.backend() == Some(Backend::Spotify);
+        if playing_spotify {
+            self.stop_playing().await;
+        }
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.reset_spotify();
+        }
+        crate::spotify::connection::reset().await;
+        let next_dir = super::catalog::directory();
+        self.catalog.reload_auth(Some(next_dir)).await;
+        self.changed([
+            Subsystem::Database,
+            Subsystem::StoredPlaylist,
+            Subsystem::Player,
+        ]);
+    }
+
     pub fn watch_local(&self) {
         self.catalog.local.watch(self.tx.clone());
     }

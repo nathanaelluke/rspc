@@ -25,6 +25,7 @@ commands! {
     Identity = "rspc_identity",
     Shutdown = "rspc_shutdown",
     Diagnostics = "rspc_diagnostics",
+    AuthReload = "rspc_auth_reload",
     ArtistAlbums = "rspc_artist_albums",
     SelectionInfo = "rspc_selection_info",
     LibraryAdd = "rspc_library_add",

@@ -52,7 +52,9 @@ impl Library {
         if self.settings.lock().address.is_empty() {
             return false;
         }
-        self.request("ping").await.is_ok()
+        tokio::time::timeout(Duration::from_millis(500), self.request("ping"))
+            .await
+            .is_ok_and(|res| res.is_ok())
     }
     /// Resolve MPD's music directory (configured explicitly or queried via Unix socket `config`).
     pub async fn music_directory(&self) -> Option<PathBuf> {
@@ -261,39 +263,16 @@ impl Library {
         }
     }
 
+    /// Atomically replace an MPD playlist using a single `command_list` without
+    /// creating or deleting MPD partitions.
     pub(super) async fn replace_playlist(&self, name: &str, paths: Vec<String>) -> Result<()> {
-        let partition = quote(&format!("rspc-save-{}", uuid::Uuid::new_v4().simple()))?;
-        let mut wire = Wire::open(&self.settings()).await?;
-        let result = async {
-            wire.command(&format!("newpartition {partition}")).await?;
-            wire.command(&format!("partition {partition}")).await?;
-            if paths.len() == 1 {
-                wire.command(&format!("add {}", paths[0])).await?;
-            } else if !paths.is_empty() {
-                let adds: Vec<_> = paths.iter().map(|path| format!("add {path}")).collect();
-                wire.command_list(&adds).await?;
-            }
-            match wire.command(&format!("save {name} replace")).await {
-                Err(error) if disconnected(&error) => Err(error.context(
-                    "the connection to MPD broke while saving the playlist. Check it before you try again",
-                )),
-                result => result.map(|_| ()),
-            }
+        let mut commands = Vec::with_capacity(paths.len() + 1);
+        commands.push(format!("playlistclear {name}"));
+        for path in paths {
+            commands.push(format!("playlistadd {name} {path}"));
         }
-        .await;
-        let cleanup = async {
-            if !wire.synchronized {
-                wire = Wire::open(&self.settings()).await?;
-            }
-            wire.enter("default").await?;
-            wire.command(&format!("delpartition {partition}")).await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = cleanup {
-            log::warn!("Removing temporary MPD playlist partition: {error:#}");
-        }
-        result
+        self.write_batch(&commands).await?;
+        Ok(())
     }
 
     pub async fn invalidate(&self) {
@@ -367,10 +346,18 @@ impl Library {
                     "this is not a local audio file"
                 );
             }
-            if path.starts_with('/')
-                && let Some(track) = self.describe(&path).await
-            {
-                return Ok(vec![track]);
+            if path.starts_with('/') {
+                if let Some(track) = self.describe(&path).await {
+                    return Ok(vec![track]);
+                }
+                let probe_path = PathBuf::from(&path);
+                if let Ok(Some(track)) = tokio::task::spawn_blocking(move || {
+                    crate::audio::probe_local_track(&probe_path)
+                })
+                .await
+                {
+                    return Ok(vec![track]);
+                }
             }
             return Ok(tracks(format!("file: {path}\n").as_bytes()));
         }
@@ -392,9 +379,9 @@ impl Library {
             .await
             .ok()?;
         let track = tracks(&reply).into_iter().next()?;
-        let config = fields(&self.request("config").await.unwrap_or_default());
-        let known = config
-            .get("music_directory")
+        let root = self.music_directory().await;
+        let known = root
+            .as_deref()
             .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
             .and_then(|file| file.to_str());
         if let Some(file) = known

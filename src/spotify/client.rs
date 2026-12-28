@@ -66,16 +66,14 @@ pub struct Client {
     cooldown: parking_lot::Mutex<Option<Instant>>,
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
+impl Client {
+    /// Explicitly shut down the underlying librespot session (e.g. on logout).
+    pub(crate) fn shutdown(&self) {
         #[cfg_attr(not(test), allow(irrefutable_let_patterns))]
         if let Authentication::Catalog(session) = &self.auth {
             session.shutdown();
         }
     }
-}
-
-impl Client {
     #[cfg(test)]
     pub(super) fn fixture(endpoint: String) -> Self {
         let servers = Servers {

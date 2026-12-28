@@ -1,29 +1,66 @@
-//! In-process local file and HTTP/HTTPS stream decoder powered by Symphonia.
-use super::sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer};
-use crate::playback::{AudioEvent, AudioUpdate, Backend};
+//! In-process local file and HTTP/HTTPS stream decoder powered by Symphonia + pure-Rust Opus.
+use super::sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer, catmull_rom};
+use crate::{
+    model::TrackInfo,
+    playback::{AudioEvent, AudioUpdate, Backend},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions},
     errors::Error as SymphoniaError,
-    formats::{FormatOptions, SeekMode, SeekTo},
+    formats::{FormatOptions, Packet, SeekMode, SeekTo},
     io::{MediaSourceStream, ReadOnlySource},
-    meta::MetadataOptions,
+    meta::{MetadataOptions, StandardTagKey},
     probe::Hint,
     units::Time,
 };
 use tokio::sync::mpsc;
 
 const NO_SEEK: u64 = u64::MAX;
+
+static HTTP_CLIENT: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .user_agent(concat!("rspc/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy_url) = crate::spotify::login::proxy()
+        && let Ok(proxy) = reqwest::Proxy::all(proxy_url.as_str())
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .expect("default blocking HTTP client builds cleanly")
+});
+
+/// Wraps a stream reader so `stop()` aborts reads promptly instead of hanging.
+struct CancelableReader<R> {
+    inner: R,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancelableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "stream cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
 
 struct ActiveStream {
     stop_flag: Arc<AtomicBool>,
@@ -144,7 +181,7 @@ impl LocalPlayback {
             .spawn(move || {
                 let opened = match initial {
                     DecodeInput::Opened(opened) => opened,
-                    DecodeInput::Url(url) => match open_url(&url) {
+                    DecodeInput::Url(url) => match open_url(&url, Arc::clone(&stop_flag)) {
                         Ok(opened) => {
                             if !stop_flag.load(Ordering::Acquire)
                                 && !fading_flag.load(Ordering::Acquire)
@@ -181,7 +218,8 @@ impl LocalPlayback {
                     generation,
                     position_ms,
                     phase: 0.0,
-                    prev_frame: [0.0, 0.0],
+                    hist: [[0.0; 2]; 4],
+                    primed: false,
                 };
                 if let Err(error) = run_decode(state, &ctx)
                     && !stop_flag.load(Ordering::Acquire)
@@ -197,6 +235,150 @@ impl LocalPlayback {
             .context("spawn local decoder thread")?;
         Ok(())
     }
+}
+
+/// Probe duration and standard tags directly from a local audio file via Symphonia.
+pub fn probe_metadata(path: &Path) -> Option<TrackInfo> {
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+    let duration_ms = match (track.codec_params.n_frames, track.codec_params.time_base) {
+        (Some(frames), Some(tb)) => {
+            let t = tb.calc_time(frames);
+            t.seconds * 1000 + (t.frac * 1000.0).round() as u64
+        }
+        (Some(frames), None) => track
+            .codec_params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .map_or(0, |r| frames * 1000 / u64::from(r)),
+        _ => 0,
+    };
+
+    let mut info = TrackInfo {
+        uri: Some(format!("mpd:{}", path.display())),
+        name: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        duration_ms,
+        is_playable: true,
+        ..Default::default()
+    };
+
+    let mut apply_tags = |tags: &[symphonia::core::meta::Tag]| {
+        for tag in tags {
+            let val = tag.value.to_string();
+            if val.is_empty() {
+                continue;
+            }
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) => info.name = val,
+                Some(StandardTagKey::Artist) => {
+                    if !info.artists.contains(&val) {
+                        info.artists.push(val);
+                    }
+                }
+                Some(StandardTagKey::AlbumArtist) => {
+                    if !info.album_artists.contains(&val) {
+                        info.album_artists.push(val);
+                    }
+                }
+                Some(StandardTagKey::Album) => info.album = val,
+                Some(StandardTagKey::Genre) => {
+                    if !info.genres.contains(&val) {
+                        info.genres.push(val);
+                    }
+                }
+                Some(StandardTagKey::Date | StandardTagKey::ReleaseDate) => {
+                    if info.release_date.is_none() {
+                        info.release_date = Some(val);
+                    }
+                }
+                Some(StandardTagKey::TrackNumber) => {
+                    if let Ok(n) = val.split('/').next().unwrap_or("").trim().parse() {
+                        info.track_number = n;
+                    }
+                }
+                Some(StandardTagKey::DiscNumber) => {
+                    if let Ok(n) = val.split('/').next().unwrap_or("").trim().parse() {
+                        info.disc_number = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Some(meta) = probed.metadata.get()
+        && let Some(rev) = meta.current()
+    {
+        apply_tags(rev.tags());
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        apply_tags(rev.tags());
+    }
+    Some(info)
+}
+
+/// Extract embedded cover art (`(mime_type, bytes)`) from a local audio file.
+pub fn read_embedded_artwork(path: &Path) -> Option<(String, Vec<u8>)> {
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let find_visual = |visuals: &[symphonia::core::meta::Visual]| -> Option<(String, Vec<u8>)> {
+        let visual = visuals.first()?;
+        if visual.data.is_empty() {
+            return None;
+        }
+        let mime = if visual.media_type.is_empty() {
+            "image/jpeg".to_owned()
+        } else {
+            visual.media_type.clone()
+        };
+        Some((mime, visual.data.to_vec()))
+    };
+    if let Some(meta) = probed.metadata.get()
+        && let Some(rev) = meta.current()
+        && let Some(found) = find_visual(rev.visuals())
+    {
+        return Some(found);
+    }
+    if let Some(rev) = probed.format.metadata().current()
+        && let Some(found) = find_visual(rev.visuals())
+    {
+        return Some(found);
+    }
+    None
 }
 
 enum SourceTarget {
@@ -237,10 +419,77 @@ fn resolve_source(uri: &str, music_dir: Option<&Path>) -> Result<SourceTarget> {
     Ok(SourceTarget::File(path))
 }
 
+enum ActiveDecoder {
+    Symphonia {
+        decoder: Box<dyn symphonia::core::codecs::Decoder>,
+        sample_buf: Option<SampleBuffer<f32>>,
+    },
+    Opus {
+        decoder: Box<opus_decoder::OpusDecoder>,
+        channels: usize,
+        pcm: Vec<f32>,
+    },
+}
+
+impl ActiveDecoder {
+    fn reset(&mut self) {
+        match self {
+            Self::Symphonia { decoder, .. } => decoder.reset(),
+            Self::Opus { decoder, .. } => decoder.reset(),
+        }
+    }
+
+    /// Decode one packet into interleaved `f32` PCM, returning `(channels, sample_rate)`.
+    fn decode_interleaved(&mut self, packet: &Packet) -> Result<Option<(&[f32], usize, u32)>> {
+        match self {
+            Self::Symphonia {
+                decoder,
+                sample_buf,
+            } => {
+                let decoded = match decoder.decode(packet) {
+                    Ok(buf) => buf,
+                    Err(SymphoniaError::DecodeError(_)) => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
+                let spec = *decoded.spec();
+                let channels = spec.channels.count().max(1);
+                let frames = decoded.frames();
+                if frames == 0 {
+                    return Ok(None);
+                }
+                let buf = sample_buf
+                    .get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
+                if buf.len() < frames * channels {
+                    *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
+                }
+                buf.copy_interleaved_ref(decoded);
+                Ok(Some((buf.samples(), channels, spec.rate)))
+            }
+            Self::Opus {
+                decoder,
+                channels,
+                pcm,
+            } => {
+                let needed = opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * *channels;
+                if pcm.len() < needed {
+                    pcm.resize(needed, 0.0);
+                }
+                match decoder.decode_float(packet.buf(), pcm, false) {
+                    Ok(frames) if frames > 0 => {
+                        Ok(Some((&pcm[..frames * *channels], *channels, 48_000)))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+    }
+}
+
 struct OpenedSource {
     format: Box<dyn symphonia::core::formats::FormatReader>,
     track_id: u32,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    decoder: ActiveDecoder,
     time_base: Option<symphonia::core::units::TimeBase>,
     seekable: bool,
     format_line: Option<String>,
@@ -256,7 +505,7 @@ fn open_file(path: &Path) -> Result<OpenedSource> {
     probe_source(hint, mss, true)
 }
 
-fn open_url(url: &str) -> Result<OpenedSource> {
+fn open_url(url: &str, stop_flag: Arc<AtomicBool>) -> Result<OpenedSource> {
     let mut hint = Hint::new();
     if let Ok(parsed) = url::Url::parse(url)
         && let Some(ext) = Path::new(parsed.path())
@@ -265,15 +514,17 @@ fn open_url(url: &str) -> Result<OpenedSource> {
     {
         hint.with_extension(ext);
     }
-    let response = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()?
+    let response = HTTP_CLIENT
         .get(url)
         .send()
         .with_context(|| format!("connecting to {url}"))?
         .error_for_status()
         .with_context(|| format!("stream rejected request for {url}"))?;
-    let source = ReadOnlySource::new(response);
+    let reader = CancelableReader {
+        inner: response,
+        stop_flag,
+    };
+    let source = ReadOnlySource::new(reader);
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     probe_source(hint, mss, false)
 }
@@ -299,9 +550,24 @@ fn probe_source(hint: Hint, mss: MediaSourceStream, seekable: bool) -> Result<Op
     let channels = params.channels.map(|c| c.count()).unwrap_or(2).max(1);
     let bits = params.bits_per_sample.unwrap_or(16);
     let time_base = params.time_base;
-    let decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
-        .context("unsupported audio codec")?;
+    let decoder = if params.codec == CODEC_TYPE_OPUS {
+        let ch = channels.clamp(1, 2);
+        let opus = opus_decoder::OpusDecoder::new(48_000, ch)
+            .map_err(|e| anyhow::anyhow!("initializing Opus decoder: {e}"))?;
+        ActiveDecoder::Opus {
+            decoder: Box::new(opus),
+            channels: ch,
+            pcm: Vec::new(),
+        }
+    } else {
+        let dec = symphonia::default::get_codecs()
+            .make(&params, &DecoderOptions::default())
+            .context("unsupported audio codec")?;
+        ActiveDecoder::Symphonia {
+            decoder: dec,
+            sample_buf: None,
+        }
+    };
     let format_line = Some(format!("audio: {sample_rate}:{bits}:{channels}\n"));
     Ok(OpenedSource {
         format,
@@ -327,7 +593,8 @@ struct DecodeState {
     generation: u64,
     position_ms: u64,
     phase: f64,
-    prev_frame: [f32; 2],
+    hist: [[f32; 2]; 4],
+    primed: bool,
 }
 
 impl DecodeState {
@@ -346,7 +613,8 @@ impl DecodeState {
         self.generation = ctx.mixer.clear();
         self.position_ms = target_ms;
         self.phase = 0.0;
-        self.prev_frame = [0.0, 0.0];
+        self.hist = [[0.0; 2]; 4];
+        self.primed = false;
         let _ = ctx.tx.send(AudioUpdate {
             backend: Backend::Mpd,
             epoch: self.request,
@@ -370,7 +638,6 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
         state.opened.decoder.reset();
     }
 
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut started = false;
     let mut last_report = Instant::now();
     let mut out_chunk = Vec::with_capacity(4096);
@@ -394,7 +661,8 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
             let packet = match state.opened.format.next_packet() {
                 Ok(packet) => packet,
                 Err(SymphoniaError::IoError(err))
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    if err.kind() == io::ErrorKind::UnexpectedEof
+                        || err.kind() == io::ErrorKind::Interrupted =>
                 {
                     break;
                 }
@@ -415,27 +683,11 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
                 state.position_ms = decoded_ms.saturating_sub(ctx.mixer.buffered_ms());
             }
 
-            let decoded = match state.opened.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(err) => return Err(err.into()),
-            };
-
-            let spec = *decoded.spec();
-            let src_rate = spec.rate;
-            let src_channels = spec.channels.count().max(1);
-            let frames = decoded.frames();
-            if frames == 0 {
+            let Some((raw, src_channels, src_rate)) =
+                state.opened.decoder.decode_interleaved(&packet)?
+            else {
                 continue;
-            }
-
-            let buf = sample_buf
-                .get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
-            if buf.len() < frames * src_channels {
-                *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
-            }
-            buf.copy_interleaved_ref(decoded);
-            let raw = buf.samples();
+            };
 
             out_chunk.clear();
             resample_to_stereo_44100(
@@ -443,7 +695,8 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
                 src_channels,
                 src_rate,
                 &mut state.phase,
-                &mut state.prev_frame,
+                &mut state.hist,
+                &mut state.primed,
                 &mut out_chunk,
             );
 
@@ -483,6 +736,9 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
             }
         }
 
+        if ctx.stop_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if !started && !ctx.fading_flag.load(Ordering::Acquire) {
             started = true;
             let _ = ctx.tx.send(AudioUpdate {
@@ -517,7 +773,6 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
                 if ctx.stop_flag.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                // A seek arrived while draining near EOF; resume decoding from the new position.
                 continue 'playback;
             }
             DrainOutcome::Superseded => return Ok(()),
@@ -525,12 +780,14 @@ fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
     }
 }
 
-fn resample_to_stereo_44100(
+/// 4-point Catmull-Rom cubic resampler from any source sample rate to 44.1 kHz stereo.
+pub(super) fn resample_to_stereo_44100(
     input: &[f32],
     channels: usize,
     src_rate: u32,
     phase: &mut f64,
-    prev: &mut [f32; 2],
+    hist: &mut [[f32; 2]; 4],
+    primed: &mut bool,
     out: &mut Vec<f32>,
 ) {
     let frame_at = |i: usize| -> [f32; 2] {
@@ -553,20 +810,41 @@ fn resample_to_stereo_44100(
             out.push(f[0]);
             out.push(f[1]);
         }
-        *prev = frame_at(total_frames - 1);
+        let last = frame_at(total_frames - 1);
+        *hist = [last; 4];
+        *primed = true;
         return;
+    }
+    if !*primed {
+        let first = frame_at(0);
+        *hist = [first; 4];
+        *primed = true;
     }
     let step = f64::from(src_rate) / f64::from(SAMPLE_RATE);
     let mut pos = *phase;
+    let mut cursor = 0_usize;
     while pos < total_frames as f64 {
-        let idx = pos as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = if idx == 0 { *prev } else { frame_at(idx - 1) };
-        let b = frame_at(idx);
-        out.push(a[0] + (b[0] - a[0]) * frac);
-        out.push(a[1] + (b[1] - a[1]) * frac);
+        let target = pos as usize;
+        while cursor <= target && cursor < total_frames {
+            let next = frame_at(cursor);
+            hist[0] = hist[1];
+            hist[1] = hist[2];
+            hist[2] = hist[3];
+            hist[3] = next;
+            cursor += 1;
+        }
+        let t = (pos - target as f64) as f32;
+        out.push(catmull_rom(hist[0][0], hist[1][0], hist[2][0], hist[3][0], t).clamp(-1.0, 1.0));
+        out.push(catmull_rom(hist[0][1], hist[1][1], hist[2][1], hist[3][1], t).clamp(-1.0, 1.0));
         pos += step;
     }
+    while cursor < total_frames {
+        let next = frame_at(cursor);
+        hist[0] = hist[1];
+        hist[1] = hist[2];
+        hist[2] = hist[3];
+        hist[3] = next;
+        cursor += 1;
+    }
     *phase = pos - total_frames as f64;
-    *prev = frame_at(total_frames - 1);
 }

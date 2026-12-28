@@ -6,6 +6,7 @@ mod spotify;
 use crate::{
     config::PlayerSettings,
     fields::Fields,
+    model::TrackInfo,
     playback::{AudioUpdate, Backend},
 };
 use anyhow::Result;
@@ -14,13 +15,21 @@ use local::LocalPlayback;
 use sink::SharedMixer;
 use spotify::SpotifyPlayback;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
 };
 use tokio::sync::mpsc;
+
+pub fn probe_local_track(path: &Path) -> Option<TrackInfo> {
+    local::probe_metadata(path)
+}
+
+pub fn read_local_artwork(path: &Path) -> Option<(String, Vec<u8>)> {
+    local::read_embedded_artwork(path)
+}
 
 pub struct AudioEngine {
     mixer: Arc<SharedMixer>,
@@ -83,6 +92,18 @@ impl AudioEngine {
         }
     }
 
+    /// Tear down cached Spotify playback handles (e.g. after `rspc login --logout`).
+    pub fn reset_spotify(&self) {
+        self.stop_fading_spotify();
+        if let Some(old) = self.spotify.lock().take() {
+            old.shutdown();
+        }
+        if *self.active_backend.lock() == Some(Backend::Spotify) {
+            self.mixer.clear();
+            *self.active_backend.lock() = None;
+        }
+    }
+
     pub fn play_local(
         &self,
         uri: &str,
@@ -136,10 +157,11 @@ impl AudioEngine {
         self.mixer.set_paused(false);
         *self.active_backend.lock() = Some(Backend::Spotify);
         let mut guard = self.spotify.lock();
-        if guard
-            .as_ref()
-            .is_none_or(|sp| sp.is_invalid() || !sp.same_session(&session))
-        {
+        if guard.as_ref().is_none_or(|sp| {
+            sp.is_invalid()
+                || !sp.same_session(&session)
+                || sp.normalization() != settings.normalization
+        }) {
             *guard = Some(SpotifyPlayback::new(
                 session,
                 settings,
@@ -297,14 +319,12 @@ mod tests {
     async fn seeking_a_paused_local_track_applies_immediately() {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("long.wav");
-        // 4 seconds of audio so the ring fills while paused.
         write_test_wav(&wav, SAMPLE_RATE as usize * 4, 440.0);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
             .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
             .unwrap();
-        // Wait until decoding starts, then pause and wait for ring to fill.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(u) = rx.recv().await {
                 if matches!(
@@ -344,29 +364,34 @@ mod tests {
     }
 
     #[test]
-    fn equal_power_crossfade_mixes_outgoing_and_incoming_generations() {
+    fn equal_power_crossfade_waits_for_incoming_audio_before_ramping() {
         let mixer = SharedMixer::new_manual();
         let gen1 = mixer.begin_hard_cut();
-        // Push 1 second of constant +0.5 on generation 1.
         assert!(mixer.push_f32(gen1, &vec![0.5_f32; SAMPLE_RATE as usize * 2]));
-        // Begin a 1-second crossfade to generation 2 with constant -0.5.
         let gen2 = mixer.begin_crossfade(1);
-        assert!(mixer.push_f32(gen2, &vec![-0.5_f32; SAMPLE_RATE as usize * 2 + 400]));
-        // Outgoing generation 1 can still push samples during the fade!
-        assert!(mixer.push_f32(gen1, &[0.5_f32; 200]));
+        // Simulate incoming track still buffering (0 samples pushed to gen2 yet).
+        let mut buffering = vec![0.0_f32; 4000];
+        mixer.pull_stereo_44100(&mut buffering);
+        // Outgoing track stays at full +0.5 with no dip while waiting for incoming PCM.
+        assert!(
+            (buffering[buffering.len() - 2] - 0.5).abs() < 1e-4,
+            "outgoing should not dip while incoming buffers, got {}",
+            buffering[buffering.len() - 2]
+        );
 
-        // Pull first 100 frames and verify smooth transition starts near outgoing +0.5.
+        // Now incoming audio arrives: top up gen1 within ring capacity and push gen2.
+        assert!(mixer.push_f32(gen1, &vec![0.5_f32; 4000]));
+        assert!(mixer.push_f32(gen2, &vec![-0.5_f32; SAMPLE_RATE as usize * 2 + 400]));
         let mut start = vec![0.0_f32; 200];
         mixer.pull_stereo_44100(&mut start);
         assert!(
             start[0] > 0.45,
-            "fade should start near outgoing +0.5, got {}",
+            "fade should start smoothly from +0.5, got {}",
             start[0]
         );
 
         let mut rest = vec![0.0_f32; SAMPLE_RATE as usize * 2];
         mixer.pull_stereo_44100(&mut rest);
-        // After 1 second of fade, output should be purely incoming (-0.5) and gen1 superseded.
         assert!(
             (rest[rest.len() - 2] + 0.5).abs() < 0.05,
             "fade should finish at incoming -0.5, got {}",
@@ -386,7 +411,6 @@ mod tests {
             .unwrap();
         assert!(mixer.buffered_ms() > 0);
 
-        // Simulate seek: clear mixer, then update sink generation before new packets.
         let gen2 = mixer.clear();
         assert_ne!(gen1, gen2);
         sink_gen.store(gen2, Ordering::Release);
@@ -411,9 +435,40 @@ mod tests {
         let mut out = Vec::new();
         resampler.fill_stereo(&mixer, 512, &mut out);
         assert_eq!(out.len(), 1024);
-        // After the 4-frame history warms up, DC level of 0.6 is preserved accurately.
         for &s in &out[20..] {
             assert!((s - 0.6).abs() < 0.01, "expected ~0.6, got {s}");
+        }
+    }
+
+    #[test]
+    fn probe_local_track_reads_wav_duration_and_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("My Song.wav");
+        write_test_wav(&wav, SAMPLE_RATE as usize * 2, 440.0);
+        let info = probe_local_track(&wav).expect("WAV metadata probed");
+        assert_eq!(info.name, "My Song");
+        assert!((info.duration_ms as i64 - 2000).abs() <= 5);
+    }
+
+    #[test]
+    fn input_catmull_rom_resampler_handles_96khz_cleanly() {
+        let mut phase = 0.0;
+        let mut hist = [[0.0; 2]; 4];
+        let mut primed = false;
+        let mut out = Vec::new();
+        let input = vec![0.4_f32; 4096];
+        local::resample_to_stereo_44100(
+            &input,
+            2,
+            96_000,
+            &mut phase,
+            &mut hist,
+            &mut primed,
+            &mut out,
+        );
+        assert!(!out.is_empty());
+        for &s in &out[10..] {
+            assert!((s - 0.4).abs() < 0.01, "expected ~0.4, got {s}");
         }
     }
 }
