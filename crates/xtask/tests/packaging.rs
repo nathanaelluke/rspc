@@ -274,8 +274,10 @@ fn development_recipe_matches_srcinfo_and_service_path() -> Result<()> {
     )?;
     let srcinfo = fs::read_to_string(directory.join(".SRCINFO"))?;
     let recipe = fs::read_to_string(directory.join("PKGBUILD"))?;
-    assert!(srcinfo.contains("depends = spotify-soloist-bin"));
-    assert!(recipe.contains("'spotify-soloist-bin'"));
+    assert!(srcinfo.contains("depends = alsa-lib"));
+    assert!(recipe.contains("'alsa-lib'"));
+    assert!(!srcinfo.contains("spotify-soloist"));
+    assert!(!recipe.contains("spotify-soloist"));
     assert!(
         srcinfo
             .lines()

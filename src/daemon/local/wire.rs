@@ -1,11 +1,9 @@
 //! Async MPD client transport and response parser.
-use super::{
-    DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, MAX_RESPONSE_BYTES, PARTITION, Settings, quote,
-};
+use super::{DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, MAX_RESPONSE_BYTES, Settings, quote};
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream};
 use tokio::net::{TcpStream, UnixStream};
 
@@ -18,39 +16,12 @@ pub(super) struct Wire {
 }
 #[derive(Debug)]
 pub(super) struct CommandFailure {
-    pub(super) code: Option<u32>,
-    pub(super) command: String,
-    pub(super) message: String,
     pub(super) raw: String,
 }
 impl CommandFailure {
-    /// Parse an MPD `ACK [code@index] {command} message` response line.
     pub(super) fn parse(line: &str) -> Self {
-        let raw = line.trim().to_owned();
-        let Some(rest) = raw.strip_prefix("ACK [") else {
-            return Self {
-                code: None,
-                command: String::new(),
-                message: raw.clone(),
-                raw,
-            };
-        };
-        let (code, rest) = match rest.split_once("] ") {
-            Some((head, tail)) => (
-                head.split('@').next().and_then(|n| n.parse::<u32>().ok()),
-                tail,
-            ),
-            None => (None, rest),
-        };
-        let (command, message) = match rest.strip_prefix('{').and_then(|s| s.split_once("} ")) {
-            Some((cmd, msg)) => (cmd.to_owned(), msg.to_owned()),
-            None => (String::new(), rest.to_owned()),
-        };
         Self {
-            code,
-            command,
-            message,
-            raw,
+            raw: line.trim().to_owned(),
         }
     }
 }
@@ -60,26 +31,6 @@ impl std::fmt::Display for CommandFailure {
     }
 }
 impl std::error::Error for CommandFailure {}
-pub(super) fn mixer_unavailable(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<CommandFailure>()
-        .is_some_and(|failure| {
-            failure.command == "setvol"
-                && (failure.message == "All outputs are disabled"
-                    || (failure.message.starts_with("Failed to set mixer for ")
-                        && failure.message.ends_with("; disconnected")))
-        })
-}
-pub(super) fn output_missing(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<CommandFailure>()
-        .is_some_and(|failure| failure.code == Some(50) && failure.command == "moveoutput")
-}
-pub(super) fn not_seekable(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<CommandFailure>()
-        .is_some_and(|failure| failure.command == "seekcur" && failure.message == "Not seekable")
-}
 pub(super) fn disconnected(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<tokio::time::error::Elapsed>()
@@ -139,22 +90,10 @@ impl Wire {
         }
         Ok(wire)
     }
-    /// Connect to rspc's own partition, which must exist.
-    pub(super) async fn open_player(settings: &Settings) -> Result<Self> {
-        let mut wire = Self::open(settings).await?;
-        wire.enter(PARTITION).await?;
-        Ok(wire)
-    }
     pub(super) async fn enter(&mut self, partition: &str) -> Result<()> {
         self.command(&format!("partition {}", quote(partition)?))
             .await
             .map(|_| ())
-    }
-    pub(super) async fn has_player_partition(&mut self) -> Result<bool> {
-        let partitions = self.command("listpartitions").await?;
-        Ok(String::from_utf8_lossy(&partitions)
-            .lines()
-            .any(|line| line.strip_prefix("partition: ") == Some(PARTITION)))
     }
     pub(super) async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
         self.send_lines(std::slice::from_ref(&command)).await
@@ -207,38 +146,6 @@ impl Wire {
         Ok(())
     }
 
-    pub(super) async fn volume(&mut self, volume: u8, starting: bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match self.command(&format!("setvol {volume}")).await {
-                Ok(_) => return Ok(()),
-                // Hardware mixers (including PulseAudio) may not exist until
-                // the output opens asynchronously after play/seek.
-                Err(error)
-                    if starting && mixer_unavailable(&error) && Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    pub(super) async fn confirm_start_volume(&mut self, requested: u8) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            let status = fields(&self.command("status").await?);
-            if let Some(actual) = status_volume(&status) {
-                if actual != requested {
-                    self.volume(requested, true).await?;
-                }
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    }
     pub(super) async fn response(&mut self) -> Result<Vec<u8>> {
         self.read_response(MAX_RESPONSE_BYTES).await
     }
@@ -294,29 +201,6 @@ pub(super) fn fields(bytes: &[u8]) -> HashMap<String, String> {
         .lines()
         .filter_map(|l| l.split_once(": ").map(|(k, v)| (k.into(), v.into())))
         .collect()
-}
-pub(super) fn status_volume(status: &HashMap<String, String>) -> Option<u8> {
-    status
-        .get("volume")?
-        .parse::<u8>()
-        .ok()
-        .map(|value| value.min(100))
-}
-pub(super) fn outputs(bytes: &[u8]) -> Vec<HashMap<String, String>> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut list: Vec<HashMap<String, String>> = Vec::new();
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once(": ") else {
-            continue;
-        };
-        if key == "outputid" {
-            list.push(HashMap::new());
-        }
-        if let Some(current) = list.last_mut() {
-            current.insert(key.into(), value.into());
-        }
-    }
-    list
 }
 /// The fields that have a place of their own in [`TrackInfo`], or belong to
 /// MPD's queue.

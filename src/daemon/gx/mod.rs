@@ -14,7 +14,6 @@ mod report;
 mod session;
 mod space;
 mod tags;
-mod tsne;
 mod vibe;
 mod vibe_text;
 
@@ -535,18 +534,6 @@ impl Gx {
         state.out_of_songs = false;
         state.recovery.failed = None;
         state.recovery.interrupted = None;
-    }
-    pub fn song_interrupted(&self, id: u32, position_ms: u64) {
-        let mut state = self.state();
-        if state.has_planned(id) {
-            state.recovery.interrupted = Some((id, position_ms));
-        }
-    }
-    pub fn clear_failed(&self, id: u32) {
-        let mut state = self.state();
-        if state.recovery.failed == Some(id) {
-            state.recovery.failed = None;
-        }
     }
     pub fn song_failed(&self, id: Option<u32>) {
         let mut state = self.state();

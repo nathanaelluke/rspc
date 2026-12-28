@@ -1,5 +1,4 @@
 pub mod release;
-pub mod soloist;
 
 use anyhow::{Context, Result, ensure};
 use std::{

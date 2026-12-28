@@ -8,7 +8,7 @@ use crate::{
     model::TrackInfo,
     playback::Backend,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct Playback {
@@ -19,15 +19,11 @@ pub struct Playback {
     pub volume: u8,
     pub error: String,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
     Stopped,
-    /// The player was asked for the song and has not started it yet.
-    Loading {
-        since: Instant,
-        /// The user resumed it in the meantime, so clients already see it play.
-        resumed: bool,
-    },
+    Loading { since: Instant, resumed: bool },
     Playing,
     Paused,
 }
@@ -49,6 +45,21 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::daemon) enum Source {
+    Nobody,
+    Rspc {
+        backend: Backend,
+        request: Option<u64>,
+    },
+}
+
+pub(super) struct LeftSong {
+    pub(super) track: TrackInfo,
+    pub(super) position_ms: u64,
+    pub(super) skipped: bool,
+}
+
 pub struct Player {
     pub queue: Queue,
     pub repeat: bool,
@@ -61,73 +72,23 @@ pub struct Player {
     pub pending_ids: Vec<u32>,
     pub error: String,
     pub(in crate::daemon) source: Source,
-    pub(super) setup_time: Duration,
-    /// How long the last song from Spotify took to start.
-    pub(super) last_spotify_start: Option<StartTime>,
-    /// The song that was stopped. Its player may still report it once.
-    pub(super) dismissed: Option<String>,
     pub(super) shuffle: Option<Shuffle>,
-    pub(super) volume_source: VolumeSource,
-    /// The user asked for the next song.
     pub(super) skipping: bool,
-    /// Set when the active song was already detached and recorded (e.g. deleted from the queue).
     pub(super) song_left: bool,
 }
-/// Who chose the song that plays.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::daemon) enum Source {
-    Nobody,
-    Rspc {
-        backend: Backend,
-        /// The number of the request. The demo makes none.
-        request: Option<u64>,
-    },
-    /// Another device. Spotify plays it.
-    External,
-}
-/// A song that the player leaves.
-pub(super) struct LeftSong {
-    pub(super) track: TrackInfo,
-    pub(super) position_ms: u64,
-    pub(super) skipped: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct StartTime {
-    /// Until Soloist was asked for the song.
-    pub(super) setup: Duration,
-    /// From then until it played.
-    pub(super) load: Duration,
-}
-/// The source of `Player::volume`. Only a known volume may be sent to a player,
-/// so that a guess never makes it louder.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum VolumeSource {
-    /// No volume has been reported yet.
-    Unknown,
-    /// Reported by an inactive player. Only used for display.
-    Idle,
-    /// Used in the previous run, with this kind of player. Soloist receives it
-    /// when playback starts. MPD does too, unless it is set lower by now.
-    Restored { level: u8, mpd: bool },
-    /// Set by the user or reported by the player in use.
-    Current { at: Instant, mpd: bool },
-}
+
 impl Player {
     pub fn backend(&self) -> Option<Backend> {
         match self.source {
             Source::Nobody => None,
             Source::Rspc { backend, .. } => Some(backend),
-            Source::External => Some(Backend::Spotify),
         }
     }
     pub fn request(&self) -> Option<u64> {
         match self.source {
             Source::Rspc { request, .. } => request,
-            _ => None,
+            Source::Nobody => None,
         }
-    }
-    pub fn is_external(&self) -> bool {
-        self.source == Source::External
     }
     pub fn is_stopped(&self) -> bool {
         self.phase == Phase::Stopped
@@ -136,7 +97,6 @@ impl Player {
         self.phase.loading_since().is_some()
     }
 
-    /// Pause or resume. A song that is still loading stays in that phase.
     pub(super) fn set_playing(&mut self, playing: bool) {
         self.phase = match self.phase {
             Phase::Stopped => Phase::Stopped,
@@ -154,7 +114,6 @@ impl Player {
         self.last_tick = Instant::now();
     }
 
-    /// Forget the player in use, for example after it stopped or crashed.
     pub(super) fn release(&mut self, phase: Phase) {
         self.phase = phase;
         self.source = Source::Nobody;
@@ -172,7 +131,6 @@ impl Player {
         }
     }
 
-    /// The entries that are still to come, in the order of the queue.
     pub(in crate::daemon) fn unplayed(&self) -> impl Iterator<Item = &Entry> {
         let start = self.queue.cursor().map_or(0, |index| index + 1);
         let shuffle = self.shuffle.as_ref().filter(|_| self.random);
@@ -198,9 +156,7 @@ impl Player {
         }
     }
 
-    /// The next track after the current one was removed from the queue.
     pub(crate) fn replacement(&self) -> Option<PlayTarget> {
-        // `Queue::delete` already selected the next row, if there is one.
         if let Some(id) = self.queue.current {
             return Some(PlayTarget::Id(id));
         }
@@ -219,38 +175,15 @@ impl Player {
     }
 
     pub(super) fn options(&self) -> Options {
-        let (volume, mpd_volume) = match self.volume_source {
-            VolumeSource::Unknown | VolumeSource::Idle => (None, false),
-            VolumeSource::Restored { level, mpd } => (Some(level), mpd),
-            VolumeSource::Current { mpd, .. } => (Some(self.volume), mpd),
-        };
         Options {
             repeat: self.repeat,
             random: self.random,
             single: self.single,
-            volume,
-            mpd_volume,
+            volume: Some(self.volume),
+            mpd_volume: false,
         }
     }
 
-    pub(super) fn set_volume(&mut self, volume: u8, at: Instant) {
-        self.volume = volume;
-        self.volume_source = VolumeSource::Current {
-            at,
-            mpd: self.backend() == Some(Backend::Mpd),
-        };
-    }
-
-    /// The volume to start a player with, if it should not keep its own.
-    pub(super) fn start_volume(&self) -> Option<u8> {
-        match self.volume_source {
-            VolumeSource::Current { .. } => Some(self.volume),
-            VolumeSource::Restored { level, .. } => Some(level),
-            VolumeSource::Unknown | VolumeSource::Idle => None,
-        }
-    }
-
-    /// The current song, before another one replaces it.
     pub(super) fn leave_song(&mut self) -> Option<LeftSong> {
         let skipped = std::mem::take(&mut self.skipping);
         if std::mem::take(&mut self.song_left) || self.is_stopped() || self.is_loading() {

@@ -1,3 +1,4 @@
+mod audio;
 mod config;
 mod daemon;
 pub mod fields;
@@ -6,7 +7,6 @@ mod model;
 pub mod paths;
 mod playback;
 pub mod setup;
-mod soloist;
 mod spotify;
 mod text;
 pub use daemon::{DaemonOptions, import_history, lock_path, run_daemon};

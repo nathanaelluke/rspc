@@ -9,7 +9,7 @@ while (($#)); do
     --prefix) prefix="${2:?--prefix needs a directory}"; shift 2 ;;
     --build-dir) build_dir="${2:?--build-dir needs a directory}"; shift 2 ;;
     --help)
-      printf 'Usage: %s [--prefix DIRECTORY] [--build-dir DIRECTORY]\nSupports PREFIX and DESTDIR. Installs rspc; Soloist is a separate dependency.\n' "$0"
+      printf 'Usage: %s [--prefix DIRECTORY] [--build-dir DIRECTORY]\nSupports PREFIX and DESTDIR.\n' "$0"
       exit 0 ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
   esac

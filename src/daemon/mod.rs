@@ -1,6 +1,5 @@
 mod catalog;
 mod command_error;
-mod crossfade;
 mod engine;
 mod filter;
 mod gx;
@@ -194,21 +193,7 @@ fn repeat<F: Future<Output = ()> + Send + 'static>(
 
 /// The tasks that need Spotify, MPD or the user's files.
 fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
-    let mpd_settings = engine.catalog.local.settings();
-    tasks.spawn(async move {
-        local::Player::recover_stale_lease(mpd_settings).await;
-    });
     engine.watch_local();
-    let mixer = Arc::clone(engine);
-    tasks.spawn(async move {
-        mixer.seed_volume().await;
-    });
-    let audio = Arc::clone(engine);
-    tasks.spawn(async move {
-        if let Err(error) = audio.prepare_audio().await {
-            log::warn!("audio setup: {error}");
-        }
-    });
     tasks.spawn(warm_catalog(Arc::clone(engine)));
     repeat(tasks, engine, Duration::from_secs(5 * 60), async |engine| {
         engine.catalog.trim_memory().await;
@@ -222,9 +207,6 @@ fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
             let _ = tokio::task::spawn_blocking(trim_logs).await;
         },
     );
-    repeat(tasks, engine, Duration::from_secs(1), async |engine| {
-        engine.prepare_crossfade().await;
-    });
 }
 
 /// Load the library ahead of time and keep it current while someone uses rspc.
@@ -261,11 +243,9 @@ async fn warm_catalog(engine: Arc<Engine>) {
 }
 
 fn trim_logs() {
-    for name in ["daemon.log", "soloist.log"] {
-        let path = crate::paths::state().join(name);
-        if let Err(error) = crate::paths::limit_log(&path, MAX_LOG_BYTES) {
-            log::debug!("trimming {name}: {error}");
-        }
+    let path = crate::paths::state().join("daemon.log");
+    if let Err(error) = crate::paths::limit_log(&path, MAX_LOG_BYTES) {
+        log::debug!("trimming daemon.log: {error}");
     }
 }
 

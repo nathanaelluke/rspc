@@ -1,7 +1,7 @@
 //! The similarity space. Each song has a direction from its links, plus release
-//! year, plays, listeners and last listen. The map is a projection of this
+//! year, plays, listeners and last listen. The map is a 2D projection of this
 //! space.
-use super::{DAY, links::Direction, tags::is_mood, tsne};
+use super::{DAY, links::Direction, tags::is_mood};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::collections::HashMap;
 
@@ -202,8 +202,8 @@ impl Vocabulary {
 
 pub type Point = [f32; 2];
 
-/// Songs arranged by t-SNE. More take much longer without a visible difference.
-const LANDMARKS: usize = 700;
+/// Songs arranged by spring MDS; the rest are placed near their closest landmarks.
+const LANDMARKS: usize = 400;
 const NEIGHBORS: usize = 4;
 
 /// Map positions between -1 and 1. Songs that already have a position keep it.
@@ -228,11 +228,11 @@ pub fn arrange(spots: &[&Position], known: &[Option<Point>]) -> Vec<Point> {
                 .collect();
         }
         let points: Vec<_> = placed.iter().map(|&i| spots[i]).collect();
-        let distance = |a: usize, b: usize| (1.0 - points[a].similarity(points[b])).max(0.0);
+        let similarity = |a: usize, b: usize| points[a].similarity(points[b]).clamp(0.0, 1.0);
         placed
             .iter()
             .copied()
-            .zip(spread(tsne::embed(points.len(), distance, &mut rng)))
+            .zip(spread(spring_embed(points.len(), similarity)))
             .collect()
     };
     let mut places = vec![None; spots.len()];
@@ -252,6 +252,67 @@ pub fn arrange(spots: &[&Position], known: &[Option<Point>]) -> Vec<Point> {
             place.unwrap_or_else(|| between_neighbors(spot, spots, &anchors, &mut rng))
         })
         .collect()
+}
+
+/// Deterministic weighted spring MDS: similar songs attract toward distance 0,
+/// dissimilar songs separate toward distance 1.
+fn spring_embed(n: usize, similarity: impl Fn(usize, usize) -> f32) -> Vec<Point> {
+    if n < 3 {
+        return (0..n).map(|i| [i as f32, 0.0]).collect();
+    }
+    // Precompute upper-triangle target distances and weights once.
+    let mut targets = vec![0.0_f32; n * n];
+    let mut weights = vec![0.0_f32; n * n];
+    let mut total_w = vec![0.0_f32; n];
+    for i in 0..n {
+        for j in 0..i {
+            let sim = similarity(i, j);
+            let target = (1.0 - sim).powf(0.8);
+            let weight = if sim > 0.3 { 2.5 } else { 0.4 };
+            targets[i * n + j] = target;
+            weights[i * n + j] = weight;
+            total_w[i] += weight;
+            total_w[j] += weight;
+        }
+    }
+    // Deterministic spiral start avoids symmetry lock.
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let mut pos: Vec<Point> = (0..n)
+        .map(|i| {
+            let r = 0.5 * ((i as f32 + 0.5) / n as f32).sqrt();
+            let theta = i as f32 * golden;
+            [r * theta.cos(), r * theta.sin()]
+        })
+        .collect();
+    const STEPS: usize = 80;
+    let mut disp = vec![[0.0_f32; 2]; n];
+    for step in 0..STEPS {
+        disp.fill([0.0, 0.0]);
+        for i in 0..n {
+            let row = i * n;
+            let pi = pos[i];
+            for j in 0..i {
+                let dx = pi[0] - pos[j][0];
+                let dy = pi[1] - pos[j][1];
+                let dist = dx.hypot(dy).max(1e-4);
+                let target = targets[row + j];
+                let force = weights[row + j] * (target - dist) / dist;
+                let fx = force * dx;
+                let fy = force * dy;
+                disp[i][0] += fx;
+                disp[i][1] += fy;
+                disp[j][0] -= fx;
+                disp[j][1] -= fy;
+            }
+        }
+        let rate = 0.45 * (1.0 - step as f32 / (STEPS as f32 * 1.15));
+        for i in 0..n {
+            let inv = rate / total_w[i].max(1e-4);
+            pos[i][0] += disp[i][0] * inv;
+            pos[i][1] += disp[i][1] * inv;
+        }
+    }
+    pos
 }
 
 fn between_neighbors(

@@ -4,11 +4,10 @@ use crate::daemon::engine::Engine;
 use anyhow::Result;
 
 pub const OUTPUTS: &str =
-    "outputid: 0\noutputname: rspc shared queue\noutputenabled: 1\nplugin: Soloist+MPD\n";
+    "outputid: 0\noutputname: rspc audio\noutputenabled: 1\nplugin: in-process\n";
 
 pub fn tag_types(args: &[String]) -> String {
     if args.len() > 1 {
-        // Which tags a client wants to see. It always gets all of them.
         return String::new();
     }
     let tags = [
@@ -26,13 +25,9 @@ pub fn tag_types(args: &[String]) -> String {
     fields("tagtype: ", tags)
 }
 
-/// Soloist's formats, then those of the MPD that plays local files.
-pub async fn decoders(engine: &Engine) -> Result<String> {
-    let mut reply = String::from(
-        "plugin: Soloist\nsuffix: ogg\nsuffix: flac\nsuffix: aac\nmime_type: audio/ogg\nmime_type: audio/flac\nmime_type: audio/aac\n",
-    );
-    if let Ok(local) = engine.catalog.local.request("decoders").await {
-        reply.push_str(std::str::from_utf8(&local)?);
-    }
-    Ok(reply)
+/// Supported built-in audio decoders (librespot + Symphonia).
+pub async fn decoders(_engine: &Engine) -> Result<String> {
+    Ok(String::from(
+        "plugin: rspc\nsuffix: ogg\nsuffix: flac\nsuffix: mp3\nsuffix: aac\nsuffix: m4a\nsuffix: wav\nmime_type: audio/ogg\nmime_type: audio/flac\nmime_type: audio/mpeg\nmime_type: audio/aac\nmime_type: audio/mp4\nmime_type: audio/wav\n",
+    ))
 }

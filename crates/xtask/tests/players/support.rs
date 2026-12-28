@@ -138,14 +138,13 @@ impl Harness {
         for key in [
             "TMUX",
             "RSPC_MPD_CONFIG",
-            "RSPC_MPD_OUTPUT",
+            "RSPC_MPD_MUSIC_DIR",
             "RSPC_MPD_PASSWORD",
             "RSPC_MPD_ADDRESS",
-            "RSPC_SOLOIST_PATH",
-            "RSPC_SOLOIST_API_KEY",
         ] {
             env.remove(std::ffi::OsStr::new(key));
         }
+        env.insert("RSPC_AUDIO_BACKEND".into(), "null".into());
         env.insert("TERM".into(), "xterm-256color".into());
         // Tests must never open the developer's browser.
         env.insert("SSH_CONNECTION".into(), "fixture".into());
@@ -284,19 +283,6 @@ impl Harness {
         )?;
         Ok(())
     }
-    pub fn spotify(&self) -> Value {
-        fs::read(self.path("state/rspc/soloist/fixture-state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-    pub fn remote(&self, value: Value) -> Result<()> {
-        let path = self.path("state/rspc/soloist/fixture-playback.json");
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec(&value)?)?;
-        fs::rename(tmp, path)?;
-        Ok(())
-    }
     pub fn mpd(&self, command: &str, partition: &str) -> Result<String> {
         let mut protocol = Protocol::connect(&self.path("mpd.sock"))?;
         protocol.command(&format!("partition {}", quote(partition)))?;
@@ -391,20 +377,10 @@ impl Harness {
             "RSPC_MPD_ADDRESS".into(),
             h.path("mpd.sock").into_os_string(),
         );
-        h.env.insert(
-            "RSPC_SOLOIST_PATH".into(),
-            env!("CARGO_BIN_EXE_soloist-fixture").into(),
-        );
-        h.env.insert(
-            "RSPC_SOLOIST_API_KEY".into(),
-            "isolated-test-fixture".into(),
-        );
         fs::create_dir(h.path("music"))?;
         fs::create_dir(h.path("playlists"))?;
         for (name, seconds) in [
             ("short.wav", 0.45),
-            // MPD's player thread sometimes stalls for about five seconds; the
-            // track must outlast that for the control tests to stay meaningful.
             ("long.wav", 30.0),
             ("sentinel.wav", 1.0),
         ] {
@@ -428,16 +404,31 @@ impl Harness {
             ("spotify:track:last", "Last Spotify Song", 1200),
             ("mpd:long.wav", "long.wav", 30000),
         ];
-        let entries:Vec<_>=entries.iter().enumerate().map(|(i,(uri,name,duration))|json!({"id":i+1,"track":{"uri":uri,"name":name,"artists":["Fixture Artist"],"album":"Mixed Queue","duration_ms":duration}})).collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (uri, name, duration))| {
+                json!({
+                    "id": i + 1,
+                    "track": {
+                        "uri": uri,
+                        "name": name,
+                        "artists": ["Fixture Artist"],
+                        "album": "Mixed Queue",
+                        "duration_ms": duration
+                    }
+                })
+            })
+            .collect();
         fs::create_dir_all(h.path("state/rspc"))?;
         fs::write(
             h.path("state/rspc/queue.json"),
-            serde_json::to_vec(&json!({"entries":entries,"next_id":4,"version":1,"current":null}))?,
+            serde_json::to_vec(
+                &json!({"entries": entries, "next_id": 4, "version": 1, "current": null}),
+            )?,
         )?;
-        // The fixture has no Spotify account to sign in to at launch.
         fs::write(h.path("state/rspc/spotify-setup-declined"), "")?;
         h.start()?;
-        wait(|| Ok(h.doctor()?.contains("logged_in: 1\n")))?;
         Ok(h)
     }
 }

@@ -47,13 +47,13 @@ Changes to the options for [Spotify's player](/rspc/configuration/spotify/#playe
 
 ### `mpd`
 
-How to reach the [MPD](/rspc/guides/local-music/) that plays your local music.
+How to reach the optional [MPD](/rspc/guides/local-music/) server used to browse your local music library and `Local Playlists/`.
 
 ```ron
 mpd: (
     address: "~/.local/share/mpd/socket",
     password: "secret",
-    output: "Speakers",
+    music_directory: "~/Music",
 ),
 ```
 
@@ -61,8 +61,7 @@ mpd: (
 | --- | --- | --- |
 | `address` | `None` | `host:port` or the path of a Unix socket |
 | `password` | `None` | Password for MPD |
-| `output` | `None` | Exact name of the MPD output to play on. Without it, rspc takes the first one that is enabled. |
-| `takeover_output` | `true` | Temporarily lease an output from MPD's `default` partition while playing local tracks. Set to `false` to use only outputs already assigned to the `rspc` partition. |
+| `music_directory` | `None` | Local path matching MPD's `music_directory`, used to open relative library paths when MPD is connected over TCP |
 
 Without an address rspc [looks for one itself](/rspc/guides/local-music/#connecting-to-mpd).
 
@@ -243,9 +242,8 @@ These come before what is in the config.
 | --- | --- |
 | `RSPC_MPD_ADDRESS` | Address or Unix socket of MPD |
 | `RSPC_MPD_PASSWORD` | Password for MPD |
-| `RSPC_MPD_OUTPUT` | Name of the MPD output that rspc should use |
-| `RSPC_SOLOIST_PATH` | Path to `soloist` |
-| `RSPC_SOLOIST_API_KEY` | Soloist API key, used instead of `~/.config/rspc/soloist-api-key` |
+| `RSPC_MPD_MUSIC_DIR` | Local path matching MPD's `music_directory` |
+| `RSPC_AUDIO_BACKEND` | Set to `null` for silent headless output (used in tests) |
 | `RSPC_STREAMING_PROXY`, `https_proxy`, `http_proxy` | An `http://` proxy for loading your library, playlists and searches from Spotify |
 
 The daemon reads them when it starts, so run `rspc stop` after you change them.

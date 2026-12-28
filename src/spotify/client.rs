@@ -2,10 +2,6 @@
 //! librespot session, HTTP pool, response limit, and rate-limit cooldown.
 use super::endpoints::SEARCH_URL;
 use super::protocol::collection::{PageRequest, PageResponse, WriteRequest};
-use super::protocol::playback_settings::{
-    Field, FieldValue, GetSettingsRequest, GetSettingsResponse, WriteUserSettingValueRequest,
-    field_value,
-};
 use super::request::ApiError;
 use crate::fields::Fields;
 use librespot_core::{SpotifyId, session::Session};
@@ -237,36 +233,6 @@ impl Client {
         Ok(SelectedListContent::parse_from_bytes(&bytes)?)
     }
 
-    /// How many seconds songs overlap on this Spotify account.
-    pub async fn crossfade(&self) -> Result<u8, ApiError> {
-        let bytes = self
-            .post(
-                "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/GetSettings",
-                "application/x-protobuf",
-                GetSettingsRequest {
-                    requested_setting_fields: vec![CROSSFADE, CROSSFADE_DURATION_MS],
-                    ..Default::default()
-                }
-                .write_to_bytes()?,
-            )
-            .await?;
-        crossfade_seconds(&GetSettingsResponse::parse_from_bytes(&bytes)?)
-            .ok_or_else(|| ApiError::unreachable("Spotify did not report its crossfade setting"))
-    }
-
-    /// Set how long songs overlap, for every player of this Spotify account
-    /// that follows its playback settings. Zero turns the overlap off and keeps
-    /// the length that is stored.
-    pub async fn set_crossfade(&self, seconds: u8) -> Result<(), ApiError> {
-        self.post(
-            "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/WriteUserSettingValue",
-            "application/x-protobuf",
-            crossfade_request(seconds).write_to_bytes()?,
-        )
-        .await?;
-        Ok(())
-    }
-
     /// Songs that Spotify would add to a playlist with these ones.
     pub async fn more_like(&self, songs: &[&str], count: usize) -> Result<Value, ApiError> {
         let body = json!({"trackIDs": songs, "trackSkipIDs": songs, "numResults": count});
@@ -409,50 +375,6 @@ impl Client {
             return Err(ApiError::from(status));
         }
         read_body(response, MAX_RESPONSE_BYTES).await
-    }
-}
-
-// Numbers from Spotify's own list of playback settings.
-const CROSSFADE: i32 = 10;
-const CROSSFADE_DURATION_MS: i32 = 11;
-
-fn crossfade_seconds(settings: &GetSettingsResponse) -> Option<u8> {
-    let value = |id| {
-        let field = settings.user_settings.iter().find(|field| field.id == id)?;
-        field.value.value.as_ref()
-    };
-    let Some(field_value::Value::BoolValue(enabled)) = value(CROSSFADE) else {
-        return None;
-    };
-    if !enabled {
-        return Some(0);
-    }
-    match value(CROSSFADE_DURATION_MS) {
-        Some(field_value::Value::IntValue(ms)) => u8::try_from(ms.saturating_add(999) / 1000).ok(),
-        _ => None,
-    }
-}
-
-fn crossfade_request(seconds: u8) -> WriteUserSettingValueRequest {
-    let field = |id, value| Field {
-        id,
-        value: Some(FieldValue {
-            value: Some(value),
-            ..Default::default()
-        })
-        .into(),
-        ..Default::default()
-    };
-    let mut user_settings = vec![field(CROSSFADE, field_value::Value::BoolValue(seconds > 0))];
-    if seconds > 0 {
-        user_settings.push(field(
-            CROSSFADE_DURATION_MS,
-            field_value::Value::IntValue(i32::from(seconds) * 1000),
-        ));
-    }
-    WriteUserSettingValueRequest {
-        user_settings,
-        ..Default::default()
     }
 }
 
@@ -631,41 +553,6 @@ mod tests {
         account.read(&first_page(FollowedArtists), &rules).await?;
         let found = account.read(&bach(), &rules).await?;
         anyhow::ensure!(!found.tracks.is_empty(), "search did not return tracks");
-        Ok(())
-    }
-
-    #[test]
-    fn crossfade_requests_use_spotify_s_field_numbers() {
-        assert_eq!(
-            crossfade_request(6).write_to_bytes().unwrap(),
-            [
-                10, 6, 8, 10, 18, 2, 16, 1, 10, 7, 8, 11, 18, 3, 24, 0xf0, 0x2e
-            ]
-        );
-        let mut settings = GetSettingsResponse::default();
-        assert_eq!(crossfade_seconds(&settings), None);
-        settings.user_settings = crossfade_request(6).user_settings;
-        assert_eq!(crossfade_seconds(&settings), Some(6));
-        settings.user_settings = crossfade_request(0).user_settings;
-        assert_eq!(crossfade_seconds(&settings), Some(0));
-        // "Off" is written as a value; a missing one would change nothing.
-        assert_eq!(
-            crossfade_request(0).write_to_bytes().unwrap(),
-            [10, 6, 8, 10, 18, 2, 16, 0]
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "changes the crossfade of the whole Spotify account to RSPC_TEST_CROSSFADE seconds"]
-    async fn live_crossfade() -> anyhow::Result<()> {
-        let seconds = std::env::var("RSPC_TEST_CROSSFADE")?.parse()?;
-        super::super::connection::enable();
-        let client = super::super::connection::current().await?;
-        client.set_crossfade(seconds).await?;
-        anyhow::ensure!(
-            client.crossfade().await? == seconds,
-            "the setting was not kept"
-        );
         Ok(())
     }
 }

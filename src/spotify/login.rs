@@ -18,34 +18,17 @@ pub fn cache() -> Result<Cache> {
     Ok(Cache::new(Some(path), None, None, None)?)
 }
 pub fn available() -> Result<bool> {
-    catalog_available()
-}
-pub fn audio_available() -> bool {
-    super::auth::available()
-}
-pub fn catalog_available() -> Result<bool> {
     if !cache_path().join("credentials.json").is_file() {
         return Ok(false);
     }
     Ok(cache()?.credentials().is_some())
 }
 pub(crate) fn cached_account() -> Option<String> {
-    let paired = super::auth::cached_username().ok()?;
-    let credentials = cache_path()
+    cache_path()
         .join("credentials.json")
         .is_file()
-        .then(|| cache().ok()?.credentials())
-        .flatten();
-    match credentials {
-        Some(credentials) => {
-            let username = credentials.username?;
-            paired
-                .as_deref()
-                .is_none_or(|paired| paired == username)
-                .then_some(username)
-        }
-        None => paired,
-    }
+        .then(|| cache().ok()?.credentials()?.username)
+        .flatten()
 }
 pub fn forget() -> Result<()> {
     match std::fs::remove_file(cache_path().join("credentials.json")) {

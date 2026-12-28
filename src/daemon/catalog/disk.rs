@@ -1,9 +1,9 @@
-//! Bound the catalog in memory and its pages on disk. Every page is rewritten
-//! when it is refreshed, so its modification time says when it was last useful.
-use super::{Catalog, replies::VERSIONS};
+//! Bound the catalog in memory and prune stale SQLite cache rows and accounts.
+use super::{Catalog, now};
 use anyhow::Result;
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -21,17 +21,18 @@ impl Catalog {
         self.tracks.lock().await.trim();
     }
 
-    /// Remove pages nobody has needed for a month, and caches of accounts that
-    /// are no longer used.
+    /// Prune expired SQLite cache entries, legacy flat files, artwork, and
+    /// abandoned account cache directories.
     pub async fn trim_cache(&self) {
         let Some(root) = self.replies.directory().cloned() else {
             return;
         };
+        let replies = Arc::clone(&self.replies);
         let _writing = self.replies.writing.lock().await;
         let result = tokio::task::spawn_blocking(move || {
-            let now = SystemTime::now();
-            trim_pages(&root, now, MAX_BYTES)?;
-            trim_accounts(&root, now)?;
+            replies.trim_db(now(), MAX_AGE.as_secs(), MAX_BYTES)?;
+            remove_legacy_json_pages(&root)?;
+            trim_accounts(&root, SystemTime::now())?;
             super::artwork::trim_cache(&root)?;
             remove_old_format(&root)
         })
@@ -60,35 +61,16 @@ fn entries(directory: &Path) -> Result<Vec<std::fs::DirEntry>> {
     }
 }
 
-fn trim_pages(root: &Path, now: SystemTime, max_bytes: u64) -> Result<()> {
-    let mut pages = Vec::new();
+/// Remove flat `.json` reply files left behind by pre-SQLite versions.
+fn remove_legacy_json_pages(root: &Path) -> Result<()> {
     for entry in entries(root)? {
-        let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
+        if (name.ends_with(".json") || (name.starts_with(".rspc-") && name.ends_with(".tmp")))
+            && entry.metadata().is_ok_and(|meta| meta.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
         }
-        let age = age(&metadata, now);
-        // A crash can leave the temporary half of an atomic write.
-        let abandoned = name.starts_with(".rspc-") && name.ends_with(".tmp") && age > DAY;
-        let page = name.ends_with(".json") && name != VERSIONS;
-        if abandoned || page && age > MAX_AGE {
-            std::fs::remove_file(path)?;
-        } else if page {
-            pages.push((age, metadata.len(), path));
-        }
-    }
-    let mut bytes: u64 = pages.iter().map(|(_, size, _)| size).sum();
-    pages.sort_unstable();
-    while bytes > max_bytes
-        && let Some((_, size, path)) = pages.pop()
-    {
-        std::fs::remove_file(path)?;
-        bytes -= size;
     }
     Ok(())
 }
@@ -101,8 +83,6 @@ fn trim_accounts(root: &Path, now: SystemTime) -> Result<()> {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // `account_directory` names directories after a random ID when no account
-        // was known. Only that daemon could ever read them again.
         let limit = if uuid::Uuid::parse_str(&name).is_ok() {
             DAY
         } else if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -121,7 +101,7 @@ fn trim_accounts(root: &Path, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-/// Versions up to 0.2.0 kept Spotify's replies in another form.
+/// Versions up to 0.2.0 kept Spotify's replies in `catalog-v2`.
 fn remove_old_format(root: &Path) -> Result<()> {
     let caches = root.parent().and_then(Path::parent);
     let Some(old) = caches.map(|caches| caches.join("catalog-v2")) else {
@@ -137,13 +117,6 @@ fn remove_old_format(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn file(path: &Path, bytes: usize, days: u32) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, vec![0; bytes]).unwrap();
-        let file = std::fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(SystemTime::now() - DAY * days - Duration::from_secs(60))
-            .unwrap();
-    }
     fn names(directory: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(directory)
             .unwrap()
@@ -151,41 +124,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    #[test]
-    fn disk_prune_keeps_versions_and_artwork() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, days) in [
-            ("a.json", 0),
-            ("b.json", 5),
-            ("c.json", 9),
-            ("old.json", 31),
-            (VERSIONS, 90),
-            (".rspc-1-x.tmp", 2),
-            (".rspc-2-y.tmp", 0),
-            ("artwork/cover.bin", 90),
-        ] {
-            file(&dir.path().join(name), 10, days);
-        }
-        trim_pages(dir.path(), SystemTime::now(), 1000).unwrap();
-        assert_eq!(
-            names(dir.path()),
-            [
-                ".rspc-2-y.tmp",
-                "a.json",
-                "artwork",
-                "b.json",
-                "c.json",
-                VERSIONS
-            ]
-        );
-        trim_pages(dir.path(), SystemTime::now(), 15).unwrap();
-        assert!(dir.path().join("a.json").exists());
-        assert!(!dir.path().join("b.json").exists());
-        assert!(!dir.path().join("c.json").exists());
-        assert!(dir.path().join("artwork/cover.bin").exists());
-        trim_pages(&dir.path().join("missing"), SystemTime::now(), 0).unwrap();
     }
 
     #[test]

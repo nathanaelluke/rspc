@@ -32,14 +32,6 @@ enum Action {
         #[arg(long)]
         downloads: Option<String>,
     },
-    /// Refresh Nix's checksums from Spotify's official archives.
-    UpdateSoloist {
-        #[arg(long)]
-        write: bool,
-        /// Fail if the pinned archives differ from the current ones.
-        #[arg(long, conflicts_with = "write")]
-        check: bool,
-    },
 }
 
 fn main() -> Result<()> {
@@ -62,10 +54,6 @@ fn main() -> Result<()> {
             downloads.as_deref(),
             &output,
         )?,
-        Action::UpdateSoloist { write, check } => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(xtask::soloist::update(&root, write, check))?,
     }
     Ok(())
 }

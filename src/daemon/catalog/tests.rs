@@ -1,10 +1,6 @@
 //! Tests of the catalog as a whole. Replies come from the disk cache, because
 //! nothing here is signed in.
-use super::{
-    find::prefer_local_tracks,
-    replies::{Reply, VERSIONS},
-    *,
-};
+use super::{find::prefer_local_tracks, replies::Reply, *};
 use crate::{
     daemon::{engine::Engine, protocol},
     model::ArtistRef,
@@ -407,7 +403,7 @@ async fn stale_reply_ignored_after_cache_clear() {
     clearing.await.unwrap();
     assert_eq!(catalog.tracks.lock().await.len(), 0);
     assert!(catalog.views.albums.lock().await.is_empty());
-    assert!(!catalog.replies.file(&key).exists());
+    assert!(!catalog.replies.has_persisted(&key));
 }
 
 #[tokio::test]
@@ -699,7 +695,7 @@ async fn clearing_the_cache_keeps_the_versions() {
     catalog.forget(&liked).await.unwrap();
     catalog.invalidate().await;
     let directory = catalog.replies.directory().unwrap().clone();
-    assert!(directory.join(VERSIONS).exists());
+    assert!(directory.join("catalog.db").exists());
     let restarted = Replies::new(Some(directory));
     assert_eq!(restarted.version(&liked), 1);
 }

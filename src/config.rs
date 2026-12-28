@@ -110,31 +110,14 @@ impl From<&SpotifySettings> for PlayerSettings {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
-/// How to reach the MPD server that plays local music.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// How to reach the optional MPD server for local library browsing and playlists.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MpdSettings {
     pub address: Option<String>,
     pub password: Option<String>,
-    pub output: Option<String>,
-    /// Allow leasing an output from MPD's `default` partition while playing local tracks.
-    /// Set to `false` if MPD already assigns a dedicated output to the `rspc` partition.
-    #[serde(default = "default_true")]
-    pub takeover_output: bool,
-}
-impl Default for MpdSettings {
-    fn default() -> Self {
-        Self {
-            address: None,
-            password: None,
-            output: None,
-            takeover_output: true,
-        }
-    }
+    /// Root directory of MPD's local music files (auto-detected over Unix sockets).
+    pub music_directory: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -382,7 +365,6 @@ mod tests {
         );
         assert_eq!(chosen.mpd.address.as_deref(), Some("~/mpd.sock"));
         assert_eq!(chosen.mpd.password, None);
-        assert_eq!(chosen.mpd.output.as_deref(), Some("Speakers"));
         assert_eq!((chosen.gx.songs, chosen.gx.listening_history), (12, false));
         let blank = read("(spotify:(device_name:\" \",cache_size_mb:0))").player;
         assert_eq!(

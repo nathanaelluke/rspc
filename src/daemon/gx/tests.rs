@@ -572,27 +572,6 @@ async fn a_song_chosen_after_a_failure_is_not_restarted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn interrupted_song_is_resumed_once() {
-    let f = Fixture::started().await;
-    let current = f.current().await.unwrap();
-    f.send(&["pause", "1"]).await;
-    f.engine.gx.song_interrupted(current, 90_000);
-    f.engine.gx.song_failed(Some(current));
-    f.until("the same song", async |f: &Fixture| {
-        let playback = f.engine.playback().await;
-        playback.playing && playback.position_ms >= 90_000
-    })
-    .await;
-    assert_eq!(f.current().await, Some(current));
-    f.engine.gx.song_interrupted(current, 95_000);
-    f.engine.gx.song_failed(Some(current));
-    f.until("another song", async |f: &Fixture| {
-        f.current().await != Some(current)
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn history_import_rebuilds_the_map_once() {
     let f = Fixture::new().await;
     let mapped = async |maps: u64| {

@@ -1,4 +1,4 @@
-{ lib, stdenv, rustPlatform, pkg-config, openssl, makeWrapper, soloist, mpd, git }:
+{ lib, stdenv, rustPlatform, pkg-config, openssl, alsa-lib, mpd, git }:
 rustPlatform.buildRustPackage {
   pname = "rspc";
   version = (builtins.fromTOML (builtins.readFile ../../Cargo.toml)).workspace.package.version;
@@ -8,18 +8,19 @@ rustPlatform.buildRustPackage {
       ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol ../../crates
       ../../config ../../assets ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
-      ../../packaging/aur ../../packaging/soloist-sources.json ../../packaging/rspc.service
+      ../../packaging/aur ../../packaging/rspc.service
       ../../packaging/homebrew
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
-  nativeBuildInputs = [pkg-config makeWrapper];
-  buildInputs = [openssl];
+  nativeBuildInputs = [pkg-config];
+  buildInputs = [openssl] ++ lib.optionals stdenv.isLinux [alsa-lib];
   nativeCheckInputs = [mpd git];
   cargoBuildFlags = ["-p" "rspc"];
   cargoTestFlags = ["--workspace"];
   preCheck = ''
     export RUST_TEST_THREADS=1
+    export RSPC_AUDIO_BACKEND=null
     export RSPC_TEST_BINARY="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/rspc"
   '';
   installPhase = ''
@@ -27,16 +28,11 @@ rustPlatform.buildRustPackage {
     bash ./scripts/install.sh --prefix "$out" --build-dir "target/${stdenv.hostPlatform.rust.rustcTarget}/release"
     runHook postInstall
   '';
-  postFixup = ''
-    wrapProgram "$out/bin/rspc" --set-default RSPC_SOLOIST_PATH "${soloist}/bin/soloist"
-  '';
   meta = {
     description = "Terminal music player for Spotify, local files and streams";
     homepage = "https://github.com/nathanaelluke/rspc";
     license = with lib.licenses; [mit bsd3];
     mainProgram = "rspc";
-    platforms = soloist.meta.platforms;
-    # The runtime closure includes Spotify's nonredistributable player.
-    hydraPlatforms = [];
+    platforms = lib.platforms.unix;
   };
 }

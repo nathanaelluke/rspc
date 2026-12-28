@@ -1,6 +1,5 @@
-//! MPD library reads and an isolated single-track player for the shared queue.
+//! Read-only MPD library browser and playlist adapter for the shared queue.
 mod library;
-mod player;
 mod playlists;
 mod wire;
 
@@ -10,13 +9,11 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub use library::Library;
-pub use player::Player;
 #[cfg(test)]
 pub use wire::tracks;
 
 const ROOT: &str = "Local Files";
 pub const PLAYLISTS: &str = "Local Playlists/";
-const PARTITION: &str = "rspc";
 /// Large enough to list several hundred thousand songs.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const DEFAULT_BINARY_LIMIT: usize = 8192;
@@ -27,32 +24,26 @@ pub(super) const MAX_ARTWORK_CHUNK: usize = 1024 * 1024;
 pub struct Settings {
     pub address: String,
     password: Option<String>,
-    /// Name of the output to use. Only set in rspc's own config.
     #[serde(skip)]
-    output: Option<String>,
-    /// Whether rspc may lease an output from MPD's `default` partition.
-    #[serde(skip)]
-    takeover_output: bool,
+    pub music_directory: Option<PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             address: "127.0.0.1:6600".into(),
             password: None,
-            output: None,
-            takeover_output: true,
+            music_directory: None,
         }
     }
 }
 impl Settings {
-    /// No server, until `Library::configure` was called.
     fn none() -> Self {
         Self {
             address: String::new(),
             ..Self::default()
         }
     }
-    /// The environment comes first, then rspc's own config, then rmpc's.
+    /// Precedence: environment variables, rspc config, fallback rmpc config.
     fn discover(config: &MpdSettings, config_file: Option<&Path>) -> Self {
         let file = config_file
             .map(Path::to_path_buf)
@@ -71,8 +62,7 @@ impl Settings {
         value.apply(&MpdSettings {
             address: std::env::var("RSPC_MPD_ADDRESS").ok(),
             password: std::env::var("RSPC_MPD_PASSWORD").ok(),
-            output: std::env::var("RSPC_MPD_OUTPUT").ok(),
-            takeover_output: value.takeover_output,
+            music_directory: std::env::var("RSPC_MPD_MUSIC_DIR").ok(),
         });
         if let Some(path) = value.address.strip_prefix("~/")
             && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
@@ -88,17 +78,22 @@ impl Settings {
         if let Some(address) = &chosen.address
             && *address != self.address
         {
-            // A password from a lower-priority source belongs to its server.
             self.password = None;
             self.address.clone_from(address);
         }
         if chosen.password.is_some() {
             self.password.clone_from(&chosen.password);
         }
-        if chosen.output.is_some() {
-            self.output.clone_from(&chosen.output);
+        if let Some(dir) = &chosen.music_directory {
+            let expanded = if let Some(rest) = dir.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+            {
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(dir)
+            };
+            self.music_directory = Some(expanded);
         }
-        self.takeover_output = chosen.takeover_output;
     }
 }
 pub fn quote(text: &str) -> Result<String> {
@@ -110,8 +105,6 @@ pub fn quote(text: &str) -> Result<String> {
 }
 fn playlist_uri(uri: &str) -> String {
     let file = uri.strip_prefix("mpd:").unwrap_or(uri);
-    // playlistadd treats bare absolute paths as database directories.
-    // MPD reads the path after file:// literally, without percent-decoding.
     if file.starts_with('/') {
         format!("file://{file}")
     } else {

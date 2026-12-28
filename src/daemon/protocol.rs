@@ -176,9 +176,6 @@ impl ClientState {
 
             Command::Identity => return Ok(extensions::identity(engine)),
             Command::Diagnostics => return Ok(engine.diagnostics().await),
-            Command::Pair => return extensions::pair(engine).await,
-            Command::Login => return engine.login_spotify().await,
-            Command::CheckSpotify => return extensions::check_spotify(engine).await,
             Command::ArtistAlbums => return extensions::artist_albums(engine, args).await,
             Command::SelectionInfo => return extensions::selection_info(engine, args).await,
             Command::LibraryAdd => {

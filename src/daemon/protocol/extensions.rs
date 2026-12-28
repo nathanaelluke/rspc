@@ -3,9 +3,9 @@ use super::{arg, reply::json};
 use crate::{
     daemon::{Subsystem, catalog::SelectionKind, command_error::CommandError, engine::Engine},
     fields::Fields,
-    spotify::{CollectionEdit, connection},
+    spotify::CollectionEdit,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 
 /// The launcher compares the version, because a daemon keeps running during an
 /// upgrade.
@@ -15,23 +15,6 @@ pub fn identity(engine: &Engine) -> String {
     reply.add("version", env!("CARGO_PKG_VERSION"));
     reply.add("demo", u8::from(engine.catalog.account.is_demo()));
     reply.into_text()
-}
-
-pub async fn pair(engine: &Engine) -> Result<String> {
-    engine.prepare_audio().await?;
-    let device = engine.catalog.settings.lock().player.device_name.clone();
-    let mut reply = Fields::default();
-    reply.add("device", device);
-    Ok(reply.into_text())
-}
-
-pub async fn check_spotify(engine: &Engine) -> Result<String> {
-    ensure!(
-        !engine.catalog.account.is_demo(),
-        "The demo has no Spotify login"
-    );
-    connection::check_pairing().await?;
-    Ok(format!("catalog_auth: {}\n", connection::description()))
 }
 
 pub async fn artist_albums(engine: &Engine, args: &[String]) -> Result<String> {

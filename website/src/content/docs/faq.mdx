@@ -5,27 +5,23 @@ description: Frequently asked questions about rspc
 
 ### Do I need Spotify Premium?
 
-Yes, and your own [Soloist API key](/rspc/spotify-setup/). You can [try the demo](/rspc/try-without-an-account/) or play [local music](/rspc/guides/local-music/) without it.
+Yes, for Spotify playback. You can [try the demo](/rspc/try-without-an-account/) or play [local music](/rspc/guides/local-music/) without a Spotify account.
 
 ### Do I need MPD?
 
-Not for Spotify. You need MPD `0.24` or newer for [local files, radio streams](/rspc/guides/local-music/) and [YouTube](/rspc/guides/youtube/).
+Not for Spotify or direct file/stream paths. You only need MPD `0.24` or newer if you want to browse your local music library and `Local Playlists/` or use [`rspc --local`](/rspc/guides/local-music/#without-spotify).
 
 ### Which platforms are supported?
 
-Linux and Apple Silicon macOS — see [Installation](/rspc/installation/) for details.
-
-### Why did Spotify playback stop working after a few months?
-
-Your Soloist build has probably expired. [Update Soloist](/rspc/spotify-setup/#soloist-versions), and see [Troubleshooting](/rspc/guides/troubleshooting/) if that does not help.
+Linux (`x86-64` and `AArch64`) and Apple Silicon macOS 13+ — see [Installation](/rspc/installation/) for details.
 
 ### Where does rspc keep its files?
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/rspc` | `config.ron`, `themes/` and the Soloist API key |
-| `~/.local/state/rspc` | Player login, queue, listening history and logs |
-| `~/.cache/rspc` | Catalog login and caches |
+| `~/.config/rspc` | `config.ron` and `themes/` |
+| `~/.local/state/rspc` | Queue, GX session, listening history and logs |
+| `~/.cache/rspc` | Saved Spotify login, SQLite catalog cache (`catalog.db`) and cover art |
 
 `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME` are respected.
 

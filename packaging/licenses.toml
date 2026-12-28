@@ -38,6 +38,12 @@ license = "MIT"
 path = "LICENSE-MIT"
 checksum = "8f8dbb74f833dc8a2619fd1e86be60b06791c706e1be9e1b559ae715bbbc4551"
 
+[librespot-audio.clarify]
+license = "MIT"
+[[librespot-audio.clarify.git]]
+path = "LICENSE"
+checksum = "b6e979ad38c429c5811e9eb6930040a984619786f55ebc60660db05df5325ed6"
+
 [librespot-core.clarify]
 license = "MIT"
 [[librespot-core.clarify.git]]
@@ -53,6 +59,12 @@ checksum = "b6e979ad38c429c5811e9eb6930040a984619786f55ebc60660db05df5325ed6"
 [librespot-oauth.clarify]
 license = "MIT"
 [[librespot-oauth.clarify.git]]
+path = "LICENSE"
+checksum = "b6e979ad38c429c5811e9eb6930040a984619786f55ebc60660db05df5325ed6"
+
+[librespot-playback.clarify]
+license = "MIT"
+[[librespot-playback.clarify.git]]
 path = "LICENSE"
 checksum = "b6e979ad38c429c5811e9eb6930040a984619786f55ebc60660db05df5325ed6"
 

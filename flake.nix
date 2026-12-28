@@ -4,18 +4,13 @@
   outputs = {self, nixpkgs, ...}: let
     systems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
     forAllSystems = nixpkgs.lib.genAttrs systems;
-    packagesFor = system: import nixpkgs {
-      inherit system;
-      # Only Spotify's player is nonfree. Other packages retain normal checks.
-      config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "soloist";
-    };
+    packagesFor = system: import nixpkgs {inherit system;};
   in {
     packages = forAllSystems (system: let
       pkgs = packagesFor system;
-      soloist = pkgs.callPackage ./packaging/nix/soloist.nix {};
-      rspc = pkgs.callPackage ./packaging/nix/package.nix {inherit soloist;};
+      rspc = pkgs.callPackage ./packaging/nix/package.nix {};
       mpd = pkgs.mpd;
-    in {inherit rspc soloist mpd; default = rspc;});
+    in {inherit rspc mpd; default = rspc;});
     apps = forAllSystems (system: {
       default = {
         type = "app";
@@ -25,7 +20,7 @@
     devShells = forAllSystems (system: let pkgs = packagesFor system; in {
       default = pkgs.mkShell {
         packages = with pkgs; [cargo rustc clippy rustfmt pkg-config mpd git cargo-about];
-        buildInputs = [pkgs.openssl];
+        buildInputs = [pkgs.openssl] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
       };
     });
     formatter = forAllSystems (system: (packagesFor system).alejandra);

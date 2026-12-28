@@ -1,17 +1,19 @@
-//! Serialized Spotify reply cache (memory and disk).
+//! SQLite-backed Spotify reply cache with an in-memory LRU layer.
 use super::{background, now};
 use crate::{
     config::PlaylistExclusions,
     hash::sha256,
-    paths::write_private_file_atomic,
+    paths::ensure_private_dir,
     spotify::reads::{Read, Resource},
 };
 use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::{RawValue, to_raw_value};
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,24 +23,22 @@ use tokio::sync::Mutex;
 
 const MAX_REPLIES: usize = 2048;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Replies with single songs to keep. The songs are also in `Catalog::tracks`,
-/// so this only has to cover requests made at the same time.
+/// Replies with single songs to keep. Songs are also in `Catalog::tracks`,
+/// so this only covers concurrent lookups.
 const MAX_SONG_REPLIES: usize = 8;
-/// How often each resource was edited, which is part of the keys.
-pub(super) const VERSIONS: &str = "versions.json";
+const DB_FILE: &str = "catalog.db";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub(super) struct Key {
     resource: Resource,
     offset: usize,
     version: u64,
-    /// These decide which playlists Spotify's list of playlists contains.
     exclusions: Option<PlaylistExclusions>,
 }
 impl Key {
-    fn file_name(&self) -> String {
-        let text = serde_json::to_vec(self).expect("a cache key is plain data");
-        format!("{}.json", sha256(&text))
+    fn db_key(&self) -> String {
+        let text = serde_json::to_vec(self).expect("cache key is plain data");
+        sha256(&text)
     }
 }
 
@@ -60,7 +60,6 @@ impl Reply {
     pub(super) fn age(&self) -> u64 {
         now().saturating_sub(self.fetched)
     }
-    /// The same reply, marked as outdated.
     fn expired(&self) -> Self {
         Self {
             fetched: 0,
@@ -75,7 +74,6 @@ impl Reply {
 #[derive(Default)]
 struct Memory {
     replies: HashMap<Key, (Arc<Reply>, u64)>,
-    /// Keys of the replies with single songs, oldest first.
     songs: VecDeque<Key>,
     bytes: usize,
     clock: u64,
@@ -102,8 +100,6 @@ impl Memory {
         self.bytes += reply.size();
         self.replies.insert(key, (reply, used));
     }
-    /// Drop several at once, so that a large library does not sort the replies
-    /// for each new one.
     fn make_room(&mut self, needed: usize) {
         let target_bytes = (MAX_BYTES / 8 * 7).min(MAX_BYTES.saturating_sub(needed));
         let mut oldest: Vec<_> = self
@@ -128,31 +124,74 @@ impl Memory {
     }
 }
 
+fn open_db(directory: &Path) -> Result<Connection> {
+    ensure_private_dir(directory)?;
+    let path = directory.join(DB_FILE);
+    let conn = Connection::open(&path)?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS replies (
+             key TEXT PRIMARY KEY,
+             fetched INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             payload BLOB NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_replies_updated ON replies(updated_at);
+         CREATE TABLE IF NOT EXISTS versions (
+             resource TEXT PRIMARY KEY,
+             version INTEGER NOT NULL
+         );",
+    )?;
+    Ok(conn)
+}
+
+fn load_versions(directory: &Path) -> HashMap<Resource, u64> {
+    let path = directory.join(DB_FILE);
+    if !path.is_file() {
+        return HashMap::new();
+    }
+    let Ok(conn) = open_db(directory) else {
+        return HashMap::new();
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT resource, version FROM versions") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) else {
+        return HashMap::new();
+    };
+    rows.flatten()
+        .filter_map(|(raw, ver)| {
+            let resource: Resource = serde_json::from_str(&raw).ok()?;
+            Some((resource, u64::try_from(ver).ok()?))
+        })
+        .collect()
+}
+
 pub(super) struct Replies {
     memory: Mutex<Memory>,
-    /// The demo has no files.
+    /// Unset in demo mode.
     directory: Option<PathBuf>,
-    /// Held while files change.
+    /// Serializes disk writes and cache clears.
     pub(super) writing: Mutex<()>,
+    db: Arc<parking_lot::Mutex<Option<Connection>>>,
     versions: parking_lot::Mutex<HashMap<Resource, u64>>,
-    /// Timestamp at which each resource was marked expired after a failed edit,
-    /// so replies loaded back from disk are treated as outdated too.
     expired_at: parking_lot::Mutex<HashMap<Resource, u64>>,
-    /// How often everything was dropped.
     generation: AtomicU64,
 }
 impl Replies {
     pub(super) fn new(directory: Option<PathBuf>) -> Self {
-        let versions: Vec<(Resource, u64)> = directory
-            .as_ref()
-            .and_then(|directory| std::fs::read(directory.join(VERSIONS)).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let versions = directory.as_deref().map(load_versions).unwrap_or_default();
         Self {
             memory: Default::default(),
             directory,
             writing: Mutex::new(()),
-            versions: parking_lot::Mutex::new(versions.into_iter().collect()),
+            db: Arc::new(parking_lot::Mutex::new(None)),
+            versions: parking_lot::Mutex::new(versions),
             expired_at: Default::default(),
             generation: AtomicU64::new(0),
         }
@@ -181,6 +220,7 @@ impl Replies {
             .get(key)
             .map(|(reply, _)| Arc::clone(reply))
     }
+
     pub(super) async fn get(&self, key: &Key) -> Option<Arc<Reply>> {
         let generation = self.generation();
         {
@@ -193,9 +233,34 @@ impl Replies {
                 return Some(reply);
             }
         }
-        let file = self.directory.as_ref()?.join(key.file_name());
-        let bytes = tokio::fs::read(file).await.ok()?;
-        let mut reply: Reply = serde_json::from_slice(&bytes).ok()?;
+        let directory = self.directory.clone()?;
+        let db = Arc::clone(&self.db);
+        let db_key = key.db_key();
+        let row = tokio::task::spawn_blocking(move || -> Option<(u64, Vec<u8>)> {
+            if !directory.join(DB_FILE).is_file() {
+                return None;
+            }
+            let mut guard = db.lock();
+            if guard.is_none() {
+                *guard = open_db(&directory).ok();
+            }
+            let conn = guard.as_ref()?;
+            conn.query_row(
+                "SELECT fetched, payload FROM replies WHERE key = ?1",
+                params![db_key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .ok()?
+            .and_then(|(fetched, payload)| Some((u64::try_from(fetched).ok()?, payload)))
+        })
+        .await
+        .ok()??;
+        let value: Box<RawValue> = serde_json::from_slice(&row.1).ok()?;
+        let mut reply = Reply {
+            fetched: row.0,
+            value,
+        };
         if self
             .expired_at
             .lock()
@@ -206,14 +271,13 @@ impl Replies {
         }
         let reply = Arc::new(reply);
         let mut memory = self.memory.lock().await;
-        // Everything may have been dropped while this file was read.
         if generation == self.generation() {
             memory.insert(key.clone(), Arc::clone(&reply));
         }
         Some(reply)
     }
-    /// Keep a reply that was requested in this generation. Returns whether it is
-    /// different from the last one, or `None` if it came too late.
+
+    /// Store a reply for this generation. Returns `None` if invalidated while in flight.
     pub(super) async fn insert(
         self: &Arc<Self>,
         generation: u64,
@@ -226,7 +290,6 @@ impl Replies {
         }
         let change = match memory.replies.get(key) {
             None => Change::New,
-            // Equal values are always serialized the same way.
             Some((old, _)) if old.value.get() == reply.value.get() => Change::Same,
             Some(_) => Change::Different,
         };
@@ -242,8 +305,9 @@ impl Replies {
         });
         Some(change)
     }
+
     pub(super) async fn save(&self, key: &Key, generation: u64, reply: Arc<Reply>) -> Result<()> {
-        let Some(directory) = &self.directory else {
+        let Some(directory) = self.directory.clone() else {
             return Ok(());
         };
         let _writing = self.writing.lock().await;
@@ -258,18 +322,30 @@ impl Replies {
         {
             return Ok(());
         }
-        let file = directory.join(key.file_name());
-        tokio::task::spawn_blocking(move || {
-            write_private_file_atomic(&file, &serde_json::to_vec(reply.as_ref())?)
+        let db = Arc::clone(&self.db);
+        let db_key = key.db_key();
+        let fetched = i64::try_from(reply.fetched).unwrap_or(i64::MAX);
+        let updated = i64::try_from(now()).unwrap_or(i64::MAX);
+        let payload = reply.value.get().as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut guard = db.lock();
+            if guard.is_none() {
+                *guard = Some(open_db(&directory)?);
+            }
+            let conn = guard.as_ref().expect("opened above");
+            conn.execute(
+                "INSERT OR REPLACE INTO replies (key, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![db_key, fetched, updated, payload],
+            )?;
+            Ok(())
         })
         .await?
     }
 
-    /// Never use the present replies about this resource again.
     pub(super) fn outdate(&self, resource: &Resource) {
         *self.versions.lock().entry(resource.clone()).or_default() += 1;
     }
-    /// Remember that a resource is outdated after a restart, and free its memory.
+
     pub(super) async fn drop_outdated(&self, resource: &Resource) -> Result<()> {
         let mut memory = self.memory.lock().await;
         let outdated = memory
@@ -283,8 +359,7 @@ impl Replies {
         let _writing = self.writing.lock().await;
         self.save_versions().await
     }
-    /// Request the replies about a resource again, but keep the old ones until
-    /// then.
+
     pub(super) async fn expire(&self, resource: &Resource) {
         self.expired_at.lock().insert(resource.clone(), now());
         for (key, (reply, _)) in &mut self.memory.lock().await.replies {
@@ -293,33 +368,117 @@ impl Replies {
             }
         }
     }
+
     pub(super) async fn clear(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.expired_at.lock().clear();
         *self.memory.lock().await = Memory::default();
-        let Some(directory) = &self.directory else {
+        let Some(directory) = self.directory.clone() else {
             return;
         };
         let _writing = self.writing.lock().await;
-        match tokio::fs::remove_dir_all(directory).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                log::warn!("clearing the catalog cache: {error}");
+        let db = Arc::clone(&self.db);
+        let artwork = directory.join("artwork");
+        let _ = tokio::fs::remove_dir_all(artwork).await;
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            if !directory.join(DB_FILE).is_file() {
+                return Ok(());
             }
-            _ => {}
+            let mut guard = db.lock();
+            if guard.is_none() {
+                *guard = Some(open_db(&directory)?);
+            }
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM replies", [])?;
+            }
+            Ok(())
+        })
+        .await;
+        if let Ok(Err(error)) = result {
+            log::warn!("clearing the catalog cache: {error}");
         }
-        // If the versions started again from zero, old files could match.
         if let Err(error) = self.save_versions().await {
             log::warn!("saving the catalog versions: {error:#}");
         }
     }
-    /// Callers hold `writing`, so that older versions never replace newer ones.
-    async fn save_versions(&self) -> Result<()> {
+
+    /// Prune expired rows and enforce the total byte budget inside SQLite.
+    pub(super) fn trim_db(&self, now_secs: u64, max_age_secs: u64, max_bytes: u64) -> Result<()> {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(&self.versions.lock().iter().collect::<Vec<_>>())?;
-        let file = directory.join(VERSIONS);
-        tokio::task::spawn_blocking(move || write_private_file_atomic(&file, &bytes)).await?
+        if !directory.join(DB_FILE).is_file() {
+            return Ok(());
+        }
+        let mut guard = self.db.lock();
+        if guard.is_none() {
+            *guard = Some(open_db(directory)?);
+        }
+        let Some(conn) = guard.as_ref() else {
+            return Ok(());
+        };
+        let cutoff = i64::try_from(now_secs.saturating_sub(max_age_secs)).unwrap_or(0);
+        conn.execute("DELETE FROM replies WHERE updated_at < ?1", params![cutoff])?;
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM replies",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut total = u64::try_from(total).unwrap_or(0);
+        if total > max_bytes {
+            let mut stmt =
+                conn.prepare("SELECT key, LENGTH(payload) FROM replies ORDER BY updated_at ASC")?;
+            let rows: Vec<(String, u64)> = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .flatten()
+                .map(|(k, s)| (k, u64::try_from(s).unwrap_or(0)))
+                .collect();
+            drop(stmt);
+            let tx = conn.unchecked_transaction()?;
+            for (key, size) in rows {
+                if total <= max_bytes {
+                    break;
+                }
+                tx.execute("DELETE FROM replies WHERE key = ?1", params![key])?;
+                total = total.saturating_sub(size);
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    async fn save_versions(&self) -> Result<()> {
+        let Some(directory) = self.directory.clone() else {
+            return Ok(());
+        };
+        let snapshot: Vec<(String, i64)> = self
+            .versions
+            .lock()
+            .iter()
+            .filter_map(|(res, &ver)| {
+                Some((serde_json::to_string(res).ok()?, i64::try_from(ver).ok()?))
+            })
+            .collect();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut guard = db.lock();
+            if guard.is_none() {
+                *guard = Some(open_db(&directory)?);
+            }
+            let conn = guard.as_ref().expect("opened above");
+            let tx = conn.unchecked_transaction()?;
+            for (resource, version) in snapshot {
+                tx.execute(
+                    "INSERT OR REPLACE INTO versions (resource, version) VALUES (?1, ?2)",
+                    params![resource, version],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
     }
 }
 
@@ -330,28 +489,58 @@ pub(super) enum Change {
     Different,
 }
 
-/// Whether a reply has to be requested again before it is used once more.
 pub(super) fn is_outdated(reply: &Reply, resource: &Resource) -> bool {
     reply.age() > background::max_age(resource)
 }
 
 #[cfg(test)]
 impl Replies {
-    /// Put a reply where an earlier session would have left it.
     pub(super) fn seed<R: Read>(&self, read: &R, exclusions: &PlaylistExclusions, reply: &Reply) {
-        let file = self
-            .directory
-            .as_ref()
-            .unwrap()
-            .join(self.key(read, exclusions).file_name());
-        write_private_file_atomic(&file, &serde_json::to_vec(reply).unwrap()).unwrap();
+        let directory = self.directory.as_ref().unwrap();
+        let mut guard = self.db.lock();
+        if guard.is_none() {
+            *guard = Some(open_db(directory).unwrap());
+        }
+        let conn = guard.as_ref().unwrap();
+        let key = self.key(read, exclusions).db_key();
+        let fetched = i64::try_from(reply.fetched).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT OR REPLACE INTO replies (key, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4)",
+            params![key, fetched, fetched, reply.value.get().as_bytes()],
+        )
+        .unwrap();
     }
-    pub(super) fn file(&self, key: &Key) -> PathBuf {
-        self.directory.as_ref().unwrap().join(key.file_name())
+
+    pub(super) fn has_persisted(&self, key: &Key) -> bool {
+        let Some(directory) = &self.directory else {
+            return false;
+        };
+        if !directory.join(DB_FILE).is_file() {
+            return false;
+        }
+        let mut guard = self.db.lock();
+        if guard.is_none() {
+            *guard = open_db(directory).ok();
+        }
+        let Some(conn) = guard.as_ref() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM replies WHERE key = ?1",
+            params![key.db_key()],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
     }
+
     pub(super) async fn forget_memory(&self) {
         *self.memory.lock().await = Memory::default();
+        *self.db.lock() = None;
     }
+
     pub(super) fn version(&self, resource: &Resource) -> u64 {
         self.versions.lock().get(resource).copied().unwrap_or(0)
     }
@@ -443,7 +632,6 @@ mod tests {
         }
         assert_eq!(memory.replies.len(), MAX_SONG_REPLIES + 1);
         assert!(memory.replies.contains_key(&liked));
-        // Reading one again keeps it, without counting it twice.
         let first = memory.songs[0].clone();
         let entry = Arc::clone(&memory.replies[&first].0);
         memory.insert(first.clone(), entry);
@@ -478,9 +666,37 @@ mod tests {
     }
 
     #[test]
-    fn file_names_stay_the_same_between_versions_of_rspc() {
-        let key = key(Resource::Songs(SongList::Playlist("mix".into())), 100);
-        let name = "237aab71e03ab948049a32a35b42900abefc92f7d87e9bd98a39d4ec47317d9b.json";
-        assert_eq!(key.file_name(), name);
+    fn sqlite_keys_stay_stable_and_trim_enforces_age_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = Replies::new(Some(dir.path().to_path_buf()));
+        let k = key(Resource::Songs(SongList::Playlist("mix".into())), 100);
+        assert_eq!(
+            k.db_key(),
+            "237aab71e03ab948049a32a35b42900abefc92f7d87e9bd98a39d4ec47317d9b"
+        );
+        let conn = open_db(dir.path()).unwrap();
+        for (id, age_days, payload) in [
+            ("fresh", 0_u64, "aaaaaaaaaa"),
+            ("mid", 5, "bbbbbbbbbb"),
+            ("old", 31, "cccccccccc"),
+        ] {
+            let ts = now().saturating_sub(age_days * 86_400) as i64;
+            conn.execute(
+                "INSERT INTO replies (key, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![id, ts, ts, payload.as_bytes()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        replies.trim_db(now(), 30 * 86_400, 15).unwrap();
+        let conn = open_db(dir.path()).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT key FROM replies ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(keys, ["fresh"]);
     }
 }

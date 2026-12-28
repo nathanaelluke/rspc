@@ -3,9 +3,9 @@ title: Installation
 description: How to install rspc on Linux and Apple Silicon macOS
 ---
 
-import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
+import { Tabs, TabItem, Steps } from "@astrojs/starlight/components";
 
-rspc runs on Linux (`x86-64` and `AArch64`) and on Apple Silicon Macs with macOS 13 or newer. There is no Windows version and WSL is not tested. Spotify playback does not work on Intel Macs.
+rspc runs on Linux (`x86-64` and `AArch64`) and on Apple Silicon Macs with macOS 13 or newer. There is no Windows version and WSL is not tested.
 
 These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`. If your package manager or the latest download still provides an older version, you can build `main` from source or use the Nix flake.
 
@@ -14,8 +14,8 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
 <Steps>
 
 1. Install rspc using one of the [methods below](#installation-methods).
-2. Install and start [MPD](https://www.musicpd.org/) `0.24` or newer if you want to play local files, radio streams or audio from YouTube. You can skip this if you only use Spotify.
-3. Run `rspc`. It asks for what it needs to connect to Spotify, see [Spotify setup](/rspc/spotify-setup/). Press `Enter` at the prompt if you only want local music.
+2. Optionally install and start [MPD](https://www.musicpd.org/) `0.24` or newer if you want to browse a local music library and `Local Playlists/`. You can skip this if you only use Spotify or pass direct file/stream paths.
+3. Run `rspc`. It opens your browser to sign in to Spotify, see [Spotify setup](/rspc/spotify-setup/).
 
 </Steps>
 
@@ -23,7 +23,7 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
 
 <Tabs>
     <TabItem label="Homebrew">
-        This installs rspc together with Soloist:
+        Install the self-contained `rspc` binary:
 
         ```sh
         brew install --cask nathanaelluke/tap/rspc
@@ -46,7 +46,7 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
         ```
     </TabItem>
     <TabItem label="Nix">
-        The flake builds `rspc` together with Soloist:
+        Build and install `rspc` directly from the flake:
 
         ```sh
         nix profile add github:nathanaelluke/rspc#rspc
@@ -75,14 +75,13 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
 
         Unpack the archive and put `rspc` on your `PATH`, for example in `~/.local/bin`.
 
-        You also need:
+        Runtime requirements:
 
         - On macOS, OpenSSL 3 from Homebrew (`openssl@3`)
-        - On Linux, `glibc` 2.35 or newer for `x86-64` and 2.39 or newer for `AArch64`
-        - [Soloist](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates) on your `PATH`. It is available as the `spotify-soloist` Homebrew cask and as `spotify-soloist-bin` on the AUR. If you keep it somewhere else, set `RSPC_SOLOIST_PATH`.
+        - On Linux, `glibc` 2.35 or newer (`x86-64`) or 2.39 or newer (`AArch64`) and ALSA (`libasound2` / `alsa-lib`)
     </TabItem>
     <TabItem label="From source">
-        You need the [Rust toolchain](https://www.rust-lang.org/tools/install), `pkg-config`, the OpenSSL development headers (3 or newer) and `git`. If you use Nix, `nix develop` has all of them.
+        You need the [Rust toolchain](https://www.rust-lang.org/tools/install), `pkg-config`, OpenSSL development headers (3 or newer), `git`, and on Linux ALSA development headers (`libasound2-dev` / `alsa-lib`). If you use Nix, `nix develop` provides all of them.
 
         ```sh
         git clone https://github.com/nathanaelluke/rspc.git
@@ -96,8 +95,6 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
         cargo build --release --locked -p rspc
         ./scripts/install.sh --prefix "$HOME/.local"
         ```
-
-        Soloist is not included when you build from source. Install it on your `PATH` or set `RSPC_SOLOIST_PATH`.
     </TabItem>
 </Tabs>
 
@@ -111,7 +108,3 @@ rspc
 ```
 
 This also stops the music. Your config in `~/.config/rspc/` is kept and never overwritten. Run `rspc -- config` or `rspc -- theme` to inspect the latest defaults.
-
-<Aside type="caution">
-    Soloist needs an update every few months or Spotify stops playing. See [Soloist versions](/rspc/spotify-setup/#soloist-versions).
-</Aside>

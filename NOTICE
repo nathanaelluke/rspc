@@ -6,16 +6,12 @@ crates/rspc-ui/LICENSE and LICENSE-BSD-3-Clause.
 
 The rest of rspc is under the MIT license in LICENSE-MIT.
 
-librespot-core, librespot-metadata and librespot-protocol 0.8.0 provide session
-negotiation, metadata and protocol types. They are copyright (c) 2015 Paul Lietar
+librespot-audio, librespot-core, librespot-metadata, librespot-oauth,
+librespot-playback, and librespot-protocol 0.8.0 provide Spotify login,
+playback, metadata, and protocol types. They are copyright (c) 2015 Paul Lietar
 and contributors, under MIT. See LICENSE-librespot. The schema in
-protocol/collection.proto comes from librespot's collection2v2.proto. The manual
-pairing reader's storage scrambling follows librespot's legacy credential
-format. The licenses of all other crates are in LICENSE-THIRD-PARTY, which comes
-with the release archives.
-
-Spotify Soloist is an external player installed as a separate dependency.
-It is not included in rspc's release archives. Spotify's terms apply to it:
-https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates
+protocol/collection.proto comes from librespot's collection2v2.proto. The
+licenses of all other crates are in LICENSE-THIRD-PARTY, which comes with the
+release archives.
 
 rspc is not endorsed by Spotify, rmpc or librespot.

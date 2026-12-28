@@ -1,4 +1,4 @@
-//! Core playback engine coordinating queue, backends, and clients.
+//! Core playback engine coordinating queue, unified in-process audio, and clients.
 mod events;
 mod player;
 mod shuffle;
@@ -12,9 +12,9 @@ use super::{
     queue::{POSITION_OUT_OF_RANGE, Queue},
 };
 use crate::{
+    audio::AudioEngine,
     fields::Fields,
     playback::{AudioUpdate, Backend, Direction},
-    soloist::Soloist,
     spotify::Account,
 };
 use anyhow::{Context, Result, ensure};
@@ -23,42 +23,19 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 pub use player::Phase;
 pub use player::Playback;
-use player::{LeftSong, Player, Source, VolumeSource};
+use player::{LeftSong, Player, Source};
 use shuffle::Shuffle;
 
-/// Soloist sometimes stalls for 20 seconds between songs and then continues. A
-/// shorter timeout would stop playback.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The Soloist process, once it was needed.
-#[derive(Default)]
-pub(super) struct SpotifyAudio {
-    pub player: RwLock<Option<Arc<Soloist>>>,
-    /// Held while the process is started or stopped.
-    starting: Mutex<()>,
-    /// Identifies the process, so that events of an earlier one are ignored.
-    epoch: AtomicU64,
-}
-
-/// The connection to MPD, once it was needed.
-#[derive(Default)]
-struct LocalAudio {
-    player: RwLock<Option<Arc<super::local::Player>>>,
-    /// Held while the connection is opened or closed.
-    starting: Mutex<()>,
-    /// The number of the last request.
-    request: AtomicU64,
-}
-
-/// What is already on the disk.
 pub(super) struct Saved {
     pub queue_path: PathBuf,
     queue_changed: AtomicBool,
@@ -76,12 +53,13 @@ pub struct Engine {
     pub clients: watch::Sender<usize>,
     announced_notice: parking_lot::Mutex<Option<String>>,
     pub(super) saved: Saved,
-    pub(super) spotify: SpotifyAudio,
-    local: LocalAudio,
+    pub(super) audio: parking_lot::Mutex<Option<Arc<AudioEngine>>>,
+    pub(super) request: AtomicU64,
+    crossfade_override: AtomicU8,
+    has_crossfade_override: AtomicBool,
     pub(super) control: Mutex<()>,
     pub gx: Gx,
     tx: mpsc::UnboundedSender<AudioUpdate>,
-    pub(super) crossfade: super::crossfade::Crossfade,
 }
 
 pub(super) enum PlayTarget {
@@ -113,8 +91,7 @@ fn seek_position_ms(seconds: f64, start_ms: u64, duration_ms: u64) -> Result<u64
 }
 
 impl Engine {
-    /// An engine with a small library that only exists in memory. It plays no
-    /// sound.
+    /// An engine with an in-memory demo library (silent playback).
     pub async fn demo(
         queue_path: PathBuf,
         tx: mpsc::UnboundedSender<AudioUpdate>,
@@ -128,6 +105,7 @@ impl Engine {
         drop(player);
         Ok(engine)
     }
+
     pub async fn new(
         catalog: Catalog,
         gx_files: Option<gx::Files>,
@@ -142,6 +120,7 @@ impl Engine {
         let catalog = Arc::new(catalog);
         let (events, _) = watch::channel(HashMap::new());
         let (shutdown, _) = watch::channel(false);
+        let initial_volume = options.volume.unwrap_or(100).min(100);
         Ok(Arc::new(Self {
             catalog,
             player: Mutex::new(Player {
@@ -150,25 +129,15 @@ impl Engine {
                 random: options.random,
                 single: options.single,
                 phase: Phase::Stopped,
-                volume: options.volume.unwrap_or(100),
+                volume: initial_volume,
                 position_ms: 0,
                 last_tick: Instant::now(),
                 pending_ids: Vec::new(),
                 error: String::new(),
                 source: Source::Nobody,
-                setup_time: Duration::ZERO,
-                last_spotify_start: None,
-                dismissed: None,
                 shuffle: None,
                 skipping: false,
                 song_left: false,
-                volume_source: match options.volume {
-                    Some(level) => VolumeSource::Restored {
-                        level,
-                        mpd: options.mpd_volume,
-                    },
-                    None => VolumeSource::Unknown,
-                },
             }),
             gx: Gx::new(gx_files, events.clone()),
             events,
@@ -182,14 +151,15 @@ impl Engine {
                 options_changed: AtomicBool::new(false),
                 options: parking_lot::Mutex::new(options),
             },
-            spotify: Default::default(),
-            local: Default::default(),
+            audio: parking_lot::Mutex::new(None),
+            request: AtomicU64::new(0),
+            crossfade_override: AtomicU8::new(0),
+            has_crossfade_override: AtomicBool::new(false),
             control: Mutex::new(()),
             tx,
-            crossfade: Default::default(),
         }))
     }
-    /// An engine that is signed out and has no files.
+
     #[cfg(test)]
     pub(super) async fn offline(
         queue_path: PathBuf,
@@ -198,10 +168,42 @@ impl Engine {
         let catalog = Catalog::new(Account::spotify(None), None);
         Self::new(catalog, None, queue_path, tx).await
     }
-    #[cfg(test)]
-    pub(super) fn expect_soloist(&self, epoch: u64) {
-        self.spotify.epoch.store(epoch, Ordering::Relaxed);
+
+    /// Lazily open the shared audio engine. Uses the headless null sink in
+    /// unit tests, demo mode, or when `RSPC_AUDIO_BACKEND=null`.
+    pub(super) fn audio(&self) -> Result<Arc<AudioEngine>> {
+        let mut slot = self.audio.lock();
+        if let Some(audio) = slot.as_ref() {
+            return Ok(Arc::clone(audio));
+        }
+        let device = self.catalog.settings.lock().player.audio_device.clone();
+        let force_null = cfg!(test) || self.catalog.account.is_demo();
+        let audio = AudioEngine::open(device.as_deref(), force_null, self.tx.clone())?;
+        let volume = self.saved.options.lock().volume.unwrap_or(100).min(100);
+        audio.set_volume(volume);
+        audio.set_crossfade(self.crossfade().unwrap_or(0));
+        *slot = Some(Arc::clone(&audio));
+        Ok(audio)
     }
+
+    pub fn crossfade(&self) -> Option<u8> {
+        if self.has_crossfade_override.load(Ordering::Relaxed) {
+            Some(self.crossfade_override.load(Ordering::Relaxed))
+        } else {
+            self.catalog.settings.lock().crossfade
+        }
+    }
+
+    pub fn set_crossfade(&self, seconds: u8) {
+        let clamped = seconds.min(crate::config::MAX_CROSSFADE);
+        self.crossfade_override.store(clamped, Ordering::Relaxed);
+        self.has_crossfade_override.store(true, Ordering::Relaxed);
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.set_crossfade(clamped);
+        }
+        self.changed([Subsystem::Options]);
+    }
+
     pub fn changed(&self, subsystems: impl IntoIterator<Item = Subsystem>) {
         self.events.send_modify(|changes| {
             for subsystem in subsystems {
@@ -212,12 +214,13 @@ impl Engine {
             }
         });
     }
+
     pub fn mark_dirty(&self) {
         self.saved.queue_changed.store(true, Ordering::Relaxed);
         self.saved.options_changed.store(true, Ordering::Relaxed);
     }
+
     pub async fn flush(&self) -> Result<()> {
-        // The queue has to be saved even if this fails.
         let gx = self.gx.flush().await;
         if self.saved.queue_changed.swap(false, Ordering::Relaxed) {
             let queue = self.player.lock().await.queue.clone();
@@ -249,83 +252,29 @@ impl Engine {
         }
         gx
     }
+
     pub async fn clear_error(&self) {
         self.player.lock().await.error.clear();
         self.catalog.clear_notice();
         self.changed([Subsystem::Player]);
     }
-    /// Bitrate and format of a local file, as fields of a status reply.
-    pub fn local_format(&self) -> String {
-        // Connecting or releasing an MPD output must not hold up status replies.
-        self.local
-            .player
-            .try_read()
-            .ok()
-            .and_then(|local| local.as_ref().map(|l| l.format()))
+
+    pub fn audio_format(&self) -> String {
+        self.audio
+            .lock()
+            .as_ref()
+            .map(|a| a.format())
             .unwrap_or_default()
     }
+
     pub async fn playback(&self) -> Playback {
         self.player.lock().await.playback()
     }
-    pub(super) async fn running_soloist(&self) -> Option<Arc<Soloist>> {
-        let soloist = self.spotify.player.read().await.clone();
-        soloist.filter(|soloist| !soloist.invalid())
-    }
-    /// Soloist, which is started if it does not run.
-    async fn soloist(&self) -> Result<Arc<Soloist>> {
-        if let Some(soloist) = self.running_soloist().await {
-            return Ok(soloist);
-        }
-        let _guard = self.spotify.starting.lock().await;
-        if let Some(soloist) = self.running_soloist().await {
-            return Ok(soloist);
-        }
-        // Its files stay locked until it has exited.
-        let old = self.spotify.player.write().await.take();
-        if let Some(old) = old {
-            old.shutdown().await;
-        }
-        let epoch = self.spotify.epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let options = self.catalog.settings.lock().player.clone();
-        let soloist = Arc::new(Soloist::connect(epoch, &options, self.tx.clone()).await?);
-        *self.spotify.player.write().await = Some(Arc::clone(&soloist));
-        Ok(soloist)
-    }
-    async fn local(&self) -> Result<Arc<super::local::Player>> {
-        if let Some(player) = self
-            .local
-            .player
-            .read()
-            .await
-            .as_ref()
-            .filter(|p| !p.invalid())
-        {
-            return Ok(Arc::clone(player));
-        }
-        let _guard = self.local.starting.lock().await;
-        if let Some(player) = self
-            .local
-            .player
-            .read()
-            .await
-            .as_ref()
-            .filter(|p| !p.invalid())
-        {
-            return Ok(Arc::clone(player));
-        }
-        let old = self.local.player.write().await.take();
-        if let Some(old) = old {
-            old.shutdown().await;
-        }
-        let player =
-            super::local::Player::connect(self.catalog.local.settings(), self.tx.clone()).await?;
-        *self.local.player.write().await = Some(Arc::clone(&player));
-        Ok(player)
-    }
+
     pub async fn sync_pending(&self) {
         let mut player = self.player.lock().await;
         let p = &mut *player;
-        if p.random && !p.is_stopped() && !p.is_external() && p.queue.cursor().is_some() {
+        if p.random && !p.is_stopped() && p.queue.cursor().is_some() {
             let shuffle = p.shuffle.get_or_insert_with(Shuffle::default);
             shuffle.sync(&p.queue, p.repeat);
             if p.single == Mode::Off {
@@ -357,20 +306,7 @@ impl Engine {
         };
         p.pending_ids = ids;
     }
-    pub async fn prepare_audio(&self) -> Result<()> {
-        self.soloist().await.map(|_| ())
-    }
-    pub async fn login_spotify(&self) -> Result<String> {
-        let _control = self.control.lock().await;
-        ensure!(
-            !self.catalog.account.is_demo(),
-            "The demo has no Spotify login"
-        );
-        let session = crate::spotify::connection::catalog_for_pairing().await?;
-        self.soloist().await?.authenticate(&session).await?;
-        crate::spotify::connection::check_pairing().await?;
-        Ok("spotify_login: verified\n".into())
-    }
+
     pub async fn play(&self, index: usize) -> Result<()> {
         self.play_target(PlayTarget::Position(index)).await
     }
@@ -392,6 +328,7 @@ impl Engine {
         }
         result
     }
+
     pub async fn pause(&self, paused: Option<bool>) -> Result<()> {
         let _control = self.control.lock().await;
         let result = self.set_paused(paused).await;
@@ -408,27 +345,15 @@ impl Engine {
             if pause {
                 return Ok(());
             }
-            // Stopped playback has the position zero.
             return self
                 .start(PlayTarget::Position(index.unwrap_or(0)), state.position_ms)
                 .await;
         }
-        match backend {
-            Some(Backend::Mpd) => {
-                let local = self.local.player.read().await.clone();
-                if let Some(local) = local {
-                    local.pause(pause).await?;
-                }
-            }
-            _ => {
-                let soloist = self.spotify.player.read().await.clone();
-                if let Some(soloist) = soloist {
-                    if pause {
-                        soloist.pause().await?
-                    } else {
-                        soloist.play().await?
-                    }
-                }
+        if let Some(audio) = self.audio.lock().as_ref() {
+            if pause {
+                audio.pause();
+            } else {
+                audio.resume();
             }
         }
         let mut p = self.player.lock().await;
@@ -444,41 +369,29 @@ impl Engine {
         self.changed([Subsystem::Player]);
         Ok(())
     }
+
     pub async fn stop(&self) {
         let _control = self.control.lock().await;
         self.stop_playing().await;
         self.gx.playback_taken_over();
     }
-    // The caller serializes playback transitions with the control lock.
+
     async fn stop_playing(&self) {
         let left = {
             let mut p = self.player.lock().await;
-            let already_left = p.song_left;
             let left = p.leave_song();
-            if !already_left
-                && !p.is_stopped()
-                && let Some(at) = p.queue.cursor()
-            {
-                p.dismissed = p.queue.entries[at].track.uri.clone();
-            }
             p.release(Phase::Stopped);
             p.position_ms = 0;
             p.pending_ids.clear();
             left
         };
         self.record_listening(left);
-        let soloist = self.spotify.player.read().await.clone();
-        if let Some(soloist) = soloist {
-            soloist.stop().await;
-        }
-        let local = self.local.player.read().await.clone();
-        if let Some(local) = local
-            && let Err(error) = local.stop().await
-        {
-            log::warn!("stopping local MPD: {error}");
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.stop();
         }
         self.changed([Subsystem::Player]);
     }
+
     async fn fail(&self, error: String) {
         self.stop_playing().await;
         let current = {
@@ -489,6 +402,7 @@ impl Engine {
         self.gx.song_failed(current);
         self.changed([Subsystem::Player]);
     }
+
     pub async fn seek(&self, to: Change<f64>) -> Result<()> {
         let _control = self.control.lock().await;
         self.seek_current(to).await
@@ -533,22 +447,11 @@ impl Engine {
             Change::To(seconds) => seek_position_ms(seconds, 0, duration)?,
             Change::By(seconds) => seek_position_ms(seconds, state.position_ms, duration)?,
         };
-        match backend {
-            Some(Backend::Mpd) => {
-                let local = self.local.player.read().await.clone();
-                if let Some(local) = local {
-                    local.seek(ms).await?;
-                }
-            }
-            Some(Backend::Spotify) => {
-                let soloist = self.spotify.player.read().await.clone();
-                if let Some(soloist) = soloist {
-                    soloist.seek(ms.min(u32::MAX as u64) as u32).await?;
-                }
-            }
-            // A paused replacement has no backend until resume. Keep its seek
-            // position without sending commands to the previously used player.
-            None => {}
+        if backend.is_some()
+            && !self.catalog.account.is_demo()
+            && let Some(audio) = self.audio.lock().as_ref()
+        {
+            audio.seek(ms)?;
         }
         let mut p = self.player.lock().await;
         if p.backend() == backend
@@ -561,80 +464,25 @@ impl Engine {
         self.changed([Subsystem::Player]);
         Ok(())
     }
-    /// Show the volume MPD would start with until a player in use reports one,
-    /// unless the previous run used Spotify. Returns whether a volume is known.
-    pub async fn seed_volume(&self) -> bool {
-        let settled = |source| {
-            matches!(
-                source,
-                VolumeSource::Current { .. } | VolumeSource::Restored { mpd: false, .. }
-            )
-        };
-        if self.catalog.account.is_demo() || settled(self.player.lock().await.volume_source) {
-            return true;
-        }
-        let latest = self.catalog.local.volume().await;
-        let mut p = self.player.lock().await;
-        if let Some(volume) = latest
-            && !settled(p.volume_source)
-        {
-            if p.volume_source == VolumeSource::Unknown {
-                p.volume_source = VolumeSource::Idle;
-            }
-            let volume = p.start_volume().map_or(volume, |level| level.min(volume));
-            if p.volume != volume {
-                p.volume = volume;
-                drop(p);
-                self.changed([Subsystem::Mixer]);
-            }
-            return true;
-        }
-        p.volume_source != VolumeSource::Unknown
-    }
+
     pub async fn volume(&self, to: Change<i64>) {
         let _control = self.control.lock().await;
-        if matches!(to, Change::By(_)) && !self.seed_volume().await {
-            self.player.lock().await.error =
-                "The volume is not known before the first song plays; set an exact one instead"
-                    .into();
-            self.changed([Subsystem::Player]);
-            return;
-        }
-        let (volume, backend) = {
-            let p = self.player.lock().await;
+        let volume = {
+            let mut p = self.player.lock().await;
             let volume = match to {
                 Change::To(volume) => volume,
                 Change::By(step) => step.saturating_add(p.volume.into()),
-            };
-            (volume.clamp(0, 100) as u8, p.backend())
+            }
+            .clamp(0, 100) as u8;
+            p.volume = volume;
+            volume
         };
-        let result = if backend == Some(Backend::Mpd) {
-            let local = self.local.player.read().await.clone();
-            match local {
-                Some(local) => local.volume(volume).await,
-                None => Ok(()),
-            }
-        } else {
-            let soloist = self.spotify.player.read().await.clone();
-            match soloist {
-                Some(soloist) if soloist.logged_in() => soloist.volume(volume).await,
-                _ => Ok(()),
-            }
-        };
-        let mut p = self.player.lock().await;
-        match result {
-            Ok(()) => {
-                p.set_volume(volume, Instant::now());
-                drop(p);
-                self.changed([Subsystem::Mixer]);
-            }
-            Err(error) => {
-                p.error = error.to_string();
-                drop(p);
-                self.changed([Subsystem::Mixer, Subsystem::Player]);
-            }
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.set_volume(volume);
         }
+        self.changed([Subsystem::Mixer]);
     }
+
     pub async fn skip(&self, direction: Direction) -> Result<()> {
         let _control = self.control.lock().await;
         if direction == Direction::Next {
@@ -646,17 +494,10 @@ impl Engine {
     }
 
     async fn change_song(&self, direction: Direction) -> Result<()> {
-        if self.player.lock().await.is_external() {
-            // Spotify owns a context started from a phone or restored session.
-            // Keep its next/previous controls until the user selects an rspc entry.
-            self.soloist().await?.skip(direction).await?;
-            return Ok(());
-        }
         let (next, old) = {
             let mut p = self.player.lock().await;
             let next = match (direction, p.queue.cursor()) {
                 (Direction::Next, Some(index)) => p.next_target(index),
-                // Nothing was selected yet, so begin with the first song.
                 (Direction::Next, None) => p.queue.entries.first().map(|_| PlayTarget::Position(0)),
                 (Direction::Previous, cursor) => Some(p.previous_target(cursor.unwrap_or(0))),
             };
@@ -674,7 +515,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove the song that was played, if the user wants that.
     async fn consume(&self, played: Option<u32>) {
         let (consumed, mode_changed) = {
             let mut p = self.player.lock().await;
@@ -690,6 +530,7 @@ impl Engine {
             self.modes_changed(consumed);
         }
     }
+
     pub(super) fn modes_changed(&self, queue_dirty: bool) {
         if queue_dirty {
             self.mark_dirty();
@@ -718,10 +559,6 @@ impl Engine {
             let mut p = self.player.lock().await;
             let old = p.queue.current;
             let old_playback = p.playback();
-            let old_uri = old_playback
-                .entry
-                .as_ref()
-                .and_then(|entry| entry.track.uri.clone());
             let old_left = (!p.is_stopped() && !p.is_loading()).then(|| {
                 old_playback.entry.map(|entry| LeftSong {
                     track: entry.track,
@@ -734,7 +571,6 @@ impl Engine {
             if selected {
                 self.changed([Subsystem::Player]);
             }
-            // Editing a stopped queue must not start anything.
             let replaced = selected && !p.is_stopped();
             let paused = p.phase == Phase::Paused;
             let (replacement, left) = if replaced {
@@ -743,10 +579,6 @@ impl Engine {
                     .as_ref()
                     .and_then(|target| target.index(&p.queue).ok())
                     .map(|index| p.queue.entries[index].id);
-                // Detach the deleted song before stop_playing/start so leave_song
-                // does not attribute its elapsed play time to the replacement,
-                // without altering `phase` (which preserves active shuffle state).
-                p.dismissed = old_uri;
                 p.song_left = true;
                 (target, old_left.flatten())
             } else {
@@ -758,8 +590,6 @@ impl Engine {
         let transition = if replaced {
             match replacement {
                 Some(_) if paused => {
-                    // Selecting a replacement must not briefly start audio.
-                    // Resume will load it and apply any seek made while paused.
                     self.stop_playing().await;
                     self.player.lock().await.phase = Phase::Paused;
                     self.changed([Subsystem::Player]);
@@ -778,16 +608,17 @@ impl Engine {
         if let Err(error) = &transition {
             self.fail(format!("{error:#}")).await;
         }
-        // Persist edits even when the replacement track cannot start.
         self.queue_changed().await;
         transition?;
         Ok(value)
     }
+
     pub async fn queue_changed(&self) {
         self.sync_pending().await;
         self.mark_dirty();
         self.changed([Subsystem::Playlist]);
     }
+
     async fn finish_queue(&self) -> Result<()> {
         let (single, repeat, index, current) = {
             let p = self.player.lock().await;
@@ -812,17 +643,19 @@ impl Engine {
         self.consume(current).await;
         Ok(())
     }
+
     fn record_listening(&self, left: Option<LeftSong>) {
         if let Some(song) = left {
             self.gx
                 .listened(&song.track, song.position_ms, song.skipped);
         }
     }
+
     fn record_play(&self, track: crate::model::TrackInfo) {
         let catalog = Arc::clone(&self.catalog);
         tokio::task::spawn_blocking(move || catalog.account.record(&track));
     }
-    /// Status includes the catalog's notice, so tell listeners when it changes.
+
     fn announce_notice(&self) {
         let notice = self.catalog.notice();
         let mut announced = self.announced_notice.lock();
@@ -831,15 +664,24 @@ impl Engine {
             self.changed([Subsystem::Player]);
         }
     }
+
     pub async fn tick(&self) -> Result<()> {
         self.announce_notice();
         let crossfade = self.crossfade();
+        let config_crossfade = self.catalog.settings.lock().crossfade;
         match self.catalog.reload_settings().await {
             Ok(true) => self.changed([Subsystem::StoredPlaylist]),
             Err(error) => log::warn!("{error:#}"),
             _ => {}
         }
-        if self.crossfade() != crossfade {
+        if self.catalog.settings.lock().crossfade != config_crossfade {
+            self.has_crossfade_override.store(false, Ordering::Relaxed);
+        }
+        let next_crossfade = self.crossfade();
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.set_crossfade(next_crossfade.unwrap_or(0));
+        }
+        if next_crossfade != crossfade {
             self.changed([Subsystem::Options]);
         }
         self.gx.configure(self.catalog.settings.lock().gx);
@@ -863,35 +705,25 @@ impl Engine {
             let loading = self.player.lock().await.phase.loading_since();
             if loading.is_some_and(|at| at.elapsed() > START_TIMEOUT) {
                 self.fail(format!(
-                    "The song did not start within {} seconds. Play it again to reconnect, or look at rspc doctor.",
+                    "The song did not start within {} seconds. Play it again or check rspc doctor.",
                     START_TIMEOUT.as_secs()
                 ))
                 .await;
-            } else if loading.is_some() {
-                let soloist = self.spotify.player.read().await.clone();
-                if let Some(soloist) = soloist
-                    && let Err(error) = soloist.request_again().await
-                {
-                    log::debug!("asking for a song again: {error:#}");
-                }
             }
         }
         Ok(())
     }
+
     pub async fn shutdown_audio(&self) {
-        let local = self.local.player.write().await.take();
-        if let Some(local) = local {
-            local.shutdown().await;
-        }
-        let soloist = self.spotify.player.write().await.take();
-        if let Some(soloist) = soloist {
-            soloist.shutdown().await;
+        if let Some(audio) = self.audio.lock().take() {
+            audio.shutdown();
         }
     }
+
     pub fn watch_local(&self) {
         self.catalog.local.watch(self.tx.clone());
     }
-    /// Everything that `rspc doctor` and the launcher want to know.
+
     pub async fn diagnostics(&self) -> String {
         let mut fields = Fields::default();
         fields.add("engine", "rspc");
@@ -904,24 +736,37 @@ impl Engine {
                 None => "none",
             };
             fields.add("active_source", source);
-            let control = if p.is_external() { "spotify" } else { "rspc" };
-            fields.add("queue_control", control);
             fields.add("player_request", p.request().unwrap_or(0));
             fields.add("loading", u8::from(p.is_loading()));
-            if let Some(start) = p.last_spotify_start {
-                fields.add("last_spotify_setup_ms", start.setup.as_millis());
-                fields.add("last_spotify_load_ms", start.load.as_millis());
-            }
             fields.add("error", &p.error);
         }
-        if let Some(soloist) = self.spotify.player.read().await.as_ref() {
-            soloist.diagnostics(&mut fields);
+        if let Some(audio) = self.audio.lock().as_ref() {
+            audio.diagnostics(&mut fields);
+        } else {
+            fields.add(
+                "audio_backend",
+                if self.catalog.account.is_demo() {
+                    "null"
+                } else {
+                    "idle"
+                },
+            );
+            fields.add(
+                "audio_device",
+                self.catalog
+                    .settings
+                    .lock()
+                    .player
+                    .audio_device
+                    .as_deref()
+                    .unwrap_or("default"),
+            );
+            fields.add("crossfade_secs", self.crossfade().unwrap_or(0));
         }
         let mpd_configured = !self.catalog.local.settings().address.is_empty();
         fields.add("mpd_configured", u8::from(mpd_configured));
-        if let Some(local) = self.local.player.read().await.as_ref() {
-            local.diagnostics(&mut fields);
-        }
+        let mpd_connected = self.catalog.local.is_connected().await;
+        fields.add("mpd_connected", u8::from(mpd_connected));
         crate::spotify::client::diagnostics(&mut fields);
         self.gx.diagnostics(&mut fields);
         fields.into_text()

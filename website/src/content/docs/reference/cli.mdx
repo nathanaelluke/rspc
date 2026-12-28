@@ -30,19 +30,17 @@ Usage: rspc [OPTIONS] [COMMAND] [-- <FRONTEND_ARGS>...]
 | --- | --- |
 | `daemon` | Run the daemon in the foreground, for example from systemd |
 | `status` | Print what is playing. Does not start the daemon. |
-| `doctor [--raw]` | Print the state of Spotify, MPD and the audio output, and any errors (`--raw` prints unformatted `key: value` fields) |
-| `pair` | [Pair](/rspc/spotify-setup/#pairing-over-spotify-connect) with a Spotify app over Spotify Connect |
+| `doctor [--raw]` | Print the state of the audio engine, Spotify, MPD library and GX (`--raw` prints unformatted `key: value` fields) |
 | `stop` | Stop the daemon and the music |
 | `history <PATH>` | Import your listening history from Spotify into GX, from a `.zip` or a folder |
-| `login` | Sign in to Spotify |
+| `login` | Sign in to Spotify in your browser |
 | `help` | Print help for `rspc` or a command |
 
 ### `rspc login`
 
 | Option | Description |
 | --- | --- |
-| `--repair` | Restart Soloist and renew the login. Stops the music. |
-| `--new-key` | Enter a different Soloist API key. Stops the music. |
+| `--logout` | Remove the saved Spotify login |
 
 ## Player and interface commands
 

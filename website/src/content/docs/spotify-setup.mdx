@@ -1,22 +1,20 @@
 ---
 title: Spotify setup
-description: How to connect Spotify Premium and a Soloist API key to rspc
+description: How to sign in to Spotify Premium in rspc
 ---
 
 import { Steps, Aside } from "@astrojs/starlight/components";
 
-To play music from Spotify you need Spotify Premium and your own Soloist API key. The key and the login are only stored on your computer.
+To play music from Spotify you need Spotify Premium. Your login credentials are stored only on your computer.
 
-You do not need any of this for [local music](/rspc/guides/local-music/) or to [try the demo](/rspc/try-without-an-account/).
+You do not need a Spotify account for [local music](/rspc/guides/local-music/) or to [try the demo](/rspc/try-without-an-account/).
 
 ## First-time sign-in
 
 <Steps>
 
-1. Create a Soloist API key on the [Spotify Soloist Dashboard](https://developer.spotify.com/dashboard/soloist).
-2. Run `rspc`.
-3. Paste the key at the prompt. Nothing is shown while you paste. Press `Enter` on an empty line if you want to skip Spotify for now.
-4. Approve rspc on the page that opens in your browser. Over SSH, open the printed URL yourself and enter the code if it asks for one.
+1. Run `rspc` (or `rspc login`).
+2. Approve rspc on the Spotify page that opens in your browser. Over SSH, open the printed URL yourself and paste back the redirect URL or code if prompted.
 
 </Steps>
 
@@ -24,32 +22,11 @@ The interface opens once you have approved it.
 
 ## Managing your login
 
-Use `rspc login` if you skipped the setup or if something is wrong with the login:
-
 ```sh
-rspc login            # sign in later (or finish setup if skipped earlier)
-rspc login --new-key  # enter a different Soloist API key (stops playback)
-rspc login --repair   # restart Soloist and renew an expired or revoked session (stops playback)
+rspc login           # sign in to Spotify or replace an expired session
+rspc login --logout  # remove the saved Spotify login
 ```
-
-If you have `RSPC_SOLOIST_API_KEY` set, unset it before `rspc login --new-key`.
-
-## Pairing over Spotify Connect
-
-If signing in with the browser does not work, you can pair from Spotify's device menu instead:
-
-```sh
-rspc pair
-```
-
-Then pick `rspc` from the devices in a Spotify app on the same network. If you have set a [`device_name`](/rspc/configuration/spotify/#player), it has that name instead. You still need to have a Soloist API key saved.
-
-## Soloist versions
-
-Soloist builds expire 90 days after their release. Update Soloist with `brew upgrade --cask --greedy spotify-soloist`, from the AUR or with a new download from Spotify, then restart rspc with `rspc stop && rspc`. `soloist --version` shows which one you have.
-
-Use `1.4` or newer. Older versions take the API key as a command line argument, where other users on the same machine can see it.
 
 <Aside type="caution">
-    Your API key is saved in `~/.config/rspc/soloist-api-key`, the player login in `~/.local/state/rspc/`, and the catalog login in `~/.cache/rspc/streaming_cache/`. Do not attach these files to bug reports.
+    Your saved login lives in `~/.cache/rspc/streaming_cache/`. Do not attach files from that directory to bug reports.
 </Aside>

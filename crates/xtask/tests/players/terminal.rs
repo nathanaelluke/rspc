@@ -352,11 +352,13 @@ impl Harness {
         Ok(())
     }
 
-    /// Wait for the queue, or for the question about an API key.
+    /// Wait for the queue, or for the first-launch sign-in prompt.
     fn wait_until_ready(&self, terminal: &mut Terminal, deadline: Instant) -> Result<()> {
         let start = Instant::now();
         while Instant::now() < deadline && terminal.update()? {
-            if terminal.shows(self.ready.as_bytes()) || terminal.shows(b"Paste the key here") {
+            if terminal.shows(self.ready.as_bytes())
+                || terminal.shows(b"Sign in to Spotify in your browser?")
+            {
                 println!(
                     "TUI first populated frame: {} ms",
                     start.elapsed().as_millis()

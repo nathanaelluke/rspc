@@ -1,4 +1,4 @@
-//! Own the daemon's metadata connection and reconnect policy. Audio is Soloist's.
+//! Spotify session manager for both catalog queries and in-process playback.
 use super::{client::Client, login};
 use anyhow::{Context, Result};
 use librespot_core::{authentication::Credentials, config::SessionConfig, session::Session};
@@ -32,6 +32,7 @@ impl std::error::Error for Unavailable {}
 pub fn is_signed_out(error: &anyhow::Error) -> bool {
     error.downcast_ref() == Some(&Unavailable::NoLogin)
 }
+
 #[derive(Default)]
 struct Manager {
     client: Option<Arc<Client>>,
@@ -85,6 +86,7 @@ impl Manager {
         }
     }
 }
+
 fn manager() -> &'static Mutex<Manager> {
     static VALUE: OnceLock<Mutex<Manager>> = OnceLock::new();
     VALUE.get_or_init(|| Mutex::new(Manager::default()))
@@ -101,10 +103,11 @@ impl From<anyhow::Error> for OpenError {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// Let this process use the saved login. Only the daemon does.
+/// Allow this process to use the saved Spotify login (daemon only).
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
+
 pub async fn current() -> Result<Arc<Client>, Unavailable> {
     if !ENABLED.load(Ordering::Relaxed) {
         return Err(Unavailable::NoLogin);
@@ -118,34 +121,36 @@ pub async fn current() -> Result<Arc<Client>, Unavailable> {
     }
     state.publish(open_cached().await)
 }
+
+/// Authenticated `librespot` session shared with the in-process audio player.
+pub(crate) async fn playback_session() -> Result<Session> {
+    let client = current().await.map_err(anyhow::Error::from)?;
+    client
+        .catalog_session()
+        .context("Spotify session unavailable")
+}
+
 pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
     let mut state = manager().lock().await;
     let ok = state
         .publish(open_catalog(credentials).await.map(Some))
         .map(|_| ());
-    // Drop the temporary session immediately so CLI login / first-launch does
-    // not keep a live librespot connection open alongside the daemon.
+    // Drop the temporary session so CLI login does not keep a connection open.
     state.client = None;
     ok
 }
+
 async fn open_cached() -> Result<Option<Client>, OpenError> {
     let Some(credentials) = login::cache()?.credentials() else {
         return Ok(None);
     };
-    let paired = super::auth::paired_username().await?;
-    if paired
-        .as_deref()
-        .is_some_and(|user| credentials.username.as_deref() != Some(user))
-    {
-        return Err(OpenError::Other(anyhow::anyhow!(
-            "The catalog and Soloist belong to different Spotify accounts"
-        )));
-    }
     open_catalog(credentials).await.map(Some)
 }
+
 async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
     Ok(Client::new(open_session(credentials).await?))
 }
+
 async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
     let native = Session::new(
         SessionConfig {
@@ -186,62 +191,20 @@ async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
         }
     }
 }
-pub(crate) async fn catalog_for_pairing() -> Result<Session> {
-    let mut state = manager().lock().await;
-    if let Some(session) = state.ready().and_then(|client| client.catalog_session()) {
-        return Ok(session);
-    }
-    let credential = login::cache()?
-        .credentials()
-        .context("Spotify is not signed in; run rspc login")?;
-    let client = state.publish(open_catalog(credential).await.map(Some))?;
-    client
-        .catalog_session()
-        .context("Spotify cannot be reached")
-}
+
 pub(crate) fn description() -> &'static str {
     match manager().try_lock() {
         Err(_) => "connecting",
         Ok(state) => match state.ready() {
             None => "not_connected",
-            Some(_) => "catalog",
+            Some(_) => "signed_in",
         },
     }
 }
-/// Soloist already confirmed playback. Check identity locally without
-/// depending on the library, profiles or a live catalog connection.
-pub(crate) async fn check_pairing() -> Result<()> {
-    let paired = super::auth::paired_username().await?;
-    let credentials = login::cache()?.credentials();
-    check_accounts(paired.as_deref(), credentials.as_ref())?;
-    manager().lock().await.refusal = None;
-    Ok(())
-}
 
-fn check_accounts(paired: Option<&str>, catalog: Option<&Credentials>) -> Result<()> {
-    let user = paired
-        .filter(|user| !user.is_empty())
-        .context("Soloist has not saved its login yet")?;
-    anyhow::ensure!(
-        catalog.is_none_or(|credentials| credentials.username.as_deref() == Some(user)),
-        "Soloist and the catalog need a matching Spotify login"
-    );
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pairing_rejects_mismatched_account() {
-        assert!(check_accounts(Some("listener"), None).is_ok());
-        assert!(check_accounts(None, None).is_err());
-        let mut cached = Credentials::with_access_token("fixture");
-        assert!(check_accounts(Some("listener"), Some(&cached)).is_err());
-        cached.username = Some("listener".into());
-        assert!(check_accounts(Some("listener"), Some(&cached)).is_ok());
-        assert!(check_accounts(Some("other"), Some(&cached)).is_err());
-    }
 
     #[test]
     fn reconnects_back_off_unless_refused() {
@@ -259,6 +222,7 @@ mod tests {
             Some(Unavailable::NotPremium)
         );
     }
+
     #[test]
     fn no_credentials_does_not_poison_a_future_login() {
         let mut state = Manager::default();

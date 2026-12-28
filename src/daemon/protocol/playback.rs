@@ -3,7 +3,6 @@ use super::{Command, song};
 use crate::{
     daemon::{command_error::CommandError, engine::Engine, options::Mode},
     fields::Fields,
-    playback::Backend,
 };
 use anyhow::{Result, bail};
 
@@ -68,7 +67,7 @@ pub async fn set_mode(engine: &Engine, command: Command, value: &str) -> Result<
 }
 
 pub async fn status(engine: &Engine) -> String {
-    let format = engine.local_format();
+    let format = engine.audio_format();
     let player = engine.player.lock().await;
     let queue = &player.queue;
     let playback = player.playback();
@@ -105,7 +104,7 @@ pub async fn status(engine: &Engine) -> String {
             reply.add("nextsongid", next.id);
         }
     }
-    if !playback.stopped && player.backend() == Some(Backend::Mpd) {
+    if !playback.stopped && !format.is_empty() {
         reply.extend(&format);
     }
     let error = Some(playback.error).filter(|error| !error.is_empty());

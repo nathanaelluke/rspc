@@ -25,7 +25,7 @@ The song that is playing is marked on the map. It is a solid dot with a halo, an
 
 128 of the dimensions are an embedding on the unit hypersphere. It is a random projection of the sparse matrix that ties songs to their genres, artists, related artists, playlists and Spotify recommendations, propagated twice. The other four are the release year, the plays, the listeners of the artist and when you last listened to the song, the counts on a logarithmic scale.
 
-How alike two songs are is the cosine similarity of their embeddings, minus a weighted L1 distance over the other four dimensions. For the `Genre` view, t-SNE projects up to 700 landmark songs onto a plane while preserving their local neighborhoods. The remaining songs are interpolated from their four nearest neighbors. The plane is then wound around the arms of the spiral.
+How alike two songs are is the cosine similarity of their embeddings, minus a weighted L1 distance over the other four dimensions. For the `Genre` view, a deterministic weighted spring MDS layout projects up to 400 landmark songs onto a plane while keeping similar neighborhoods together. The remaining songs are interpolated from their four nearest neighbors. The plane is then wound around the arms of the spiral.
 
 All of this is calculated on your computer.
 

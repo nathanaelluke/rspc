@@ -1,4 +1,4 @@
-# Build the current rspc sources. Soloist stays a separate AUR dependency.
+# Build the current rspc sources.
 pkgname=rspc-git
 pkgver=0.3.0beta.1
 pkgrel=1
@@ -6,7 +6,7 @@ pkgdesc='Terminal music player for Spotify, local files and streams'
 arch=('x86_64' 'aarch64')
 url='https://github.com/nathanaelluke/rspc'
 license=('MIT' 'BSD-3-Clause')
-depends=('spotify-soloist-bin' 'openssl' 'gcc-libs' 'glibc')
+depends=('alsa-lib' 'openssl' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'pkgconf' 'git')
 optdepends=('mpd: local files and internet radio')
 provides=('rspc')

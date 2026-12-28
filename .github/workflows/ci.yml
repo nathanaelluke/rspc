@@ -3,7 +3,7 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-  # MPD, Soloist and advisories change without a commit here.
+  # MPD and advisories change without a commit here.
   schedule:
     - cron: '17 6 * * 1'
 permissions:
@@ -78,8 +78,6 @@ jobs:
           nix build .#rspc --print-build-logs
           ./result/bin/rspc --version
           ./result/bin/rspc -- version
-          player=$(nix build .#soloist --no-link --print-out-paths)
-          "$player/bin/soloist" --version
       - name: Evaluate ARM and macOS packages
         run: |
           nix eval --raw .#packages.aarch64-linux.rspc.drvPath
@@ -99,12 +97,3 @@ jobs:
           nix-flags: --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
       - run: cargo build --release --locked -p rspc
       - run: cargo test --locked -p xtask --tests -- --test-threads=1
-      - name: Compare the pinned Soloist with Spotify's current builds
-        if: ${{ !cancelled() }}
-        run: cargo run --locked -p xtask -- update-soloist --check
-      - name: Check the Soloist commands rspc relies on
-        if: ${{ !cancelled() }}
-        run: |
-          player=$(nix build .#soloist --no-link --print-out-paths)
-          "$player/bin/soloist" --version
-          "$player/bin/soloist" --help | grep -F setup-api-key

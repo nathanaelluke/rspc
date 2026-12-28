@@ -1,14 +1,14 @@
 //! Reading and searching MPD's library and playlists.
 use super::{
     DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, ROOT, Settings, quote,
-    wire::{Wire, disconnected, fields, status_volume, tracks},
+    wire::{Wire, disconnected, fields, tracks},
 };
 use crate::config::MpdSettings;
 use crate::daemon::catalog::Contents;
 use crate::model::TrackInfo;
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
 use anyhow::{Context, Result, bail, ensure};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -24,6 +24,7 @@ pub struct Library {
     pub(super) wire: Mutex<Option<Wire>>,
     pub(super) cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
     pub(super) unavailable: Mutex<Option<Instant>>,
+    pub(super) discovered_music_dir: parking_lot::Mutex<Option<PathBuf>>,
     pub(super) done: watch::Sender<bool>,
     pub(super) reload: watch::Sender<u64>,
 }
@@ -37,16 +38,41 @@ impl Library {
         let mut current = self.settings.lock();
         let changed = current.address != next.address
             || current.password != next.password
-            || current.output != next.output;
+            || current.music_directory != next.music_directory;
         *current = next;
+        if changed {
+            *self.discovered_music_dir.lock() = None;
+        }
         changed
     }
     pub fn settings(&self) -> Settings {
         self.settings.lock().clone()
     }
+    pub async fn is_connected(&self) -> bool {
+        if self.settings.lock().address.is_empty() {
+            return false;
+        }
+        self.request("ping").await.is_ok()
+    }
+    /// Resolve MPD's music directory (configured explicitly or queried via Unix socket `config`).
+    pub async fn music_directory(&self) -> Option<PathBuf> {
+        if let Some(dir) = self.settings.lock().music_directory.clone() {
+            return Some(dir);
+        }
+        if let Some(dir) = self.discovered_music_dir.lock().clone() {
+            return Some(dir);
+        }
+        let reply = self.request("config").await.ok()?;
+        let dir = fields(&reply)
+            .remove("music_directory")
+            .map(PathBuf::from)?;
+        *self.discovered_music_dir.lock() = Some(dir.clone());
+        Some(dir)
+    }
     /// Drop the cached MPD socket and library cache after MPD settings change.
     pub async fn reset_connection(&self) {
         self.wire.lock().await.take();
+        *self.discovered_music_dir.lock() = None;
         self.invalidate().await;
         self.reload.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -62,6 +88,7 @@ impl Library {
             wire: Mutex::new(None),
             cached: Mutex::new(None),
             unavailable: Mutex::new(None),
+            discovered_music_dir: parking_lot::Mutex::new(None),
             done,
             reload,
         }
@@ -153,10 +180,6 @@ impl Library {
     pub async fn write_batch(&self, commands: &[String]) -> Result<Vec<u8>> {
         self.send_wire(WirePayload::Batch(commands), None, false)
             .await
-    }
-    /// The volume MPD reports before rspc has taken over its output.
-    pub async fn volume(&self) -> Option<u8> {
-        status_volume(&fields(&self.request("status").await.ok()?))
     }
     pub async fn artwork(
         &self,

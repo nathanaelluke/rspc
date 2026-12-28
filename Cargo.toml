@@ -26,7 +26,6 @@ serde = { version = "1.0", features = ["derive"] }
 rspc-ui = { path = "crates/rspc-ui" }
 anyhow = "1.0"
 clap = { workspace = true }
-dialoguer = { workspace = true }
 serde = { workspace = true }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal", "fs"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
@@ -40,12 +39,15 @@ rand = { version = "0.9", features = ["small_rng"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 icu_normalizer = { version = "2.1", default-features = false, features = ["compiled_data"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 protobuf = "3.7"
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 librespot-core = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-metadata = { version = "=0.8.0", default-features = false }
+librespot-playback = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-protocol = { version = "=0.8.0", default-features = false }
+rusqlite = { version = "0.34", features = ["bundled"] }
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm"] }
+cpal = "0.15"
 parking_lot = "0.12.5"
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"

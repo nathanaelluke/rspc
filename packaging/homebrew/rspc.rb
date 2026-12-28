@@ -25,14 +25,11 @@ cask "@NAME@" do
   desc "Terminal music player for Spotify, local files and streams"
   homepage "https://github.com/nathanaelluke/rspc"
 
-@CONFLICTS@  depends_on cask: "spotify-soloist"
-
+@CONFLICTS@
   binary "rspc-#{version}/bin/rspc"
 
   caveats <<~EOS
-    Run `rspc` to sign in. Spotify requires your own Soloist API key.
+    Run `rspc` to sign in to Spotify in your browser, or `rspc --demo` to try it offline.
     See https://nathanaelluke.github.io/rspc/spotify-setup/
-    Refresh expiring builds with: brew upgrade --cask --greedy spotify-soloist
-    Stop rspc before replacing its running player.
   EOS
 end

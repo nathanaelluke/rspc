@@ -1,6 +1,5 @@
-//! Spotify catalog session, pairing handshake, and metadata transport.
+//! Spotify catalog session and metadata transport.
 mod account;
-mod auth;
 mod catalog;
 pub mod demo;
 mod endpoints;
@@ -8,7 +7,6 @@ mod protocol {
     include!(concat!(env!("OUT_DIR"), "/spotify-protocol/mod.rs"));
 }
 pub(crate) mod client;
-pub(crate) mod connect_auth;
 pub mod connection;
 pub mod login;
 mod people;
@@ -18,7 +16,6 @@ pub mod records;
 mod request;
 
 pub use account::Account;
-use anyhow::Result;
 pub(crate) use catalog::{
     collection::{CollectionEdit, CollectionKind, NOT_LIKABLE},
     discovery as discover,
@@ -44,13 +41,6 @@ pub enum PlaylistChange {
     },
     Clear,
     Rename(String),
-}
-/// The account's crossfade in seconds.
-pub async fn crossfade() -> Result<u8> {
-    Ok(connection::current().await?.crossfade().await?)
-}
-pub async fn set_crossfade(seconds: u8) -> Result<()> {
-    Ok(connection::current().await?.set_crossfade(seconds).await?)
 }
 pub fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();

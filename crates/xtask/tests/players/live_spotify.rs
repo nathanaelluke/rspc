@@ -1,15 +1,11 @@
 use crate::support::{self, Harness};
-use anyhow::{Context, Result, ensure};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use anyhow::{Result, ensure};
+use std::{fs, os::unix::fs::PermissionsExt};
 
 fn catalog_harness() -> Result<Harness> {
     let credentials = rspc::paths::cache().join("streaming_cache/credentials.json");
-    ensure!(credentials.is_file(), "A saved catalog login is required");
+    ensure!(credentials.is_file(), "A saved Spotify login is required");
     let mut h = Harness::isolated(false)?;
-    h.env.insert(
-        "RSPC_SOLOIST_PATH".into(),
-        h.path("not-installed").into_os_string(),
-    );
     h.env.insert(
         "RSPC_MPD_ADDRESS".into(),
         h.path("absent-mpd.sock").into_os_string(),
@@ -22,48 +18,6 @@ fn catalog_harness() -> Result<Harness> {
         fs::Permissions::from_mode(0o600),
     )?;
     Ok(h)
-}
-
-#[test]
-#[ignore = "requires a real catalog login, Soloist and a private API key"]
-fn one_login_bootstraps_and_restores_a_fresh_audio_receiver() -> Result<()> {
-    let player = std::env::var_os("RSPC_SOLOIST_PATH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("soloist"))
-                    .find(|file| file.is_file())
-            })
-        })
-        .unwrap_or_else(|| rspc::paths::state().join("soloist-package/bin/soloist"));
-    ensure!(player.is_file(), "Soloist must be installed");
-    let key = std::env::var("RSPC_SOLOIST_API_KEY")
-        .ok()
-        .or_else(|| {
-            fs::read_to_string(
-                rspc::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/soloist-api-key"),
-            )
-            .ok()
-        })
-        .context("Soloist key is required")?;
-    let mut h = catalog_harness()?;
-    h.env
-        .insert("RSPC_SOLOIST_PATH".into(), player.into_os_string());
-    h.env
-        .insert("RSPC_SOLOIST_API_KEY".into(), key.trim().into());
-    let audio = h.path("state/rspc/soloist/cache/dbrts");
-    assert!(!audio.exists());
-    h.action("login")?;
-    let report = h.doctor()?;
-    assert!(report.contains("logged_in: 1\n"));
-    assert!(report.contains("catalog_auth: catalog\n"));
-    assert!(audio.is_file());
-    h.action("stop")?;
-    h.action("login")?;
-    assert!(h.doctor()?.contains("logged_in: 1\n"));
-    h.action("stop")?;
-    Ok(())
 }
 
 #[test]
