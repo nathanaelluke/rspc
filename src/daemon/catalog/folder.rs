@@ -110,7 +110,7 @@ impl<'a> Folder<'a> {
                     Self::AlbumOfSong(song)
                 } else if let Some(rest) = path.strip_prefix(ARTIST_OF_SONG) {
                     let (song, artist) = rest.split_once('/').context("missing name")?;
-                    let name = form_decoded(artist).context("missing name")?;
+                    let name = name(artist)?;
                     Self::ArtistOfSong { song, name }
                 } else if path.starts_with("rspc://") || path.starts_with("People/") {
                     bail!("unknown folder");
@@ -189,7 +189,7 @@ impl Catalog {
                     .iter()
                     .map(|album| (&album.id, browse::label(album)));
                 let contents = labelled(RELEASE, labels);
-                self.keep_albums(releases).await;
+                self.keep_albums(&releases).await;
                 return Ok(contents);
             }
             Folder::LocalFiles(path) => return self.local.browse(path, false).await,

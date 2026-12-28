@@ -11,6 +11,8 @@ pub fn report(state: &Reply) -> String {
     line("Spotify library", library(state));
     let mpd = if state.is_set("mpd_connected") {
         "connected"
+    } else if state.get("mpd_configured") == Some("0") {
+        "not configured"
     } else {
         "not connected"
     };

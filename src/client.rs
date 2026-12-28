@@ -1,6 +1,6 @@
 //! Talking to a running daemon.
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -10,17 +10,29 @@ const MAX_REPLY: usize = 1024 * 1024;
 
 /// Lines of `name: value`.
 #[derive(Debug)]
-pub struct Reply(String);
+pub struct Reply {
+    text: String,
+    fields: HashMap<String, String>,
+}
 impl Reply {
+    fn from_text(text: String) -> Self {
+        let mut fields = HashMap::new();
+        for (key, value) in rspc::fields::parse(&text) {
+            fields
+                .entry(key.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
+        Self { text, fields }
+    }
     #[cfg(test)]
     pub fn new(text: &str) -> Self {
-        Self(text.into())
+        Self::from_text(text.into())
     }
     pub fn text(&self) -> &str {
-        &self.0
+        &self.text
     }
     pub fn get(&self, name: &str) -> Option<&str> {
-        rspc::fields::parse(&self.0).find_map(|(found, value)| (found == name).then_some(value))
+        self.fields.get(name).map(String::as_str)
     }
     pub fn is_set(&self, name: &str) -> bool {
         self.get(name) == Some("1")
@@ -33,6 +45,10 @@ pub async fn request(socket: &Path, command: &str) -> Result<Reply> {
         .context("the rspc daemon does not answer")?
 }
 async fn send(socket: &Path, command: &str) -> Result<Reply> {
+    ensure!(
+        !command.contains(['\r', '\n', '\0']),
+        "invalid daemon command"
+    );
     let stream = UnixStream::connect(socket)
         .await
         .context("rspc is not running")?;
@@ -54,7 +70,7 @@ async fn send(socket: &Path, command: &str) -> Result<Reply> {
         let read = (&mut read).take(limit).read_line(&mut line).await?;
         ensure!(read > 0, "the rspc daemon closed the connection");
         if line == "OK\n" {
-            return Ok(Reply(reply));
+            return Ok(Reply::from_text(reply));
         }
         ensure!(
             line.ends_with('\n') || reply.len() + line.len() > MAX_REPLY,

@@ -58,7 +58,12 @@ impl Gx {
             .search
             .no_match
             .as_ref()
-            .filter(|(searched, _)| searched.sound == inputs.sound)
+            .filter(|(searched, _)| {
+                searched
+                    .sound
+                    .trim()
+                    .eq_ignore_ascii_case(inputs.sound.trim())
+            })
             .map(|(_, term)| term.clone());
         let mut session = Session {
             endless: state.saved.endless,
@@ -102,7 +107,8 @@ impl Gx {
 
     /// Omit song titles and the typed vibe, which may name a person.
     pub fn diagnostics(&self, fields: &mut Fields) {
-        let (galaxy, inputs) = {
+        let rev = self.saved_rev.load(std::sync::atomic::Ordering::Relaxed);
+        let (galaxy, inputs, version, plays, cached_fit) = {
             let state = self.state();
             let saved = &state.saved;
             let waiting = state.waiting_count();
@@ -114,7 +120,23 @@ impl Gx {
             fields.add("gx_vibe", u8::from(!saved.inputs.sound.is_empty()));
             fields.add("gx_vibe_unknown", u8::from(state.search.no_match.is_some()));
             fields.add("gx_problem", state.problem.as_deref().unwrap_or_default());
-            (state.map.galaxy.clone(), saved.inputs.clone())
+            let cached_fit = state
+                .map
+                .fit_cache
+                .filter(|&(v, p, r, at, _)| {
+                    v == state.map.version
+                        && p == state.map.plays
+                        && r == rev
+                        && at.elapsed() < std::time::Duration::from_secs(60)
+                })
+                .map(|(_, _, _, _, fit)| fit);
+            (
+                state.map.galaxy.clone(),
+                saved.inputs.clone(),
+                state.map.version,
+                state.map.plays,
+                cached_fit,
+            )
         };
         fields.add("gx_released", &inputs.released);
         fields.add("gx_plays", &inputs.plays);
@@ -123,7 +145,15 @@ impl Gx {
         fields.add("gx_known", &inputs.known);
         fields.add("gx_songs", &inputs.songs);
         let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
-            let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
+            let fit = cached_fit.unwrap_or_else(|| {
+                let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
+                let mut state = self.state();
+                if state.map.version == version && state.map.plays == plays {
+                    state.map.fit_cache =
+                        Some((version, plays, rev, std::time::Instant::now(), fit));
+                }
+                fit
+            });
             (galaxy.stars.len(), galaxy.unheard(), fit)
         });
         fields.add("gx_map", songs);

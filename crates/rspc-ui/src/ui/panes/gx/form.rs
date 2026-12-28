@@ -289,8 +289,9 @@ fn render_field(
         draw_text(buf, area, 0, &fit_width(&text, area.width.into()), style);
         return;
     }
-    let songs = format!("<{}>", ctx.config.gx.songs.clamp(1, MAX_SONGS));
+    let songs;
     let placeholder = if field.name == "songs" {
+        songs = format!("<{}>", ctx.config.gx.songs.clamp(1, MAX_SONGS));
         &songs
     } else {
         field.placeholder

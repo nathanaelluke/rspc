@@ -3,7 +3,7 @@
 use super::{
     PARTITION, Settings, quote,
     wire::{
-        CommandFailure, Wire, disconnected, fields, mixer_unavailable, output_missing, outputs,
+        Wire, disconnected, fields, mixer_unavailable, not_seekable, output_missing, outputs,
         status_volume, tracks,
     },
 };
@@ -275,7 +275,7 @@ impl Player {
             volume
         };
         self.claim(p).await?;
-        for command in [
+        let setup = [
             "stop".to_string(),
             "clear".into(),
             "repeat 0".into(),
@@ -283,9 +283,8 @@ impl Player {
             "single 1".into(),
             "consume 0".into(),
             format!("addid {}", quote(file)?),
-        ] {
-            p.wire.command(&command).await?;
-        }
+        ];
+        p.wire.command_list(&setup).await?;
         // At natural track end a hardware mixer may already be closed. Leave
         // its volume alone when status has no value; the engine's cached value
         // can predate a desktop volume change.
@@ -333,11 +332,14 @@ impl Player {
         }
         let reply = p.wire.command("currentsong").await?;
         let song = tracks(&reply).into_iter().next();
-        if let Some(track) = song {
+        if let Some(mut track) = song {
             // MPD shortens the path of a file in its music directory.
             let path = track.tag("RealUri").next().map(|uri| format!("mpd:{uri}"));
             if track.uri != p.current && path != p.current {
                 bail!("another MPD client changed what rspc is playing");
+            }
+            if track.uri != p.current {
+                track.uri = p.current.clone();
             }
             self.emit(request, AudioEvent::Metadata { request, track });
         }
@@ -391,12 +393,7 @@ impl Player {
         loop {
             match self.control(&mut p, &command).await {
                 Ok(()) => break,
-                Err(error)
-                    if error
-                        .downcast_ref::<CommandFailure>()
-                        .is_some_and(|failure| failure.0.ends_with("{seekcur} Not seekable"))
-                        && Instant::now() < deadline =>
-                {
+                Err(error) if not_seekable(&error) && Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
                 Err(error) => return Err(error),

@@ -38,8 +38,12 @@ impl By {
 pub async fn stats(engine: &Engine) -> String {
     let player = engine.player.lock().await;
     let tracks = || player.queue.entries.iter().map(|entry| &entry.track);
-    let artists: HashSet<_> = tracks().flat_map(|track| &track.artists).collect();
+    let artists: HashSet<_> = tracks()
+        .flat_map(|track| &track.artists)
+        .filter(|artist| !artist.is_empty())
+        .collect();
     let albums: HashSet<_> = tracks()
+        .filter(|track| !track.album.is_empty())
         .map(|track| (&track.album, track.album_artists()))
         .collect();
     let seconds: u64 = tracks().map(|track| track.duration_ms / 1000).sum();
@@ -78,23 +82,25 @@ pub async fn all_songs(engine: &Engine) -> String {
     let entries = &engine.player.lock().await.queue.entries;
     list(entries, 0, entries.len())
 }
-pub async fn changes(engine: &Engine, args: &[String]) -> String {
+pub async fn changes(engine: &Engine, args: &[String]) -> Result<String> {
+    let version = args.get(1).map(|v| v.parse::<u32>()).transpose()?;
     let queue = &engine.player.lock().await.queue;
-    if args.get(1).and_then(|v| v.parse::<u32>().ok()) == Some(queue.version) {
-        return String::new();
+    if version == Some(queue.version) {
+        return Ok(String::new());
     }
-    list(&queue.entries, 0, queue.entries.len())
+    Ok(list(&queue.entries, 0, queue.entries.len()))
 }
-pub async fn change_ids(engine: &Engine, args: &[String]) -> String {
+pub async fn change_ids(engine: &Engine, args: &[String]) -> Result<String> {
+    let version = args.get(1).map(|v| v.parse::<u32>()).transpose()?;
     let queue = &engine.player.lock().await.queue;
-    if args.get(1).and_then(|v| v.parse::<u32>().ok()) == Some(queue.version) {
-        return String::new();
+    if version == Some(queue.version) {
+        return Ok(String::new());
     }
     let mut reply = String::new();
     for (i, entry) in queue.entries.iter().enumerate() {
         writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
     }
-    reply
+    Ok(reply)
 }
 
 pub async fn add(engine: &Engine, args: &[String]) -> Result<Vec<u32>> {

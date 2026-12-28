@@ -95,19 +95,27 @@ pub async fn browse(engine: &Engine, command: Command, args: &[String]) -> Resul
     if command == Command::ListAllInfo {
         return Ok(list_songs(engine, catalog.resolve_recursively(path).await?).await);
     }
+    if command == Command::ListAll {
+        let tracks = match Folder::parse(path)? {
+            Some(Folder::Top) => catalog.library_tracks().await?,
+            Some(Folder::LocalPlaylists) => {
+                return Ok(fields("playlist: ", catalog.local.playlists().await?));
+            }
+            Some(Folder::LocalFiles(local)) => {
+                let contents = catalog.local.browse(local, true).await?;
+                let uris = contents.songs.iter().filter_map(|track| track.uri.as_ref());
+                return Ok(fields("directory: ", contents.directories) + &fields("file: ", uris));
+            }
+            _ => catalog.resolve_recursively(path).await?,
+        };
+        let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
+        return Ok(fields("file: ", uris));
+    }
     let contents = match Folder::parse(path)? {
-        Some(Folder::Top) if command == Command::ListAll => {
-            let tracks = catalog.library_tracks().await?;
-            let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
-            return Ok(fields("file: ", uris));
-        }
         Some(Folder::LocalPlaylists) => {
             return Ok(fields("playlist: ", catalog.local.playlists().await?));
         }
-        Some(Folder::LocalFiles(path)) => {
-            let recursive = command == Command::ListAll;
-            catalog.local.browse(path, recursive).await?
-        }
+        Some(Folder::LocalFiles(path)) => catalog.local.browse(path, false).await?,
         Some(folder) => {
             let is_first = folder == Folder::Liked && command == Command::LsInfo;
             match Box::pin(catalog.open(&folder)).await {
@@ -122,6 +130,10 @@ pub async fn browse(engine: &Engine, command: Command, args: &[String]) -> Resul
             songs: catalog.resolve(path).await?,
         },
     };
+    if command == Command::ListFiles {
+        let uris = contents.songs.iter().filter_map(|track| track.uri.as_ref());
+        return Ok(fields("directory: ", contents.directories) + &fields("file: ", uris));
+    }
     let songs = list_songs(engine, contents.songs).await;
     Ok(fields("directory: ", contents.directories) + &songs)
 }

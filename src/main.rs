@@ -399,12 +399,21 @@ async fn run(args: Args) -> Result<ExitCode> {
     }
 }
 
+fn daemon_lock_free(socket: &Path) -> bool {
+    let lock = rspc::lock_path(socket);
+    match std::fs::OpenOptions::new().read(true).open(&lock) {
+        Ok(file) => file.try_lock().is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 async fn stop(paths: &Paths) -> Result<()> {
     request(&paths.socket, "rspc_shutdown").await?;
     // An unresponsive player gets several seconds before it is killed.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
-        if !paths.socket.exists() {
+        if !paths.socket.exists() && daemon_lock_free(&paths.socket) {
             println!("rspc stopped");
             return Ok(());
         }

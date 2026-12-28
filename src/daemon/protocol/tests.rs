@@ -890,6 +890,11 @@ async fn unknown_commands_have_their_own_error() {
         ("not_a_command", "ACK [5@0]"),
         ("playid 999999", "ACK [50@0]"),
         ("play 999999", "ACK [2@0]"),
+        ("setvol 150", "ACK [2@0]"),
+        ("setvol -1", "ACK [2@0]"),
+        ("seekcur NaN", "ACK [2@0]"),
+        ("seekcur inf", "ACK [2@0]"),
+        ("plchanges notanumber", "ACK [2@0]"),
         ("readpicture spotify:track:demo1 0", "ACK [50@0]"),
         ("albumart spotify:track:demo1 0", "ACK [50@0]"),
     ] {

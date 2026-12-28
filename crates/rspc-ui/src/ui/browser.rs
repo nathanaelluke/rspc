@@ -62,22 +62,32 @@ where
     }
 
     fn restore_sort(&mut self, ctx: &Ctx) {
-        if let Some(context) = self.sort_context() {
-            let sort = ctx.collection_sorts.borrow().get(&context);
-            self.stack_mut().current_mut().sort_songs(
-                sort,
-                ctx.config.scrolloff,
-                ctx.config.browser_song_sort.ignore_leading_the,
-            );
+        let revision = ctx.collection_sorts.borrow().revision();
+        let ignore_the = ctx.config.browser_song_sort.ignore_leading_the;
+        if !self.stack().current().is_sort_current(revision, ignore_the) {
+            if let Some(context) = self.sort_context() {
+                let sort = ctx.collection_sorts.borrow().get(&context);
+                self.stack_mut()
+                    .current_mut()
+                    .sort_songs(sort, ctx.config.scrolloff, ignore_the);
+            }
+            self.stack_mut()
+                .current_mut()
+                .mark_sort_state(revision, ignore_the);
         }
-        if let Some(context) = self.preview_sort_context() {
-            let sort = ctx.collection_sorts.borrow().get(&context);
+        if self
+            .stack()
+            .next()
+            .is_some_and(|preview| !preview.is_sort_current(revision, ignore_the))
+        {
+            if let Some(context) = self.preview_sort_context() {
+                let sort = ctx.collection_sorts.borrow().get(&context);
+                if let Some(preview) = self.stack_mut().next_mut() {
+                    preview.sort_songs(sort, ctx.config.scrolloff, ignore_the);
+                }
+            }
             if let Some(preview) = self.stack_mut().next_mut() {
-                preview.sort_songs(
-                    sort,
-                    ctx.config.scrolloff,
-                    ctx.config.browser_song_sort.ignore_leading_the,
-                );
+                preview.mark_sort_state(revision, ignore_the);
             }
         }
     }

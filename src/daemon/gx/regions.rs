@@ -86,6 +86,11 @@ fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
     // Order genres so that similar ones are neighbors.
     let angle = |at: [f32; 2]| at[1].atan2(at[0]);
     labels.sort_by(|a, b| angle(a.at).total_cmp(&angle(b.at)));
+    let label_index: std::collections::HashMap<&str, usize> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (label.name.as_str(), index))
+        .collect();
     let far = |at: [f32; 2], to: [f32; 2]| (at[0] - to[0]).hypot(at[1] - to[1]);
     let nearest = |star: &Star| {
         let far = |label: usize| far(labels[label].at, star.at);
@@ -94,7 +99,7 @@ fn genres(galaxy: &Galaxy) -> (Vec<Region>, Vec<Option<usize>>) {
             .tags
             .iter()
             .filter(|(_, weight)| *weight >= super::picker::CLEAR_GENRE)
-            .filter_map(|(tag, _)| labels.iter().position(|label| label.name == *tag));
+            .filter_map(|(tag, _)| label_index.get(tag.as_str()).copied());
         let closer = |a: &usize, b: &usize| far(*a).total_cmp(&far(*b));
         tagged
             .min_by(closer)

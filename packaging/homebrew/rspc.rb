@@ -32,7 +32,7 @@ cask "@NAME@" do
 
   caveats <<~EOS
     Run `rspc` to sign in. Spotify requires your own Soloist API key.
-    See https://github.com/nathanaelluke/rspc/blob/main/README.md#spotify-setup
+    See https://nathanaelluke.github.io/rspc/spotify-setup/
     Refresh expiring builds with: brew upgrade --cask --greedy spotify-soloist
     Stop rspc before replacing its running player.
   EOS

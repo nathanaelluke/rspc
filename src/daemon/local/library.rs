@@ -35,7 +35,9 @@ impl Library {
     pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) -> bool {
         let next = Settings::discover(config, config_file);
         let mut current = self.settings.lock();
-        let changed = current.address != next.address || current.password != next.password;
+        let changed = current.address != next.address
+            || current.password != next.password
+            || current.output != next.output;
         *current = next;
         changed
     }

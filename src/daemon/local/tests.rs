@@ -406,7 +406,7 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
                 "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
             ),
             ("enableoutput 0", "OK\n"),
-            ("stop", ""),
+            ("command_list_begin", ""),
         ] {
             let mut command = String::new();
             peer.read_line(&mut command).await.unwrap();
@@ -429,13 +429,15 @@ async fn first_local_load_preserves_requested_volume_after_reconnect() {
                 "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\nOK\n",
             ),
             ("enableoutput 0", "OK\n"),
-            ("stop", "OK\n"),
-            ("clear", "OK\n"),
-            ("repeat 0", "OK\n"),
-            ("random 0", "OK\n"),
-            ("single 1", "OK\n"),
-            ("consume 0", "OK\n"),
-            ("addid \"next.flac\"", "Id: 1\nOK\n"),
+            ("command_list_begin", ""),
+            ("stop", ""),
+            ("clear", ""),
+            ("repeat 0", ""),
+            ("random 0", ""),
+            ("single 1", ""),
+            ("consume 0", ""),
+            ("addid \"next.flac\"", ""),
+            ("command_list_end", "Id: 1\nOK\n"),
             ("setvol 25", "OK\n"),
             ("play 0", "OK\n"),
             ("status", "volume: 25\nstate: play\nOK\n"),
@@ -511,7 +513,7 @@ async fn reconnecting_a_load_is_atomic() {
         }
         let mut command = String::new();
         peer.read_line(&mut command).await.unwrap();
-        assert_eq!(command, "stop\n");
+        assert_eq!(command, "command_list_begin\n");
         failed.send(()).unwrap();
         tokio::task::yield_now().await;
         // Drop the connection before clearing the previous song. An observer
@@ -527,20 +529,18 @@ async fn reconnecting_a_load_is_atomic() {
             "outputid: 0\noutputname: fixture\nplugin: pulse\nOK\n",
         ),
         ("enableoutput 0", "OK\n"),
+        ("command_list_begin", ""),
+        ("stop", ""),
+        ("clear", ""),
+        ("repeat 0", ""),
+        ("random 0", ""),
+        ("single 1", ""),
+        ("consume 0", ""),
+        ("addid \"next.flac\"", ""),
+        ("command_list_end", "OK\n"),
+        ("setvol 40", "OK\n"),
+        ("play 0", "OK\n"),
     ];
-    for command in [
-        "stop",
-        "clear",
-        "repeat 0",
-        "random 0",
-        "single 1",
-        "consume 0",
-        "addid \"next.flac\"",
-        "setvol 40",
-        "play 0",
-    ] {
-        commands.push((command, "OK\n"));
-    }
     commands.push(("status", "volume: 40\nstate: play\nOK\n"));
     for _ in 0..2 {
         commands.extend([
@@ -733,21 +733,23 @@ impl VolumeCase {
     /// Everything MPD should be asked, in order, with its replies.
     fn expected_commands(&self) -> Vec<(String, String)> {
         let mut commands = Vec::new();
-        let mut expect = |command: &str, reply: &str| {
+        let expect = |commands: &mut Vec<(String, String)>, command: &str, reply: &str| {
             commands.push((command.to_owned(), format!("{reply}OK\n")));
         };
-        expect("ping", "");
+        expect(&mut commands, "ping", "");
         if let Some(status) = self.previous_status {
-            expect("status", status);
+            expect(&mut commands, "status", status);
         }
-        expect("partition \"rspc\"", "");
-        expect("moveoutput \"fixture\"", "");
+        expect(&mut commands, "partition \"rspc\"", "");
+        expect(&mut commands, "moveoutput \"fixture\"", "");
         expect(
+            &mut commands,
             "outputs",
             "outputid: 0\noutputname: fixture\nplugin: pulse\noutputenabled: 1\n",
         );
+        expect(&mut commands, "enableoutput 0", "");
         for command in [
-            "enableoutput 0",
+            "command_list_begin",
             "stop",
             "clear",
             "repeat 0",
@@ -756,31 +758,32 @@ impl VolumeCase {
             "consume 0",
             "addid \"next.flac\"",
         ] {
-            expect(command, "");
+            commands.push((command.to_owned(), String::new()));
         }
+        expect(&mut commands, "command_list_end", "");
         let play = match self.position_ms {
             0 => "play 0".to_owned(),
             position => format!("seek 0 {:.3}", position as f64 / 1000.0),
         };
         let Some(volume) = self.volume else {
-            expect(&play, "");
+            expect(&mut commands, &play, "");
             return commands;
         };
         let set = format!("setvol {volume}");
         let done = format!("volume: {volume}\nstate: play\n");
-        expect(&set, "");
-        expect(&play, "");
+        expect(&mut commands, &set, "");
+        expect(&mut commands, &play, "");
         if let Some(refusal) = self.refusal {
             let first = commands.len() - 2;
             commands[first].1 = refusal.to_owned();
             commands.push((set, "OK\n".into()));
             commands.push(("status".into(), format!("{done}OK\n")));
         } else if self.mixer_forgets {
-            expect("status", "state: play\n");
-            expect("status", "volume: 64\nstate: play\n");
-            expect(&set, "");
+            expect(&mut commands, "status", "state: play\n");
+            expect(&mut commands, "status", "volume: 64\nstate: play\n");
+            expect(&mut commands, &set, "");
         } else {
-            expect("status", &done);
+            expect(&mut commands, "status", &done);
         }
         commands
     }

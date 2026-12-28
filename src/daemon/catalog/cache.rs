@@ -60,6 +60,9 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
     /// The fresh value. If there is none, one caller prepares it for everyone.
     /// `prepare` is boxed, because these are nested and would make each other
     /// large.
+    pub(super) async fn is_preparing(&self, key: &K) -> bool {
+        self.gates.is_active(key).await
+    }
     pub(super) async fn get_or_prepare(
         &self,
         key: &K,
@@ -136,6 +139,13 @@ impl<K> Default for Gates<K> {
     }
 }
 impl<K: Clone + Eq + Hash> Gates<K> {
+    pub(super) async fn is_active(&self, key: &K) -> bool {
+        self.0
+            .lock()
+            .await
+            .get(key)
+            .is_some_and(|lock| lock.strong_count() > 0)
+    }
     pub(super) async fn get(&self, key: &K) -> Arc<Mutex<()>> {
         let mut gates = self.0.lock().await;
         if gates.len() >= MAX_GATES {

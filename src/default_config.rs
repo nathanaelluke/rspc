@@ -6,8 +6,9 @@ use std::{fs, path::Path};
 
 const CONFIG: &str = include_str!("../config/config.ron");
 const THEME: &str = include_str!("../config/themes/default.ron");
-/// The hash of the default config that was installed last.
-const INSTALLED: &str = "default-config.sha256";
+/// The hash of the default config and theme that were installed last.
+const INSTALLED_CONFIG: &str = "default-config.sha256";
+const INSTALLED_THEME: &str = "default-theme.sha256";
 /// Versions up to 0.2.0 did not write that file.
 const EARLIER_DEFAULTS: [&str; 4] = [
     // 0.1.0
@@ -21,14 +22,28 @@ const EARLIER_DEFAULTS: [&str; 4] = [
 ];
 
 pub fn install(config: &Path, themes: &Path, state: &Path) -> Result<()> {
-    write_if_absent(&themes.join("default.ron"), THEME)?;
-    let installed = state.join(INSTALLED);
-    if write_if_absent(config, CONFIG)? {
-        let _ = write_private_file_atomic(&installed, sha256(CONFIG.as_bytes()).as_bytes());
+    install_managed(
+        &themes.join("default.ron"),
+        THEME,
+        &state.join(INSTALLED_THEME),
+        &[],
+    )?;
+    install_managed(
+        config,
+        CONFIG,
+        &state.join(INSTALLED_CONFIG),
+        &EARLIER_DEFAULTS,
+    )?;
+    Ok(())
+}
+
+fn install_managed(path: &Path, content: &str, installed: &Path, earlier: &[&str]) -> Result<()> {
+    if write_if_absent(path, content)? {
+        let _ = write_private_file_atomic(installed, sha256(content.as_bytes()).as_bytes());
         return Ok(());
     }
-    if let Err(error) = update(config, CONFIG, &installed) {
-        eprintln!("Cannot update {}: {error:#}", config.display());
+    if let Err(error) = update(path, content, installed, earlier) {
+        eprintln!("Cannot update {}: {error:#}", path.display());
     }
     Ok(())
 }
@@ -74,14 +89,14 @@ fn write_if_absent(path: &Path, content: &str) -> Result<bool> {
 /// Replace a config that was never edited, so that it gets new tabs. Edited files
 /// and links to files elsewhere stay as they are. The old one is kept for going
 /// back to an earlier version.
-fn update(config: &Path, content: &str, installed: &Path) -> Result<()> {
+fn update(config: &Path, content: &str, installed: &Path, earlier: &[&str]) -> Result<()> {
     if !fs::symlink_metadata(config)?.is_file() {
         return Ok(());
     }
     let old = rspc::paths::read_private_file(config, 1024 * 1024)?;
     let old_hash = sha256(&old);
     let last = fs::read_to_string(installed).unwrap_or_default();
-    let is_default = last == old_hash || EARLIER_DEFAULTS.contains(&old_hash.as_str());
+    let is_default = last == old_hash || earlier.contains(&old_hash.as_str());
     let current_hash = if old.as_slice() != content.as_bytes() {
         if !is_default {
             return Ok(());
@@ -127,26 +142,44 @@ mod tests {
     fn only_a_config_that_was_never_edited_is_updated() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.ron");
-        let installed = directory.path().join(INSTALLED);
+        let installed = directory.path().join(INSTALLED_CONFIG);
         let read = |path: &Path| fs::read_to_string(path).unwrap();
         fs::write(&path, "first").unwrap();
-        update(&path, "first", &installed).unwrap();
-        update(&path, "second", &installed).unwrap();
+        update(&path, "first", &installed, &EARLIER_DEFAULTS).unwrap();
+        update(&path, "second", &installed, &EARLIER_DEFAULTS).unwrap();
         assert_eq!(read(&path), "second");
         assert_eq!(read(&path.with_extension("ron.old")), "first");
-        update(&path, "third", &installed).unwrap();
+        update(&path, "third", &installed, &EARLIER_DEFAULTS).unwrap();
         assert_eq!(read(&path), "third");
 
         fs::write(&path, "edited").unwrap();
-        update(&path, "fourth", &installed).unwrap();
+        update(&path, "fourth", &installed, &EARLIER_DEFAULTS).unwrap();
         assert_eq!(read(&path), "edited");
 
         let target = directory.path().join("dotfiles.ron");
         fs::write(&target, "third").unwrap();
         fs::remove_file(&path).unwrap();
         symlink(&target, &path).unwrap();
-        update(&path, "fourth", &installed).unwrap();
+        update(&path, "fourth", &installed, &EARLIER_DEFAULTS).unwrap();
         assert_eq!(read(&target), "third");
+    }
+
+    #[test]
+    fn unedited_default_theme_is_updated_while_edited_theme_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = directory.path().join("default.ron");
+        let installed = directory.path().join(INSTALLED_THEME);
+        install_managed(&theme, "v1", &installed, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&theme).unwrap(), "v1");
+        install_managed(&theme, "v2", &installed, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&theme).unwrap(), "v2");
+        assert_eq!(
+            fs::read_to_string(theme.with_extension("ron.old")).unwrap(),
+            "v1"
+        );
+        fs::write(&theme, "custom").unwrap();
+        install_managed(&theme, "v3", &installed, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&theme).unwrap(), "custom");
     }
 
     #[test]
@@ -228,7 +261,13 @@ mod tests {
 )
 "##;
         fs::write(&path, old).unwrap();
-        update(&path, "new", &directory.path().join(INSTALLED)).unwrap();
+        update(
+            &path,
+            "new",
+            &directory.path().join(INSTALLED_CONFIG),
+            &EARLIER_DEFAULTS,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     }
 }

@@ -101,14 +101,15 @@ fn affinities(distances: &Matrix) -> Matrix {
             *value /= sum;
         }
     }
-    let mut both = Matrix::new(n);
+    let scale = (2 * n) as f32;
     for i in 0..n {
+        one_sided.values[i * n + i] = 0.0;
         for j in 0..i {
-            let sum = one_sided.row(i)[j] + one_sided.row(j)[i];
-            both.set_pair(i, j, (sum / (2 * n) as f32).max(MIN_AFFINITY));
+            let sum = one_sided.values[i * n + j] + one_sided.values[j * n + i];
+            one_sided.set_pair(i, j, (sum / scale).max(MIN_AFFINITY));
         }
     }
-    both
+    one_sided
 }
 
 /// Find how fast the affinity to point `i` has to fall with the distance for it
@@ -134,11 +135,15 @@ fn bandwidth(i: usize, distances: &[f32], wanted: f32) -> f32 {
         } else {
             high = beta;
         }
-        beta = if high.is_finite() {
+        let next = if high.is_finite() {
             (low + high) / 2.0
         } else {
             beta * 2.0
         };
+        if !next.is_finite() {
+            break;
+        }
+        beta = next;
     }
     beta
 }

@@ -37,6 +37,7 @@ where
     pub filter_buffer_id: BufferId,
     pub filter_active: bool,
     view_sort: SongSort,
+    sort_state: Option<(u64, bool)>,
     // Backend positions travel with rows when the visible order changes.
     original_order: Vec<usize>,
 }
@@ -55,6 +56,7 @@ where
             filter_buffer_id: BufferId::new(),
             filter_active: false,
             view_sort: SongSort::default(),
+            sort_state: None,
             original_order: Vec::new(),
         }
     }
@@ -153,6 +155,14 @@ where
 
     pub fn has_sort(&self) -> bool {
         self.view_sort != SongSort::default()
+    }
+
+    pub fn is_sort_current(&self, revision: u64, ignore_leading_the: bool) -> bool {
+        self.sort_state == Some((revision, ignore_leading_the))
+    }
+
+    pub fn mark_sort_state(&mut self, revision: u64, ignore_leading_the: bool) {
+        self.sort_state = Some((revision, ignore_leading_the));
     }
 
     pub fn sort_songs(&mut self, sort: SongSort, scrolloff: usize, ignore_leading_the: bool) {

@@ -14,6 +14,7 @@ pub struct CollectionSorts {
     backend: String,
     file: Option<PathBuf>,
     entries: SortEntries,
+    revision: u64,
 }
 
 impl CollectionSorts {
@@ -39,7 +40,12 @@ impl CollectionSorts {
             backend,
             file: Some(file),
             entries,
+            revision: 0,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn read(file: &Path) -> Result<SortEntries> {
@@ -86,6 +92,7 @@ impl CollectionSorts {
                 .context("Could not save song sort preferences")?;
         }
         self.entries = next;
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 }

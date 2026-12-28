@@ -62,7 +62,7 @@ pub fn cell(point: Point, area: Rect) -> Option<Position> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Cell {
     /// The star that gave the cell its color.
     star: usize,
@@ -71,23 +71,24 @@ struct Cell {
     color: Color,
 }
 
+#[derive(Debug, Default)]
 pub struct Dots {
     area: Rect,
     cells: Vec<Cell>,
 }
 
 impl Dots {
-    pub fn new(area: Rect) -> Self {
+    pub fn reset(&mut self, area: Rect) {
         let empty = Cell {
             star: 0,
             bits: 0,
             priority: f64::MIN,
             color: Color::Reset,
         };
-        Self {
-            area,
-            cells: vec![empty; usize::from(area.width) * usize::from(area.height)],
-        }
+        let len = usize::from(area.width) * usize::from(area.height);
+        self.area = area;
+        self.cells.clear();
+        self.cells.resize(len, empty);
     }
 
     /// Draw a star as a single dot.
@@ -130,48 +131,70 @@ impl Dots {
 }
 
 /// How many stars are around each cell. The busiest cells have about 1.
+#[derive(Debug, Default)]
 pub struct Density {
     width: usize,
     height: usize,
     values: Vec<f64>,
+    scratch: Vec<f64>,
+    used: Vec<f64>,
 }
 
 impl Density {
     /// Every star counts for the cells around it, by a bell curve of this width
     /// and height.
-    pub fn new(
+    pub fn compute(
+        &mut self,
         points: impl Iterator<Item = Point>,
         (width, height): (usize, usize),
         spread: (f64, f64),
-    ) -> Self {
-        let mut values = vec![0.0; width * height];
+    ) {
+        let len = width * height;
+        self.width = width;
+        self.height = height;
+        self.values.clear();
+        self.values.resize(len, 0.0);
         if width > 0 && height > 0 {
             for (x, y) in points.map(to_fraction).filter(|at| is_visible(*at)) {
                 let column = scale_index(x, width);
                 let row = scale_index(y, height);
-                values[row * width + column] += 1.0;
+                self.values[row * width + column] += 1.0;
             }
         }
-        let values = blur(&values, width, height, spread.0, true);
-        let mut values = blur(&values, width, height, spread.1, false);
-        // Scale by a high percentile instead of the maximum, so that one dense spot
-        // does not leave everything else dark.
-        let mut used: Vec<f64> = values.iter().copied().filter(|v| *v > 1e-9).collect();
-        if !used.is_empty() {
-            let at = (used.len() * 199 / 200).min(used.len() - 1);
-            let peak = *used.select_nth_unstable_by(at, f64::total_cmp).1;
-            for value in &mut values {
-                *value /= peak;
-            }
-        }
-        Self {
+        blur(
+            &self.values,
             width,
             height,
-            values,
+            spread.0,
+            true,
+            &mut self.scratch,
+        );
+        blur(
+            &self.scratch,
+            width,
+            height,
+            spread.1,
+            false,
+            &mut self.values,
+        );
+        // Scale by a high percentile instead of the maximum, so that one dense spot
+        // does not leave everything else dark.
+        self.used.clear();
+        self.used
+            .extend(self.values.iter().copied().filter(|v| *v > 1e-9));
+        if !self.used.is_empty() {
+            let at = (self.used.len() * 199 / 200).min(self.used.len() - 1);
+            let peak = *self.used.select_nth_unstable_by(at, f64::total_cmp).1;
+            for value in &mut self.values {
+                *value /= peak;
+            }
         }
     }
 
     pub fn at_cell(&self, x: usize, y: usize) -> f64 {
+        if x >= self.width || y >= self.height {
+            return 0.0;
+        }
         self.values.get(y * self.width + x).copied().unwrap_or(0.0)
     }
 
@@ -185,13 +208,21 @@ impl Density {
 }
 
 /// A Gaussian blur in one direction.
-fn blur(values: &[f64], width: usize, height: usize, sigma: f64, horizontal: bool) -> Vec<f64> {
+fn blur(
+    values: &[f64],
+    width: usize,
+    height: usize,
+    sigma: f64,
+    horizontal: bool,
+    blurred: &mut Vec<f64>,
+) {
     let radius = (sigma * 3.0).ceil() as usize;
     let kernel: Vec<f64> = (0..=radius)
         .map(|distance| (-0.5 * (distance as f64 / sigma.max(1e-6)).powi(2)).exp())
         .collect();
     let sum: f64 = kernel[0] + 2.0 * kernel[1..].iter().sum::<f64>();
-    let mut blurred = vec![0.0; values.len()];
+    blurred.clear();
+    blurred.resize(values.len(), 0.0);
     let (stride, count) = if horizontal {
         (1, width)
     } else {
@@ -208,5 +239,4 @@ fn blur(values: &[f64], width: usize, height: usize, sigma: f64, horizontal: boo
             blurred[first + to * stride] += value * kernel[to.abs_diff(place)] / sum;
         }
     }
-    blurred
 }

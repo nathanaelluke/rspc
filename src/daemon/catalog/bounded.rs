@@ -40,16 +40,38 @@ impl<K: Clone + Eq + Hash, V> Bounded<K, V> {
         if size > self.max_size {
             return;
         }
-        while self.entries.len() >= self.max_entries || self.size + size > self.max_size {
-            let oldest = self.entries.iter().min_by_key(|(_, entry)| entry.used);
-            let Some(oldest) = oldest.map(|(key, _)| key.clone()) else {
-                break;
-            };
-            self.remove(&oldest);
+        if self.entries.len() >= self.max_entries || self.size + size > self.max_size {
+            self.evict_for(size);
         }
         self.size += size;
         let used = self.tick();
         self.entries.insert(key, Entry { value, size, used });
+    }
+    fn evict_for(&mut self, needed: usize) {
+        // Common case: evicting the single oldest entry makes enough room without allocating.
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            self.remove(&oldest);
+        }
+        if self.entries.len() < self.max_entries && self.size + needed <= self.max_size {
+            return;
+        }
+        let mut order: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.used, key.clone()))
+            .collect();
+        order.sort_unstable_by_key(|&(used, _)| used);
+        for (_, key) in order {
+            if self.entries.len() < self.max_entries && self.size + needed <= self.max_size {
+                break;
+            }
+            self.remove(&key);
+        }
     }
     pub(super) fn remove(&mut self, key: &K) {
         if let Some(entry) = self.entries.remove(key) {

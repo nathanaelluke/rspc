@@ -16,7 +16,7 @@ You only need to write down what you want to change. Everything you leave out ke
 
 Leave the three `#![enable(...)]` lines at the top of the files as they are. The examples on these pages need them.
 
-As long as you have not edited `config.ron`, rspc replaces it when a new version has a new default and keeps the old one as `config.ron.old`. Edited files and symlinks are never overwritten.
+As long as you have not edited `config.ron` or `themes/default.ron`, rspc replaces them when a new version has a new default and keeps the old copy with a `.old` suffix. Edited files and symlinks are never overwritten.
 
 ## Printing the config
 
@@ -29,9 +29,9 @@ The example has `theme: None`, which gives you the built-in blue and yellow. The
 
 ## Applying changes
 
-rspc watches the config and the theme and applies changes right away. Set `enable_config_hot_reload: false` to turn off reloading in the interface. The daemon still checks playlist exclusions, crossfade, GX batch size and listening history. If a file cannot be parsed, the part of rspc reading it keeps its previous settings.
+rspc watches the config and the theme and applies changes right away. Set `enable_config_hot_reload: false` to turn off reloading in the interface. The daemon still reloads `mpd`, playlist exclusions, crossfade, GX batch size and listening history. If a file cannot be parsed, the part of rspc reading it keeps its previous settings.
 
-These need `rspc stop` and a new start: `mpd`, and in `spotify` the options for [Spotify's player](/rspc/configuration/spotify/#player).
+Changes to the options for [Spotify's player](/rspc/configuration/spotify/#player) in `spotify` need `rspc stop` and a new start.
 
 ## Sections with their own page
 

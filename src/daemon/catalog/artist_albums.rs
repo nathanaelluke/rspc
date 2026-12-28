@@ -52,22 +52,22 @@ impl Catalog {
                 next: (next < reply.total).then_some(next),
                 total: reply.total,
             };
-            self.keep_albums(reply.items).await;
+            self.keep_albums(&reply.items).await;
             Ok(page)
         };
         // This does not wait for a refresh in the background, because an old
         // reply is there at once.
         self.views.artist_pages.prepare(&key, load.boxed()).await
     }
-    pub(super) async fn keep_albums(&self, albums: Vec<Album>) {
+    pub(super) async fn keep_albums(&self, albums: &[Album]) {
         let mut known = self.views.albums.lock().await;
         for album in albums {
             let size = album.track_uris.len().max(1);
             let songs = KnownAlbum {
-                name: album.name,
-                track_uris: album.track_uris,
+                name: album.name.clone(),
+                track_uris: album.track_uris.clone(),
             };
-            known.insert(album.id, songs, size);
+            known.insert(album.id.clone(), songs, size);
         }
     }
 

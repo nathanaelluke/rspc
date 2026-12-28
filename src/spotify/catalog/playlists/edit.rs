@@ -224,6 +224,9 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
         _ => {}
     }
     let _edit = client.playlists.edits.lock().await;
+    edit_locked(client, id, change).await
+}
+async fn edit_locked(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
     let invalidate_root = matches!(change, PlaylistChange::Rename(_));
     let target = Target::Playlist(id);
     let current = if matches!(
@@ -260,8 +263,7 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
     }
     Ok(())
 }
-async fn create(client: &Client, name: &str) -> Result<String> {
-    let _edit = client.playlists.edits.lock().await;
+async fn create_locked(client: &Client, name: &str) -> Result<String> {
     let id = SpotifyId::from_raw(uuid::Uuid::new_v4().as_bytes())?.to_base62()?;
     let now = chrono::Utc::now().timestamp_millis();
     let changes = envelope(
@@ -288,14 +290,22 @@ pub async fn create_with(client: &Client, name: &str, uris: Vec<String>) -> Resu
     for uri in &uris {
         validate_uri(uri)?;
     }
-    let id = create(client, name).await?;
+    let _edit = client.playlists.edits.lock().await;
+    let id = create_locked(client, name).await?;
     if uris.is_empty() {
         return Ok(());
     }
-    let position = None;
-    let added = edit(client, &id, PlaylistChange::Add { uris, position }).await;
+    let added = edit_locked(
+        client,
+        &id,
+        PlaylistChange::Add {
+            uris,
+            position: None,
+        },
+    )
+    .await;
     if added.is_err()
-        && let Err(error) = unlist(client, &format!("spotify:playlist:{id}")).await
+        && let Err(error) = unlist_locked(client, &format!("spotify:playlist:{id}")).await
     {
         log::warn!("could not remove the unfinished playlist: {error:#}");
     }
@@ -303,6 +313,9 @@ pub async fn create_with(client: &Client, name: &str, uris: Vec<String>) -> Resu
 }
 pub async fn unlist(client: &Client, uri: &str) -> Result<()> {
     let _edit = client.playlists.edits.lock().await;
+    unlist_locked(client, uri).await
+}
+async fn unlist_locked(client: &Client, uri: &str) -> Result<()> {
     let current = root(client, true).await?;
     if let Some(position) = current
         .contents

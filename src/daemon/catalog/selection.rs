@@ -36,9 +36,11 @@ fn songs<'a>(tracks: impl IntoIterator<Item = &'a TrackInfo>) -> Info {
     for track in tracks {
         count += 1;
         duration_ms = duration_ms.saturating_add(track.duration_ms);
-        artists.extend(&track.artists);
-        albums.insert(&track.album);
-        genres.extend(&track.genres);
+        artists.extend(track.artists.iter().filter(|a| !a.is_empty()));
+        if !track.album.is_empty() {
+            albums.insert(&track.album);
+        }
+        genres.extend(track.genres.iter().filter(|g| !g.is_empty()));
     }
     let seconds = duration_ms / 1000;
     let duration = if seconds >= 86400 {

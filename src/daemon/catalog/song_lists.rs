@@ -43,13 +43,15 @@ impl Catalog {
                 self.load_songs(list).await.or(Ok(tracks))
             }
             Some((tracks, false)) => {
-                let catalog = Arc::clone(self);
-                let list = list.clone();
-                tokio::spawn(background::run_unbounded(async move {
-                    if let Err(error) = catalog.load_songs(&list).await {
-                        log::debug!("refreshing a list of songs: {error}");
-                    }
-                }));
+                if !self.views.songs.is_preparing(list).await {
+                    let catalog = Arc::clone(self);
+                    let list = list.clone();
+                    tokio::spawn(background::run_unbounded(async move {
+                        if let Err(error) = catalog.load_songs(&list).await {
+                            log::debug!("refreshing a list of songs: {error}");
+                        }
+                    }));
+                }
                 Ok(tracks)
             }
             None => self.load_songs(list).await,

@@ -390,7 +390,7 @@ fn entries_with_the_same_name_all_get_a_label() {
 async fn an_old_reply_is_not_saved_after_clearing_the_cache() {
     let (_dir, catalog) = offline();
     catalog.remember(vec![song(0)]).await;
-    catalog.keep_albums(vec![album_of(&[&song(0)])]).await;
+    catalog.keep_albums(&[album_of(&[&song(0)])]).await;
     let read = Tracks(vec!["song0".into()]);
     let key = catalog.replies.key(&read, &Default::default());
     let writing = catalog.replies.writing.lock().await;
@@ -944,7 +944,7 @@ async fn compilations_only_show_the_songs_of_the_artist() {
     let (_dir, catalog) = offline();
     let own = by(song(0), "composer", "Composer");
     let other = song(1);
-    catalog.keep_albums(vec![album_of(&[&own, &other])]).await;
+    catalog.keep_albums(&[album_of(&[&own, &other])]).await;
     catalog.remember(vec![own, other]).await;
     let uri = "rspc://artist-album/spotify/album1?artist=Composer";
     let tracks = catalog.resolve(uri).await.unwrap();

@@ -26,15 +26,38 @@ struct Cached<T> {
     expires: Instant,
     used: Instant,
 }
+struct StoreState<T> {
+    values: HashMap<String, Cached<T>>,
+    in_flight: HashMap<String, tokio::sync::watch::Receiver<bool>>,
+}
 pub struct Store<T> {
-    values: Mutex<HashMap<String, Cached<T>>>,
-    fetch: tokio::sync::Mutex<()>,
+    state: Mutex<StoreState<T>>,
 }
 impl<T> Default for Store<T> {
     fn default() -> Self {
         Self {
-            values: Mutex::new(HashMap::new()),
-            fetch: tokio::sync::Mutex::new(()),
+            state: Mutex::new(StoreState {
+                values: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+}
+struct InFlightGuard<'a, T> {
+    store: &'a Store<T>,
+    ids: &'a [String],
+    done: Option<tokio::sync::watch::Sender<bool>>,
+}
+impl<T> Drop for InFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.store.state.lock();
+            for id in self.ids {
+                state.in_flight.remove(id);
+            }
+        }
+        if let Some(done) = self.done.take() {
+            let _ = done.send(true);
         }
     }
 }
@@ -62,15 +85,59 @@ entity!(Track, tracks, TRACK_V4);
 entity!(Album, albums, ALBUM_V4);
 entity!(Artist, artists, ARTIST_V4);
 
+struct Claim<T> {
+    ready: Vec<Option<Arc<T>>>,
+    to_fetch: Vec<String>,
+    wait_on: Vec<tokio::sync::watch::Receiver<bool>>,
+    done: Option<tokio::sync::watch::Sender<bool>>,
+}
+
 impl<T> Store<T> {
+    fn claim(&self, ids: &[String]) -> Claim<T> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let mut to_fetch = Vec::new();
+        let mut seen_fetch = HashSet::new();
+        let mut wait_on = Vec::new();
+        let mut seen_wait = HashSet::new();
+        let mut done: Option<tokio::sync::watch::Sender<bool>> = None;
+        let ready = ids
+            .iter()
+            .map(|id| {
+                if let Some(value) = state.values.get_mut(id).filter(|value| value.expires > now) {
+                    value.used = now;
+                    return value.value.clone();
+                }
+                if let Some(rx) = state.in_flight.get(id) {
+                    if seen_wait.insert(id.clone()) {
+                        wait_on.push(rx.clone());
+                    }
+                } else if seen_fetch.insert(id.clone()) {
+                    let rx = done
+                        .get_or_insert_with(|| tokio::sync::watch::channel(false).0)
+                        .subscribe();
+                    state.in_flight.insert(id.clone(), rx);
+                    to_fetch.push(id.clone());
+                }
+                None
+            })
+            .collect();
+        Claim {
+            ready,
+            to_fetch,
+            wait_on,
+            done,
+        }
+    }
+    #[cfg(test)]
     fn lookup(&self, ids: &[String]) -> (Vec<Option<Arc<T>>>, Vec<String>) {
         let now = Instant::now();
-        let mut cache = self.values.lock();
+        let mut state = self.state.lock();
         let mut missing = HashSet::new();
         let ordered = ids
             .iter()
             .map(
-                |id| match cache.get_mut(id).filter(|value| value.expires > now) {
+                |id| match state.values.get_mut(id).filter(|value| value.expires > now) {
                     Some(value) => {
                         value.used = now;
                         value.value.clone()
@@ -86,7 +153,8 @@ impl<T> Store<T> {
     }
     fn insert(&self, requested: &[String], mut received: HashMap<String, Arc<T>>) {
         let now = Instant::now();
-        let mut cache = self.values.lock();
+        let mut state = self.state.lock();
+        let cache = &mut state.values;
         for id in requested {
             let value = received.remove(id);
             let ttl = if value.is_some() {
@@ -126,29 +194,36 @@ pub async fn many<T: Entity>(
     ids: &[String],
 ) -> anyhow::Result<Vec<Option<Arc<T>>>> {
     let store = T::store(client);
-    let (ready, missing) = store.lookup(ids);
-    if missing.is_empty() {
-        return Ok(ready);
+    loop {
+        let Claim {
+            ready,
+            to_fetch,
+            wait_on,
+            done,
+        } = store.claim(ids);
+        if to_fetch.is_empty() && wait_on.is_empty() {
+            return Ok(ready);
+        }
+        if !to_fetch.is_empty() {
+            let guard = InFlightGuard {
+                store,
+                ids: &to_fetch,
+                done,
+            };
+            let batches: Vec<_> = to_fetch.chunks(100).map(<[String]>::to_vec).collect();
+            let replies: Vec<HashMap<String, Arc<T>>> = stream::iter(batches)
+                .map(|batch| async move { fetch::<T>(client, &batch).await })
+                .buffer_unordered(4)
+                .try_collect()
+                .await?;
+            let received: HashMap<_, _> = replies.into_iter().flatten().collect();
+            store.insert(&to_fetch, received);
+            drop(guard);
+        }
+        for mut rx in wait_on {
+            let _ = rx.wait_for(|&finished| finished).await;
+        }
     }
-    let _fetch = store.fetch.lock().await;
-    let (ready, missing) = store.lookup(ids);
-    if missing.is_empty() {
-        return Ok(ready);
-    }
-    let batches: Vec<_> = missing.chunks(100).map(<[String]>::to_vec).collect();
-    let replies: Vec<HashMap<String, Arc<T>>> = stream::iter(batches)
-        .map(|batch| async move { fetch::<T>(client, &batch).await })
-        .buffer_unordered(4)
-        .try_collect()
-        .await?;
-    let received: HashMap<_, _> = replies.into_iter().flatten().collect();
-    let ordered = ids
-        .iter()
-        .zip(ready)
-        .map(|(id, cached)| cached.or_else(|| received.get(id).cloned()))
-        .collect();
-    store.insert(&missing, received);
-    Ok(ordered)
 }
 
 pub async fn one<T: Entity>(client: &Client, id: &str) -> anyhow::Result<Arc<T>> {
@@ -236,7 +311,7 @@ mod tests {
             &["key".into()],
             HashMap::from([("key".into(), Arc::new(1))]),
         );
-        store.values.lock().get_mut("key").unwrap().expires = Instant::now();
+        store.state.lock().values.get_mut("key").unwrap().expires = Instant::now();
         assert_eq!(store.lookup(&["key".into()]).1, ["key"]);
     }
 }

@@ -69,8 +69,10 @@ impl Settings {
             password: std::env::var("RSPC_MPD_PASSWORD").ok(),
             output: std::env::var("RSPC_MPD_OUTPUT").ok(),
         });
-        if let Some(path) = value.address.strip_prefix("~/") {
-            value.address = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        if let Some(path) = value.address.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
+        {
+            value.address = PathBuf::from(home)
                 .join(path)
                 .to_string_lossy()
                 .into_owned();

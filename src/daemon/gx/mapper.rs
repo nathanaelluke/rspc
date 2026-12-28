@@ -198,7 +198,10 @@ impl<'a> Mapper<'a> {
         let (collection, mut store) = self.load().await?;
         self.gx.set_working();
         // Songs that ended since then are not on this map.
-        self.gx.state().map.plays -= plays;
+        {
+            let mut state = self.gx.state();
+            state.map.plays = state.map.plays.saturating_sub(plays);
+        }
         let galaxy = draw(&collection, &mut store).await;
         let last_search = (store.explored, &store.searched);
         let result = if self.needs_search(last_search, &galaxy, criteria, retry) {

@@ -96,17 +96,20 @@ impl Position {
             .sum()
     }
     /// The mean of the four scalar dimensions, without the direction.
-    pub fn mean_axes<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> [Option<f32>; AXES] {
-        let mut axes = [None; AXES];
-        for (index, axis) in axes.iter_mut().enumerate() {
-            let values = spots
-                .clone()
-                .into_iter()
-                .filter_map(|spot| spot.axes[index]);
-            let (count, sum) = values.fold((0_u32, 0.0), |(n, sum), value| (n + 1, sum + value));
-            *axis = (count > 0).then_some(sum / count as f32);
+    pub fn mean_axes<'a>(spots: impl IntoIterator<Item = &'a Self>) -> [Option<f32>; AXES] {
+        let mut counts = [0_u32; AXES];
+        let mut sums = [0.0_f32; AXES];
+        for spot in spots {
+            for (index, value) in spot.axes.iter().enumerate() {
+                if let Some(value) = value {
+                    counts[index] += 1;
+                    sums[index] += value;
+                }
+            }
         }
-        axes
+        std::array::from_fn(|index| {
+            (counts[index] > 0).then_some(sums[index] / counts[index] as f32)
+        })
     }
 
     pub fn mean<'a>(spots: impl IntoIterator<Item = &'a Self> + Clone) -> Self {

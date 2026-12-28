@@ -96,7 +96,11 @@ impl LibraryRequest {
             }
         }
         if saved_supported {
+            let mut queried = HashSet::new();
             for (kind, value) in &self.targets {
+                if !queried.insert((*kind, value.as_str())) {
+                    continue;
+                }
                 match client.library_items(*kind, value) {
                     Ok(items) => data.saved.extend(items),
                     Err(error) => data.record_error("saved albums and artists", error.into())?,

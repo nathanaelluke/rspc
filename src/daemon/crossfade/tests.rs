@@ -179,13 +179,31 @@ impl Fixture {
     fn commands(&self) -> Vec<String> {
         std::mem::take(&mut self.commands.lock())
     }
-    async fn settle(&self) {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    async fn wait_until(&self, what: &str, check: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !check() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    async fn wait_stopped(&self) {
+        let started = Instant::now();
+        while !self.engine.playback().await.stopped {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "playback did not stop"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 }
 
 #[tokio::test]
 async fn songs_fade_into_each_other_without_a_restart() {
+    const OTHER: &str = "spotify:track:other";
     let f = Fixture::new(&[A, B, C], None, 6).await;
     f.commands();
     f.go_to(100_000).await;
@@ -195,11 +213,13 @@ async fn songs_fade_into_each_other_without_a_restart() {
         f.go_to(LENGTH - 15_000).await;
         f.engine.prepare_crossfade().await;
         f.engine.prepare_crossfade().await;
-        f.settle().await;
+        f.wait_until("queued track", || !f.soloist.can_queue(OTHER))
+            .await;
         assert_eq!(f.commands(), [format!("add_to_queue {next}")]);
         f.end.send(LENGTH - 6_000).unwrap();
         f.until_playing(id).await;
-        f.settle().await;
+        f.wait_until("queue drained", || f.soloist.can_queue(OTHER))
+            .await;
         assert!(f.commands().is_empty(), "the song must not start again");
         let state = f.engine.playback().await;
         assert!((300..2000).contains(&state.position_ms));
@@ -210,8 +230,7 @@ async fn songs_fade_into_each_other_without_a_restart() {
     f.engine.prepare_crossfade().await;
     assert!(f.commands().is_empty());
     f.end.send(LENGTH - 6_000).unwrap();
-    f.settle().await;
-    assert!(f.engine.playback().await.stopped);
+    f.wait_stopped().await;
     assert_eq!(f.commands(), ["pause"]);
 }
 
@@ -230,10 +249,12 @@ async fn without_an_overlap_nothing_is_queued_early() {
 
 #[tokio::test]
 async fn a_queue_edited_too_late_still_plays_the_right_song() {
+    const OTHER: &str = "spotify:track:other";
     let f = Fixture::new(&[A, B, C], None, 6).await;
     f.go_to(LENGTH - 15_000).await;
     f.engine.prepare_crossfade().await;
-    f.settle().await;
+    f.wait_until("queued track", || !f.soloist.can_queue(OTHER))
+        .await;
     f.commands();
     f.engine
         .edit_queue(|queue| queue.delete(1, 2))
@@ -244,48 +265,65 @@ async fn a_queue_edited_too_late_still_plays_the_right_song() {
     f.end.send(LENGTH - 6_000).unwrap();
     f.until_playing(3).await;
     assert_eq!(f.commands(), [format!("play {C}")]);
-    f.settle().await;
-    assert!(f.soloist.can_queue(A), "nothing is left in Spotify's queue");
+    f.wait_until("Spotify queue cleared", || f.soloist.can_queue(OTHER))
+        .await;
 }
 
 #[tokio::test]
 async fn skipping_removes_the_song_queued_for_crossfade() {
+    const OTHER: &str = "spotify:track:other";
     // Next is the song that waits already.
     let f = Fixture::new(&[A, B, C], None, 6).await;
     f.go_to(LENGTH - 15_000).await;
     f.engine.prepare_crossfade().await;
-    f.settle().await;
+    f.wait_until("queued B", || !f.soloist.can_queue(OTHER))
+        .await;
     f.commands();
     f.engine.skip(Direction::Next).await.unwrap();
     f.until_playing(2).await;
     assert_eq!(f.commands(), ["skip_next"]);
-    f.settle().await;
-    assert!(f.soloist.can_queue(A));
+    f.wait_until("queue empty after skip", || f.soloist.can_queue(OTHER))
+        .await;
     // The user picks another song instead.
     f.go_to(LENGTH - 15_000).await;
     f.engine.prepare_crossfade().await;
-    f.settle().await;
+    f.wait_until("queued C", || !f.soloist.can_queue(OTHER))
+        .await;
     f.commands();
     f.engine.play_id(1).await.unwrap();
     f.until_playing(1).await;
     assert_eq!(f.commands(), ["skip_next".to_owned(), format!("play {A}")]);
-    f.settle().await;
-    assert!(f.soloist.can_queue(C));
+    f.wait_until("queue empty after play", || f.soloist.can_queue(OTHER))
+        .await;
 }
 
 #[tokio::test]
 async fn a_repeated_song_can_follow_itself() {
+    const OTHER: &str = "spotify:track:other";
     let f = Fixture::new(&[A], None, 6).await;
     f.engine.player.lock().await.repeat = true;
     f.go_to(LENGTH - 15_000).await;
     f.engine.prepare_crossfade().await;
-    f.settle().await;
+    f.wait_until("queued repeat A", || !f.soloist.can_queue(OTHER))
+        .await;
     f.commands();
     f.end.send(LENGTH - 6_000).unwrap();
-    f.settle().await;
-    f.until_playing(1).await;
-    let state = f.engine.playback().await;
-    assert!(state.position_ms < 2000, "at {}", state.position_ms);
+    let started = Instant::now();
+    loop {
+        let state = f.engine.playback().await;
+        if state.playing
+            && state.entry.as_ref().map(|entry| entry.id) == Some(1)
+            && state.position_ms < 2000
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "repeated song did not restart; at {}",
+            state.position_ms
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
     assert!(f.commands().is_empty());
 }
 

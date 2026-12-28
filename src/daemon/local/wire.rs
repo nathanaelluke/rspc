@@ -17,29 +17,68 @@ pub(super) struct Wire {
     pub(super) binary_limit: Option<usize>,
 }
 #[derive(Debug)]
-pub(super) struct CommandFailure(pub(super) String);
+pub(super) struct CommandFailure {
+    pub(super) code: Option<u32>,
+    pub(super) command: String,
+    pub(super) message: String,
+    pub(super) raw: String,
+}
+impl CommandFailure {
+    /// Parse an MPD `ACK [code@index] {command} message` response line.
+    pub(super) fn parse(line: &str) -> Self {
+        let raw = line.trim().to_owned();
+        let Some(rest) = raw.strip_prefix("ACK [") else {
+            return Self {
+                code: None,
+                command: String::new(),
+                message: raw.clone(),
+                raw,
+            };
+        };
+        let (code, rest) = match rest.split_once("] ") {
+            Some((head, tail)) => (
+                head.split('@').next().and_then(|n| n.parse::<u32>().ok()),
+                tail,
+            ),
+            None => (None, rest),
+        };
+        let (command, message) = match rest.strip_prefix('{').and_then(|s| s.split_once("} ")) {
+            Some((cmd, msg)) => (cmd.to_owned(), msg.to_owned()),
+            None => (String::new(), rest.to_owned()),
+        };
+        Self {
+            code,
+            command,
+            message,
+            raw,
+        }
+    }
+}
 impl std::fmt::Display for CommandFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "MPD: {}", self.0)
+        write!(formatter, "MPD: {}", self.raw)
     }
 }
 impl std::error::Error for CommandFailure {}
 pub(super) fn mixer_unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<CommandFailure>()
-        .and_then(|failure| failure.0.trim_end().split_once("] {setvol} "))
-        .is_some_and(|(_, message)| {
-            message == "All outputs are disabled"
-                || (message.starts_with("Failed to set mixer for ")
-                    && message.ends_with("; disconnected"))
+        .is_some_and(|failure| {
+            failure.command == "setvol"
+                && (failure.message == "All outputs are disabled"
+                    || (failure.message.starts_with("Failed to set mixer for ")
+                        && failure.message.ends_with("; disconnected")))
         })
 }
 pub(super) fn output_missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<CommandFailure>()
-        .is_some_and(|failure| {
-            failure.0.starts_with("ACK [50@") && failure.0.contains("] {moveoutput} ")
-        })
+        .is_some_and(|failure| failure.code == Some(50) && failure.command == "moveoutput")
+}
+pub(super) fn not_seekable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailure>()
+        .is_some_and(|failure| failure.command == "seekcur" && failure.message == "Not seekable")
 }
 pub(super) fn disconnected(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -227,9 +266,7 @@ impl Wire {
                 .into());
             }
             if line.starts_with(b"ACK ") {
-                return Err(
-                    CommandFailure(String::from_utf8_lossy(&line).trim().to_owned()).into(),
-                );
+                return Err(CommandFailure::parse(&String::from_utf8_lossy(&line)).into());
             }
             let binary = line
                 .strip_prefix(b"binary: ")

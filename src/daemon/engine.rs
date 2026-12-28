@@ -917,6 +917,8 @@ impl Engine {
         if let Some(soloist) = self.spotify.player.read().await.as_ref() {
             soloist.diagnostics(&mut fields);
         }
+        let mpd_configured = !self.catalog.local.settings().address.is_empty();
+        fields.add("mpd_configured", u8::from(mpd_configured));
         if let Some(local) = self.local.player.read().await.as_ref() {
             local.diagnostics(&mut fields);
         }

@@ -99,23 +99,28 @@ impl ClientState {
             Command::Previous => engine.skip(Direction::Previous).await?,
             Command::Seek => {
                 let position = arg(args, 1)?.parse()?;
-                let seconds = arg(args, 2)?.parse()?;
+                let seconds = parse_seconds(arg(args, 2)?)?;
                 engine.seek_position(position, seconds).await?;
             }
             Command::SeekId => {
                 let id = arg(args, 1)?.parse()?;
-                let seconds = arg(args, 2)?.parse()?;
+                let seconds = parse_seconds(arg(args, 2)?)?;
                 engine.seek_id(id, seconds).await?;
             }
             Command::SeekCur => {
                 let time = arg(args, 1)?;
-                let seconds = time.parse()?;
+                let seconds = parse_seconds(time)?;
                 let relative = time.starts_with(['+', '-']);
                 let to = if relative { Change::By } else { Change::To };
                 engine.seek(to(seconds)).await?;
             }
             Command::SetVol => {
-                engine.volume(Change::To(arg(args, 1)?.parse()?)).await;
+                let volume: i64 = arg(args, 1)?.parse()?;
+                ensure!(
+                    (0..=100).contains(&volume),
+                    CommandError::argument("volume out of range")
+                );
+                engine.volume(Change::To(volume)).await;
             }
             Command::Volume => engine.volume(Change::By(arg(args, 1)?.parse()?)).await,
             Command::Repeat | Command::Random | Command::Single | Command::Consume => {
@@ -130,8 +135,8 @@ impl ClientState {
             Command::PlaylistInfo | Command::PlaylistId => {
                 return queue::songs(engine, command, args).await;
             }
-            Command::PlChanges => return Ok(queue::changes(engine, args).await),
-            Command::PlChangesPosId => return Ok(queue::change_ids(engine, args).await),
+            Command::PlChanges => return queue::changes(engine, args).await,
+            Command::PlChangesPosId => return queue::change_ids(engine, args).await,
             Command::Add => {
                 queue::add(engine, args).await?;
             }
@@ -299,6 +304,14 @@ pub fn words(line: &str) -> Result<Vec<String>> {
     }
     Ok(result)
 }
+fn parse_seconds(text: &str) -> Result<f64> {
+    let seconds: f64 = text.parse()?;
+    ensure!(
+        seconds.is_finite(),
+        CommandError::argument("invalid seek time")
+    );
+    Ok(seconds)
+}
 fn arg(args: &[String], n: usize) -> Result<&str> {
     args.get(n)
         .map(String::as_str)
@@ -330,7 +343,9 @@ fn open_range(text: &str) -> Result<crate::daemon::catalog::PlaylistRange> {
 }
 fn range(text: &str, len: usize) -> Result<(usize, usize)> {
     let range = open_range(text)?;
-    Ok((range.start, range.end.unwrap_or(len)))
+    let end = range.end.unwrap_or(len);
+    ensure!(range.start <= end, CommandError::argument("invalid range"));
+    Ok((range.start, end))
 }
 
 #[cfg(test)]

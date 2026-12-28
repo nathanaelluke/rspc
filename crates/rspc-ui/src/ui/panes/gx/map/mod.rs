@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 use self::{
     dots::{cell, distance_in_rows, nearest_cell},
-    light::{Pulse, StarPainter},
+    light::{PaintBuffers, Pulse, StarPainter},
     spiral::{Camera, GalaxyPosition, Projection, Section, Star, to_polar},
 };
 use super::styles::{GxStyles, draw_text, fit_width};
@@ -63,6 +63,7 @@ pub struct Map {
     /// Names on the screen, with the indices of their regions.
     labels: Vec<(Rect, usize)>,
     area: Rect,
+    paint_buffers: PaintBuffers,
 }
 
 /// Moves the stars from their last places on the screen to new ones.
@@ -214,6 +215,7 @@ impl Map {
             loading_since: None,
             labels: Vec::new(),
             area: Rect::default(),
+            paint_buffers: PaintBuffers::default(),
         }
     }
 
@@ -387,7 +389,7 @@ impl Map {
         self.project_stars(scene.now);
 
         let markers = self.markers(scene);
-        let dots = StarPainter {
+        StarPainter {
             stars: &self.stars,
             projected: &self.projected,
             styles,
@@ -395,9 +397,10 @@ impl Map {
             pulse: self.motion.pulse(scene.now),
             brightness: 1.0 - self.loading_remaining(scene.now),
         }
-        .paint(area, buf);
+        .paint(area, buf, &mut self.paint_buffers);
         if self.loading_since.is_none() {
-            self.clickable.extend(dots.visible_stars());
+            self.clickable
+                .extend(self.paint_buffers.dots.visible_stars());
         }
         self.draw_markers(buf, &markers, styles);
 

@@ -356,8 +356,7 @@ pub fn add_to_playlist_or_show_modal(
             let present: HashSet<_> = if songs.is_empty() {
                 HashSet::new()
             } else {
-                let present = client.list_playlist_info(&pl_name, None)?;
-                present.into_iter().map(|song| song.file).collect()
+                client.list_playlist(&pl_name)?.0.into_iter().collect()
             };
             Ok((songs, present))
         },
@@ -542,11 +541,8 @@ pub fn delete_from_playlist_or_show_confirmation(
                 status_warn!("No songs selected to delete");
                 return Ok(None);
             }
-            match client.list_playlist_info(&pl_name, None) {
-                Ok(present) => {
-                    let present = present.into_iter().map(|song| song.file).collect_vec();
-                    Ok(Some((songs, present)))
-                }
+            match client.list_playlist(&pl_name) {
+                Ok(present) => Ok(Some((songs, present.0))),
                 Err(MpdError::Mpd(MpdFailureResponse {
                     code: ErrorCode::NoExist,
                     ..
@@ -592,10 +588,10 @@ fn delete_songs(
         ctx.command(move |client| {
             // The playlist may have changed while the user was asked, and only
             // positions identify the songs to delete.
-            let songs = client.list_playlist_info(&playlist_name, None)?;
+            let songs = client.list_playlist(&playlist_name)?.0;
             let positions = songs
                 .iter()
-                .positions(|song| song_paths.contains(&song.file))
+                .positions(|file| song_paths.contains(file))
                 .collect_vec();
             let songs_to_remove = positions.len();
             if songs_to_remove == 0 {

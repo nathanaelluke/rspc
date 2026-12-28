@@ -41,6 +41,7 @@ pub struct MenuModal<'a> {
     width: u16,
     id: Id,
     filter: Option<String>,
+    filter_lower: Option<String>,
     filter_buffer_id: BufferId,
 }
 
@@ -105,9 +106,13 @@ impl Modal for MenuModal<'_> {
         ))
         .split(content_area);
 
-        let filter = self.filter.as_deref().map(str::to_lowercase);
         for (section_idx, area) in areas.iter().step_by(2).enumerate() {
-            self.sections[section_idx].render(*area, frame.buffer_mut(), filter.as_deref(), ctx);
+            self.sections[section_idx].render(
+                *area,
+                frame.buffer_mut(),
+                self.filter_lower.as_deref(),
+                ctx,
+            );
             self.areas[section_idx] = *area;
         }
         for separator in areas.iter().skip(1).step_by(2) {
@@ -124,22 +129,20 @@ impl Modal for MenuModal<'_> {
     }
 
     fn handle_insert_mode(&mut self, kind: InputResultEvent, ctx: &mut Ctx) -> Result<()> {
-        if ctx.input.is_active(self.filter_buffer_id)
-            && let Some(filter) = &mut self.filter
-        {
+        if ctx.input.is_active(self.filter_buffer_id) && self.filter.is_some() {
             match kind {
                 InputResultEvent::Push => {
-                    *filter = ctx.input.value(self.filter_buffer_id);
+                    self.set_filter(Some(ctx.input.value(self.filter_buffer_id)));
                     self.first_result(ctx);
                 }
                 InputResultEvent::Pop => {
-                    *filter = ctx.input.value(self.filter_buffer_id);
+                    self.set_filter(Some(ctx.input.value(self.filter_buffer_id)));
                 }
                 InputResultEvent::Confirm => {
                     ctx.input.clear_buffer(self.filter_buffer_id);
                 }
                 InputResultEvent::Cancel => {
-                    self.filter = None;
+                    self.set_filter(None);
                     ctx.input.clear_buffer(self.filter_buffer_id);
                 }
                 InputResultEvent::NoChange => {}
@@ -170,7 +173,7 @@ impl Modal for MenuModal<'_> {
             match action {
                 CommonAction::EnterSearch => {
                     ctx.input.insert_mode(self.filter_buffer_id);
-                    self.filter = Some(String::new());
+                    self.set_filter(Some(String::new()));
                     ctx.render()?;
                 }
                 CommonAction::Up => {
@@ -306,11 +309,11 @@ impl Modal for MenuModal<'_> {
             && super::library::apply(section, data, ctx)
         {
             self.refresh_labels();
-            if let Some(filter) = self.filter.as_ref() {
+            if let Some(filter) = self.filter_lower.as_deref() {
                 let matches = self.sections[self.current_section_idx]
                     .selected()
                     .and_then(|index| self.sections_labels[self.current_section_idx].get(index))
-                    .is_some_and(|label| label.contains(&filter.to_lowercase()));
+                    .is_some_and(|label| label.contains(filter));
                 if !matches {
                     self.first_result(ctx);
                 }
@@ -354,8 +357,14 @@ impl<'a> MenuModal<'a> {
             width: 40,
             id: id::new(),
             filter: None,
+            filter_lower: None,
             filter_buffer_id: BufferId::new(),
         }
+    }
+
+    fn set_filter(&mut self, value: Option<String>) {
+        self.filter_lower = value.as_deref().map(str::to_lowercase);
+        self.filter = value;
     }
 
     pub fn destroy(&mut self, ctx: &Ctx) -> Result<()> {
@@ -367,7 +376,7 @@ impl<'a> MenuModal<'a> {
     }
 
     fn next_result(&mut self, ctx: &Ctx) {
-        let Some(filter) = self.filter.as_deref().map(str::to_lowercase) else {
+        let Some(filter) = self.filter_lower.as_deref() else {
             return;
         };
 
@@ -381,7 +390,7 @@ impl<'a> MenuModal<'a> {
 
             for label_idx in start..sect.len() {
                 let label = &self.sections_labels[sect_i][label_idx];
-                if label.contains(&filter) {
+                if label.contains(filter) {
                     if sect_i != self.current_section_idx {
                         self.sections[self.current_section_idx].unselect(ctx);
                     }
@@ -397,7 +406,7 @@ impl<'a> MenuModal<'a> {
         let sect = &self.sections[self.current_section_idx];
         for label_idx in 0..sect.len() {
             let label = &self.sections_labels[self.current_section_idx][label_idx];
-            if label.contains(&filter) {
+            if label.contains(filter) {
                 self.sections[self.current_section_idx].select(label_idx);
                 break;
             }
@@ -405,7 +414,7 @@ impl<'a> MenuModal<'a> {
     }
 
     fn prev_result(&mut self, ctx: &Ctx) {
-        let Some(filter) = self.filter.as_deref().map(str::to_lowercase) else {
+        let Some(filter) = self.filter_lower.as_deref() else {
             return;
         };
 
@@ -419,7 +428,7 @@ impl<'a> MenuModal<'a> {
 
             for label_idx in (0..end).rev() {
                 let label = &self.sections_labels[sect_i][label_idx];
-                if label.contains(&filter) {
+                if label.contains(filter) {
                     if sect_i != self.current_section_idx {
                         self.sections[self.current_section_idx].unselect(ctx);
                     }
@@ -435,7 +444,7 @@ impl<'a> MenuModal<'a> {
         let sect = &self.sections[self.current_section_idx];
         for label_idx in (0..sect.len()).rev() {
             let label = &self.sections_labels[self.current_section_idx][label_idx];
-            if label.contains(&filter) {
+            if label.contains(filter) {
                 self.sections[self.current_section_idx].select(label_idx);
                 break;
             }
@@ -443,14 +452,14 @@ impl<'a> MenuModal<'a> {
     }
 
     fn first_result(&mut self, ctx: &Ctx) {
-        let Some(filter) = self.filter.as_deref().map(str::to_lowercase) else {
+        let Some(filter) = self.filter_lower.as_deref() else {
             return;
         };
 
         for sect_i in 0..self.sections_labels.len() {
             for label_idx in 0..self.sections_labels[sect_i].len() {
                 let label = &self.sections_labels[sect_i][label_idx];
-                if label.contains(&filter) {
+                if label.contains(filter) {
                     if sect_i != self.current_section_idx {
                         self.sections[self.current_section_idx].unselect(ctx);
                     }
@@ -678,7 +687,7 @@ mod tests {
                 Some(section)
             })
             .build();
-        modal.filter = Some("LiKeD SoNgS".into());
+        modal.set_filter(Some("LiKeD SoNgS".into()));
         modal.first_result(&ctx);
         assert_eq!(modal.current_section_idx, 0);
         assert_eq!(modal.sections[0].selected(), Some(1));

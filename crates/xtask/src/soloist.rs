@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path, process::Command, time::Duration};
 
 const ARCHIVES: [(&str, &str); 3] = [
@@ -60,13 +61,16 @@ pub async fn update(root: &Path, write: bool, check: bool) -> Result<()> {
         let path = tmp.path().join(format!("{system}.tar.gz"));
         let mut response = client.get(&url).send().await?.error_for_status()?;
         let mut file = fs::File::create(&path)?;
+        let mut digest = Sha256::new();
         let mut total = 0;
         while let Some(chunk) = response.chunk().await? {
             total += chunk.len();
             ensure!(total <= LIMIT, "Soloist archive exceeds size limit");
+            digest.update(&chunk);
             file.write_all(&chunk)?;
         }
         drop(file);
+        let sha256 = format!("{:x}", digest.finalize());
         let changelog = Command::new("tar")
             .arg("-xOzf")
             .arg(&path)
@@ -84,10 +88,7 @@ pub async fn update(root: &Path, write: bool, check: bool) -> Result<()> {
             );
         }
         version = Some(release.to_owned());
-        sources.insert(
-            system.into(),
-            json!({"url":url,"sha256":crate::release::digest(&path)?}),
-        );
+        sources.insert(system.into(), json!({"url":url,"sha256":sha256}));
     }
     let result: Value = json!({"version":version,"checked":chrono::Utc::now().date_naive().to_string(),"sources":sources});
     let content = format!("{}\n", serde_json::to_string_pretty(&result)?);

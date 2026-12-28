@@ -30,7 +30,8 @@ pub async fn songs(engine: &Engine, args: &[String]) -> Result<String> {
             start <= end && end <= tracks.len(),
             CommandError::argument("invalid playlist range")
         );
-        tracks = tracks[start..end].to_vec();
+        tracks.truncate(end);
+        tracks.drain(..start);
     }
     Ok(list_songs(engine, tracks).await)
 }
@@ -40,12 +41,9 @@ pub async fn load(engine: &Engine, args: &[String]) -> Result<()> {
     let mut tracks = engine.catalog.playlist_tracks(arg(args, 1)?).await?;
     if let Some(text) = args.get(2) {
         let (start, end) = range(text, usize::MAX)?;
-        ensure!(
-            start <= end,
-            CommandError::argument("invalid playlist range")
-        );
         let len = tracks.len();
-        tracks = tracks[start.min(len)..end.min(len)].to_vec();
+        tracks.truncate(end.min(len));
+        tracks.drain(..start.min(len));
     }
     engine
         .edit_queue(|queue| {

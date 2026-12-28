@@ -30,7 +30,7 @@ impl Catalog {
             .iter()
             .filter_map(|album| Some((album.uri(), album.added_at?)));
         self.views.set_added("spotify:album:", dates).await;
-        self.keep_albums(albums.clone()).await;
+        self.keep_albums(&albums).await;
         Ok(albums)
     }
     pub(super) async fn saved_albums_by(self: &Arc<Self>, artist: &str) -> Result<Vec<Album>> {
@@ -228,7 +228,9 @@ impl Catalog {
             if track.is_local {
                 continue;
             }
-            if let Some(id) = track.album_id {
+            if let Some(id) = track.album_id
+                && !track.album.is_empty()
+            {
                 items.insert(format!("spotify:album:{id}"), track.album);
             }
             for artist in track.artist_refs {

@@ -91,6 +91,15 @@ impl Views {
         match resource {
             Resource::Songs(list) => self.songs.remove(list).await,
             Resource::Playlists => self.forget_playlists().await,
+            Resource::SavedAlbums => {
+                self.albums.lock().await.clear();
+                self.artists.clear().await;
+                self.artist_pages.clear().await;
+            }
+            Resource::FollowedArtists => {
+                self.artists.clear().await;
+                self.artist_pages.clear().await;
+            }
             Resource::ArtistAlbums(id) => {
                 self.artists.retain(|artist| artist.id != *id).await;
                 self.artist_pages.retain(|page| page.id != *id).await;

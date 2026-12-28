@@ -28,6 +28,14 @@ impl Library {
         let command = format!("listplaylistinfo {}", quote(name)?);
         Ok(tracks(&self.request(&command).await?))
     }
+    async fn playlist_len(&self, name: &str) -> Result<usize> {
+        let command = format!("listplaylist {}", quote(name)?);
+        let reply = self.request(&command).await?;
+        Ok(String::from_utf8_lossy(&reply)
+            .lines()
+            .filter(|line| line.starts_with("file: "))
+            .count())
+    }
 
     pub async fn edit_playlist(&self, name: &str, edit: PlaylistEdit) -> Result<()> {
         let playlist = quote(name)?;
@@ -41,7 +49,7 @@ impl Library {
                 )
             }
             PlaylistEdit::Remove(songs) => {
-                let len = self.playlist(name).await?.len();
+                let len = self.playlist_len(name).await?;
                 let songs = songs.validate_remove(len)?;
                 if songs.is_empty() {
                     return Ok(());
@@ -49,7 +57,7 @@ impl Library {
                 format!("playlistdelete {playlist} {}:{}", songs.start, songs.end)
             }
             PlaylistEdit::Move { songs, to } => {
-                let len = self.playlist(name).await?.len();
+                let len = self.playlist_len(name).await?;
                 let (songs, to) = songs.validate_move(to, len)?;
                 format!("playlistmove {playlist} {}:{} {to}", songs.start, songs.end)
             }

@@ -158,8 +158,14 @@ impl Catalog {
                 }
             }
             PlaylistEdit::Remove(songs) => {
+                if songs.end == Some(songs.start) {
+                    return Ok(());
+                }
                 let rows = self.rows(&id).await?;
                 let songs = songs.validate_remove(rows.len())?;
+                if songs.is_empty() {
+                    return Ok(());
+                }
                 PlaylistChange::Remove {
                     entries: entries(&rows[songs]),
                 }
@@ -173,9 +179,9 @@ impl Catalog {
                     // Spotify counts the position after taking the songs out.
                     Some(row) => {
                         let before = moved.iter().filter(|song| song.position < row.position);
-                        row.position - before.count()
+                        row.position.saturating_sub(before.count())
                     }
-                    None => end - moved.len(),
+                    None => end.saturating_sub(moved.len()),
                 };
                 PlaylistChange::Move {
                     entries: entries(&moved),

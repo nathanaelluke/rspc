@@ -57,7 +57,7 @@ impl Drop for SocketGuard {
         }
     }
 }
-fn lock_path(socket: &Path) -> PathBuf {
+pub fn lock_path(socket: &Path) -> PathBuf {
     let mut path = socket.as_os_str().to_os_string();
     path.push(".lock");
     path.into()

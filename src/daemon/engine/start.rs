@@ -125,7 +125,6 @@ impl Engine {
         volume: &mut Option<u8>,
     ) -> Result<Output> {
         let soloist = self.soloist().await?;
-        let request = soloist.reserve(uri, entry.track.duration_ms)?;
         let local = self.local.player.read().await.clone();
         if let Some(local) = local {
             if self.player.lock().await.backend() == Some(Backend::Mpd)
@@ -138,6 +137,7 @@ impl Engine {
                 return Err(error);
             }
         }
+        let request = soloist.reserve(uri, entry.track.duration_ms)?;
         Ok(Output::Spotify(soloist, request))
     }
 

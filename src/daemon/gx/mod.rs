@@ -110,6 +110,8 @@ struct MapState {
     version: u64,
     /// The last map sent to a client.
     sent: Option<report::SentMap>,
+    /// Cached `gx_new_that_fit` count: `(version, plays, rev, computed_at, fit)`.
+    fit_cache: Option<(u64, u32, u64, Instant, usize)>,
     /// Songs played since the map was built.
     plays: u32,
     /// Incremented by a history import, which makes a running build obsolete.
@@ -248,6 +250,8 @@ pub struct Gx {
     /// Signals that a running search may be obsolete.
     search_changed: Notify,
     dirty: AtomicBool,
+    /// Monotonic counter bumped whenever saved session data changes.
+    saved_rev: std::sync::atomic::AtomicU64,
 }
 
 /// Run slow work without blocking the player.
@@ -296,6 +300,7 @@ impl Gx {
             map_passes: watch::Sender::new(0),
             search_changed: Notify::new(),
             dirty: AtomicBool::new(false),
+            saved_rev: std::sync::atomic::AtomicU64::new(0),
         }
     }
     pub fn configure(&self, config: GxSettings) {
@@ -317,6 +322,7 @@ impl Gx {
 
     /// Mark the session for the next queue flush.
     fn save(&self) {
+        self.saved_rev.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
     }
     /// The daemon serializes session and queue writes.

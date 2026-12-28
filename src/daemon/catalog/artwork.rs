@@ -3,11 +3,14 @@ use super::{
     Catalog,
     cache::{Cache, Limits},
 };
-use crate::{hash::sha256, paths::write_private_file_atomic};
+use crate::{
+    hash::sha256,
+    paths::{read_private_file, write_private_file_atomic},
+};
 use anyhow::{Result, ensure};
 use futures::FutureExt;
 use std::{
-    io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -44,11 +47,12 @@ impl Catalog {
             if let Some(cover) = saved {
                 return Ok(Arc::new(cover));
             }
+            let generation = self.replies.generation();
             let cover = Arc::new(self.download(url).await?);
             let catalog = Arc::clone(self);
             let to_save = Arc::clone(&cover);
             tokio::spawn(async move {
-                catalog.save_cover(file, to_save).await;
+                catalog.save_cover(generation, file, to_save).await;
             });
             Ok(cover)
         };
@@ -62,8 +66,11 @@ impl Catalog {
         let response = crate::spotify::http().get(url).send().await?;
         artwork_bytes(response.error_for_status()?).await
     }
-    async fn save_cover(&self, file: PathBuf, cover: Arc<Vec<u8>>) {
+    async fn save_cover(&self, generation: u64, file: PathBuf, cover: Arc<Vec<u8>>) {
         let _writing = self.replies.writing.lock().await;
+        if generation != self.replies.generation() {
+            return;
+        }
         let result =
             tokio::task::spawn_blocking(move || write_private_file_atomic(&file, cover.as_slice()))
                 .await;
@@ -84,16 +91,15 @@ pub(super) fn trim_cache(root: &Path) -> Result<()> {
 }
 
 fn read_cached(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_IMAGE_BYTES as u64 {
-        return None;
+    let data = read_private_file(path, MAX_IMAGE_BYTES).ok()?;
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = file.set_modified(SystemTime::now());
     }
-    let _ = file.set_modified(SystemTime::now());
-    let mut data = Vec::new();
-    file.take(MAX_IMAGE_BYTES as u64 + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    (data.len() <= MAX_IMAGE_BYTES).then_some(data)
+    Some(data.to_vec())
 }
 
 fn trim_disk(directory: &Path, max_bytes: u64, max_files: usize) -> Result<()> {

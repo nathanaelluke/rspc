@@ -48,6 +48,12 @@ pub struct Star {
 /// on the plane.
 pub fn to_polar(points: impl Iterator<Item = (i32, i32)>) -> Vec<Point> {
     let points: Vec<Point> = points.map(|(x, y)| (x.into(), y.into())).collect();
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        return vec![(0.0, 0.0)];
+    }
     let mut order: Vec<usize> = (0..points.len()).collect();
     let distance = |index: usize| points[index].0.hypot(points[index].1);
     order.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));

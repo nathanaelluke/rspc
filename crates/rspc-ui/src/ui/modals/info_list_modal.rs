@@ -219,12 +219,14 @@ impl InfoListModal {
             )
         };
         let mut width = max_area.width;
+        let mut last_measured: Option<(u16, u16)> = None;
         if let Some(ratio) = columns_per_row {
             let (mut low, mut high) = (1u32, u32::from(width));
             width = width.min(1);
             while low <= high {
                 let candidate = low.midpoint(high) as u16;
                 let height = height_at(self, candidate);
+                last_measured = Some((candidate, height));
                 if f64::from(candidate) <= f64::from(height) * ratio {
                     width = candidate;
                     low = u32::from(candidate) + 1;
@@ -239,7 +241,10 @@ impl InfoListModal {
                 width = width.max(preferred_width);
             }
         }
-        let mut height = height_at(self, width);
+        let mut height = match last_measured {
+            Some((measured_width, measured_height)) if measured_width == width => measured_height,
+            _ => height_at(self, width),
+        };
         if self.items.song_file.is_none()
             && let Some(ratio) = columns_per_row
         {
@@ -282,11 +287,10 @@ impl Modal for InfoListModal {
         };
         let columns_per_row = ratio.map(|ratio| ratio * terminal_columns_per_row());
         let popup_area = self.popup_area(frame.area(), columns_per_row);
-        let column_constraints = self
-            .column_widths
-            .iter()
-            .map(|w| Constraint::Percentage(*w))
-            .collect_vec();
+        let column_constraints = [
+            Constraint::Percentage(self.column_widths[0]),
+            Constraint::Percentage(self.column_widths[1]),
+        ];
         frame.render_widget(Clear, popup_area);
         if let Some(bg_color) = ctx.config.theme.modal_background_color {
             frame.render_widget(

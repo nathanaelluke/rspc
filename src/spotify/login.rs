@@ -62,15 +62,13 @@ pub fn proxy() -> Option<url::Url> {
         "http_proxy",
         "HTTP_PROXY",
     ] {
-        let Some(mut url) = std::env::var(key)
+        let Some(url) = std::env::var(key)
             .ok()
             .and_then(|value| url::Url::parse(&value).ok())
             .filter(|url| url.scheme() == "http")
         else {
             continue;
         };
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
         return Some(url);
     }
     None

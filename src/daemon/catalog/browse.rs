@@ -11,9 +11,13 @@ use anyhow::{Context, Result};
 use std::{collections::HashSet, sync::Arc};
 
 fn find_credit(credits: &[ArtistRef], name: &str) -> Option<String> {
-    let mut credits = credits.iter();
-    let credit = credits.find(|credit| credit.name.eq_ignore_ascii_case(name))?;
-    credit.id.clone()
+    credits.iter().find_map(|credit| {
+        credit
+            .name
+            .eq_ignore_ascii_case(name)
+            .then(|| credit.id.clone())
+            .flatten()
+    })
 }
 
 /// A release in the list of an artist's releases.
