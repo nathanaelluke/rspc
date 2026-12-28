@@ -203,7 +203,11 @@ pub trait MpdCommand {
 }
 
 pub trait MpdClient: Sized {
-    fn library_items(&mut self, kind: &str, value: &str) -> MpdResult<Vec<LibraryItem>>;
+    fn library_items(
+        &mut self,
+        kind: super::commands::library::SelectionKind,
+        value: &str,
+    ) -> MpdResult<Vec<LibraryItem>>;
 
     fn gx_session(&mut self) -> MpdResult<GxSession>;
 
@@ -221,7 +225,11 @@ pub trait MpdClient: Sized {
 
     fn selection_songs(&mut self, path: &str) -> MpdResult<Vec<Song>>;
 
-    fn selection_info(&mut self, kind: &str, value: &str) -> MpdResult<Vec<(String, String)>>;
+    fn selection_info(
+        &mut self,
+        kind: super::commands::library::SelectionKind,
+        value: &str,
+    ) -> MpdResult<Vec<(String, String)>>;
 
     /// Bulk catalog actions may resolve many releases; ordinary reads keep their deadline.
     fn with_catalog_timeout<T>(
@@ -432,11 +440,15 @@ impl MpdClient for Client<'_> {
         .and_then(|()| self.read_ok())
     }
 
-    fn library_items(&mut self, kind: &str, value: &str) -> MpdResult<Vec<LibraryItem>> {
+    fn library_items(
+        &mut self,
+        kind: super::commands::library::SelectionKind,
+        value: &str,
+    ) -> MpdResult<Vec<LibraryItem>> {
         self.with_catalog_timeout(|client| {
             client.execute(&format!(
                 "rspc_library_items {} {}",
-                kind.quote_and_escape(),
+                kind.as_str().quote_and_escape(),
                 value.quote_and_escape()
             ))?;
             read_json(client)
@@ -469,11 +481,15 @@ impl MpdClient for Client<'_> {
         })
     }
 
-    fn selection_info(&mut self, kind: &str, value: &str) -> MpdResult<Vec<(String, String)>> {
+    fn selection_info(
+        &mut self,
+        kind: super::commands::library::SelectionKind,
+        value: &str,
+    ) -> MpdResult<Vec<(String, String)>> {
         self.with_catalog_timeout(|client| {
             client.execute(&format!(
                 "rspc_selection_info {} {}",
-                kind.quote_and_escape(),
+                kind.as_str().quote_and_escape(),
                 value.quote_and_escape()
             ))?;
             read_json(client)

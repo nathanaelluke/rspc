@@ -17,6 +17,14 @@ pub(crate) fn port(pid: u32) -> Result<u16> {
         }
     }
     let table = std::fs::read_to_string(proc.join("net/tcp"))?;
+    if let Ok(port) = listener(&table, &sockets) {
+        return Ok(port);
+    }
+    if let Ok(table6) = std::fs::read_to_string(proc.join("net/tcp6"))
+        && let Ok(port) = listener(&table6, &sockets)
+    {
+        return Ok(port);
+    }
     listener(&table, &sockets)
 }
 
@@ -86,7 +94,7 @@ fn listener(table: &str, sockets: &HashSet<u64>) -> Result<u16> {
         let Some((address, port)) = fields[1].split_once(':') else {
             continue;
         };
-        if address != "00000000"
+        if !matches!(address, "00000000" | "00000000000000000000000000000000")
             || !fields[9]
                 .parse::<u64>()
                 .ok()
@@ -96,6 +104,8 @@ fn listener(table: &str, sockets: &HashSet<u64>) -> Result<u16> {
         }
         ports.push(u16::from_str_radix(port, 16).context("Invalid Soloist listener port")?);
     }
+    ports.sort_unstable();
+    ports.dedup();
     ensure!(
         ports.len() == 1,
         "Cannot find out how to reach Soloist; run rspc pair instead"

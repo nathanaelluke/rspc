@@ -25,6 +25,7 @@ pub struct Library {
     pub(super) cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
     pub(super) unavailable: Mutex<Option<Instant>>,
     pub(super) done: watch::Sender<bool>,
+    pub(super) reload: watch::Sender<u64>,
 }
 impl Library {
     pub fn new() -> Self {
@@ -45,6 +46,7 @@ impl Library {
     pub async fn reset_connection(&self) {
         self.wire.lock().await.take();
         self.invalidate().await;
+        self.reload.send_modify(|n| *n = n.wrapping_add(1));
     }
     #[cfg(test)]
     pub fn set_address(&self, address: String) {
@@ -52,23 +54,34 @@ impl Library {
     }
     pub(super) fn with_settings(settings: Settings) -> Self {
         let (done, _) = watch::channel(false);
+        let (reload, _) = watch::channel(0);
         Self {
             settings: parking_lot::Mutex::new(settings),
             wire: Mutex::new(None),
             cached: Mutex::new(None),
             unavailable: Mutex::new(None),
             done,
+            reload,
         }
     }
     pub fn watch(self: &Arc<Self>, tx: mpsc::UnboundedSender<AudioUpdate>) {
         let weak = Arc::downgrade(self);
         let mut done = self.done.subscribe();
+        let mut reload = self.reload.subscribe();
         tokio::spawn(async move {
             while let Some(settings) = weak.upgrade().map(|library| library.settings()) {
+                let mut reloaded = false;
                 let connection = tokio::select! {
                     _ = done.changed() => break,
+                    _ = reload.changed() => {
+                        reloaded = true;
+                        Err(anyhow::anyhow!("reloaded"))
+                    }
                     connection = Wire::open(&settings) => connection,
                 };
+                if reloaded {
+                    continue;
+                }
                 if let Ok(mut wire) = connection {
                     loop {
                         let response = async {
@@ -80,6 +93,10 @@ impl Library {
                         };
                         let response = tokio::select! {
                             _ = done.changed() => return,
+                            _ = reload.changed() => {
+                                reloaded = true;
+                                break;
+                            }
                             response = response => response,
                         };
                         let Ok(response) = response else {
@@ -111,8 +128,12 @@ impl Library {
                         }
                     }
                 }
+                if reloaded {
+                    continue;
+                }
                 tokio::select! {
                     _ = done.changed() => break,
+                    _ = reload.changed() => continue,
                     _ = tokio::time::sleep(Duration::from_secs(10)) => {}
                 }
             }

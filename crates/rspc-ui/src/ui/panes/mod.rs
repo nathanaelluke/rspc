@@ -291,6 +291,10 @@ pub(crate) use pane_call;
 pub(crate) trait Pane {
     fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) -> Result<()>;
 
+    fn owns_input_buffer(&self, _id: crate::ui::input::BufferId) -> bool {
+        false
+    }
+
     /// Prepare data for a configured pane without making it visible.
     fn prefetch(&mut self, _area: Rect, _ctx: &Ctx) -> Result<()> {
         Ok(())

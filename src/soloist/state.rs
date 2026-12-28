@@ -302,6 +302,8 @@ impl State {
                 if status == Status::Playing {
                     self.playback.speed = 1.0;
                 }
+            } else if status == Status::Playing && event["position"]["speed"].is_null() {
+                self.playback.speed = 1.0;
             }
             self.set_status(status);
         }
@@ -381,9 +383,7 @@ impl State {
             self.playback.position = self.playback.position.saturating_add(since);
         }
         self.playback.at = Some(Instant::now());
-        if self.request.phase == Phase::Confirmed
-            || self.request.phase == Phase::External && self.active
-        {
+        if self.active && matches!(self.request.phase, Phase::Confirmed | Phase::External) {
             out.push(AudioEvent::Position {
                 request: self.request.id,
                 position: self.playback.position,

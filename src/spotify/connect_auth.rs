@@ -80,19 +80,28 @@ impl Drop for CodeGrant {
     }
 }
 
+fn local_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("local HTTP client")
+    })
+}
+
 /// The endpoint comes from the owned player's listening socket, never a URL
 /// supplied by the user or a remote device advertisement.
 pub(crate) async fn authorize(
     session: &Session,
     port: u16,
     device_id: &str,
+    device_name: &str,
     authenticated: bool,
 ) -> Result<()> {
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let http = local_http();
     let endpoint = format!("http://127.0.0.1:{port}/zc");
     let response = http
         .get(&endpoint)
@@ -137,7 +146,7 @@ pub(crate) async fn authorize(
             ("loginId", username.as_str()),
             ("userName", username.as_str()),
             ("blob", blob.as_str()),
-            ("deviceName", "rspc"),
+            ("deviceName", device_name),
         ])
         .send()
         .await

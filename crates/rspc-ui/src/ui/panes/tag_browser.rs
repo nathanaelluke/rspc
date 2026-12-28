@@ -238,10 +238,16 @@ impl Pane for TagBrowserPane {
         Ok(())
     }
 
+    fn owns_input_buffer(&self, id: crate::ui::input::BufferId) -> bool {
+        self.stack.filter_buffer_ids().any(|buffer| buffer == id)
+    }
+
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::Database => {
-                self.stack = DirStack::default();
+                if let Some(artist) = self.stack.path().as_slice().first() {
+                    self.navigation.get_or_insert_with(|| artist.clone());
+                }
                 self.request_root(ctx);
             }
             UiEvent::Reconnected => {
@@ -408,23 +414,31 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
         self.cached_song_info(item)
     }
 
-    fn info_target(&self, item: &DirOrSong) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        item: &DirOrSong,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
+        use crate::mpd::commands::library::SelectionKind;
         if !self.stack.path().is_empty() {
             return None;
         }
         Some((
             if self.root_tag == Tag::Artist {
-                "artist"
+                SelectionKind::Artist
             } else {
-                "albumartist"
+                SelectionKind::AlbumArtist
             },
             item.as_path().to_owned(),
         ))
     }
 
-    fn library_targets(&self, item: &DirOrSong) -> Vec<(&'static str, String)> {
+    fn library_targets(
+        &self,
+        item: &DirOrSong,
+    ) -> Vec<(crate::mpd::commands::library::SelectionKind, String)> {
+        use crate::mpd::commands::library::SelectionKind;
         if let Some(song) = item.as_song() {
-            return vec![("track", song.file.clone())];
+            return vec![(SelectionKind::Track, song.file.clone())];
         }
         if self.paged_artists && self.stack.path().as_slice().len() == 1 {
             return self
@@ -433,7 +447,7 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
                 .into_iter()
                 .flatten()
                 .cloned()
-                .map(|source| ("path", source))
+                .map(|source| (SelectionKind::Path, source))
                 .collect();
         }
         self.info_target(item).into_iter().collect()
@@ -512,7 +526,7 @@ impl BrowserPane<DirOrSong> for TagBrowserPane {
         let mut selected = None;
         for item in items {
             if let DirOrSong::Song(song) = item {
-                if hovered.is_some_and(|item| item.as_path() == song.file) {
+                if hovered.is_some_and(|hovered| std::ptr::eq(hovered, item)) {
                     selected = Some(result.len());
                 }
                 result.push(Enqueue::File {

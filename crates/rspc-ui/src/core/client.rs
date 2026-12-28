@@ -248,6 +248,8 @@ fn client_task(
                                             status_error!(err:?; "Reading response from MPD timed out, will try to reconnect");
                                             health!(reconnect(&mut client, config), "Failed to reconnect");
                                             client_write = health!(client.stream.try_clone(), "Failed to clone the MPD stream");
+                                            buffer.clear();
+                                            request_rx.try_iter().for_each(drop);
                                             health!(notify_reconnected(&client, event_tx), "Failed to send reconnected event");
                                         } else {
                                             log::error!(error:? = err; "Failed to handle client request");

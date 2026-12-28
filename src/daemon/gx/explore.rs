@@ -133,9 +133,10 @@ async fn load_artist_cache(
     cache: &mut ArtistCache<'_>,
     artists: impl IntoIterator<Item = String>,
 ) -> Result<()> {
+    let mut seen = HashSet::new();
     let missing: Vec<String> = artists
         .into_iter()
-        .filter(|uri| !cache.listeners.contains_key(uri))
+        .filter(|uri| !cache.listeners.contains_key(uri) && seen.insert(uri.clone()))
         .collect();
     let chunks: Vec<Vec<String>> = missing
         .chunks(discover::BATCH)
@@ -604,43 +605,69 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
     if songs.is_empty() && artists.is_empty() {
         return Ok(false);
     }
-    let facts = songs.chunks(discover::BATCH);
-    let facts = facts.map(|chunk| catalog.discover(discover::facts(chunk)));
-    let audiences = artists.chunks(discover::BATCH);
-    let audiences = audiences.map(|chunk| catalog.discover(discover::audiences(chunk)));
-    let (facts, audiences) = tokio::try_join!(
-        futures::future::try_join_all(facts),
-        futures::future::try_join_all(audiences),
-    )?;
-    for (uri, facts) in facts.into_iter().flatten() {
-        let Some(known) = store.songs.get_mut(&uri) else {
-            continue;
-        };
-        known.plays = facts.plays.or(known.plays);
-        if !facts.tags.is_empty() {
-            known.tags = Arc::new(facts.tags);
+    let facts = songs.chunks(discover::BATCH).map(|chunk| async move {
+        let result = catalog.discover(discover::facts(chunk)).await;
+        (chunk, result)
+    });
+    let audiences = artists.chunks(discover::BATCH).map(|chunk| async move {
+        let result = catalog.discover(discover::audiences(chunk)).await;
+        (chunk, result)
+    });
+    let (facts, audiences) = tokio::join!(
+        futures::future::join_all(facts),
+        futures::future::join_all(audiences),
+    );
+    let mut problem = None;
+    for (chunk, result) in facts {
+        match result {
+            Ok(batch) => {
+                for (uri, facts) in batch {
+                    let Some(known) = store.songs.get_mut(&uri) else {
+                        continue;
+                    };
+                    known.plays = facts.plays.or(known.plays);
+                    if !facts.tags.is_empty() {
+                        known.tags = Arc::new(facts.tags);
+                    }
+                    known.track = Arc::new(facts.song);
+                }
+                // Songs that no longer exist are retried after a week, like the others.
+                for uri in chunk {
+                    if let Some(known) = store.songs.get_mut(uri) {
+                        known.checked = now;
+                    }
+                }
+            }
+            Err(error) => {
+                problem.get_or_insert(error);
+            }
         }
-        known.track = Arc::new(facts.song);
     }
-    for (uri, audience) in audiences.into_iter().flatten() {
-        if audience.monthly_listeners.is_some() {
-            store
-                .listeners
-                .insert(uri.clone(), audience.monthly_listeners);
-        }
-        if !audience.related.is_empty() {
-            store.related.insert(uri, audience.related);
+    for (chunk, result) in audiences {
+        match result {
+            Ok(batch) => {
+                for (uri, audience) in batch {
+                    if audience.monthly_listeners.is_some() {
+                        store
+                            .listeners
+                            .insert(uri.clone(), audience.monthly_listeners);
+                    }
+                    if !audience.related.is_empty() {
+                        store.related.insert(uri, audience.related);
+                    }
+                }
+                store
+                    .listeners_checked
+                    .extend(chunk.iter().map(|uri| (uri.clone(), now)));
+            }
+            Err(error) => {
+                problem.get_or_insert(error);
+            }
         }
     }
-    // Songs that no longer exist are retried after a week, like the others.
-    for uri in &songs {
-        if let Some(known) = store.songs.get_mut(uri) {
-            known.checked = now;
-        }
+    if let Some(error) = problem {
+        return Err(error);
     }
-    store
-        .listeners_checked
-        .extend(artists.into_iter().map(|uri| (uri, now)));
     Ok(true)
 }
 
@@ -885,7 +912,13 @@ pub fn drop_unused_metadata(store: &mut Store, collection: &Collection) {
     let library: HashSet<&String> = collection
         .heard
         .values()
-        .filter_map(|(track, _)| track.uri.as_ref())
+        .flat_map(|(track, heard)| {
+            track
+                .uri
+                .as_ref()
+                .into_iter()
+                .chain(heard.spotify_uri.as_ref())
+        })
         .collect();
     let found = &store.found;
     store

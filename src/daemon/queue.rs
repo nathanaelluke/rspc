@@ -123,10 +123,10 @@ impl Queue {
         if self.current == Some(id) {
             self.current = None;
         }
-        if self.consume == Mode::Oneshot {
-            self.consume = Mode::Off;
-        }
         if old_len != self.entries.len() {
+            if self.consume == Mode::Oneshot {
+                self.consume = Mode::Off;
+            }
             self.changed();
             return true;
         }
@@ -140,11 +140,18 @@ impl Queue {
         self.position_excluding(text, 0..0)
     }
     fn position_excluding(&self, text: &str, moving: Range<usize>) -> Result<usize> {
+        let parse_digits = |s: &str| -> Result<usize> {
+            ensure!(
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                CommandError::argument("invalid queue position")
+            );
+            Ok(s.parse()?)
+        };
         if !text.starts_with(['+', '-']) {
-            return Ok(text.parse()?);
+            return parse_digits(text);
         }
         let (direction, offset) = text.split_at(1);
-        let offset = offset.parse()?;
+        let offset = parse_digits(offset)?;
         let current = self.cursor();
         ensure!(
             !current.is_some_and(|index| moving.contains(&index)),

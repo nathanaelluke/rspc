@@ -320,9 +320,26 @@ impl Read for Search {
     }
     fn demo(&self, demo: &Demo, _: &PlaylistExclusions) -> Result<SearchResults> {
         // The daemon checks which of these match.
+        let tracks = if matches!(self.kind, SearchFor::Tracks | SearchFor::Everything) {
+            demo.all_tracks()
+        } else {
+            Vec::new()
+        };
+        let playlists = if matches!(self.kind, SearchFor::Playlists | SearchFor::Everything) {
+            demo.playlists()
+        } else {
+            Vec::new()
+        };
+        let (albums, artists) = if self.kind == SearchFor::Everything {
+            (demo.saved_albums(), demo.followed_artists())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Ok(SearchResults {
-            tracks: demo.songs(&SongList::Liked)?,
-            ..SearchResults::default()
+            tracks,
+            albums,
+            artists,
+            playlists,
         })
     }
 }

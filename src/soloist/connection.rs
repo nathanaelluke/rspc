@@ -141,7 +141,15 @@ impl Connection {
             }
             Some("error") => {
                 let message = value["message"].as_str().unwrap_or("command failed");
-                match self.pending.pop_front() {
+                let request = match value["command"].as_str() {
+                    Some(command) => self
+                        .pending
+                        .iter()
+                        .position(|request| request.value["command"].as_str() == Some(command))
+                        .and_then(|index| self.pending.remove(index)),
+                    None => self.pending.pop_front(),
+                };
+                match request {
                     Some(request) => request.finish(Err(anyhow!("Soloist: {message}"))),
                     None => self.emit(AudioEvent::Error(message.into())),
                 }
@@ -210,6 +218,7 @@ impl Connection {
         }
         if let Some(socket) = reconnect(self.endpoint.as_deref()).await {
             self.socket = socket;
+            let _ = self.write("get_state", json!({})).await;
             return true;
         }
         self.shared.close();

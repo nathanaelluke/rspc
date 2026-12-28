@@ -67,9 +67,12 @@ impl Predicate {
     pub fn is_exact(&self) -> bool {
         matches!(self.op, Op::Is)
     }
+    pub fn is_negated(&self) -> bool {
+        matches!(self.op, Op::IsNot | Op::MatchesNot(_))
+    }
     fn folded(&self, value: &str) -> String {
         let value = value.to_lowercase();
-        if self.ignore_diacritics {
+        if self.ignore_diacritics && !value.is_ascii() {
             crate::text::without_accents(&value)
         } else {
             value
@@ -99,14 +102,18 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
     let mut c = input.chars().peekable();
     let mut result = Vec::new();
     let mut depth: usize = 0;
+    let mut expect_and = false;
+    let mut saw_open = false;
     loop {
         while let Some(&ch) = c.peek() {
             if ch.is_whitespace() {
                 c.next();
             } else if ch == '(' {
                 depth += 1;
+                saw_open = true;
                 c.next();
             } else if ch == ')' {
+                ensure!(!saw_open, "empty '()' in filter");
                 depth = depth.checked_sub(1).context("unmatched ')' in filter")?;
                 c.next();
             } else {
@@ -115,20 +122,25 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
         }
         if c.peek().is_none() {
             ensure!(depth == 0, "unclosed '(' in filter");
+            ensure!(result.is_empty() || expect_and, "trailing AND in filter");
             return Ok(result);
         }
+        saw_open = false;
         let mut tag = String::new();
         while let Some(ch) = c.next_if(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) {
             tag.push(ch);
         }
         ensure!(!tag.is_empty(), "invalid filter token");
         if tag == "AND" {
+            ensure!(expect_and, "unexpected AND in filter");
+            expect_and = false;
             continue;
         }
         ensure!(
             tag != "OR" && tag != "NOT",
             "rspc cannot search with OR or NOT"
         );
+        ensure!(!expect_and, "expected AND between filter predicates");
         while c.next_if(|c| c.is_whitespace()).is_some() {}
         let mut op = String::new();
         while let Some(ch) = c.next_if(|c| !c.is_whitespace() && !matches!(c, '\'' | '"')) {
@@ -159,6 +171,7 @@ pub fn parse(input: &str) -> Result<Vec<Predicate>> {
             value,
             ignore_diacritics: false,
         });
+        expect_and = true;
     }
 }
 /// The tags that songs from Spotify can have.
@@ -200,8 +213,15 @@ fn visit_values(track: &TrackInfo, tag: &str, mut visit: impl FnMut(&str)) {
             visit(&track.name);
             visit(&track.album);
             visit(track.uri.as_deref().unwrap_or_default());
+            if let Some(date) = &track.release_date {
+                visit(date);
+            }
             track.artists.iter().for_each(|value| visit(value));
+            track.album_artists().iter().for_each(|value| visit(value));
             track.genres.iter().for_each(|value| visit(value));
+            for (_, value) in &track.tags {
+                visit(value);
+            }
         }
         // Spotify songs have no other tags.
         _ => track.tag(tag).for_each(visit),

@@ -176,7 +176,12 @@ impl QueuePane {
                 let mut seen = HashSet::new();
                 for (_, song) in self.items(false) {
                     if seen.insert(song.file.clone()) {
-                        add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
+                        add_saved_library_actions(
+                            &mut section,
+                            ctx,
+                            crate::mpd::commands::library::SelectionKind::Track,
+                            song.file.clone(),
+                        );
                     }
                 }
                 let items: Vec<String> = self.files(true);

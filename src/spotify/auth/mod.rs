@@ -111,13 +111,17 @@ impl SoloistAuth {
     pub async fn load() -> anyhow::Result<Option<Self>> {
         let data = crate::paths::state().join("soloist");
         let source = data.clone();
-        let Some(stored) = tokio::task::spawn_blocking(move || store::read(&source)).await?? else {
+        let (username, executable) = tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>((store::read_username(&source)?, crate::soloist::binary()))
+        })
+        .await??;
+        let Some(username) = username else {
             return Ok(None);
         };
-        let version = crate::soloist::version(&crate::soloist::binary()).await?;
+        let version = crate::soloist::version(&executable).await?;
         Ok(Some(Self {
             data,
-            username: stored.username,
+            username,
             version,
             private: Mutex::new(PrivateState::default()),
             public: public::PublicSession::new(),
@@ -145,7 +149,9 @@ impl SoloistAuth {
         match refused.source {
             Source::Catalog => return Ok(None),
             Source::Public => {
-                self.public.invalidate(&refused.access).await;
+                if !self.public.invalidate(&refused.access).await {
+                    return Ok(None);
+                }
                 return self.public(client).await.map(Some);
             }
             Source::Soloist => {}
@@ -227,7 +233,7 @@ impl SoloistAuth {
                 .get("DPoP-Nonce")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            let body = read_body(response, RESPONSE_LIMIT).await?;
+            let body = zeroize::Zeroizing::new(read_body(response, RESPONSE_LIMIT).await?);
             if !status.is_success() {
                 let challenge = serde_json::from_slice::<OAuthFailure>(&body)
                     .ok()
@@ -239,6 +245,12 @@ impl SoloistAuth {
                     nonce = value;
                     continue;
                 }
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
+                ) {
+                    state.client = None;
+                }
                 return Err(ApiError::from(status));
             }
             let grant: AccessGrant = serde_json::from_slice(&body)
@@ -246,18 +258,8 @@ impl SoloistAuth {
             if grant
                 .refresh_token
                 .as_ref()
-                .is_some_and(|value| value != stored.refresh.as_str())
+                .is_some_and(|value| value.as_str() != stored.refresh.as_str())
             {
-                // Preserve an unexpected rotated grant privately for recovery;
-                // never rewrite the running player's credential store.
-                let recovery = self.data.with_file_name("soloist-refresh-recovery.json");
-                let saved = tokio::task::spawn_blocking(move || {
-                    crate::paths::write_private_file_atomic(&recovery, &body)
-                })
-                .await
-                .map_err(|_| ApiError::unreachable("Cannot save the renewed Spotify login"))?;
-                saved
-                    .map_err(|_| ApiError::unreachable("Cannot save the renewed Spotify login"))?;
                 return Err(ApiError::other(
                     "Soloist needs a new login; run rspc login --repair",
                 ));
@@ -271,7 +273,7 @@ impl SoloistAuth {
             state.access = Some(Grant::new(grant.access_token.clone(), grant.expires_in));
             state.renewed = Some(Instant::now());
             return Ok(RequestAuth {
-                access: grant.access_token,
+                access: grant.access_token.clone(),
                 client: Some(client.clone()),
                 source: Source::Soloist,
             });
@@ -377,12 +379,21 @@ struct AccessGrant {
     expires_in: u64,
     refresh_token: Option<String>,
 }
+impl Drop for AccessGrant {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.access_token.zeroize();
+        if let Some(refresh) = &mut self.refresh_token {
+            refresh.zeroize();
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spotify::test_http::{Reply, serve};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     fn fixture(data: PathBuf) -> SoloistAuth {
         store::write_fixture(&data).unwrap();
@@ -405,40 +416,24 @@ mod tests {
     async fn server(
         replies: Vec<(u16, &'static str, &'static str)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let mut nonces = Vec::new();
-            for (code, headers, body) in replies {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).await.unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((key, value)) = line.trim().split_once(':') {
-                        if key.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse().unwrap();
-                        }
-                        if key.eq_ignore_ascii_case("dpop") {
-                            let payload = value.trim().split('.').nth(1).unwrap();
-                            let claims: serde_json::Value =
-                                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap())
-                                    .unwrap();
-                            nonces.push(claims["nonce"].as_str().unwrap().to_owned());
-                        }
-                    }
-                }
-                let mut payload = vec![0; length];
-                reader.read_exact(&mut payload).await.unwrap();
-                reader.get_mut().write_all(format!("HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            }
-            nonces
+        let replies = replies
+            .into_iter()
+            .map(|(code, headers, body)| Reply::new(code, headers, body.as_bytes()))
+            .collect();
+        let (endpoint, task) = serve("/token", replies).await;
+        let nonces = tokio::spawn(async move {
+            task.await
+                .unwrap()
+                .into_iter()
+                .filter_map(|req| {
+                    let payload = req.header("dpop")?.split('.').nth(1)?;
+                    let claims: serde_json::Value =
+                        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+                    Some(claims["nonce"].as_str().unwrap().to_owned())
+                })
+                .collect()
         });
-        (endpoint, task)
+        (endpoint, nonces)
     }
 
     #[test]
@@ -507,8 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unexpected_rotation_keeps_recovery() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn unexpected_rotation_leaves_store_untouched_without_dumping_tokens() {
         let temp = tempfile::tempdir().unwrap();
         let auth = fixture(temp.path().join("soloist"));
         let original = std::fs::read(auth.data.join("cache/dbrts")).unwrap();
@@ -525,11 +519,6 @@ mod tests {
             std::fs::read(auth.data.join("cache/dbrts")).unwrap(),
             original
         );
-        let recovery = temp.path().join("soloist-refresh-recovery.json");
-        assert!(recovery.is_file());
-        assert_eq!(
-            recovery.metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(!temp.path().join("soloist-refresh-recovery.json").exists());
     }
 }

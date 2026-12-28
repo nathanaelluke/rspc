@@ -129,6 +129,10 @@ impl AlbumArtFacade {
         }
     }
 
+    pub fn set_default_album_art(&mut self, art: &[u8]) {
+        self.default_album_art = Arc::new(art.to_vec());
+    }
+
     pub fn show_default(&mut self, ctx: &Ctx) -> Result<()> {
         self.show(Arc::clone(&self.default_album_art), ctx)
     }

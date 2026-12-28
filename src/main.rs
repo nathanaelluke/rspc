@@ -12,9 +12,9 @@ use rspc::{
 use std::{
     ffi::OsString,
     io::{IsTerminal, Write},
-    os::unix::process::CommandExt,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, ExitStatus, Stdio},
+    process::{ExitCode, ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -86,6 +86,9 @@ enum Commands {
 
 impl Args {
     fn validate_mode(&self) -> Result<()> {
+        if self.local && self.demo {
+            bail!("--local and --demo cannot be used together")
+        }
         match self.command {
             Some(Commands::Login { .. } | Commands::Pair) if self.demo => {
                 bail!("The demo has no Spotify login")
@@ -173,7 +176,7 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         return Ok(());
     }
     let log = open_private_log(&paths.log)?;
-    let mut child = Command::new(std::env::current_exe()?);
+    let mut child = tokio::process::Command::new(std::env::current_exe()?);
     child.args([
         OsString::from("--socket"),
         paths.socket.as_os_str().to_owned(),
@@ -202,9 +205,9 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         if daemon_ready(&paths.socket, args.demo).await? {
-            // Reap the child if it exits while the launcher waits on rspc-ui.
-            std::thread::spawn(move || {
-                let _ = child.wait();
+            // Reap the child asynchronously if it exits while waiting on rspc-ui.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
             });
             return Ok(());
         }
@@ -216,8 +219,7 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.kill().await;
     bail!("rspc takes too long to start; see {}", paths.log.display())
 }
 fn frontend(args: &Args) -> Result<PathBuf> {
@@ -252,10 +254,13 @@ fn chooses_config(frontend_args: &[OsString]) -> bool {
 }
 
 fn frontend_exit(status: ExitStatus) -> Result<ExitCode> {
-    let code = status
-        .code()
-        .with_context(|| format!("rspc interface exited with {status}"))?;
-    Ok(ExitCode::from(u8::try_from(code)?))
+    if let Some(code) = status.code() {
+        return Ok(ExitCode::from(u8::try_from(code)?));
+    }
+    if let Some(signal) = status.signal() {
+        return Ok(ExitCode::from(128u8.saturating_add(signal as u8)));
+    }
+    bail!("rspc interface exited with {status}")
 }
 
 async fn local(args: &Args) -> Result<ExitCode> {
@@ -312,8 +317,16 @@ async fn run(args: Args) -> Result<ExitCode> {
             ..
         }) => {
             paths.prepare()?;
-            if repair && identity(&paths.socket).await.is_some() {
-                stop(&paths).await?;
+            if repair {
+                if identity(&paths.socket).await.is_some() {
+                    stop(&paths).await?;
+                }
+                let store = paths.state_dir.join("soloist/cache/dbrts");
+                if let Err(error) = std::fs::remove_file(&store)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error).with_context(|| format!("remove {}", store.display()));
+                }
             }
             login(
                 &args,

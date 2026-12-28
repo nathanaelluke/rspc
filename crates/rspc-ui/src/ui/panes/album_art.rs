@@ -193,8 +193,11 @@ impl Pane for AlbumArtPane {
                 }
             }
             UiEvent::ConfigChanged => {
+                self.album_art
+                    .set_default_album_art(&ctx.config.theme.default_album_art);
                 self.fetch_needed = true;
-                if is_visible {
+                self.prepare_art(ctx)?;
+                if is_visible && !self.fetch_needed {
                     self.album_art.show_current(ctx)?;
                 }
             }

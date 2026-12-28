@@ -133,35 +133,68 @@ impl Terminal {
         Ok(true)
     }
 
+    fn write_all_nonblocking(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            match self.master.write(bytes) {
+                Ok(0) => anyhow::bail!("Test terminal closed while writing"),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let mut fd = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&raw mut fd, 1, 500) };
+                    if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted
+                    {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Answer like xterm when the interface asks what the terminal can do.
     fn answer_queries(&mut self, output: &[u8]) -> Result<()> {
         let mut window = std::mem::take(&mut self.query_tail);
         window.extend_from_slice(output);
-        let mut matched = false;
+        let mut consumed = 0usize;
+        let find_end = |needle: &[u8]| {
+            window
+                .windows(needle.len())
+                .rposition(|slice| slice == needle)
+                .map(|pos| pos + needle.len())
+        };
         // Name and version.
-        if contains(&window, b"\x1b[>q") {
-            self.master.write_all(b"\x1bP>|XTerm(390)\x1b\\")?;
-            matched = true;
+        if let Some(end) = find_end(b"\x1b[>q") {
+            self.write_all_nonblocking(b"\x1bP>|XTerm(390)\x1b\\")?;
+            consumed = consumed.max(end);
         }
         // Keyboard protocol and device attributes.
-        if contains(&window, b"\x1b[?u") {
-            self.master.write_all(b"\x1b[?0u")?;
-            matched = true;
+        if let Some(end) = find_end(b"\x1b[?u") {
+            self.write_all_nonblocking(b"\x1b[?0u")?;
+            consumed = consumed.max(end);
         }
-        if contains(&window, b"\x1b[c") || contains(&window, b"\x1b[0c") {
-            self.master.write_all(b"\x1b[?1;2c")?;
-            matched = true;
+        if let Some(end) = find_end(b"\x1b[c")
+            .into_iter()
+            .chain(find_end(b"\x1b[0c"))
+            .max()
+        {
+            self.write_all_nonblocking(b"\x1b[?1;2c")?;
+            consumed = consumed.max(end);
         }
         // Cursor position.
-        if contains(&window, b"\x1b[6n") {
-            self.master.write_all(b"\x1b[1;1R")?;
-            matched = true;
+        if let Some(end) = find_end(b"\x1b[6n") {
+            self.write_all_nonblocking(b"\x1b[1;1R")?;
+            consumed = consumed.max(end);
         }
-        if !matched {
-            let keep = window.len().min(7);
-            self.query_tail
-                .extend_from_slice(&window[window.len() - keep..]);
-        }
+        let rest = &window[consumed..];
+        let keep = rest.len().min(7);
+        self.query_tail
+            .extend_from_slice(&rest[rest.len() - keep..]);
         Ok(())
     }
 
@@ -184,7 +217,7 @@ impl Terminal {
     fn perform(&mut self, step: &TuiStep<'_>) -> Result<Option<Duration>> {
         Ok(match step {
             TuiStep::Key(key) => {
-                self.master.write_all(key)?;
+                self.write_all_nonblocking(key)?;
                 Some(KEY_PAUSE)
             }
             TuiStep::WaitFor(text) => self.shows(text).then_some(Duration::ZERO),

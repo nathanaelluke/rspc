@@ -578,12 +578,13 @@ impl<'ui> Ui<'ui> {
                         );
                     }
                 }
-                GlobalAction::SwitchToTabIndex(index) => {
-                    if let Some(name) = ctx.config.tabs.names.get(*index).cloned() {
+                GlobalAction::SwitchToTabIndex(position) => {
+                    let index = position.get() - 1;
+                    if let Some(name) = ctx.config.tabs.names.get(index).cloned() {
                         self.change_tab(name, ctx)?;
                         ctx.render()?;
                     } else {
-                        status_error!("No tab at position {}", index + 1);
+                        status_error!("No tab at position {position}");
                     }
                 }
                 GlobalAction::NextTrack => {}
@@ -932,6 +933,16 @@ impl<'ui> Ui<'ui> {
                     self.panes.search.owns_input_buffer(id)
                         || self.panes.gx.owns_input_buffer(id)
                         || (rspc && self.panes.queue.owns_input_buffer(id))
+                        || self.panes.directories.owns_input_buffer(id)
+                        || self.panes.albums.owns_input_buffer(id)
+                        || self.panes.playlists.owns_input_buffer(id)
+                        || self.panes.artists.owns_input_buffer(id)
+                        || self.panes.album_artists.owns_input_buffer(id)
+                        || self
+                            .panes
+                            .others
+                            .values()
+                            .any(|pane| pane.owns_input_buffer(id))
                         || self.modals.iter().any(|modal| modal.owns_input_buffer(id))
                 });
                 if !rspc {

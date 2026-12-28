@@ -199,14 +199,24 @@ impl Harness {
         command
     }
     pub fn start(&mut self) -> Result<()> {
-        self.daemon = Some(Process(
-            self.command()
-                .arg("daemon")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        ));
-        wait(|| Ok(self.socket.exists()))?;
+        let log_path = self.path("daemon-stderr.log");
+        let stderr = fs::File::create(&log_path)?;
+        let mut child = self
+            .command()
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()?;
+        let socket = self.socket.clone();
+        let ready = wait(|| {
+            if let Some(status) = child.try_wait()? {
+                let log = fs::read_to_string(&log_path).unwrap_or_default();
+                anyhow::bail!("daemon exited early ({status}): {log}");
+            }
+            Ok(socket.exists() && Protocol::connect(&socket).is_ok())
+        });
+        self.daemon = Some(Process(child));
+        ready?;
         Ok(())
     }
     pub fn cli(&self, args: &[&str]) -> Result<String> {

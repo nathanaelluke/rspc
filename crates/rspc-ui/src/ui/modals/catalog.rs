@@ -12,11 +12,7 @@ use crate::{
     MpdQueryResult,
     config::keys::CommonAction,
     ctx::Ctx,
-    mpd::{
-        client::Client,
-        commands::{Song, lsinfo::LsInfoEntry},
-        mpd_client::MpdClient,
-    },
+    mpd::{client::Client, commands::Song, mpd_client::MpdClient},
     shared::{
         id::{self, Id},
         keys::ActionEvent,
@@ -162,9 +158,15 @@ impl BrowserPane<DirOrSong> for CatalogModal {
     fn browser_areas(&self) -> EnumMap<BrowserArea, Rect> {
         self.browser.areas
     }
-    fn info_target(&self, item: &DirOrSong) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        item: &DirOrSong,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
         match item {
-            DirOrSong::Dir { full_path, .. } => Some(("path", full_path.clone())),
+            DirOrSong::Dir { full_path, .. } => Some((
+                crate::mpd::commands::library::SelectionKind::Path,
+                full_path.clone(),
+            )),
             DirOrSong::Song(_) => None,
         }
     }
@@ -175,15 +177,7 @@ impl BrowserPane<DirOrSong> for CatalogModal {
     ) -> impl FnOnce(&mut Client<'_>) -> Result<Vec<Song>> + Clone + 'static {
         move |client| match item {
             DirOrSong::Song(song) => Ok(vec![song]),
-            DirOrSong::Dir { full_path, .. } => Ok(client
-                .lsinfo(Some(&full_path))?
-                .0
-                .into_iter()
-                .filter_map(|entry| match entry {
-                    LsInfoEntry::File(song) => Some(song),
-                    _ => None,
-                })
-                .collect()),
+            DirOrSong::Dir { full_path, .. } => Ok(client.selection_songs(&full_path)?),
         }
     }
     fn fetch_data(&self, selected: &DirOrSong, ctx: &Ctx) -> Result<()> {
@@ -213,44 +207,43 @@ impl BrowserPane<DirOrSong> for CatalogModal {
     ) -> (Vec<crate::shared::mpd_client_ext::Enqueue>, Option<usize>) {
         use crate::shared::mpd_client_ext::Enqueue;
 
+        let hovered = self.stack.current().selected();
         let mut dir_found = false;
+        let mut hovered_idx = None;
         let items: Vec<_> = items
-            .map(|item| match item {
-                DirOrSong::Dir {
-                    full_path,
-                    playlist: true,
-                    ..
-                } => {
-                    dir_found = true;
-                    Enqueue::Playlist {
-                        name: full_path.clone(),
-                    }
+            .enumerate()
+            .map(|(idx, item)| {
+                if hovered.is_some_and(|selected| std::ptr::eq(selected, item)) {
+                    hovered_idx = Some(idx);
                 }
-                DirOrSong::Dir {
-                    full_path,
-                    playlist: false,
-                    ..
-                } => {
-                    dir_found = true;
-                    Enqueue::File {
-                        path: full_path.clone(),
+                match item {
+                    DirOrSong::Dir {
+                        full_path,
+                        playlist: true,
+                        ..
+                    } => {
+                        dir_found = true;
+                        Enqueue::Playlist {
+                            name: full_path.clone(),
+                        }
                     }
+                    DirOrSong::Dir {
+                        full_path,
+                        playlist: false,
+                        ..
+                    } => {
+                        dir_found = true;
+                        Enqueue::File {
+                            path: full_path.clone(),
+                        }
+                    }
+                    DirOrSong::Song(song) => Enqueue::File {
+                        path: song.file.clone(),
+                    },
                 }
-                DirOrSong::Song(song) => Enqueue::File {
-                    path: song.file.clone(),
-                },
             })
             .collect();
-        let hovered = self
-            .stack
-            .current()
-            .selected()
-            .filter(|_| !dir_found)
-            .map(crate::ui::dirstack::DirStackItem::as_path);
-        let hovered_idx = items.iter().position(
-            |item| matches!(item, Enqueue::File { path } if hovered == Some(path.as_str())),
-        );
-        (items, hovered_idx)
+        (items, (!dir_found).then_some(hovered_idx).flatten())
     }
 }
 

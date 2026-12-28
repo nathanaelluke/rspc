@@ -28,6 +28,11 @@ pub fn digest(path: &Path) -> Result<String> {
 
 pub fn archive(root: &Path, target: &str, build: &Path, output: &Path) -> Result<()> {
     ensure!(TARGETS.contains(&target), "Unsupported release target");
+    let build = if build.is_relative() {
+        root.join(build)
+    } else {
+        build.to_path_buf()
+    };
     ensure!(
         build.join(LICENSES).is_file(),
         "Write {LICENSES} with cargo-about first, see the release workflow"

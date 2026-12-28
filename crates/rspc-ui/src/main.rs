@@ -172,6 +172,7 @@ fn main() -> Result<()> {
 
             let (config_file, config, config_path) = read_config_for_debuginfo(
                 args.config.as_deref(),
+                args.theme.as_deref(),
                 args.address.clone(),
                 args.password.clone(),
             )

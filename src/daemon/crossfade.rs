@@ -83,6 +83,7 @@ impl Engine {
     pub fn set_crossfade(&self, seconds: u8) {
         // A command overrides the in-memory value until the next successful reload.
         self.catalog.settings.lock().crossfade = Some(seconds.min(MAX_CROSSFADE));
+        self.crossfade.state.lock().retry_at = None;
         self.changed([Subsystem::Options]);
     }
 

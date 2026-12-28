@@ -220,13 +220,24 @@ where
 
         (items, hovered_idx)
     }
-    fn info_target(&self, _item: &T) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        _item: &T,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
         None
     }
 
-    fn library_targets(&self, item: &T) -> Vec<(&'static str, String)> {
+    fn library_targets(
+        &self,
+        item: &T,
+    ) -> Vec<(crate::mpd::commands::library::SelectionKind, String)> {
         item.as_song()
-            .map(|song| ("track", song.file.clone()))
+            .map(|song| {
+                (
+                    crate::mpd::commands::library::SelectionKind::Track,
+                    song.file.clone(),
+                )
+            })
             .or_else(|| self.info_target(item))
             .into_iter()
             .collect()

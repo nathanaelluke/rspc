@@ -451,7 +451,9 @@ async fn title_called(
             ..album
         });
 
-    let fame = album.as_ref().map_or(0, |album| album.listeners);
+    let fame = album.as_ref().map_or(0, |album| {
+        album.listeners.saturating_mul(PLAYS_PER_LISTENER)
+    });
     if let Some(song) = song
         && song.plays.unwrap_or(0) >= fame
         && (song.certain

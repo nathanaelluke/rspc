@@ -53,6 +53,7 @@ pub struct Map {
     regions: Vec<(GxRegion, GalaxyPosition)>,
     /// The stars on the screen, in the same order.
     projected: Vec<Projection>,
+    polar: Vec<(f64, f64)>,
     /// The star of every visible cell. Later ones are on top.
     clickable: Vec<usize>,
     transition: Option<Transition>,
@@ -201,6 +202,7 @@ impl Map {
             stars: Vec::new(),
             regions: Vec::new(),
             projected: Vec::new(),
+            polar: Vec::new(),
             clickable: Vec::new(),
             transition: None,
             motion: Motion {
@@ -217,6 +219,7 @@ impl Map {
 
     pub fn load(&mut self, map: GxMap) {
         self.version = Some(map.version);
+        self.polar = to_polar(map.stars.iter().map(|star| (star.x, star.y)));
         self.data = map;
         // Placeholders turn into the real stars. The stars of an older map are other
         // songs, so there is no transition from them.
@@ -261,7 +264,7 @@ impl Map {
         // Genres are wherever their songs are. Other regions are equal sections.
         let has_sections = self.view != View::Genre;
         let stars = &self.data.stars;
-        self.stars = (to_polar(stars.iter().map(|star| (star.x, star.y))).into_iter())
+        self.stars = (self.polar.iter().copied())
             .zip(stars)
             .enumerate()
             .map(|(index, (polar, star))| {

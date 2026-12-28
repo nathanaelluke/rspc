@@ -8,9 +8,9 @@ const MAX_SONGS: usize = 50;
 
 pub struct Recent {
     file: Option<PathBuf>,
-    writing: parking_lot::Mutex<()>,
+    state: parking_lot::Mutex<Option<Vec<Played>>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Played {
     track: TrackInfo,
     played_at: chrono::DateTime<chrono::Utc>,
@@ -24,20 +24,24 @@ impl Recent {
     pub(super) fn new(file: Option<PathBuf>) -> Self {
         Self {
             file,
-            writing: parking_lot::Mutex::new(()),
+            state: parking_lot::Mutex::new(None),
         }
     }
     pub(super) fn load(&self) -> Vec<TrackInfo> {
-        let played = self.file.as_deref().map(read).unwrap_or_default();
-        played.into_iter().map(|played| played.track).collect()
+        let Some(file) = &self.file else {
+            return Vec::new();
+        };
+        let mut cache = self.state.lock();
+        let played = cache.get_or_insert_with(|| read(file));
+        played.iter().map(|played| played.track.clone()).collect()
     }
     pub(super) fn record(&self, track: &TrackInfo) {
         let Some(file) = &self.file else {
             return;
         };
         // Songs can change quickly, and each one is recorded on its own thread.
-        let _writing = self.writing.lock();
-        let mut recent = read(file);
+        let mut cache = self.state.lock();
+        let recent = cache.get_or_insert_with(|| read(file));
         recent.retain(|played| played.track.uri != track.uri);
         recent.insert(
             0,
@@ -47,7 +51,7 @@ impl Recent {
             },
         );
         recent.truncate(MAX_SONGS);
-        if let Err(error) = save(file, &recent) {
+        if let Err(error) = save(file, recent) {
             log::warn!("saving recently played songs: {error:#}");
         }
     }

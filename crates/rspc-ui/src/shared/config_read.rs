@@ -52,6 +52,7 @@ pub fn read_cli_config(
 
 pub fn read_config_for_debuginfo(
     cli_arg_config_path: Option<&Path>,
+    cli_arg_theme_path: Option<&Path>,
     cli_arg_address: Option<String>,
     cli_arg_password: Option<String>,
 ) -> Result<(ConfigFile, Config, PathBuf), ConfigReadError> {
@@ -59,7 +60,11 @@ pub fn read_config_for_debuginfo(
 
     let config = read_config_file(&chosen_config_path)?;
     // The panes in the config can refer to components of the theme
-    let theme = read_theme(None, config.theme.as_deref(), &chosen_config_path)?;
+    let theme = read_theme(
+        cli_arg_theme_path,
+        config.theme.as_deref(),
+        &chosen_config_path,
+    )?;
 
     Ok((
         config.clone(),
@@ -166,7 +171,7 @@ mod tests {
         )
         .unwrap();
 
-        read_config_for_debuginfo(Some(&path), None, None).unwrap();
+        read_config_for_debuginfo(Some(&path), None, None, None).unwrap();
     }
 
     #[test]

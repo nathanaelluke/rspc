@@ -100,10 +100,10 @@ jobs:
       - run: cargo build --release --locked -p rspc -p rspc-ui
       - run: cargo test --locked -p xtask --tests -- --test-threads=1
       - name: Compare the pinned Soloist with Spotify's current builds
-        if: always()
+        if: ${{ !cancelled() }}
         run: cargo run --locked -p xtask -- update-soloist --check
       - name: Check the Soloist commands rspc relies on
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           player=$(nix build .#soloist --no-link --print-out-paths)
           "$player/bin/soloist" --version

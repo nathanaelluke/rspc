@@ -42,8 +42,7 @@ enum Action {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let root = xtask::root();
     match Args::parse().command {
         Action::Version => println!("{}", xtask::release::VERSION),
@@ -63,9 +62,10 @@ async fn main() -> Result<()> {
             downloads.as_deref(),
             &output,
         )?,
-        Action::UpdateSoloist { write, check } => {
-            xtask::soloist::update(&root, write, check).await?
-        }
+        Action::UpdateSoloist { write, check } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(xtask::soloist::update(&root, write, check))?,
     }
     Ok(())
 }

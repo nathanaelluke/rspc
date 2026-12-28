@@ -153,6 +153,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
     if let Some((_, most)) = criteria.plays
         && most < MIN_REPORTED_PLAYS - 1
     {
+        criteria.plays = None;
         problems.insert("plays", "Spotify only counts from 1,000 plays".to_owned());
     }
     // The Artist listeners box takes precedence over the Vibe text.
@@ -344,11 +345,11 @@ fn years_of(text: &str) -> Option<(i32, i32)> {
     if let Some(year) = year(text) {
         return Some((year, year));
     }
-    // "early" and "late" select part of a decade.
+    // "early" and "late" select part of a full 10-year decade.
     for (word, first, last) in [("early", 0, 3), ("mid", 3, 6), ("late", 6, 9)] {
         if let Some(decade) = text.strip_prefix(word) {
             let decade = decade.trim_start_matches([' ', '-']);
-            let (start, end) = years_of(decade).filter(|(start, end)| start < end)?;
+            let (start, end) = years_of(decade).filter(|(start, end)| end - start == 9)?;
             return Some((start + first, end - 9 + last));
         }
     }

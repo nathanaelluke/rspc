@@ -35,7 +35,7 @@ fn is_transition(backend: Backend, event: &AudioEvent) -> bool {
         | AudioEvent::Error(_)
         | AudioEvent::ConnectionLost(_)
         | AudioEvent::Inactive => true,
-        AudioEvent::ExternalState { playing, .. } => *playing && backend == Backend::Spotify,
+        AudioEvent::ExternalState { .. } => backend == Backend::Spotify,
         _ => false,
     }
 }
@@ -142,7 +142,7 @@ impl Engine {
                 }
             }
             AudioEvent::ConnectionLost(error) if backend == Backend::Mpd => {
-                self.reconnect_local(p, error).await;
+                self.reconnect_local(p, _control, error).await;
             }
             AudioEvent::Error(error) => self.player_failed(p, backend, error).await,
             AudioEvent::Inactive if !p.is_loading() => {
@@ -280,7 +280,12 @@ impl Engine {
 
     /// MPD was restarted or its connection broke. This must not look like the end of
     /// a song or lose the position. A paused song stays paused.
-    async fn reconnect_local(&self, mut p: MutexGuard<'_, Player>, mut error: String) {
+    async fn reconnect_local(
+        &self,
+        mut p: MutexGuard<'_, Player>,
+        mut control: Option<MutexGuard<'_, ()>>,
+        mut error: String,
+    ) {
         let state = p.playback();
         let Some(entry) = state.entry else {
             return;
@@ -295,24 +300,37 @@ impl Engine {
                     break;
                 }
                 if attempt > 0 {
+                    drop(control.take());
                     tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
+                    control = Some(self.control.lock().await);
+                    let p = self.player.lock().await;
+                    if p.queue.current != Some(entry.id) || p.phase != Phase::Paused {
+                        return;
+                    }
                 }
                 match self
                     .start(PlayTarget::Id(entry.id), state.position_ms)
                     .await
                 {
                     Ok(()) => return,
-                    Err(latest) => error = format!("{latest:#}"),
+                    Err(latest) => {
+                        self.gx.clear_failed(entry.id);
+                        error = format!("{latest:#}");
+                    }
                 }
             }
         } else {
             // Release the dead connection, so that switching to Spotify works.
+            let _starting = self.local.starting.lock().await;
             let local = self.local.player.write().await.take();
             if let Some(local) = local {
                 local.shutdown().await;
             }
         }
         let mut p = self.player.lock().await;
+        if p.queue.current != Some(entry.id) {
+            return;
+        }
         p.queue.current = Some(entry.id);
         p.set_position(state.position_ms);
         p.release(Phase::Paused);
@@ -322,6 +340,7 @@ impl Engine {
             String::new()
         };
         drop(p);
+        drop(control);
         self.changed([Subsystem::Player]);
     }
 

@@ -18,7 +18,7 @@ impl Catalog {
         self.views.songs.drop_outdated().await;
         self.views.artist_pages.drop_outdated().await;
         self.views.tags.drop_outdated().await;
-        self.tracks.lock().await.prune_unused();
+        self.tracks.lock().await.trim();
     }
 
     /// Remove pages nobody has needed for a month, and caches of accounts that

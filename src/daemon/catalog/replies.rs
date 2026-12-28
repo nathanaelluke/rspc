@@ -232,6 +232,7 @@ impl Replies {
             Some(_) => Change::Different,
         };
         memory.insert(key.clone(), Arc::clone(&reply));
+        self.expired_at.lock().remove(&key.resource);
         drop(memory);
         let replies = Arc::clone(self);
         let key = key.clone();
@@ -247,7 +248,15 @@ impl Replies {
             return Ok(());
         };
         let _writing = self.writing.lock().await;
-        if generation != self.generation() {
+        if generation != self.generation()
+            || self
+                .versions
+                .lock()
+                .get(&key.resource)
+                .copied()
+                .unwrap_or(0)
+                != key.version
+        {
             return Ok(());
         }
         let file = directory.join(key.file_name());
@@ -287,6 +296,7 @@ impl Replies {
     }
     pub(super) async fn clear(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.expired_at.lock().clear();
         *self.memory.lock().await = Memory::default();
         let Some(directory) = &self.directory else {
             return;

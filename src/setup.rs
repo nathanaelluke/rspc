@@ -189,14 +189,28 @@ impl HiddenInput {
 }
 impl Drop for HiddenInput {
     fn drop(&mut self) {
-        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &self.0);
+    }
+}
+
+struct RawStdin;
+
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match rustix::io::read(std::io::stdin(), &mut *buf) {
+                Ok(n) => return Ok(n),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
 fn read_hidden() -> Result<Zeroizing<String>> {
     let terminal = HiddenInput::new()?;
     let mut text = Zeroizing::new(Vec::new());
-    let complete = edit_line(&mut std::io::stdin().lock(), &mut text)?;
+    let complete = edit_line(&mut RawStdin, &mut text)?;
     drop(terminal);
     if !complete {
         // Signal keys are off while typing, so Ctrl-C has to be honoured here.
@@ -207,9 +221,13 @@ fn read_hidden() -> Result<Zeroizing<String>> {
 }
 
 /// Read one line of raw input. Returns false on Ctrl-C, Ctrl-D or end of input.
-fn edit_line(input: &mut impl BufRead, text: &mut Vec<u8>) -> Result<bool> {
-    for byte in input.bytes() {
-        match byte.context("Cannot read the key")? {
+fn edit_line(input: &mut impl Read, text: &mut Vec<u8>) -> Result<bool> {
+    let mut byte = [0u8; 1];
+    loop {
+        if input.read(&mut byte).context("Cannot read the key")? == 0 {
+            return Ok(false);
+        }
+        match byte[0] {
             b'\r' | b'\n' => return Ok(true),
             3 | 4 => return Ok(false),
             8 | 127 => {
@@ -223,7 +241,6 @@ fn edit_line(input: &mut impl BufRead, text: &mut Vec<u8>) -> Result<bool> {
             _ => {}
         }
     }
-    Ok(false)
 }
 
 /// How to invite the user to a page: `opened` if the browser could show it.

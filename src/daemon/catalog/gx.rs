@@ -60,6 +60,10 @@ fn unwrap_or_log<T: Default>(part: &str, result: Result<T>) -> T {
 impl Catalog {
     /// Read Spotify's personal playlists, which also cover other devices.
     async fn played(self: &Arc<Self>) -> Vec<(TrackInfo, Played)> {
+        super::background::run_prepared(self.played_inner()).await
+    }
+
+    async fn played_inner(self: &Arc<Self>) -> Vec<(TrackInfo, Played)> {
         use futures::StreamExt as _;
         let this_year = chrono::Datelike::year(&chrono::Utc::now());
         // One search returns the playlists of the neighboring years too.

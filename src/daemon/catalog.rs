@@ -142,23 +142,23 @@ impl Catalog {
     }
 
     pub async fn reload_settings(&self) -> Result<bool> {
-        let (changed, mpd, path) = {
+        let (changes, mpd, path) = {
             let mut settings = self.settings.lock();
-            let changed = settings.refresh()?;
+            let changes = settings.refresh()?;
             (
-                changed,
+                changes,
                 settings.mpd.clone(),
                 settings.path().map(std::path::Path::to_path_buf),
             )
         };
-        if changed {
-            if !self.account.is_demo() && self.local.configure(&mpd, path.as_deref()) {
-                self.local.reset_connection().await;
-            }
+        if changes.mpd && !self.account.is_demo() && self.local.configure(&mpd, path.as_deref()) {
+            self.local.reset_connection().await;
+        }
+        if changes.rules {
             *self.warming.lock().await = Default::default();
             self.views.forget_playlists().await;
         }
-        Ok(changed)
+        Ok(changes.any())
     }
     pub async fn remember(&self, tracks: Vec<TrackInfo>) -> Vec<TrackInfo> {
         self.tracks.lock().await.remember(&tracks);

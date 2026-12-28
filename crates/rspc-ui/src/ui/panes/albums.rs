@@ -73,6 +73,10 @@ impl AlbumsPane {
 }
 
 impl Pane for AlbumsPane {
+    fn owns_input_buffer(&self, id: crate::ui::input::BufferId) -> bool {
+        self.stack.filter_buffer_ids().any(|buffer| buffer == id)
+    }
+
     fn prefetch(&mut self, _area: Rect, ctx: &Ctx) -> Result<()> {
         self.before_show(ctx)
     }
@@ -206,9 +210,15 @@ impl BrowserPane<DirOrSong> for AlbumsPane {
         self.browser.areas
     }
 
-    fn info_target(&self, item: &DirOrSong) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        item: &DirOrSong,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
         match item {
-            DirOrSong::Dir { name, .. } => Some(("album", name.clone())),
+            DirOrSong::Dir { name, .. } => Some((
+                crate::mpd::commands::library::SelectionKind::Album,
+                name.clone(),
+            )),
             DirOrSong::Song(_) => None,
         }
     }

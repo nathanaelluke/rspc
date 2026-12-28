@@ -867,15 +867,16 @@ fn local_mode_shows_which_outputs_another_partition_uses() -> Result<()> {
         h.path("config/rspc/config.ron").into_os_string(),
     ];
     h.ready = "1 tracks";
-    let screen = h.tui_steps(&[
+    let result = h.tui_steps(&[
         TuiStep::Key(b"o"),
         TuiStep::Key(b"o"),
         TuiStep::WaitFor(b"Isolated fixture"),
         TuiStep::Key(b"\x1b"),
         TuiStep::WaitUntilGone(b"Isolated fixture"),
-    ])?;
+    ]);
     h.socket = engine;
     h.extra.clear();
+    let screen = result?;
     let screen = String::from_utf8_lossy(&screen);
     let row = screen
         .lines()

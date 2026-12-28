@@ -5,8 +5,7 @@ rustPlatform.buildRustPackage {
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
-      ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol
-      (lib.fileset.difference ../../crates (lib.fileset.maybeMissing ../../crates/rspc-ui/target))
+      ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol ../../crates
       ../../config ../../assets ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
       ../../packaging/aur ../../packaging/soloist-sources.json ../../packaging/rspc.service

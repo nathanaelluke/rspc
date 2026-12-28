@@ -127,7 +127,7 @@ async fn update_items(
     let mut unique = distinct(uris, kind)?;
 
     let _write = client.collections.writes.lock().await;
-    let existing = load(client, kind.set()).await?;
+    let existing = load(client, kind.set(), true).await?;
     let known: HashSet<_> = existing.iter().map(|entry| entry.uri.as_str()).collect();
     if edit != CollectionEdit::Toggle {
         unique.retain(|uri| known.contains(uri) == (edit == CollectionEdit::Remove));
@@ -148,7 +148,7 @@ async fn update_items(
         .collect::<Vec<_>>();
     let removed = items.iter().filter(|item| item.is_removed).count();
     let added = items.len() - removed;
-    client
+    let result = client
         .collection_write(&WriteRequest {
             username: client.username(),
             set: kind.set().into(),
@@ -156,25 +156,31 @@ async fn update_items(
             client_update_id: uuid::Uuid::new_v4().to_string(),
             ..Default::default()
         })
-        .await?;
+        .await;
     *client.collections.gate(kind.set()).await.lock().await = None;
+    result?;
     Ok((added, removed))
 }
 
 pub(super) async fn members(client: &Client, name: &'static str) -> anyhow::Result<Vec<String>> {
-    Ok(load(client, name)
+    Ok(load(client, name, false)
         .await?
         .iter()
         .map(|entry| entry.uri.clone())
         .collect())
 }
 
-async fn load(client: &Client, name: &'static str) -> anyhow::Result<Arc<Vec<CollectionItem>>> {
+async fn load(
+    client: &Client,
+    name: &'static str,
+    fresh: bool,
+) -> anyhow::Result<Arc<Vec<CollectionItem>>> {
     let gate = client.collections.gate(name).await;
     let mut slot = gate.lock().await;
-    if let Some((_, entries)) = slot
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+    if !fresh
+        && let Some((_, entries)) = slot
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
     {
         return Ok(Arc::clone(entries));
     }
@@ -215,7 +221,7 @@ async fn entries(
     window: Window,
 ) -> anyhow::Result<(Vec<CollectionItem>, usize)> {
     let prefix = format!("spotify:{}:", kind.name());
-    let entries = load(client, kind.set()).await?;
+    let entries = load(client, kind.set(), false).await?;
     let entries: Vec<_> = entries
         .iter()
         .filter(|entry| entry.uri.starts_with(&prefix))

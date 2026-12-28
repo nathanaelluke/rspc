@@ -128,11 +128,23 @@ impl<'a> Mapper<'a> {
             let mut state = self.gx.state();
             state.working = false;
             state.search.running = false;
-            state.search.finished = search;
             if !matches!(result, Ok(UpdateOutcome::Replaced)) {
+                for order in &mut state.orders {
+                    if order.search == search {
+                        order.searched = true;
+                    }
+                }
+                if let Some(active) = &mut state.active_order
+                    && active.search == search
+                {
+                    active.searched = true;
+                }
+                if search == state.search.requested || !state.has_unsearched_order() {
+                    state.search.finished = state.search.finished.max(search);
+                }
                 state.search.no_match = no_match.map(|term| (inputs, term));
             }
-            if state.search.requested > search {
+            if state.search.requested > state.search.finished || state.has_unsearched_order() {
                 self.gx.map_wake.notify_one();
             }
             state.search.failed_at = result.is_err().then(Instant::now);
@@ -211,7 +223,7 @@ impl<'a> Mapper<'a> {
         if self.gx.state().map.galaxy.is_none() {
             self.gx.set_working();
             let (galaxy, history) = tokio::task::spawn_blocking(demo::galaxy).await?;
-            self.gx.state().history = Some(Arc::new(history));
+            self.gx.state().history = Some(Arc::new(parking_lot::RwLock::new(history)));
             self.gx.publish(galaxy);
         }
         Ok(())
@@ -246,13 +258,14 @@ impl<'a> Mapper<'a> {
         let (library, store, history) =
             tokio::join!(self.catalog.gx_library(), self.read_store(), self.history(),);
         let (library, mut store, history) = (library?, store?, history?);
-        let collection = busy(|| Collection::new(library, history));
+        let collection = busy(|| Collection::new(library, history.read().clone()));
         ensure!(
             !collection.heard.is_empty(),
             "GX needs songs to start from. Like or save some music first."
         );
         let songs = collection.heard.values();
-        let uris = songs.filter_map(|(track, _)| track.uri.clone());
+        let uris = songs
+            .filter_map(|(track, heard)| heard.spotify_uri.clone().or_else(|| track.uri.clone()));
         if let Err(error) = explore::load_metadata(self.catalog, &mut store, uris).await {
             log::warn!("GX: some songs are missing details: {error:#}");
         }
@@ -407,18 +420,23 @@ impl<'a> Mapper<'a> {
         result
     }
 
-    async fn history(&self) -> Result<Arc<History>> {
+    async fn history(&self) -> Result<Arc<parking_lot::RwLock<History>>> {
         if let Some(history) = &self.gx.state().history {
             return Ok(Arc::clone(history));
         }
         loop {
             let file = self.gx.files.as_ref().map(|files| files.plays.clone());
+            let lock = Arc::clone(&self.gx.plays_write);
             let before = self.gx.state().map.plays;
-            let history = tokio::task::spawn_blocking(move || History::load(file)).await?;
+            let history = tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                History::load(file)
+            })
+            .await?;
             let mut state = self.gx.state();
             // A song that ended just now may be missing.
             if state.map.plays == before {
-                let history = Arc::new(history);
+                let history = Arc::new(parking_lot::RwLock::new(history));
                 state.history = Some(Arc::clone(&history));
                 return Ok(history);
             }

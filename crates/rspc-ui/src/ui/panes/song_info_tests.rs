@@ -242,6 +242,9 @@ fn empty_curator_profiles_keep_their_playlist_summary(mut ctx: Ctx) {
     assert!(pane.cached_info(&item).is_none());
     assert_eq!(
         pane.info_target(&item),
-        Some(("path", "People/profile/id/Curator".into()))
+        Some((
+            crate::mpd::commands::library::SelectionKind::Path,
+            "People/profile/id/Curator".into(),
+        ))
     );
 }

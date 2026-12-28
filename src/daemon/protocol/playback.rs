@@ -32,16 +32,38 @@ pub async fn set_mode(engine: &Engine, command: Command, value: &str) -> Result<
         "oneshot" if matches!(command, Command::Single | Command::Consume) => Mode::Oneshot,
         _ => bail!(CommandError::argument("invalid playback mode")),
     };
-    let mut player = engine.player.lock().await;
-    match command {
-        Command::Repeat => player.repeat = mode == Mode::On,
-        Command::Random => player.random = mode == Mode::On,
-        Command::Single => player.single = mode,
-        _ => player.queue.consume = mode,
+    let _control = engine.control.lock().await;
+    let (changed, consume_changed) = {
+        let mut player = engine.player.lock().await;
+        match command {
+            Command::Repeat => {
+                let next = mode == Mode::On;
+                let changed = player.repeat != next;
+                player.repeat = next;
+                (changed, false)
+            }
+            Command::Random => {
+                let next = mode == Mode::On;
+                let changed = player.random != next;
+                player.random = next;
+                (changed, false)
+            }
+            Command::Single => {
+                let changed = player.single != mode;
+                player.single = mode;
+                (changed, false)
+            }
+            _ => {
+                let changed = player.queue.consume != mode;
+                player.queue.consume = mode;
+                (changed, changed)
+            }
+        }
+    };
+    if changed {
+        engine.sync_pending().await;
+        engine.modes_changed(consume_changed);
     }
-    drop(player);
-    engine.sync_pending().await;
-    engine.modes_changed();
     Ok(())
 }
 

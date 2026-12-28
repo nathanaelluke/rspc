@@ -199,7 +199,7 @@ impl Player {
     }
 
     /// The next track after the current one was removed from the queue.
-    pub(super) fn replacement(&self) -> Option<PlayTarget> {
+    pub(crate) fn replacement(&self) -> Option<PlayTarget> {
         // `Queue::delete` already selected the next row, if there is one.
         if let Some(id) = self.queue.current {
             return Some(PlayTarget::Id(id));

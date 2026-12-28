@@ -250,11 +250,21 @@ impl<'name> Client<'name> {
             return operation(self);
         };
         let previous = self.stream.read_timeout()?;
-        self.set_read_timeout(Some(
-            previous.map_or(timeout, |previous| previous.max(timeout)),
-        ))?;
+        let raised = match previous {
+            None => false,
+            Some(prev) if prev >= timeout => false,
+            Some(_) => {
+                self.set_read_timeout(Some(timeout))?;
+                true
+            }
+        };
         let result = operation(self);
-        self.set_read_timeout(previous)?;
+        if raised {
+            let restored = self.set_read_timeout(previous);
+            if result.is_ok() {
+                restored?;
+            }
+        }
         result
     }
 }

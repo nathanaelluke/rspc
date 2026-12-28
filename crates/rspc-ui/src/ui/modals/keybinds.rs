@@ -38,6 +38,8 @@ pub struct KeybindsModal {
     filter_active: bool,
     filter_rows: Vec<Option<String>>,
     filter_buffer_id: BufferId,
+    cached_key: Option<([u16; 3], Option<String>, Style)>,
+    cached_rows: Vec<Row<'static>>,
 }
 
 trait KeybindsExt<A> {
@@ -158,6 +160,8 @@ impl KeybindsModal {
             filter_active: false,
             filter_rows: Vec::new(),
             filter_buffer_id: BufferId::new(),
+            cached_key: None,
+            cached_rows: Vec::new(),
         }
     }
 
@@ -198,7 +202,7 @@ fn rows<'a>(
     [key_width, action_width, description_width]: [u16; 3],
     filter: Option<&str>,
     match_style: Style,
-) -> impl Iterator<Item = (String, Row<'a>)> {
+) -> impl Iterator<Item = (String, Row<'static>)> {
     keys.iter().flat_map(move |(key, action, description)| {
         let mut search = [key, action, description.as_ref()]
             .map(str::to_lowercase)
@@ -216,7 +220,8 @@ fn rows<'a>(
                 textwrap::wrap(description, usize::from(description_width)).into_iter(),
             )
             .map(move |(key, action, description)| {
-                let cells = [key, action, description].map(Option::unwrap_or_default);
+                let cells =
+                    [key, action, description].map(|cell| cell.unwrap_or_default().into_owned());
                 (std::mem::take(&mut search), Row::new(cells).style(style))
             })
     })
@@ -277,56 +282,60 @@ impl Modal for KeybindsModal {
         let [key_area, action_area, desc_area] =
             Layout::horizontal(constraints).spacing(2).areas(table_area);
 
-        let keybinds = &ctx.config.keybinds;
-        let header_style = ctx.config.theme.highlighted_item_style;
-
-        let common = |section| {
-            keybinds
-                .navigation
-                .sort_by_action(move |action| common_section(action) == section)
-                .collect_vec()
-        };
-        let sections = [
-            (
-                "Global",
-                keybinds.global.sort_by_action(|_| true).collect_vec(),
-            ),
-            ("Navigation", common("Navigation")),
-            ("Selection", common("Selection")),
-            ("Sorting", common("Sorting")),
-            ("Library", common("Library")),
-            (
-                "Queue",
-                common("Queue")
-                    .into_iter()
-                    .chain(keybinds.queue.sort_by_action(|_| true))
-                    .collect_vec(),
-            ),
-            ("GX", keybinds.gx.sort_by_action(|_| true).collect_vec()),
-        ];
-
         let widths = [key_area, action_area, desc_area].map(|area| area.width);
+        let header_style = ctx.config.theme.highlighted_item_style;
         let lowercase_filter = self.filter_active.then(|| filter.to_lowercase());
-        let mut table_rows = Vec::new();
-        self.filter_rows.clear();
-        for (label, keys) in &sections {
-            if keys.is_empty() {
-                continue;
-            }
-            if !table_rows.is_empty() {
-                table_rows.push(Row::new([""]));
+        let cache_key = (widths, lowercase_filter.clone(), header_style);
+        if self.cached_key.as_ref() != Some(&cache_key) {
+            let keybinds = &ctx.config.keybinds;
+            let common = |section| {
+                keybinds
+                    .navigation
+                    .sort_by_action(move |action| common_section(action) == section)
+                    .collect_vec()
+            };
+            let sections = [
+                (
+                    "Global",
+                    keybinds.global.sort_by_action(|_| true).collect_vec(),
+                ),
+                ("Navigation", common("Navigation")),
+                ("Selection", common("Selection")),
+                ("Sorting", common("Sorting")),
+                ("Library", common("Library")),
+                (
+                    "Queue",
+                    common("Queue")
+                        .into_iter()
+                        .chain(keybinds.queue.sort_by_action(|_| true))
+                        .collect_vec(),
+                ),
+                ("GX", keybinds.gx.sort_by_action(|_| true).collect_vec()),
+            ];
+
+            self.cached_rows.clear();
+            self.filter_rows.clear();
+            for (label, keys) in &sections {
+                if keys.is_empty() {
+                    continue;
+                }
+                if !self.cached_rows.is_empty() {
+                    self.cached_rows.push(Row::new([""]));
+                    self.filter_rows.push(None);
+                }
+                self.cached_rows
+                    .push(Row::new([*label]).style(header_style));
                 self.filter_rows.push(None);
+                for (search, row) in rows(keys, widths, lowercase_filter.as_deref(), header_style) {
+                    self.cached_rows.push(row);
+                    self.filter_rows.push(Some(search));
+                }
             }
-            table_rows.push(Row::new([*label]).style(header_style));
-            self.filter_rows.push(None);
-            for (search, row) in rows(keys, widths, lowercase_filter.as_deref(), header_style) {
-                table_rows.push(row);
-                self.filter_rows.push(Some(search));
-            }
+            self.cached_key = Some(cache_key);
         }
 
         self.scrolling_state
-            .set_content_and_viewport_len(table_rows.len(), table_area.height.into());
+            .set_content_and_viewport_len(self.cached_rows.len(), table_area.height.into());
         self.skip_headers(true, ctx.config.scrolloff, false);
 
         let header_table = Table::new(
@@ -344,7 +353,7 @@ impl Modal for KeybindsModal {
                 .border_style(ctx.config.as_border_style()),
         );
 
-        let table = Table::new(table_rows, constraints)
+        let table = Table::new(self.cached_rows.clone(), constraints)
             .column_spacing(2)
             .style(ctx.config.as_text_style())
             .row_highlight_style(ctx.config.theme.current_item_style);

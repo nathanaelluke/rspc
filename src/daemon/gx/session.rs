@@ -4,19 +4,25 @@ use super::{
     Gx, Order, Planned, busy,
     criteria::{self, Criteria},
     galaxy::{Galaxy, Star},
-    history::folded,
+    history::{History, folded},
     now,
     picker::{self, Batch, BatchRequest, Pick},
     regions::View,
     vibe,
 };
 use crate::{
-    daemon::engine::{Engine, PlayTarget},
+    daemon::{
+        Subsystem,
+        engine::{Engine, PlayTarget},
+    },
     model::TrackInfo,
 };
 use anyhow::{Context, Result, ensure};
 use rand::seq::IteratorRandom;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Played songs to keep visible in endless mode.
 const KEEP_PLAYED: usize = 50;
@@ -47,15 +53,33 @@ struct ReadyOrder {
 /// Keeps the queue filled. Runs for the life of the daemon.
 pub async fn keep_queue_filled(engine: Arc<Engine>) {
     let mut events = engine.events.subscribe();
+    let watched = |map: &HashMap<Subsystem, u64>| {
+        (
+            map.get(&Subsystem::Playlist).copied().unwrap_or(0),
+            map.get(&Subsystem::Player).copied().unwrap_or(0),
+        )
+    };
+    let mut seen = watched(&events.borrow_and_update());
     loop {
         if let Err(error) = Session::new(&engine).fill_queue().await {
             log::warn!("GX: {error:#}");
             engine.gx.set_problem(&format!("{error:#}"));
         }
         engine.gx.queue_passes.send_modify(|n| *n += 1);
-        tokio::select! {
-            changed = events.changed() => if changed.is_err() { return },
-            () = engine.gx.queue_wake.notified() => {}
+        loop {
+            tokio::select! {
+                changed = events.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let next = watched(&events.borrow_and_update());
+                    if next != seen {
+                        seen = next;
+                        break;
+                    }
+                }
+                () = engine.gx.queue_wake.notified() => break,
+            }
         }
     }
 }
@@ -88,11 +112,16 @@ impl<'a> Session<'a> {
             let waiting = state.waiting_count();
             let count = count.min(most.saturating_sub(waiting));
             if count > 0 {
-                let (inputs, search) = (state.saved.inputs.clone(), state.search.requested);
+                let (inputs, search, searched) = (
+                    state.saved.inputs.clone(),
+                    state.search.requested,
+                    state.search.requested <= state.search.finished,
+                );
                 state.orders.push(Order {
                     count,
                     inputs,
                     search,
+                    searched,
                     extra_searches: 0,
                     added: HashSet::new(),
                     artists: Vec::new(),
@@ -136,11 +165,12 @@ impl<'a> Session<'a> {
         let track = track.into_iter().next().context("missing song")?;
 
         let _control = self.engine.control.lock().await;
-        let (id, old) = {
+        let (id, prev_current, old) = {
             let mut player = self.engine.player.lock().await;
             let place = player.queue.cursor().map_or(0, |index| index + 1);
-            // Without a current song there is nothing to replace.
-            let old = player.queue.current.filter(|_| !player.is_stopped());
+            let prev_current = player.queue.current;
+            // Without an active song there is nothing to replace.
+            let old = prev_current.filter(|_| !player.is_stopped());
             let id = player.queue.add(vec![track.clone()], place)?[0];
             let mut state = self.gx.state();
             state.problem = None;
@@ -153,7 +183,7 @@ impl<'a> Session<'a> {
             };
             let song = Planned::new(id, state.saved.batch, region, &track, pick);
             state.saved.planned.push(song);
-            (id, old)
+            (id, prev_current, old)
         };
         let result = self.engine.start(PlayTarget::Id(id), 0).await;
         let gone = if result.is_ok() { old } else { Some(id) };
@@ -162,13 +192,22 @@ impl<'a> Session<'a> {
             let queue = &mut player.queue;
             // If the new song could not be started, restore the previous selection.
             if result.is_err() && queue.current == Some(id) {
-                queue.current = old;
+                queue.current = prev_current;
             }
-            queue.entries.retain(|entry| Some(entry.id) != gone);
-            queue.changed();
+            if let Some(gone) = gone {
+                let before = queue.entries.len();
+                queue.entries.retain(|entry| entry.id != gone);
+                if queue.entries.len() != before {
+                    queue.changed();
+                }
+            }
         }
         if let Some(gone) = gone {
-            self.gx.state().saved.planned.retain(|song| song.id != gone);
+            let mut state = self.gx.state();
+            state.saved.planned.retain(|song| song.id != gone);
+            if result.is_err() && state.recovery.failed == Some(id) {
+                state.recovery.failed = None;
+            }
         }
         self.gx.save();
         self.engine.queue_changed().await;
@@ -271,7 +310,7 @@ impl<'a> Session<'a> {
         let (count, search, early) = {
             let state = self.gx.state();
             let order = state.orders.first()?;
-            let early = order.search > state.search.finished || state.search.running;
+            let early = !order.searched || state.search.running;
             if early && order.picked_from == Some(state.map.built) {
                 return None;
             }
@@ -291,6 +330,7 @@ impl<'a> Session<'a> {
         order.picked_from = Some(state.map.built);
         state.active_order = Some(super::ActiveOrder {
             search: order.search,
+            searched: order.searched,
             inputs: order.inputs.clone(),
             count: order.count,
         });
@@ -420,6 +460,7 @@ impl<'a> Session<'a> {
         let mut state = self.gx.state();
         state.search.requested += 1;
         order.search = state.search.requested;
+        order.searched = false;
         order.count = missing;
         order.search_helped = false;
         order.extra_searches += 1;
@@ -506,14 +547,24 @@ impl<'a> Session<'a> {
         // Only this task changes the memory. Release the lock while picking.
         let (history, mut memory) = {
             let state = self.gx.state();
-            (
-                state.history.clone().unwrap_or_default(),
-                state.saved.memory.clone(),
-            )
+            (state.history.clone(), state.saved.memory.clone())
         };
         let batch = busy(|| {
             let mut rng = rand::rng();
-            picker::next_batch(galaxy, request, &history, &mut memory, now(), &mut rng)
+            match history {
+                Some(history) => {
+                    let history = history.read();
+                    picker::next_batch(galaxy, request, &history, &mut memory, now(), &mut rng)
+                }
+                None => picker::next_batch(
+                    galaxy,
+                    request,
+                    &History::default(),
+                    &mut memory,
+                    now(),
+                    &mut rng,
+                ),
+            }
         });
         self.gx.state().saved.memory = memory;
         let batch = batch?;
@@ -586,6 +637,9 @@ impl<'a> Session<'a> {
     /// Continue after a failed song: resume an interrupted one, or else skip it. Stops
     /// after several failures in a row.
     async fn recover(&self) -> Result<()> {
+        if self.gx.state().recovery.failed.is_none() {
+            return Ok(());
+        }
         let _control = self.engine.control.lock().await;
         let (failed, resume_at) = {
             let recovery = &mut self.gx.state().recovery;
@@ -612,11 +666,11 @@ impl<'a> Session<'a> {
                 return Ok(());
             };
             player.queue.delete(index, index + 1)?;
-            player.queue.current
+            player.replacement()
         };
         self.engine.queue_changed().await;
         match next {
-            Some(id) => self.engine.start(PlayTarget::Id(id), 0).await,
+            Some(target) => self.engine.start(target, 0).await,
             None => {
                 self.gx.queue_ended();
                 Ok(())

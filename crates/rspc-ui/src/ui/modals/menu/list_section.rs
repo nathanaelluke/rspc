@@ -130,8 +130,11 @@ impl Section for ListSection {
     }
 
     fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool> {
-        self.rows.click(pos);
-        self.confirm(ctx)
+        if self.rows.click(pos) {
+            self.confirm(ctx)
+        } else {
+            Ok(false)
+        }
     }
 
     fn item_labels_iter(&self) -> Box<dyn Iterator<Item = &str> + '_> {

@@ -24,7 +24,7 @@ prepare() {
 pkgver() {
   cd "$srcdir/rspc"
   local version
-  version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+  version=$(awk -F '"' '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version = /{print $2; exit}' Cargo.toml)
   printf '%s.r%s.g%s' "${version//-/}" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 

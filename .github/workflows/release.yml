@@ -47,14 +47,14 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
-          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          cargo build --locked -p xtask
+          version=$(target/debug/xtask version)
           test -s "release-notes/v$version.md"
           if [ "$RELEASE_REF_TYPE" = tag ] && [ "$RELEASE_TAG" != "v$version" ]; then
             echo 'Tag and Cargo version differ' >&2
             exit 1
           fi
           cargo build --release --locked -p rspc -p rspc-ui
-          cargo build --locked -p xtask
           cargo test --locked --workspace --lib
           cargo test --locked --workspace --bins --test '*' -- --test-threads=1
       - name: Package

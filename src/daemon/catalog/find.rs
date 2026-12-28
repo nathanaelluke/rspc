@@ -39,7 +39,7 @@ impl Catalog {
         search: bool,
     ) -> Result<Vec<TrackInfo>> {
         let local_uri = |filter: &&Predicate| is_uri(filter) && filter.value.starts_with("mpd:");
-        if let Some(uri) = filters.iter().find(local_uri) {
+        if !search && let Some(uri) = filters.iter().find(local_uri) {
             let cached = self.tracks.lock().await.get(&uri.value);
             let mut tracks = match cached {
                 Some(track) => vec![track],
@@ -78,12 +78,22 @@ impl Catalog {
         Ok(self.remember(tracks).await)
     }
     async fn search_songs(self: &Arc<Self>, filters: &[Predicate]) -> Result<Vec<TrackInfo>> {
-        let words = filters.iter().map(|filter| match filter.tag.as_str() {
-            "artist" | "albumartist" => format!("artist:{}", filter.value),
-            "album" => format!("album:{}", filter.value),
-            "title" => format!("track:{}", filter.value),
-            _ => filter.value.clone(),
-        });
+        let quote_field = |prefix: &str, value: &str| {
+            if value.chars().any(char::is_whitespace) {
+                format!("{prefix}:\"{}\"", value.replace('"', ""))
+            } else {
+                format!("{prefix}:{value}")
+            }
+        };
+        let words = filters
+            .iter()
+            .filter(|filter| !filter.is_negated())
+            .map(|filter| match filter.tag.as_str() {
+                "artist" | "albumartist" => quote_field("artist", &filter.value),
+                "album" => quote_field("album", &filter.value),
+                "title" => quote_field("track", &filter.value),
+                _ => filter.value.clone(),
+            });
         let search = Search {
             text: words.collect::<Vec<_>>().join(" "),
             kind: SearchFor::Tracks,

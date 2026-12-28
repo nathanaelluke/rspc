@@ -1,5 +1,16 @@
 //! Small conversions of text.
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 /// Remove accents from lowercase text: "björk" becomes "bjork". Letters such as "ø"
 /// that Unicode does not split into a letter and an accent are replaced as well.
 pub fn without_accents(text: &str) -> String {
@@ -9,7 +20,7 @@ pub fn without_accents(text: &str) -> String {
     let plain: String = icu_normalizer::DecomposingNormalizer::new_nfd()
         .normalize(text)
         .chars()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .filter(|&c| !is_combining_mark(c))
         .collect();
     // Put other scripts back together, such as Korean.
     let whole = icu_normalizer::ComposingNormalizer::new_nfc().normalize(&plain);
@@ -34,33 +45,18 @@ pub fn form_decoded(part: &str) -> Option<String> {
     if part.is_empty() {
         return None;
     }
-    let bytes = part.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(hi), Some(lo)) = (hi, lo) {
-                    out.push(((hi << 4) | lo) as u8);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let decoded = part
+        .split('&')
+        .map(|chunk| {
+            let query = format!("={chunk}");
+            url::form_urlencoded::parse(query.as_bytes())
+                .next()
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    Some(decoded)
 }
 pub fn form_encoded(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes()).collect()

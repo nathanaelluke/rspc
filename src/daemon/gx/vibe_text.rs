@@ -206,8 +206,10 @@ fn split(text: &str) -> Vec<(String, bool)> {
             && let Some(length) = name_with_commas(rest)
         {
             item.0.push_str(&rest[..length]);
-            item.1 = true;
             rest = &rest[length..];
+            if rest.trim_start().is_empty() || rest.trim_start().starts_with([',', ';']) {
+                item.1 = true;
+            }
             continue;
         }
         match c {
@@ -239,7 +241,9 @@ impl VibeText {
                 parsed.vibes.push(item);
                 continue;
             }
+            let mut item_changed = false;
             for unwanted in Self::unwanted(&mut item) {
+                item_changed = true;
                 if VOCAL_WORDS.contains(&unwanted.as_str()) {
                     instrumental = true;
                 } else {
@@ -251,18 +255,23 @@ impl VibeText {
             if !title || item == "new to me" {
                 if take(&mut item, UNHEARD) {
                     parsed.heard = Some(false);
+                    item_changed = true;
                 } else if take(&mut item, FAMILIAR) {
                     parsed.heard = Some(true);
+                    item_changed = true;
                 }
             }
-            parsed.obscure |= take(&mut item, OBSCURE);
+            if take(&mut item, OBSCURE) {
+                parsed.obscure = true;
+                item_changed = true;
+            }
+            let before_years = parsed.released;
             parsed.take_years(&mut item);
+            item_changed |= parsed.released != before_years;
             let item = by_name(&item);
             // Drop a text that has only filler words left, unless it was typed that
             // way.
-            let changed = parsed.heard.is_some() || parsed.obscure || parsed.released.is_some();
-            let changed = changed || !parsed.without.is_empty() || instrumental;
-            if !item.is_empty() && !(changed && without_fillers(&item).is_empty()) {
+            if !item.is_empty() && !(item_changed && without_fillers(&item).is_empty()) {
                 parsed.vibes.push(spelled(item));
             }
         }

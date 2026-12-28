@@ -9,7 +9,7 @@ use crate::{
     },
     fields::on_one_line,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -196,21 +196,43 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
     let mut line = Vec::new();
     while read_command(&mut read, &mut line).await? {
         let command_bytes = line.len();
-        let args = words(std::str::from_utf8(&line)?);
+        let text = match std::str::from_utf8(&line) {
+            Ok(text) => text,
+            Err(error) => {
+                line.clear();
+                pending = None;
+                write
+                    .write_all(unparsable(0, &error.into()).as_bytes())
+                    .await?;
+                continue;
+            }
+        };
+        let args = words(text);
         line.clear();
         if args.as_ref().is_ok_and(Vec::is_empty) {
             continue;
         }
         let name = args.as_ref().map_or("", |args| args[0].as_str());
         if name == "command_list_end" {
-            let list = pending.take().context("no active command list")?;
+            let Some(list) = pending.take() else {
+                write
+                    .write_all(unparsable(0, &anyhow::anyhow!("no active command list")).as_bytes())
+                    .await?;
+                continue;
+            };
             if !run_list(list, &mut client, &engine, &mut write).await? {
                 return Ok(());
             }
             continue;
         }
         if name == "command_list_begin" || name == "command_list_ok_begin" {
-            ensure!(pending.is_none(), "nested command list");
+            if pending.is_some() {
+                pending = None;
+                write
+                    .write_all(unparsable(0, &anyhow::anyhow!("nested command list")).as_bytes())
+                    .await?;
+                continue;
+            }
             pending = Some(CommandList {
                 separators: name == "command_list_ok_begin",
                 bytes: 0,
@@ -219,7 +241,10 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             continue;
         }
         if let Some(list) = &mut pending {
-            list.push(args, command_bytes)?;
+            if let Err(error) = list.push(args, command_bytes) {
+                pending = None;
+                write.write_all(unparsable(0, &error).as_bytes()).await?;
+            }
             continue;
         }
         let args = match args {

@@ -113,10 +113,8 @@ impl<T> Store<T> {
                 .iter()
                 .map(|(id, entry)| (entry.used, id.clone()))
                 .collect();
-            let (oldest, _, _) = age.select_nth_unstable_by_key(remove - 1, |&(used, _)| used);
-            let mut doomed: Vec<String> = oldest.iter().map(|(_, id)| id.clone()).collect();
-            doomed.push(age[remove - 1].1.clone());
-            for id in doomed {
+            age.select_nth_unstable_by_key(remove - 1, |&(used, _)| used);
+            for (_, id) in age.into_iter().take(remove) {
                 cache.remove(&id);
             }
         }

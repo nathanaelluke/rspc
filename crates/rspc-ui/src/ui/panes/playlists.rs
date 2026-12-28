@@ -184,6 +184,10 @@ fn list_playlists(client: &mut Client<'_>, compare: &StringCompare) -> Result<Mp
 }
 
 impl Pane for PlaylistsPane {
+    fn owns_input_buffer(&self, id: crate::ui::input::BufferId) -> bool {
+        self.stack.filter_buffer_ids().any(|buffer| buffer == id)
+    }
+
     fn prefetch(&mut self, _area: Rect, ctx: &Ctx) -> Result<()> {
         self.before_show(ctx)
     }
@@ -303,9 +307,15 @@ impl BrowserPane<DirOrSong> for PlaylistsPane {
         self.browser.areas
     }
 
-    fn info_target(&self, item: &DirOrSong) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        item: &DirOrSong,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
         match item {
-            DirOrSong::Dir { name, .. } => Some(("playlist", name.clone())),
+            DirOrSong::Dir { name, .. } => Some((
+                crate::mpd::commands::library::SelectionKind::Playlist,
+                name.clone(),
+            )),
             DirOrSong::Song(_) => None,
         }
     }

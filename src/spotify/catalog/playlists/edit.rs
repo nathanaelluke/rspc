@@ -180,7 +180,12 @@ fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Resul
         }
     }
 }
-async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) -> Result<()> {
+async fn send(
+    client: &Client,
+    target: Target<'_>,
+    changes: &wire::ListChanges,
+    invalidate_root: bool,
+) -> Result<()> {
     let result = match target {
         Target::Root => client.rootlist_changes(changes).await,
         Target::Playlist(id) => {
@@ -189,8 +194,10 @@ async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) 
                 .await
         }
     };
-    // A read started during the edit may have cached the previous revision.
-    *client.playlists.root.lock().await = None;
+    if invalidate_root {
+        // A read started during the edit may have cached the previous revision.
+        *client.playlists.root.lock().await = None;
+    }
     result?;
     Ok(())
 }
@@ -209,10 +216,15 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
                 validate_uri(uri)?;
             }
         }
-        PlaylistChange::Remove { entries } if entries.is_empty() => return Ok(()),
+        PlaylistChange::Remove { entries } | PlaylistChange::Move { entries, .. }
+            if entries.is_empty() =>
+        {
+            return Ok(());
+        }
         _ => {}
     }
     let _edit = client.playlists.edits.lock().await;
+    let invalidate_root = matches!(change, PlaylistChange::Rename(_));
     let target = Target::Playlist(id);
     let current = if matches!(
         &change,
@@ -242,6 +254,7 @@ pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<(
             client,
             target,
             &envelope(current.revision(), operations, client.username(), now),
+            invalidate_root,
         )
         .await?;
     }
@@ -257,7 +270,7 @@ async fn create(client: &Client, name: &str) -> Result<String> {
         client.username(),
         now,
     );
-    send(client, Target::Playlist(&id), &changes).await?;
+    send(client, Target::Playlist(&id), &changes, false).await?;
     let uri = format!("spotify:playlist:{id}");
     let current = root(client, true).await?;
     let changes = envelope(
@@ -266,7 +279,7 @@ async fn create(client: &Client, name: &str) -> Result<String> {
         client.username(),
         now,
     );
-    send(client, Target::Root, &changes).await?;
+    send(client, Target::Root, &changes, true).await?;
     Ok(id)
 }
 /// Create a playlist with these songs, or none at all if they cannot be added.
@@ -303,6 +316,7 @@ pub async fn unlist(client: &Client, uri: &str) -> Result<()> {
             client,
             Target::Root,
             &envelope(current.revision(), vec![operation], client.username(), now),
+            true,
         )
         .await?;
     }

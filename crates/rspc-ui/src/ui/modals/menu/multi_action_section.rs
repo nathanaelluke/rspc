@@ -69,6 +69,23 @@ impl<'a> MultiActionSection<'a> {
             }
         }
     }
+
+    fn select_at(&mut self, position: Position) -> bool {
+        if !self.area.contains(position) {
+            return false;
+        }
+        let idx = usize::from(position.y - self.area.y);
+        if idx >= self.items.len() {
+            return false;
+        }
+        self.selected_idx = Some(idx);
+        if let Some(item) = self.items.get_mut(idx)
+            && let Some(button) = item.buttons.get_button_idx_at(position)
+        {
+            item.buttons_state.select(button);
+        }
+        true
+    }
 }
 
 impl Section for MultiActionSection<'_> {
@@ -169,22 +186,15 @@ impl Section for MultiActionSection<'_> {
     }
 
     fn left_click(&mut self, position: Position, _ctx: &Ctx) {
-        if !self.area.contains(position) {
-            return;
-        }
-
-        let idx = usize::from(position.y - self.area.y);
-        self.selected_idx = Some(idx).filter(|idx| *idx < self.items.len());
-        if let Some(item) = self.items.get_mut(idx)
-            && let Some(button) = item.buttons.get_button_idx_at(position)
-        {
-            item.buttons_state.select(button);
-        }
+        self.select_at(position);
     }
 
     fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool> {
-        self.left_click(pos, ctx);
-        self.confirm(ctx)
+        if self.select_at(pos) {
+            self.confirm(ctx)
+        } else {
+            Ok(false)
+        }
     }
 
     fn item_labels_iter(&self) -> Box<dyn Iterator<Item = &str> + '_> {

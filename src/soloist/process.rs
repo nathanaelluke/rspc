@@ -61,7 +61,10 @@ pub(super) fn record(data: &Path, player: u32) -> Result<()> {
 /// Stop a recorded player whose daemon no longer exists. Players started by the
 /// user or by a running daemon are left alone.
 pub(super) fn stop_orphan(data: &Path) {
-    let Ok(text) = std::fs::read_to_string(record_file(data)) else {
+    let Ok(bytes) = crate::paths::read_private_file(&record_file(data), 4096) else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
         return;
     };
     let mut lines = text.lines();

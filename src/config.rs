@@ -139,13 +139,26 @@ impl Default for GxSettings {
 /// The longest overlap that Spotify offers.
 pub const MAX_CROSSFADE: u8 = 12;
 
-/// The modification time of the config file seen last.
+/// The modification time and size of the config file seen last.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum FileStamp {
     #[default]
     Unchecked,
     Missing,
-    Modified(SystemTime),
+    Modified(SystemTime, u64),
+}
+
+/// Which daemon settings changed on a config reload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChanges {
+    pub rules: bool,
+    pub mpd: bool,
+}
+
+impl SettingsChanges {
+    pub fn any(self) -> bool {
+        self.rules || self.mpd
+    }
 }
 
 /// The part of the config that the engine uses.
@@ -171,9 +184,9 @@ impl Settings {
         self.seen = FileStamp::Unchecked;
         self.refresh().map(|_| ())
     }
-    pub fn refresh(&mut self) -> Result<bool> {
+    pub fn refresh(&mut self) -> Result<SettingsChanges> {
         let Some(path) = &self.path else {
-            return Ok(false);
+            return Ok(SettingsChanges::default());
         };
         let metadata =
             std::fs::metadata(path).with_context(|| format!("read rspc config {}", path.display()));
@@ -182,10 +195,10 @@ impl Settings {
         let stamp = metadata
             .as_ref()
             .ok()
-            .and_then(|file| file.modified().ok())
-            .map_or(FileStamp::Missing, FileStamp::Modified);
+            .and_then(|file| Some(FileStamp::Modified(file.modified().ok()?, file.len())))
+            .unwrap_or(FileStamp::Missing);
         if std::mem::replace(&mut self.seen, stamp) == stamp {
-            return Ok(false);
+            return Ok(SettingsChanges::default());
         }
         metadata?;
         let text = std::fs::read_to_string(path)?;
@@ -193,18 +206,22 @@ impl Settings {
             parse(&text).with_context(|| format!("read settings from {}", path.display()))?;
         self.player = PlayerSettings::from(&config.spotify);
         self.gx = config.gx;
+        let mpd_changed = config.mpd != self.mpd;
         self.mpd = config.mpd;
         let rules = PlaylistExclusions {
             exclude_folders: config.spotify.exclude_folders,
             exclude_playlists: config.spotify.exclude_playlists,
         };
-        let changed = rules != self.rules;
+        let rules_changed = rules != self.rules;
         self.rules = rules;
         self.crossfade = config
             .spotify
             .crossfade
             .map(|seconds| seconds.min(MAX_CROSSFADE));
-        Ok(changed)
+        Ok(SettingsChanges {
+            rules: rules_changed,
+            mpd: mpd_changed,
+        })
     }
 }
 
@@ -294,14 +311,14 @@ mod tests {
         settings.configure(Some(path.clone())).unwrap();
         write("(spotify:(exclude_playlists:[\"Old", 2);
         assert!(settings.refresh().is_err());
-        assert!(!settings.refresh().unwrap());
+        assert!(!settings.refresh().unwrap().any());
         assert!(settings.rules.playlist("", "Old Mix"));
         write("()", 3);
-        assert!(settings.refresh().unwrap());
+        assert!(settings.refresh().unwrap().rules);
         assert!(!settings.rules.playlist("", "Old Mix"));
         std::fs::remove_file(&path).unwrap();
         assert!(settings.refresh().is_err());
-        assert!(!settings.refresh().unwrap());
+        assert!(!settings.refresh().unwrap().any());
     }
     #[test]
     fn original_rmpc_example_needs_no_spotify_section() {

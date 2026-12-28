@@ -59,30 +59,34 @@ impl CollectionSorts {
     }
 
     pub fn set(&mut self, context: &str, sort: SongSort) -> Result<()> {
-        if let Some(file) = &self.file {
+        let mut next = if let Some(file) = &self.file {
             match Self::read(file) {
-                Ok(entries) => self.entries = entries,
+                Ok(entries) => entries,
                 Err(error) if error.is::<serde_json::Error>() => {
                     log::warn!(error:?; "Replacing corrupt song sort preferences file");
+                    self.entries.clone()
                 }
                 Err(error) => return Err(error),
             }
-        }
-        let entries = self.entries.entry(self.backend.clone()).or_default();
+        } else {
+            self.entries.clone()
+        };
+        let entries = next.entry(self.backend.clone()).or_default();
         if sort == SongSort::default() {
             entries.remove(context);
         } else {
             entries.insert(context.to_owned(), sort);
         }
         if entries.is_empty() {
-            self.entries.remove(&self.backend);
+            next.remove(&self.backend);
         }
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
-        let bytes = serde_json::to_vec(&self.entries)?;
-        super::paths::write_private_file_atomic(file, &bytes)
-            .context("Could not save song sort preferences")
+        if let Some(file) = &self.file {
+            let bytes = serde_json::to_vec(&next)?;
+            super::paths::write_private_file_atomic(file, &bytes)
+                .context("Could not save song sort preferences")?;
+        }
+        self.entries = next;
+        Ok(())
     }
 }
 

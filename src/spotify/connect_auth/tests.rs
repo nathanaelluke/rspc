@@ -1,6 +1,5 @@
 use super::*;
 use protobuf::MessageField;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 fn info() -> proto::AuthInfo {
     proto::AuthInfo {
@@ -69,31 +68,20 @@ fn receiver_messages_have_a_bounded_size() {
 }
 
 async fn server(status: u16, body: &str) -> (String, tokio::task::JoinHandle<String>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-    let body = body.to_owned();
-    let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.trim().split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        let mut payload = vec![0; length];
-        reader.read_exact(&mut payload).await.unwrap();
-        reader.get_mut().write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        String::from_utf8(payload).unwrap()
+    let (endpoint, task) = crate::spotify::test_http::serve(
+        "/token",
+        vec![crate::spotify::test_http::Reply::new(
+            status,
+            "",
+            body.as_bytes(),
+        )],
+    )
+    .await;
+    let payload = tokio::spawn(async move {
+        let captured = task.await.unwrap().pop().unwrap();
+        String::from_utf8(captured.body).unwrap()
     });
-    (endpoint, task)
+    (endpoint, payload)
 }
 
 #[tokio::test]

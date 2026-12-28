@@ -4,7 +4,10 @@ mod form;
 mod map;
 mod styles;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use ratatui::{Frame, layout::Rect};
@@ -57,9 +60,8 @@ pub struct GxPane {
     map: Map,
     view: View,
     form: Form,
-    /// The box that was changed last and its text. If the player reports a problem
-    /// with it, it is shown once.
-    changed: Option<(&'static str, String)>,
+    /// Boxes with edits still in flight so stale session replies do not revert them.
+    pending: HashMap<&'static str, String>,
     form_area: Rect,
     /// When the next frame of the map is due.
     next_frame: Option<Instant>,
@@ -83,7 +85,7 @@ impl GxPane {
             map: Map::new(ctx.config.gx.view),
             view: ctx.config.gx.view,
             form: Form::new(ctx),
-            changed: None,
+            pending: HashMap::new(),
             form_area: Rect::default(),
             next_frame: None,
         }
@@ -113,7 +115,7 @@ impl GxPane {
         let known = self.session.inputs.entry(name.to_owned()).or_default();
         if *known != value && Self::supported(ctx) {
             known.clone_from(&value);
-            self.changed = Some((name, value.clone()));
+            self.pending.insert(name, value.clone());
             ctx.command(move |client| Ok(client.gx_set(name, &value)?));
         }
     }
@@ -135,8 +137,22 @@ impl GxPane {
 
     fn reset(&mut self, ctx: &Ctx) {
         let names: Vec<_> = self.form.fields().map(|field| field.name).collect();
+        let mut cleared = Vec::new();
         for name in names {
-            self.set(name, "", ctx);
+            let known = self.session.inputs.entry(name.to_owned()).or_default();
+            if !known.is_empty() {
+                known.clear();
+                self.pending.insert(name, String::new());
+                cleared.push(name);
+            }
+        }
+        if !cleared.is_empty() && Self::supported(ctx) {
+            ctx.command(move |client| {
+                for name in cleared {
+                    client.gx_set(name, "")?;
+                }
+                Ok(())
+            });
         }
         self.form.update(ctx, &self.session);
     }
@@ -328,19 +344,25 @@ impl Pane for GxPane {
         ctx: &Ctx,
     ) -> Result<()> {
         match (id, data) {
-            (SESSION, MpdQueryResult::GxSession(session)) => {
-                // Ignore replies that were sent before the change.
-                let arrived = self.changed.as_ref().is_some_and(|(name, value)| {
-                    let received = session.inputs.get(*name).map_or("", String::as_str);
-                    value.chars().take(MAX_TEXT).eq(received.chars())
+            (SESSION, MpdQueryResult::GxSession(mut session)) => {
+                // Keep locally submitted edits until a reply confirms them.
+                let mut arrived = Vec::new();
+                self.pending.retain(|&name, expected| {
+                    let received = session.inputs.get(name).map_or("", String::as_str);
+                    if expected.chars().take(MAX_TEXT).eq(received.chars()) {
+                        arrived.push(name);
+                        false
+                    } else {
+                        session.inputs.insert(name.to_owned(), expected.clone());
+                        true
+                    }
                 });
                 self.session = session;
                 self.form.update(ctx, &self.session);
-                if arrived
-                    && let Some((name, _)) = self.changed.take()
-                    && let Some(problem) = self.session.problems.get(name)
-                {
-                    status_warn!("{problem}");
+                for name in arrived {
+                    if let Some(problem) = self.session.problems.get(name) {
+                        status_warn!("{problem}");
+                    }
                 }
                 if self.session.ready && self.map.version != Some(self.session.version) {
                     ctx.query()

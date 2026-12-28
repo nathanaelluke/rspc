@@ -7,10 +7,6 @@ use librespot_protocol::{
     extension_kind::ExtensionKind, metadata as wire,
 };
 use protobuf::{EnumOrUnknown, Message, MessageField};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-};
 
 const EVERYTHING: Window = Window {
     offset: 0,
@@ -150,6 +146,15 @@ async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
             .write_to_bytes()
             .unwrap(),
         ),
+        (
+            200,
+            PageResponse {
+                items: vec![entry(removed.clone(), true), entry(kept.clone(), false)],
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap(),
+        ),
     ])
     .await;
     assert_eq!(
@@ -169,7 +174,7 @@ async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
     );
     assert_eq!(add_tracks(&client, &[kept]).await.unwrap(), 0);
     let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests[1].path.starts_with("POST /collection/v2/write "));
     let write = WriteRequest::parse_from_bytes(&requests[1].body).unwrap();
     assert_eq!(write.set, "collection");
@@ -207,6 +212,7 @@ async fn albums_and_artists_can_be_removed() {
             (200, page(None)),
             (200, Vec::new()),
             (200, page(Some(false))),
+            (200, page(Some(false))),
             (200, Vec::new()),
             (200, page(Some(true))),
         ])
@@ -236,8 +242,8 @@ async fn albums_and_artists_can_be_removed() {
             0
         );
         let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 5);
-        for index in [0, 2, 4] {
+        assert_eq!(requests.len(), 6);
+        for index in [0, 2, 3, 5] {
             assert_eq!(
                 PageRequest::parse_from_bytes(&requests[index].body)
                     .unwrap()
@@ -245,7 +251,7 @@ async fn albums_and_artists_can_be_removed() {
                 set
             );
         }
-        for (index, remove) in [(1, false), (3, true)] {
+        for (index, remove) in [(1, false), (4, true)] {
             let write = WriteRequest::parse_from_bytes(&requests[index].body).unwrap();
             assert_eq!(write.set, set);
             assert_eq!(write.items.len(), 1);
@@ -275,6 +281,7 @@ async fn failed_collection_writes_are_not_retried() {
         let (client, task) = server(vec![
             (200, empty.clone()),
             (503, b"temporarily unavailable".to_vec()),
+            (200, empty.clone()),
             (200, Vec::new()),
         ])
         .await;
@@ -290,13 +297,14 @@ async fn failed_collection_writes_are_not_retried() {
                 .unwrap(),
             1
         );
-        assert_eq!(task.await.unwrap().len(), 3);
+        assert_eq!(task.await.unwrap().len(), 4);
     }
 
     for (remove, page) in [(false, empty), (true, existing)] {
         let (client, task) = server(vec![
-            (200, page),
+            (200, page.clone()),
             (503, b"temporarily unavailable".to_vec()),
+            (200, page),
             (200, Vec::new()),
         ])
         .await;
@@ -311,9 +319,9 @@ async fn failed_collection_writes_are_not_retried() {
         assert!(run().await.is_err());
         assert_eq!(run().await.unwrap(), 1);
         let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[1].path.starts_with("POST /collection/v2/write "));
-        assert!(requests[2].path.starts_with("POST /collection/v2/write "));
+        assert!(requests[3].path.starts_with("POST /collection/v2/write "));
     }
 }
 
@@ -495,54 +503,23 @@ async fn remove_tracks(client: &Client, uris: &[String]) -> anyhow::Result<usize
     Ok(removed)
 }
 async fn server(replies: Vec<(u16, Vec<u8>)>) -> (Client, tokio::task::JoinHandle<Vec<Request>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::fixture(format!("http://{}", listener.local_addr().unwrap()));
-    let task = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for (status, body) in replies {
-            let (stream, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut request_line = String::new();
-            stream.read_line(&mut request_line).await.unwrap();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((header, value)) = line.trim().split_once(':')
-                    && header.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut bytes = vec![0; length];
-            stream.read_exact(&mut bytes).await.unwrap();
-            requests.push(Request {
-                path: request_line,
-                body: bytes,
-            });
-            stream
-                .get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stream.get_mut().write_all(&body).await.unwrap();
-        }
-        requests
+    let replies = replies
+        .into_iter()
+        .map(|(status, body)| crate::spotify::test_http::Reply::new(status, "", body))
+        .collect();
+    let (base, task) = crate::spotify::test_http::serve("", replies).await;
+    let client = Client::fixture(base);
+    let requests = tokio::spawn(async move {
+        task.await
+            .unwrap()
+            .into_iter()
+            .map(|req| Request {
+                path: req.request_line,
+                body: req.body,
+            })
+            .collect()
     });
-    (client, task)
+    (client, requests)
 }
 fn album_message() -> wire::Album {
     wire::Album {

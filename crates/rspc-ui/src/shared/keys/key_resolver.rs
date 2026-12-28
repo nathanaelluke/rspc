@@ -327,7 +327,7 @@ mod test {
             match app_event_channel.1.recv_timeout(Duration::from_millis(100)) {
                 Ok(AppEvent::ActionResolved(ActionEvent { actions, .. })) => {
                     assert!(
-                        matches!(actions.as_slice(), [Actions::Global(crate::config::keys::GlobalAction::SwitchToTabIndex(position))] if *position == index)
+                        matches!(actions.as_slice(), [Actions::Global(crate::config::keys::GlobalAction::SwitchToTabIndex(position))] if position.get() - 1 == index)
                     );
                 }
                 other => panic!("expected tab position for {digit}, got {other:?}"),

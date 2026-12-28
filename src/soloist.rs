@@ -85,13 +85,14 @@ pub struct Soloist {
     tx: mpsc::Sender<Request>,
     shared: Arc<Shared>,
     request: AtomicU64,
-    configured: AtomicBool,
+    configured: tokio::sync::OnceCell<()>,
+    device_name: String,
     child: Mutex<Option<Child>>,
     events: tokio::task::JoinHandle<()>,
 }
 pub fn binary() -> PathBuf {
     find_binary(
-        std::env::var_os("RSPC_SOLOIST_PATH"),
+        std::env::var_os("RSPC_SOLOIST_PATH").filter(|path| !path.is_empty()),
         std::env::var_os("PATH"),
         std::env::current_exe().ok().as_deref(),
         &crate::paths::state(),
@@ -183,7 +184,8 @@ async fn store_key(executable: &Path, data: &Path, key: &str) -> Result<()> {
             .kill_on_drop(true)
             .spawn()?;
         let mut input = child.stdin.take().context("Soloist has no input")?;
-        input.write_all(format!("{key}\n").as_bytes()).await?;
+        input.write_all(key.as_bytes()).await?;
+        input.write_all(b"\n").await?;
         drop(input);
         Ok::<_, anyhow::Error>(child.wait().await?)
     })
@@ -233,7 +235,7 @@ fn arguments(options: &PlayerSettings) -> Vec<String> {
     list
 }
 fn read_key(path: &Path) -> Result<Zeroizing<String>> {
-    let bytes = match crate::paths::read_private_file(path, 8192) {
+    let mut bytes = match crate::paths::read_private_file(path, 8192) {
         Ok(bytes) => bytes,
         Err(error)
             if error
@@ -247,7 +249,7 @@ fn read_key(path: &Path) -> Result<Zeroizing<String>> {
                 .with_context(|| format!("Cannot read the Soloist API key in {}", path.display()));
         }
     };
-    let key = String::from_utf8(bytes.to_vec())
+    let key = String::from_utf8(std::mem::take(&mut *bytes))
         .with_context(|| format!("Cannot read the Soloist API key in {}", path.display()))?;
     Ok(Zeroizing::new(key))
 }
@@ -262,7 +264,10 @@ pub(crate) fn check_api_key(key: &str) -> Result<()> {
 /// Save the user's own key where only they can read it.
 pub(crate) fn save_api_key(key: &str) -> Result<()> {
     check_api_key(key)?;
-    crate::paths::write_private_file_atomic(&key_file(), format!("{key}\n").as_bytes())
+    let mut bytes = Zeroizing::new(Vec::with_capacity(key.len() + 1));
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.push(b'\n');
+    crate::paths::write_private_file_atomic(&key_file(), &bytes)
 }
 
 impl Soloist {
@@ -288,8 +293,14 @@ impl Soloist {
             Ok((port, device))
         })
         .await??;
-        crate::spotify::connect_auth::authorize(session, port, device.trim(), self.logged_in())
-            .await?;
+        crate::spotify::connect_auth::authorize(
+            session,
+            port,
+            device.trim(),
+            &self.device_name,
+            self.logged_in(),
+        )
+        .await?;
         ensure!(
             self.shared
                 .wait_until(Duration::from_secs(15), |state| state.logged_in)
@@ -383,7 +394,14 @@ impl Soloist {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let soloist = Self::from_socket(epoch, socket, Some(endpoint), Some(child), tx);
+        let soloist = Self::from_socket(
+            epoch,
+            socket,
+            Some(endpoint),
+            Some(child),
+            options.device_name.clone(),
+            tx,
+        );
         ensure!(
             soloist
                 .shared
@@ -408,6 +426,7 @@ impl Soloist {
         socket: Socket,
         endpoint: Option<String>,
         child: Option<Child>,
+        device_name: String,
         events: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Self {
         let shared = Arc::new(Shared::default());
@@ -425,14 +444,15 @@ impl Soloist {
             tx,
             shared,
             request: AtomicU64::new(0),
-            configured: AtomicBool::new(false),
+            configured: tokio::sync::OnceCell::new(),
+            device_name,
             child: Mutex::new(child),
             events: task,
         }
     }
     #[cfg(test)]
     pub(crate) fn test_connection(socket: Socket, tx: mpsc::UnboundedSender<AudioUpdate>) -> Self {
-        Self::from_socket(1, socket, None, None, tx)
+        Self::from_socket(1, socket, None, None, "rspc".into(), tx)
     }
     pub async fn shutdown(&self) {
         self.shared.close();
@@ -502,23 +522,24 @@ impl Soloist {
             (state.request.id, state.playback.duration, state.active)
         };
         let setup = async {
+            if let Some(volume) = volume
+                && !active
+            {
+                self.shared.state.lock().volume.start =
+                    Some((volume, Instant::now() + VOLUME_REPLACED));
+            }
             if !active {
                 self.send("activate", json!({})).await?;
             }
-            if !self.configured.swap(true, Ordering::Relaxed) {
-                let result = async {
+            self.configured
+                .get_or_try_init(|| async {
                     self.send("set_shuffle", json!({"enabled":false})).await?;
                     self.send("set_repeat_context", json!({"enabled":false}))
                         .await?;
                     self.send("set_repeat_track", json!({"enabled":false}))
                         .await
-                }
-                .await;
-                if let Err(error) = result {
-                    self.configured.store(false, Ordering::Relaxed);
-                    return Err(error);
-                }
-            }
+                })
+                .await?;
             if let Some(volume) = volume
                 && (!active || self.shared.state.lock().volume.current != Some(volume))
             {
@@ -528,7 +549,7 @@ impl Soloist {
                         Some((volume, Instant::now() + VOLUME_REPLACED));
                 }
             }
-            Ok(())
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = setup {
@@ -539,16 +560,21 @@ impl Soloist {
             });
             return Err(error);
         }
-        let (arrived, ahead, playing) = self.shared.update(|state| {
+        let Some((arrived, ahead, playing)) = self.shared.update(|state| {
+            if state.request.id != request || state.request.phase != state::Phase::Reserved {
+                return None;
+            }
             state.begin_request(uri, request, duration);
             let arrived = state.queue.arrived.take();
             let arrived = arrived.as_deref() == Some(uri) && state.playback.uri == uri;
-            (
+            Some((
                 arrived && state.active && state.request.audible,
                 state.queue.ahead.as_ref().map(|ahead| ahead.uri.clone()),
                 state.request.audible,
-            )
-        });
+            ))
+        }) else {
+            return Ok(());
+        };
         if arrived && self.adopt().await {
             return Ok(());
         }
@@ -617,7 +643,7 @@ impl Soloist {
                 .lock()
                 .queue
                 .ahead
-                .take_if(|ahead| !ahead.listed);
+                .take_if(|ahead| ahead.uri == uri && !ahead.listed);
         }
         result
     }

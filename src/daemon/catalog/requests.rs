@@ -55,11 +55,12 @@ impl Default for Pace {
 
 /// Holds one request slot and wakes waiting background work when released.
 pub(super) struct Permit<'a> {
-    _slot: SemaphorePermit<'a>,
+    _slot: Option<SemaphorePermit<'a>>,
     freed: &'a Notify,
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
+        self._slot.take();
         self.freed.notify_waiters();
     }
 }
@@ -128,7 +129,7 @@ impl Pace {
     pub(super) async fn permit(&self) -> Result<Permit<'_>> {
         if !background::is_background() {
             return Ok(Permit {
-                _slot: self.slots.acquire().await?,
+                _slot: Some(self.slots.acquire().await?),
                 freed: &self.slots_freed,
             });
         }
@@ -175,7 +176,7 @@ impl Pace {
             }
             background::spend_request();
             return Ok(Permit {
-                _slot: slot,
+                _slot: Some(slot),
                 freed: &self.slots_freed,
             });
         }
@@ -226,7 +227,7 @@ impl Catalog {
             }
             let catalog = Arc::clone(self);
             let read = read.clone();
-            tokio::spawn(background::run(async move {
+            tokio::spawn(background::run_unbounded(async move {
                 catalog.refresh(&read, &key).await;
             }));
             return Ok(value);

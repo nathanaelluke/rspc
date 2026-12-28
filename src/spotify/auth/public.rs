@@ -5,7 +5,7 @@ use super::super::{
     client::{Client, read_body},
     request::ApiError,
 };
-use super::{FAILURE_DELAY, Grant, RESPONSE_LIMIT};
+use super::{FAILURE_DELAY, Grant, REPLACE_DELAY, RESPONSE_LIMIT};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf, time::Instant};
@@ -20,6 +20,7 @@ pub(super) struct PublicSession {
 #[derive(Default)]
 struct State {
     grant: Option<Grant>,
+    renewed: Option<Instant>,
     retry_at: Option<Instant>,
     disk_checked: bool,
 }
@@ -95,22 +96,27 @@ impl PublicSession {
         }
         let token = grant.token.clone();
         state.grant = Some(grant);
+        state.renewed = Some(Instant::now());
         state.retry_at = None;
         Ok(token)
     }
 
-    pub async fn invalidate(&self, rejected: &str) {
+    pub async fn invalidate(&self, rejected: &str) -> bool {
         let mut state = self.state.lock().await;
         if state
             .grant
             .as_ref()
             .is_some_and(|grant| grant.token == rejected)
         {
+            if state.renewed.is_some_and(|at| at.elapsed() < REPLACE_DELAY) {
+                return false;
+            }
             state.grant = None;
             state.retry_at = None;
             state.disk_checked = true;
             let _ = tokio::fs::remove_file(&self.cache).await;
         }
+        true
     }
 }
 

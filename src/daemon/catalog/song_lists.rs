@@ -45,7 +45,7 @@ impl Catalog {
             Some((tracks, false)) => {
                 let catalog = Arc::clone(self);
                 let list = list.clone();
-                tokio::spawn(background::run(async move {
+                tokio::spawn(background::run_unbounded(async move {
                     if let Err(error) = catalog.load_songs(&list).await {
                         log::debug!("refreshing a list of songs: {error}");
                     }

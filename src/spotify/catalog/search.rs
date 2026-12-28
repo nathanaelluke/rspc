@@ -84,7 +84,23 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
                     })
             });
             if entries.len() >= 64 {
-                entries.retain(|_, entry| Arc::strong_count(entry) > 1);
+                let mut idle: Vec<(Instant, Key)> = entries
+                    .iter()
+                    .filter(|(_, entry)| Arc::strong_count(entry) <= 1)
+                    .map(|(k, entry)| {
+                        let at = entry
+                            .try_lock()
+                            .ok()
+                            .and_then(|guard| guard.as_ref().map(|(at, _)| *at))
+                            .unwrap_or_else(Instant::now);
+                        (at, k.clone())
+                    })
+                    .collect();
+                idle.sort_unstable_by_key(|(at, _)| *at);
+                let remove = (entries.len() - 48).min(idle.len());
+                for (_, k) in idle.into_iter().take(remove) {
+                    entries.remove(&k);
+                }
             }
         }
         Arc::clone(entries.entry(key.clone()).or_default())

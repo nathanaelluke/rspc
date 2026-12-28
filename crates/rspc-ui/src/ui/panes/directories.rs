@@ -148,6 +148,10 @@ impl DirectoriesPane {
 }
 
 impl Pane for DirectoriesPane {
+    fn owns_input_buffer(&self, id: crate::ui::input::BufferId) -> bool {
+        self.stack.filter_buffer_ids().any(|buffer| buffer == id)
+    }
+
     fn prefetch(&mut self, _area: Rect, ctx: &Ctx) -> Result<()> {
         self.before_show(ctx)
     }
@@ -173,6 +177,7 @@ impl Pane for DirectoriesPane {
     fn on_event(&mut self, event: &mut UiEvent, _is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::Database => {
+                self.stack.invalidate_other_dirs();
                 self.request_library(ctx);
             }
             UiEvent::Reconnected => {
@@ -228,12 +233,24 @@ impl Pane for DirectoriesPane {
                     path: Some(path),
                 },
             ) => {
-                self.stack_mut().insert(path, data);
+                self.stack_mut()
+                    .replace_preserving_selection(path, data, ctx.config.scrolloff);
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
             (INIT, MpdQueryResult::DirOrSong { data, path: _ }) => {
-                self.stack = DirStack::new(data);
+                let current = self.stack.current();
+                let at_default_top = current.state.get_selected() == Some(0)
+                    && current.state.offset() == 0
+                    && current.marked().is_empty()
+                    && !current.filter_active;
+                if self.root.is_some() && !at_default_top && self.stack.path().is_empty() {
+                    let root = self.stack.path().clone();
+                    self.stack
+                        .replace_preserving_selection(root, data, ctx.config.scrolloff);
+                } else {
+                    self.stack = DirStack::new(data);
+                }
                 self.fetch_data_internal(ctx)?;
                 ctx.render()?;
             }
@@ -293,7 +310,11 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
         self.cached_song_info(item)
     }
 
-    fn info_target(&self, item: &DirOrSong) -> Option<(&'static str, String)> {
+    fn info_target(
+        &self,
+        item: &DirOrSong,
+    ) -> Option<(crate::mpd::commands::library::SelectionKind, String)> {
+        use crate::mpd::commands::library::SelectionKind;
         match item {
             DirOrSong::Dir {
                 name,
@@ -301,7 +322,11 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                 playlist,
                 ..
             } => Some((
-                if *playlist { "playlist" } else { "path" },
+                if *playlist {
+                    SelectionKind::Playlist
+                } else {
+                    SelectionKind::Path
+                },
                 if full_path.is_empty() {
                     name.clone()
                 } else {
@@ -401,48 +426,49 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
         &self,
         items: impl Iterator<Item = &'a DirOrSong>,
     ) -> (Vec<Enqueue>, Option<usize>) {
+        let hovered = self.stack.current().selected();
         let mut dir_or_playlist_found = false;
+        let mut hovered_idx = None;
         let items = items
-            .map(|item| match item {
-                DirOrSong::Dir {
-                    full_path,
-                    playlist: true,
-                    ..
-                } => {
-                    dir_or_playlist_found = true;
-                    Enqueue::Playlist {
-                        name: full_path.to_owned(),
-                    }
+            .enumerate()
+            .map(|(idx, item)| {
+                if hovered.is_some_and(|selected| std::ptr::eq(selected, item)) {
+                    hovered_idx = Some(idx);
                 }
-                DirOrSong::Dir {
-                    full_path,
-                    playlist: false,
-                    ..
-                } => {
-                    dir_or_playlist_found = true;
-                    Enqueue::File {
-                        path: full_path.to_owned(),
+                match item {
+                    DirOrSong::Dir {
+                        full_path,
+                        playlist: true,
+                        ..
+                    } => {
+                        dir_or_playlist_found = true;
+                        Enqueue::Playlist {
+                            name: full_path.to_owned(),
+                        }
                     }
+                    DirOrSong::Dir {
+                        full_path,
+                        playlist: false,
+                        ..
+                    } => {
+                        dir_or_playlist_found = true;
+                        Enqueue::File {
+                            path: full_path.to_owned(),
+                        }
+                    }
+                    DirOrSong::Song(song) => Enqueue::File {
+                        path: song.file.clone(),
+                    },
                 }
-                DirOrSong::Song(song) => Enqueue::File {
-                    path: song.file.clone(),
-                },
             })
             .collect_vec();
 
         // Playlists and directories become many songs, so a position in this list
         // would not be that of the hovered song.
-        let hovered = self
-            .stack
-            .current()
-            .selected()
-            .filter(|_| !dir_or_playlist_found)
-            .map(DirStackItem::as_path);
-        let hovered_idx = items.iter().position(
-            |item| matches!(item, Enqueue::File { path } if hovered == Some(path.as_str())),
-        );
-
-        (items, hovered_idx)
+        (
+            items,
+            (!dir_or_playlist_found).then_some(hovered_idx).flatten(),
+        )
     }
 }
 

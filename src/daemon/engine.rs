@@ -687,11 +687,15 @@ impl Engine {
             self.queue_changed().await;
         }
         if mode_changed {
-            self.modes_changed();
+            self.modes_changed(consumed);
         }
     }
-    pub(super) fn modes_changed(&self) {
-        self.mark_dirty();
+    pub(super) fn modes_changed(&self, queue_dirty: bool) {
+        if queue_dirty {
+            self.mark_dirty();
+        } else {
+            self.saved.options_changed.store(true, Ordering::Relaxed);
+        }
         self.changed([Subsystem::Options]);
     }
 
@@ -803,7 +807,7 @@ impl Engine {
         self.stop_playing().await;
         if single == Mode::Oneshot {
             self.player.lock().await.single = Mode::Off;
-            self.modes_changed();
+            self.modes_changed(false);
         }
         self.consume(current).await;
         Ok(())
@@ -839,8 +843,8 @@ impl Engine {
             self.changed([Subsystem::Options]);
         }
         self.gx.configure(self.catalog.settings.lock().gx);
-        let _control = self.control.lock().await;
         if self.catalog.account.is_demo() {
+            let _control = self.control.lock().await;
             let s = self.playback().await;
             if s.playing
                 && s.entry
@@ -851,6 +855,11 @@ impl Engine {
                 return Err(error);
             }
         } else {
+            let loading = self.player.lock().await.phase.loading_since();
+            if loading.is_none() {
+                return Ok(());
+            }
+            let _control = self.control.lock().await;
             let loading = self.player.lock().await.phase.loading_since();
             if loading.is_some_and(|at| at.elapsed() > START_TIMEOUT) {
                 self.fail(format!(

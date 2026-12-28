@@ -292,8 +292,12 @@ impl Modal for OutputsModal {
                 }
             }
             MouseEventKind::DoubleClick if self.outputs_table_area.contains(event.into()) => {
-                self.toggle_selected_output(ctx);
-                ctx.render()?;
+                let y: usize = event.y.saturating_sub(self.outputs_table_area.y).into();
+                if let Some(idx) = self.scrolling_state.get_at_rendered_row(y) {
+                    self.scrolling_state.select(Some(idx), ctx.config.scrolloff);
+                    self.toggle_selected_output(ctx);
+                    ctx.render()?;
+                }
             }
             MouseEventKind::MiddleClick => {}
             MouseEventKind::RightClick => {}

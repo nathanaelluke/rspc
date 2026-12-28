@@ -52,11 +52,15 @@ impl Rows {
         self.state.set_offset(offset);
     }
 
-    pub fn click(&mut self, position: Position) {
+    pub fn click(&mut self, position: Position) -> bool {
         if self.area.contains(position) {
             let row = usize::from(position.y - self.area.y);
-            self.state.select(self.state.get_at_rendered_row(row), 0);
+            if let Some(idx) = self.state.get_at_rendered_row(row) {
+                self.state.select(Some(idx), 0);
+                return true;
+            }
         }
+        false
     }
 
     pub fn preferred_height(&self, len: usize) -> u16 {

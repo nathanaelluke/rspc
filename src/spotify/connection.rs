@@ -144,6 +144,9 @@ async fn open_cached() -> Result<Option<Client>, OpenError> {
     Ok(super::auth::SoloistAuth::load().await?.map(Client::paired))
 }
 async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
+    Ok(Client::new(open_session(credentials).await?))
+}
+async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
     let native = Session::new(
         SessionConfig {
             proxy: login::proxy(),
@@ -172,7 +175,7 @@ async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
         .context("Spotify does not answer")
         .and_then(|result| result);
     match result {
-        Ok(kind) if kind == "premium" => Ok(Client::new(native)),
+        Ok(kind) if kind == "premium" => Ok(native),
         Ok(_) => {
             native.shutdown();
             Err(OpenError::NotPremium)
@@ -189,13 +192,13 @@ pub(super) async fn catalog_fallback(username: &str) -> Result<Option<Session>> 
         .credentials()
         .filter(|credential| credential.username.as_deref() == Some(username));
     match credential {
-        Some(credential) => Ok(open_catalog(credential)
+        Some(credential) => open_session(credential)
             .await
+            .map(Some)
             .map_err(|error| match error {
                 OpenError::NotPremium => anyhow::anyhow!("Spotify Premium is required"),
                 OpenError::Other(error) => error,
-            })?
-            .catalog_session()),
+            }),
         None => Ok(None),
     }
 }
@@ -233,7 +236,9 @@ pub(crate) fn description() -> &'static str {
 pub(crate) async fn check_pairing() -> Result<()> {
     let paired = super::auth::paired_username().await?;
     let credentials = login::cache()?.credentials();
-    check_accounts(paired.as_deref(), credentials.as_ref())
+    check_accounts(paired.as_deref(), credentials.as_ref())?;
+    manager().lock().await.refusal = None;
+    Ok(())
 }
 
 fn check_accounts(paired: Option<&str>, catalog: Option<&Credentials>) -> Result<()> {

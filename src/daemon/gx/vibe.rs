@@ -43,8 +43,11 @@ impl<'a> VibeMatcher<'a> {
         let term = about.and_then(|a| a.means.as_deref()).unwrap_or(term);
         let names = galaxy.words.names();
         let mut artist = None;
-        // If the text is both a genre and an artist, use the genre.
-        if !names.iter().any(|name| name == term) {
+        // If the text is both a genre (exact or multi-word sub-genre) and an artist, use the genre.
+        if !names
+            .iter()
+            .any(|name| name == term || contains_words(name, term))
+        {
             let name = about.and_then(|about| about.artist.as_deref());
             let name = plain(name.unwrap_or(term));
             let known = about.is_some_and(|about| about.artist.is_some());

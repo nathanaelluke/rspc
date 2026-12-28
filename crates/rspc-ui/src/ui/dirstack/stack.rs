@@ -122,6 +122,29 @@ where
             .insert(path, Dir::new_with_state(items, new_state));
     }
 
+    /// Replace a directory's items while preserving selection, marks, filter and scroll.
+    pub fn replace_preserving_selection(&mut self, path: Path, items: Vec<T>, scrolloff: usize)
+    where
+        T: super::DirStackItem,
+    {
+        let mut next = Dir::new(items);
+        if let Some(old) = self.dirs.get(&path) {
+            next.restore_selection(old, scrolloff);
+            next.filter_buffer_id = old.filter_buffer_id;
+            next.filter_active = old.filter_active;
+        }
+        self.dirs.insert(path, next);
+    }
+
+    /// Drop cached directories outside the active path chain so they reload on next visit.
+    pub fn invalidate_other_dirs(&mut self) {
+        let current = self.path.as_slice().to_vec();
+        self.dirs.retain(|path, _| {
+            let slice = path.as_slice();
+            slice.len() <= current.len() && current.starts_with(slice)
+        });
+    }
+
     pub fn enter(&mut self) {
         if let Some(next_path) = self.next_path() {
             self.path = next_path;

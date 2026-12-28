@@ -314,6 +314,8 @@ impl Modal for MenuModal<'_> {
                 if !matches {
                     self.first_result(ctx);
                 }
+            } else if self.sections[self.current_section_idx].len() == 0 {
+                self.next();
             }
             ctx.render()?;
         }

@@ -126,11 +126,14 @@ impl Song {
     }
 }
 
+const MAX_SONGS: usize = 50_000;
+
 #[derive(Default)]
 pub(super) struct Songs {
-    songs: HashMap<Box<str>, Song>,
+    songs: HashMap<Box<str>, (Song, u64)>,
     albums: HashSet<Arc<Album>>,
     credits: HashSet<Arc<Credits>>,
+    clock: u64,
 }
 
 /// Return the shared copy of a value.
@@ -145,7 +148,7 @@ fn share<T: Eq + Hash>(known: &mut HashSet<Arc<T>>, value: T) -> Arc<T> {
 
 impl Songs {
     pub(super) fn get(&self, uri: &str) -> Option<TrackInfo> {
-        Some(self.songs.get(uri)?.track(uri))
+        Some(self.songs.get(uri)?.0.track(uri))
     }
 
     pub(super) fn remember(&mut self, tracks: &[TrackInfo]) {
@@ -155,11 +158,12 @@ impl Songs {
             let Some(uri) = track.uri.as_deref() else {
                 continue;
             };
-            if self
-                .songs
-                .get(uri)
-                .is_some_and(|song| song.matches(uri, track))
+            self.clock = self.clock.wrapping_add(1);
+            let tick = self.clock;
+            if let Some((song, used)) = self.songs.get_mut(uri)
+                && song.matches(uri, track)
             {
+                *used = tick;
                 continue;
             }
             let album = match &last {
@@ -177,20 +181,23 @@ impl Songs {
             };
             self.songs.insert(
                 uri.into(),
-                Song {
-                    id,
-                    name: track.name.as_str().into(),
-                    album,
-                    credits,
-                    duration_ms: track.duration_ms,
-                    added_at: track.added_at,
-                    track_number: track.track_number,
-                    disc_number: track.disc_number,
-                    explicit: track.explicit,
-                    is_local: track.is_local,
-                    is_playable: track.is_playable,
-                    tags: track.tags.clone().into(),
-                },
+                (
+                    Song {
+                        id,
+                        name: track.name.as_str().into(),
+                        album,
+                        credits,
+                        duration_ms: track.duration_ms,
+                        added_at: track.added_at,
+                        track_number: track.track_number,
+                        disc_number: track.disc_number,
+                        explicit: track.explicit,
+                        is_local: track.is_local,
+                        is_playable: track.is_playable,
+                        tags: track.tags.clone().into(),
+                    },
+                    tick,
+                ),
             );
         }
     }
@@ -208,8 +215,21 @@ impl Songs {
         *self = Self::default();
     }
 
-    /// Drop interned album and credit entries that no remembered song points to.
-    pub(super) fn prune_unused(&mut self) {
+    /// Cap remembered songs and drop interned album/credit entries no longer referenced.
+    pub(super) fn trim(&mut self) {
+        if self.songs.len() > MAX_SONGS {
+            let target = MAX_SONGS * 3 / 4;
+            let remove = self.songs.len() - target;
+            let mut order: Vec<(u64, Box<str>)> = self
+                .songs
+                .iter()
+                .map(|(uri, (_, used))| (*used, uri.clone()))
+                .collect();
+            order.select_nth_unstable_by_key(remove - 1, |&(used, _)| used);
+            for (_, uri) in order.into_iter().take(remove) {
+                self.songs.remove(&uri);
+            }
+        }
         self.albums.retain(|album| Arc::strong_count(album) > 1);
         self.credits
             .retain(|credits| Arc::strong_count(credits) > 1);

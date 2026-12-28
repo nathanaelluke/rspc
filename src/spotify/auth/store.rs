@@ -14,7 +14,7 @@ use openssl::{
 use protobuf::Message;
 use serde_json::json;
 use std::path::Path;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::super::protocol::soloist_session::{SessionPayload, Storage};
 const MAX_STORE_BYTES: usize = 64 * 1024;
@@ -180,26 +180,24 @@ fn decode(bytes: &[u8], device: &str) -> Result<StoredSession> {
     unpad(&mut clear)?;
     let mut payload = SessionPayload::parse_from_bytes(&clear)
         .map_err(|_| anyhow::anyhow!("Invalid Soloist session payload"))?;
-    let refresh = payload
+    let key_pem = payload
+        .dpop_info
+        .as_mut()
+        .and_then(|dpop| dpop.key_reference.as_mut())
+        .map(|reference| Zeroizing::new(std::mem::take(&mut reference.key_reference)));
+    let refresh_raw = payload
         .refresh_token
         .as_mut()
-        .context("Soloist session has no refresh token")?;
-    ensure!(
-        !refresh.refresh_token.is_empty(),
-        "Soloist session has no refresh token"
-    );
-    let refresh = Zeroizing::new(std::mem::take(&mut refresh.refresh_token));
+        .map(|refresh| Zeroizing::new(std::mem::take(&mut refresh.refresh_token)));
+    let refresh = refresh_raw.context("Soloist session has no refresh token")?;
+    ensure!(!refresh.is_empty(), "Soloist session has no refresh token");
+    let key_pem = key_pem.context("Soloist session has no signing key")?;
+    let key = PKey::private_key_from_pem(&key_pem)
+        .context("Unsupported Soloist signing key representation")?;
     let dpop = payload
         .dpop_info
         .as_mut()
         .context("Soloist session has no signing key")?;
-    let reference = dpop
-        .key_reference
-        .as_mut()
-        .context("Soloist session has no signing key")?;
-    let key = PKey::private_key_from_pem(&reference.key_reference);
-    reference.key_reference.zeroize();
-    let key = key.context("Unsupported Soloist signing key representation")?;
     let ec = key
         .ec_key()
         .context("Soloist signing key is not an EC key")?;

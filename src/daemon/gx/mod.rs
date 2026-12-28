@@ -86,6 +86,8 @@ struct Order {
     inputs: Inputs,
     /// The search that this order waits for.
     search: u64,
+    /// Whether this order's search has completed.
+    searched: bool,
     /// Searches made for this order alone.
     extra_searches: u32,
     added: HashSet<String>,
@@ -147,6 +149,7 @@ struct Recovery {
 
 struct ActiveOrder {
     search: u64,
+    searched: bool,
     inputs: Inputs,
     count: usize,
 }
@@ -156,7 +159,7 @@ struct State {
     config: GxSettings,
     saved: Saved,
     /// Read when GX is first used.
-    history: Option<Arc<History>>,
+    history: Option<Arc<parking_lot::RwLock<History>>>,
     map: MapState,
     search: SearchState,
     recovery: Recovery,
@@ -177,16 +180,22 @@ impl State {
     /// The next search and its filters. Outstanding orders come first.
     fn next_search(&self) -> (u64, Inputs) {
         if let Some(order) = &self.active_order
-            && order.search > self.search.finished
+            && !order.searched
         {
             return (order.search, order.inputs.clone());
         }
         let mut orders = self.orders.iter();
-        let waiting = orders.find(|order| order.search > self.search.finished);
+        let waiting = orders.find(|order| !order.searched);
         waiting.map_or_else(
             || (self.search.requested, self.saved.inputs.clone()),
             |order| (order.search, order.inputs.clone()),
         )
+    }
+    fn has_unsearched_order(&self) -> bool {
+        self.active_order
+            .as_ref()
+            .is_some_and(|order| !order.searched)
+            || self.orders.iter().any(|order| !order.searched)
     }
     fn waiting_count(&self) -> usize {
         self.orders.iter().map(|order| order.count).sum::<usize>()
@@ -226,6 +235,7 @@ pub struct Gx {
     files: Option<Files>,
     state: Mutex<State>,
     plays_write: Arc<std::sync::Mutex<()>>,
+    last_play_write: Mutex<Option<tokio::task::JoinHandle<()>>>,
     events: watch::Sender<HashMap<Subsystem, u64>>,
     /// Wakes the task that fills the queue.
     queue_wake: Notify,
@@ -278,6 +288,7 @@ impl Gx {
                 ..Default::default()
             }),
             plays_write: Arc::new(std::sync::Mutex::new(())),
+            last_play_write: Mutex::new(None),
             events,
             queue_wake: Notify::new(),
             queue_passes: watch::Sender::new(0),
@@ -336,12 +347,15 @@ impl Gx {
         // Release the session lock before counting.
         let (history, memory) = {
             let state = self.state();
-            (
-                state.history.clone().unwrap_or_default(),
-                state.saved.memory.clone(),
-            )
+            (state.history.clone(), state.saved.memory.clone())
         };
-        busy(|| picker::count_new(galaxy, criteria, &history, &memory, min_strength))
+        busy(|| match history {
+            Some(history) => {
+                let history = history.read();
+                picker::count_new(galaxy, criteria, &history, &memory, min_strength)
+            }
+            None => picker::count_new(galaxy, criteria, &History::default(), &memory, min_strength),
+        })
     }
     /// How many of the wanted songs can be picked before the search completes.
     fn available_early(&self, galaxy: &Galaxy, criteria: &Criteria, count: usize) -> usize {
@@ -371,18 +385,21 @@ impl Gx {
             return;
         }
         let play = Play::new(track, ms, skipped);
-        let path = {
+        let (history, path) = {
             let mut state = self.state();
             state.recovery.failures = 0;
             if !state.config.listening_history {
                 return;
             }
             state.map.plays += 1;
-            if let Some(history) = &mut state.history {
-                Arc::make_mut(history).record_in_memory(play.clone());
-            }
-            self.files.as_ref().map(|files| files.plays.clone())
+            (
+                state.history.clone(),
+                self.files.as_ref().map(|files| files.plays.clone()),
+            )
         };
+        if let Some(history) = history {
+            history.write().record_in_memory(play.clone());
+        }
         let Some(path) = path else {
             return;
         };
@@ -394,9 +411,17 @@ impl Gx {
             }
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(write);
+            let handle = runtime.spawn_blocking(write);
+            *self.last_play_write.lock() = Some(handle);
         } else {
             write();
+        }
+    }
+
+    pub async fn flush_history(&self) {
+        let handle = self.last_play_write.lock().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
         }
     }
 
@@ -511,6 +536,12 @@ impl Gx {
         let mut state = self.state();
         if state.has_planned(id) {
             state.recovery.interrupted = Some((id, position_ms));
+        }
+    }
+    pub fn clear_failed(&self, id: u32) {
+        let mut state = self.state();
+        if state.recovery.failed == Some(id) {
+            state.recovery.failed = None;
         }
     }
     pub fn song_failed(&self, id: Option<u32>) {

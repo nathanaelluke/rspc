@@ -244,7 +244,7 @@ async fn playing_a_region_replaces_the_current_song() {
     // The song before it was heard once.
     let key = history::key(&track.name, &track.artists[0]);
     assert_eq!(
-        f.engine.gx.state().history.as_ref().unwrap().songs()[&key].plays,
+        f.engine.gx.state().history.as_ref().unwrap().read().songs()[&key].plays,
         1
     );
     // Nothing happens if there is no such place.
@@ -636,7 +636,7 @@ async fn plays_are_remembered_and_the_map_is_described() {
     f.send(&["seekcur", "140"]).await;
     f.send(&["next"]).await;
     let key = history::key(&song.title, &song.artist);
-    let plays = f.engine.gx.state().history.as_ref().unwrap().songs()[&key].plays;
+    let plays = f.engine.gx.state().history.as_ref().unwrap().read().songs()[&key].plays;
     assert_eq!(plays, 1);
 
     let reply = f.send(&["rspc_gx_stars"]).await;

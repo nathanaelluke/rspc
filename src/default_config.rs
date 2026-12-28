@@ -37,14 +37,38 @@ pub fn install(config: &Path, themes: &Path, state: &Path) -> Result<()> {
 /// would count as the user's own from then on. Returns whether the file was
 /// newly created.
 fn write_if_absent(path: &Path, content: &str) -> Result<bool> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_private_file_atomic(path, content.as_bytes())?;
-            Ok(true)
-        }
-        Ok(_) => Ok(false),
-        Err(error) => Err(error.into()),
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    rspc::paths::ensure_private_dir(parent)?;
+    let tmp = parent.join(format!(
+        ".rspc-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<bool> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
 }
 
 /// Replace a config that was never edited, so that it gets new tabs. Edited files
@@ -54,11 +78,11 @@ fn update(config: &Path, content: &str, installed: &Path) -> Result<()> {
     if !fs::symlink_metadata(config)?.is_file() {
         return Ok(());
     }
-    let old = fs::read(config)?;
+    let old = rspc::paths::read_private_file(config, 1024 * 1024)?;
     let old_hash = sha256(&old);
     let last = fs::read_to_string(installed).unwrap_or_default();
     let is_default = last == old_hash || EARLIER_DEFAULTS.contains(&old_hash.as_str());
-    let current_hash = if old != content.as_bytes() {
+    let current_hash = if old.as_slice() != content.as_bytes() {
         if !is_default {
             return Ok(());
         }

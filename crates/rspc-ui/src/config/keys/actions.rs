@@ -53,7 +53,7 @@ pub enum GlobalAction {
     #[strum(to_string = "SwitchToTab({0})")]
     SwitchToTab(TabName),
     #[strum(to_string = "SwitchToTabIndex({0})")]
-    SwitchToTabIndex(usize),
+    SwitchToTabIndex(std::num::NonZeroUsize),
     Command {
         command: String,
         description: Option<String>,
@@ -157,7 +157,7 @@ impl From<GlobalActionFile> for GlobalAction {
             GlobalActionFile::ToggleConsume => GlobalAction::ToggleConsume,
             GlobalActionFile::SwitchToTab(name) => GlobalAction::SwitchToTab(name.into()),
             GlobalActionFile::SwitchToTabIndex(position) => {
-                GlobalAction::SwitchToTabIndex(position.get() - 1)
+                GlobalAction::SwitchToTabIndex(position)
             }
             GlobalActionFile::QueueTab => GlobalAction::SwitchToTab("Queue".into()),
             GlobalActionFile::DirectoriesTab => GlobalAction::SwitchToTab("Directories".into()),
@@ -219,7 +219,7 @@ impl ToDescription for GlobalAction {
             GlobalAction::NextTab => "Switch to next tab".into(),
             GlobalAction::PreviousTab => "Switch to previous tab".into(),
             GlobalAction::SwitchToTab(name) => Cow::Owned(format!("Switch directly to {name} tab")),
-            GlobalAction::SwitchToTabIndex(index) => format!("Switch to tab at position {}", index + 1).into(),
+            GlobalAction::SwitchToTabIndex(position) => format!("Switch to tab at position {position}").into(),
             GlobalAction::ShowHelp => "Show keybinds".into(),
             GlobalAction::CommandMode => "Enter command mode".into(),
             GlobalAction::Command { description: None, .. } => "Execute a command".into(),

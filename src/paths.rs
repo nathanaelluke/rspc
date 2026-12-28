@@ -32,12 +32,24 @@ pub fn runtime(demo: bool) -> PathBuf {
     base.join(if demo { "rspc-demo" } else { "rspc" })
 }
 pub fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != uid {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Invalid private log file ownership or type",
+        ));
+    }
+    if meta.mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     use std::io::Read as _;
@@ -62,13 +74,20 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let metadata = path.symlink_metadata()?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| "rspc's folders must belong to you and not be links")?;
+    let metadata = dir.metadata()?;
     let uid = rustix::process::geteuid().as_raw();
     anyhow::ensure!(
         metadata.is_dir() && metadata.uid() == uid,
         "rspc's folders must belong to you and not be links"
     );
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    if metadata.mode() & 0o777 != 0o700 {
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 /// The contents of a file, or `None` if there is no such file.
@@ -128,6 +147,7 @@ fn replace_private_file(
 /// Keep a log that other processes append to within bounds. The previous part
 /// moves to `<name>.old`; the file itself stays, because it is still open.
 pub fn limit_log(path: &Path, max_bytes: u64) -> Result<()> {
+    use std::io::Read as _;
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -138,14 +158,21 @@ pub fn limit_log(path: &Path, max_bytes: u64) -> Result<()> {
     }
     let mut old = path.as_os_str().to_os_string();
     old.push(".old");
-    let mut log = std::fs::OpenOptions::new()
+    let log = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    let opened = log.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    anyhow::ensure!(
+        opened.is_file() && opened.uid() == uid,
+        "Invalid private log file ownership or type"
+    );
+    let mut limited = (&log).take(max_bytes.saturating_mul(2));
     // Replace the backup itself, even if the old name is a link.
     replace_private_file(Path::new(&old), |backup| {
-        std::io::copy(&mut log, backup).map(|_| ())
+        std::io::copy(&mut limited, backup).map(|_| ())
     })?;
     log.set_len(0)?;
     Ok(())

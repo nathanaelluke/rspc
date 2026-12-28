@@ -140,6 +140,8 @@ pub struct KnownSong {
     pub listening: Listening,
     /// Years in which the song was in the user's top songs.
     pub best: BTreeSet<i32>,
+    /// Matched Spotify track URI when a local copy is preferred for playback.
+    pub spotify_uri: Option<String>,
 }
 impl KnownSong {
     /// The last time the user is known to have listened to it.
@@ -254,6 +256,11 @@ fn heard_songs(library: &GxLibrary, history: &History) -> HashMap<String, (Track
         let entry = songs
             .entry(key(&track.name, artist))
             .or_insert_with(|| (track.clone(), KnownSong::default()));
+        if let Some(uri) = &track.uri
+            && uri.starts_with("spotify:track:")
+        {
+            entry.1.spotify_uri.get_or_insert_with(|| uri.clone());
+        }
         entry.1.liked |= liked;
         entry.1.added = match (entry.1.added, added) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -271,6 +278,11 @@ fn heard_songs(library: &GxLibrary, history: &History) -> HashMap<String, (Track
         let entry = songs
             .entry(key(&track.name, artist))
             .or_insert_with(|| (track.clone(), KnownSong::default()));
+        if let Some(uri) = &track.uri
+            && uri.starts_with("spotify:track:")
+        {
+            entry.1.spotify_uri.get_or_insert_with(|| uri.clone());
+        }
         if let Played::In(year) = played {
             entry.1.best.insert(*year);
         }
@@ -278,6 +290,11 @@ fn heard_songs(library: &GxLibrary, history: &History) -> HashMap<String, (Track
     for (key, listening) in history.songs() {
         if let Some((_, heard)) = songs.get_mut(key) {
             heard.listening = listening.clone();
+            if let Some(uri) = &listening.uri
+                && uri.starts_with("spotify:track:")
+            {
+                heard.spotify_uri.get_or_insert_with(|| uri.clone());
+            }
         } else if let Some(uri) = &listening.uri
             && listening.plays > 0
             && uri.starts_with("spotify:track:")
@@ -455,7 +472,7 @@ impl<'a> StarBuilder<'a> {
     fn known_songs(&self) -> Vec<Star> {
         (self.collection.heard.iter())
             .filter_map(|(key, (track, heard))| {
-                let uri = track.uri.as_ref()?;
+                let uri = heard.spotify_uri.as_deref().or(track.uri.as_deref())?;
                 self.star(key.clone(), uri, Some(track), Some(heard.clone()))
             })
             .collect()
@@ -514,6 +531,7 @@ impl<'a> StarBuilder<'a> {
     ) -> Option<Star> {
         let known = self.store.songs.get(uri);
         let mut track = match (known, own) {
+            (_, Some(own)) if is_local(own) => Arc::new(own.clone()),
             (Some(known), _) => Arc::clone(&known.track),
             (None, own) => Arc::new(own?.clone()),
         };
@@ -522,7 +540,8 @@ impl<'a> StarBuilder<'a> {
         {
             Arc::make_mut(&mut track).added_at = own.added_at;
         }
-        if self.is_banned(&track) || !track.is_playable {
+        let metadata_track = known.map_or(&track, |known| &known.track);
+        if self.is_banned(&track) || self.is_banned(metadata_track) || !track.is_playable {
             return None;
         }
         let tags = match known {
@@ -537,9 +556,9 @@ impl<'a> StarBuilder<'a> {
             tags,
             spot: Position::default(),
             at: known.and_then(|known| known.at).unwrap_or(NO_PLACE),
-            year: year(&track),
+            year: year(&track).or_else(|| year(metadata_track)),
             plays: known.and_then(|known| known.plays),
-            listeners: self.store.listeners(&track),
+            listeners: self.store.listeners(metadata_track),
             known_artist: names.any(|name| self.known_artists.contains(&folded(name))),
             heard,
             origin: self.store.found.get(uri).cloned(),
@@ -676,8 +695,12 @@ fn directions(
                 })
             })
             .collect();
-        let name = list.first().map_or("", String::as_str);
-        together(&mut by_list, format!("list {name}"), songs);
+        let mut hasher = fnv::FnvHasher::default();
+        for uri in list {
+            std::hash::Hash::hash(uri, &mut hasher);
+        }
+        let name = format!("list {:016x}", std::hash::Hasher::finish(&hasher));
+        together(&mut by_list, name, songs);
     }
     links::directions(count, vec![by_genre, by_artist, by_list, by_playlist])
 }

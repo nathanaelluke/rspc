@@ -85,8 +85,13 @@ impl ClientState {
                 return Ok(format!("volume: {}\n", engine.playback().await.volume));
             }
             Command::ClearError => engine.clear_error().await,
-            Command::Play if args.len() == 1 => engine.pause(Some(false)).await?,
+            Command::Play if args.len() == 1 || args.get(1).map(String::as_str) == Some("-1") => {
+                engine.pause(Some(false)).await?
+            }
             Command::Play => engine.play(arg(args, 1)?.parse()?).await?,
+            Command::PlayId if args.len() == 1 || args.get(1).map(String::as_str) == Some("-1") => {
+                engine.pause(Some(false)).await?
+            }
             Command::PlayId => engine.play_id(arg(args, 1)?.parse()?).await?,
             Command::Pause => playback::pause(engine, args).await?,
             Command::Stop => engine.stop().await,
@@ -300,13 +305,20 @@ fn arg(args: &[String], n: usize) -> Result<&str> {
         .context(CommandError::argument("missing command argument"))
 }
 fn open_range(text: &str) -> Result<crate::daemon::catalog::PlaylistRange> {
+    let parse_digits = |s: &str| -> Result<usize> {
+        ensure!(
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+            CommandError::argument("invalid range")
+        );
+        Ok(s.parse()?)
+    };
     if let Some((start, end)) = text.split_once(':') {
         Ok(crate::daemon::catalog::PlaylistRange {
-            start: start.parse()?,
-            end: (!end.is_empty()).then(|| end.parse()).transpose()?,
+            start: parse_digits(start)?,
+            end: (!end.is_empty()).then(|| parse_digits(end)).transpose()?,
         })
     } else {
-        let start: usize = text.parse()?;
+        let start = parse_digits(text)?;
         let end = start
             .checked_add(1)
             .context(CommandError::argument("queue position is too large"))?;

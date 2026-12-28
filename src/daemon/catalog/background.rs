@@ -68,13 +68,12 @@ pub(super) fn has_budget() -> bool {
 pub(crate) async fn run_unbounded<T>(future: impl Future<Output = T>) -> T {
     REQUESTS_LEFT.scope(Cell::new(usize::MAX), future).await
 }
+/// Run a future at background priority using the 24-hour prepared cache TTL.
+pub(super) async fn run_prepared<T>(future: impl Future<Output = T>) -> T {
+    WARMING.scope(Cell::new(false), run_unbounded(future)).await
+}
 pub(super) fn spend_request() {
     let _ = REQUESTS_LEFT.try_with(|left| left.set(left.get().saturating_sub(1)));
-}
-
-/// Do something that nobody waits for.
-pub(super) async fn run<T>(future: impl Future<Output = T>) -> T {
-    REQUESTS_LEFT.scope(Cell::new(usize::MAX), future).await
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -176,7 +175,7 @@ impl Catalog {
                 Ok(more) => more.into_iter().for_each(|item| plan.push(item)),
                 Err(error) => {
                     log::debug!("preparing the library: {error}");
-                    if !has_budget() {
+                    if !has_budget() || self.pace.is_paused() {
                         plan.pending.push_front(item);
                         return;
                     }
@@ -338,7 +337,7 @@ mod tests {
         let gate = catalog.requests.get(&key).await;
         let slots = catalog.pace.slots.acquire_many(4).await.unwrap();
         let worker = Arc::clone(&catalog);
-        let refresh = tokio::spawn(run(async move {
+        let refresh = tokio::spawn(run_unbounded(async move {
             worker.artist_album_page("Artist 00", 0).await
         }));
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -376,7 +375,7 @@ mod tests {
             catalog.pace.permit().await.unwrap(),
         ];
         let background = Arc::clone(&catalog);
-        let mut task = tokio::spawn(run(async move {
+        let mut task = tokio::spawn(run_unbounded(async move {
             drop(background.pace.permit().await.unwrap());
         }));
         let waited = tokio::time::timeout(Duration::from_millis(60), &mut task).await;
@@ -394,7 +393,7 @@ mod tests {
         let waiting: Vec<_> = (0..4)
             .map(|_| {
                 let catalog = Arc::clone(&catalog);
-                tokio::spawn(run(async move {
+                tokio::spawn(run_unbounded(async move {
                     drop(catalog.pace.permit().await.unwrap());
                 }))
             })

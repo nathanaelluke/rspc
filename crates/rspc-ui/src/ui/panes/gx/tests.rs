@@ -191,9 +191,9 @@ fn input_problem_is_shown_only_for_the_latest_change(
     pane.set("released", "never", &ctx);
     // This one was on its way before the change.
     answer(&mut pane, "2020");
-    assert!(pane.changed.is_some());
+    assert!(!pane.pending.is_empty());
     answer(&mut pane, "never");
-    assert!(pane.changed.is_none());
+    assert!(pane.pending.is_empty());
 }
 
 #[rstest]
@@ -349,7 +349,7 @@ fn reset_clears_all_fields_and_preserves_playback_settings(
     }
     commands(&client_request_channel);
     pane.reset(&ctx);
-    assert_eq!(commands(&client_request_channel), 7);
+    assert_eq!(commands(&client_request_channel), 1);
     assert!(pane.session.inputs.values().all(String::is_empty));
     assert!(pane.session.endless);
     assert_eq!(pane.session.picks.len(), 10);

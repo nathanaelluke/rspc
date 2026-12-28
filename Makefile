@@ -5,11 +5,12 @@ CARGO ?= cargo
 build:
 	$(CARGO) build --release --locked -p rspc -p rspc-ui
 
-check: build
+check:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
+	$(MAKE) build
 	$(CARGO) test --locked --workspace --lib
 	$(CARGO) test --locked --workspace --bins --test '*' -- --test-threads=1
-	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
 
 install:
 	./scripts/install.sh --prefix "$(PREFIX)"

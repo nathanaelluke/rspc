@@ -20,8 +20,12 @@ impl Catalog {
             return Ok(Some(artist.id));
         }
         let tracks = self.tracks.lock().await;
-        let credited = tracks.artists().find(|artist| artist.name == name);
-        Ok(credited.and_then(|artist| artist.id.clone()))
+        Ok(tracks.artists().find_map(|artist| {
+            (artist.name == name)
+                .then_some(artist.id.as_ref())
+                .flatten()
+                .cloned()
+        }))
     }
 
     /// The songs on one release. Loading everything by the artist can take many

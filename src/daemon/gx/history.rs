@@ -181,6 +181,7 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
         .create(true)
         .mode(0o600)
         .open(path)?;
+    file.lock()?;
     // Start a new line if the last write was interrupted.
     let mut last = *b"\n";
     if file.seek(SeekFrom::End(-1)).is_ok() {

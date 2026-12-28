@@ -72,7 +72,7 @@ pub struct Client {
     pub(super) playlists: super::catalog::playlists::PlaylistCache,
     pub(super) search: super::catalog::search::SearchCache,
     fallback: Mutex<Fallback>,
-    cooldown: Mutex<Option<Instant>>,
+    cooldown: parking_lot::Mutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -122,7 +122,7 @@ impl Client {
             playlists: Default::default(),
             search: Default::default(),
             fallback: Mutex::new(Fallback::default()),
-            cooldown: Mutex::new(None),
+            cooldown: parking_lot::Mutex::new(None),
         }
     }
     pub fn is_paired(&self) -> bool {
@@ -355,7 +355,7 @@ impl Client {
     }
 
     async fn send(&self, call: Call<'_>) -> Result<Vec<u8>, ApiError> {
-        self.check_cooldown().await?;
+        self.check_cooldown()?;
         let credentials = self.credentials(call.login).await?;
         let mut result = self.send_as(&call, &credentials).await;
         // A 401 refuses the login before anything happens, so writes are safe too.
@@ -369,8 +369,9 @@ impl Client {
         // write (timeouts, disconnects or server failures) with another grant.
         if matches!(result, Err(ApiError::Status(StatusCode::FORBIDDEN)))
             && self.is_paired()
+            && credentials.source != Source::Catalog
             && call.login != Login::Library
-            && let Some(session) = self.fallback().await?
+            && let Ok(Some(session)) = self.fallback().await
         {
             let credentials = Self::catalog_auth(&session).await?;
             return self.send_as(&call, &credentials).await;
@@ -400,9 +401,9 @@ impl Client {
                 Self::catalog_auth(&session).await
             }
             Login::Public | Login::Search => match auth.public(self).await {
-                Err(error) if !matches!(error, ApiError::Limited) => match self.fallback().await? {
-                    Some(session) => Self::catalog_auth(&session).await,
-                    None => Err(error),
+                Err(error) if !matches!(error, ApiError::Limited) => match self.fallback().await {
+                    Ok(Some(session)) => Self::catalog_auth(&session).await,
+                    _ => Err(error),
                 },
                 result => result,
             },
@@ -477,11 +478,10 @@ impl Client {
         self.execute(request).await
     }
 
-    async fn check_cooldown(&self) -> Result<(), ApiError> {
+    fn check_cooldown(&self) -> Result<(), ApiError> {
         if self
             .cooldown
             .lock()
-            .await
             .is_some_and(|until| Instant::now() < until)
         {
             return Err(ApiError::Limited);
@@ -493,7 +493,7 @@ impl Client {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ApiError> {
-        self.check_cooldown().await?;
+        self.check_cooldown()?;
         REQUESTS.fetch_add(1, Ordering::Relaxed);
         let response = request
             .send()
@@ -508,12 +508,9 @@ impl Client {
                 .and_then(|value| value.to_str().ok())
                 .and_then(retry_after)
                 .unwrap_or(Duration::from_secs(60))
-                .max(Duration::from_secs(1));
-            let mut cooldown = self.cooldown.lock().await;
-            let now = Instant::now();
-            let until = now
-                .checked_add(delay)
-                .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60));
+                .clamp(Duration::from_secs(1), Duration::from_secs(300));
+            let mut cooldown = self.cooldown.lock();
+            let until = Instant::now() + delay;
             *cooldown = Some(cooldown.map_or(until, |previous| previous.max(until)));
         }
         Ok(response)
@@ -606,13 +603,17 @@ pub(super) async fn read_body(
 }
 
 pub(super) fn retry_after(header: &str) -> Option<Duration> {
+    retry_after_at(header, chrono::Utc::now())
+}
+
+fn retry_after_at(header: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
     let header = header.trim();
     if let Ok(seconds) = header.parse() {
         return Some(Duration::from_secs(seconds));
     }
     let deadline = chrono::DateTime::parse_from_rfc2822(header).ok()?;
     Some(
-        (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
+        (deadline.with_timezone(&chrono::Utc) - now)
             .to_std()
             .unwrap_or(Duration::ZERO),
     )
@@ -632,24 +633,9 @@ mod tests {
         },
     };
     use anyhow::Context;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     async fn response(reply: &'static str) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/test", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut read = BufReader::new(&mut socket);
-            loop {
-                let mut line = String::new();
-                assert_ne!(read.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            socket.write_all(reply.as_bytes()).await.unwrap();
-        });
-        (url, task)
+        super::super::test_http::serve_raw("/test", reply).await
     }
 
     fn client() -> Client {
@@ -677,7 +663,6 @@ mod tests {
             client
                 .cooldown
                 .lock()
-                .await
                 .unwrap()
                 .duration_since(Instant::now())
                 > Duration::from_secs(110)
@@ -729,11 +714,18 @@ mod tests {
 
     #[test]
     fn retry_after_accepts_seconds_and_http_dates() {
-        assert_eq!(retry_after("172800"), Some(Duration::from_secs(172800)));
-        let date = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc2822();
-        let delay = retry_after(&date).unwrap();
-        assert!(delay > Duration::from_secs(298) && delay <= Duration::from_secs(300));
-        assert_eq!(retry_after("not a deadline"), None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            retry_after_at("172800", now),
+            Some(Duration::from_secs(172800))
+        );
+        let date = (now + chrono::Duration::minutes(5)).to_rfc2822();
+        assert_eq!(retry_after_at(&date, now), Some(Duration::from_secs(300)));
+        let past = (now - chrono::Duration::seconds(5)).to_rfc2822();
+        assert_eq!(retry_after_at(&past, now), Some(Duration::ZERO));
+        assert_eq!(retry_after_at("not a deadline", now), None);
     }
 
     fn first_page<L: List>(list: L) -> PageOf<L> {

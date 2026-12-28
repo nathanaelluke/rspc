@@ -8,7 +8,7 @@ use crate::{
     ctx::Ctx,
     mpd::{
         client::Client,
-        commands::library::LibraryItem,
+        commands::library::{LibraryItem, SelectionKind},
         errors::MpdError,
         mpd_client::{LikedSongsEdit, MpdClient},
     },
@@ -34,7 +34,7 @@ enum LoadState {
 pub(super) struct LibraryRequest {
     #[debug(skip)]
     songs: Option<SongSelection>,
-    targets: Vec<(String, String)>,
+    targets: Vec<(SelectionKind, String)>,
     index: usize,
     len: usize,
     state: LoadState,
@@ -97,7 +97,7 @@ impl LibraryRequest {
         }
         if saved_supported {
             for (kind, value) in &self.targets {
-                match client.library_items(kind, value) {
+                match client.library_items(*kind, value) {
                     Ok(items) => data.saved.extend(items),
                     Err(error) => data.record_error("saved albums and artists", error.into())?,
                 }
@@ -131,9 +131,14 @@ fn request(section: &mut ListSection) -> &mut LibraryRequest {
     })
 }
 
-pub fn add_saved_library_actions(section: &mut ListSection, ctx: &Ctx, kind: &str, value: String) {
+pub fn add_saved_library_actions(
+    section: &mut ListSection,
+    ctx: &Ctx,
+    kind: SelectionKind,
+    value: String,
+) {
     if ctx.supports_saved_library() {
-        request(section).targets.push((kind.to_owned(), value));
+        request(section).targets.push((kind, value));
     }
 }
 
@@ -338,8 +343,10 @@ pub fn update_selected_liked_songs(
 }
 
 fn liked_song_paths(mut paths: Vec<String>) -> Result<Vec<String>> {
+    let had_any = !paths.is_empty();
+    paths.retain(|uri| uri.starts_with("spotify:track:"));
     anyhow::ensure!(
-        paths.iter().all(|uri| uri.starts_with("spotify:track:")),
+        !had_any || !paths.is_empty(),
         "Liked Songs accepts Spotify tracks only"
     );
     let mut known = HashSet::new();
@@ -653,12 +660,7 @@ mod tests {
             1
         );
         assert!(
-            super::super::Section::double_click(
-                &mut section,
-                ratatui::layout::Position::default(),
-                &ctx
-            )
-            .expect("confirm selected action")
+            super::super::Section::confirm(&mut section, &ctx).expect("confirm selected action")
         );
     }
 

@@ -233,11 +233,19 @@ fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
 /// Load the library ahead of time and keep it current while someone uses rspc.
 async fn warm_catalog(engine: Arc<Engine>) {
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut signed_out_delay = Duration::from_secs(1);
     loop {
-        if !crate::credentials_available().unwrap_or(false) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        let signed_in = tokio::task::spawn_blocking(crate::credentials_available)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if !signed_in {
+            tokio::time::sleep(signed_out_delay).await;
+            signed_out_delay = (signed_out_delay * 2).min(Duration::from_secs(30));
             continue;
         }
+        signed_out_delay = Duration::from_secs(1);
         let progress = engine.catalog.warm().await;
         if progress.changed {
             engine.changed([Subsystem::Database]);
@@ -405,6 +413,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     engine.mark_dirty();
     let saved = engine.flush().await;
     engine.stop().await;
+    engine.gx.flush_history().await;
     engine.shutdown_audio().await;
     drop(listener);
     drop(socket);

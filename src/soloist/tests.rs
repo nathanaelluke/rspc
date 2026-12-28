@@ -63,7 +63,7 @@ where
         .await
         .unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    let soloist = Soloist::from_socket(epoch, socket, None, None, tx);
+    let soloist = Soloist::from_socket(epoch, socket, None, None, "rspc".into(), tx);
     (soloist, rx, server)
 }
 
@@ -91,10 +91,11 @@ async fn authenticated(soloist: &Soloist) {
 
 #[tokio::test]
 async fn startup_waits_for_the_restored_login() {
+    let (send_login, wait_login) = oneshot::channel();
     let (release, done) = oneshot::channel();
     let (soloist, _rx, server) = fake_soloist(1, move |mut socket| async move {
         send_json(&mut socket, &json!({"type":"auth_state","logged_in":false})).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_login.await.unwrap();
         send_json(
             &mut socket,
             &json!({"type":"auth_state","logged_in":true,"is_active":false}),
@@ -103,7 +104,14 @@ async fn startup_waits_for_the_restored_login() {
         done.await.unwrap();
     })
     .await;
+    assert!(
+        soloist
+            .shared
+            .wait_until(Duration::from_secs(1), |state| state.received_auth)
+            .await
+    );
     assert!(!soloist.logged_in());
+    send_login.send(()).unwrap();
     soloist.wait_for_restored_login().await;
     assert!(soloist.logged_in());
     release.send(()).unwrap();
@@ -291,7 +299,14 @@ async fn late_ack_cannot_complete_next_command() {
     });
     let (socket, _) = tokio_tungstenite::connect_async(&endpoint).await.unwrap();
     let (tx, _updates) = mpsc::unbounded_channel();
-    let soloist = Arc::new(Soloist::from_socket(1, socket, Some(endpoint), None, tx));
+    let soloist = Arc::new(Soloist::from_socket(
+        1,
+        socket,
+        Some(endpoint),
+        None,
+        "rspc".into(),
+        tx,
+    ));
     authenticated(&soloist).await;
     assert!(soloist.seek(100).await.is_err());
     tokio::time::timeout(Duration::from_secs(2), connected)

@@ -100,8 +100,19 @@ impl Catalog {
 
     /// The songs on every album in the library.
     pub(super) async fn album_library(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
-        let spotify = self.songs_on(self.saved_albums().await?).await?;
-        let local = self.local.all().await.unwrap_or_default();
+        let spotify = async { self.songs_on(self.saved_albums().await?).await };
+        let (spotify, local) = tokio::join!(spotify, self.local.all());
+        let spotify = match spotify {
+            Ok(tracks) => tracks,
+            Err(error) => {
+                if let Ok(local) = local {
+                    self.report_partial(&error);
+                    return Ok(local.as_ref().clone());
+                }
+                return Err(error);
+            }
+        };
+        let local = local.unwrap_or_default();
         Ok(prefer_local_tracks(spotify, local.as_ref().clone()))
     }
 
