@@ -494,6 +494,10 @@ impl Engine {
     }
 
     async fn change_song(&self, direction: Direction) -> Result<()> {
+        self.change_song_with(direction, None).await
+    }
+
+    async fn change_song_with(&self, direction: Direction, crossfade: Option<u8>) -> Result<()> {
         let (next, old) = {
             let mut p = self.player.lock().await;
             let next = match (direction, p.queue.cursor()) {
@@ -504,7 +508,10 @@ impl Engine {
             (next, p.queue.current)
         };
         if let Some(target) = next {
-            self.start(target, 0).await?;
+            match crossfade {
+                Some(secs) if secs > 0 => self.start_crossfade(target, secs).await?,
+                _ => self.start(target, 0).await?,
+            }
         } else {
             self.stop_playing().await;
             self.gx.queue_ended();
@@ -620,6 +627,10 @@ impl Engine {
     }
 
     async fn finish_queue(&self) -> Result<()> {
+        self.finish_queue_with(None).await
+    }
+
+    async fn finish_queue_with(&self, crossfade: Option<u8>) -> Result<()> {
         let (single, repeat, index, current) = {
             let p = self.player.lock().await;
             (
@@ -630,10 +641,16 @@ impl Engine {
             )
         };
         if single == Mode::Off {
-            return self.change_song(Direction::Next).await;
+            return self.change_song_with(Direction::Next, crossfade).await;
         }
         if repeat {
-            return self.start(PlayTarget::Position(index), 0).await;
+            return match crossfade {
+                Some(secs) if secs > 0 => {
+                    self.start_crossfade(PlayTarget::Position(index), secs)
+                        .await
+                }
+                _ => self.start(PlayTarget::Position(index), 0).await,
+            };
         }
         self.stop_playing().await;
         if single == Mode::Oneshot {
@@ -697,6 +714,45 @@ impl Engine {
                 return Err(error);
             }
         } else {
+            let fade_secs = next_crossfade.unwrap_or(0);
+            let should_crossfade = if fade_secs > 0 {
+                let p = self.player.lock().await;
+                let pb = p.playback();
+                let fade_ms = u64::from(fade_secs) * 1000;
+                let has_next = p
+                    .queue
+                    .cursor()
+                    .and_then(|idx| p.next_song_position(idx))
+                    .is_some();
+                pb.playing
+                    && !p.is_loading()
+                    && has_next
+                    && pb.entry.as_ref().is_some_and(|e| {
+                        e.track.duration_ms > fade_ms + 2000
+                            && pb.position_ms >= e.track.duration_ms.saturating_sub(fade_ms)
+                    })
+            } else {
+                false
+            };
+            if should_crossfade {
+                let _control = self.control.lock().await;
+                let still_due = {
+                    let p = self.player.lock().await;
+                    let pb = p.playback();
+                    let fade_ms = u64::from(fade_secs) * 1000;
+                    pb.playing
+                        && !p.is_loading()
+                        && pb.entry.as_ref().is_some_and(|e| {
+                            e.track.duration_ms > fade_ms + 2000
+                                && pb.position_ms >= e.track.duration_ms.saturating_sub(fade_ms)
+                        })
+                };
+                if still_due && let Err(error) = self.finish_queue_with(Some(fade_secs)).await {
+                    self.fail(format!("{error:#}")).await;
+                    return Err(error);
+                }
+                return Ok(());
+            }
             let loading = self.player.lock().await.phase.loading_since();
             if loading.is_none() {
                 return Ok(());

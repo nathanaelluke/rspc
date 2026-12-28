@@ -50,14 +50,11 @@ struct SpotifySettings {
     exclude_folders: Vec<String>,
     exclude_playlists: Vec<String>,
     crossfade: Option<u8>,
-    device_name: Option<String>,
     audio_device: Option<String>,
-    exclusive_output: bool,
     normalization: Option<Normalization>,
-    cache_size_mb: Option<u32>,
 }
 
-/// Loudness normalization used by Spotify's player.
+/// Loudness normalization applied to Spotify tracks.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Normalization {
     Off,
@@ -66,46 +63,23 @@ pub enum Normalization {
     Loud,
 }
 
-/// Startup options for Spotify's player.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Startup options for the unified audio engine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlayerSettings {
-    pub device_name: String,
     pub audio_device: Option<String>,
-    pub exclusive_output: bool,
-    /// The player keeps its previous setting when unset.
     pub normalization: Option<Normalization>,
-    /// Megabytes, or 0 for no limit.
-    pub cache_size_mb: u32,
-}
-impl Default for PlayerSettings {
-    fn default() -> Self {
-        Self {
-            device_name: "rspc".into(),
-            audio_device: None,
-            exclusive_output: false,
-            normalization: None,
-            cache_size_mb: 256,
-        }
-    }
 }
 impl From<&SpotifySettings> for PlayerSettings {
     fn from(config: &SpotifySettings) -> Self {
-        let text = |text: &Option<String>| {
-            let text = text.as_deref().unwrap_or_default().trim();
-            (!text.is_empty()).then(|| text.to_owned())
-        };
-        let usual = Self::default();
+        let audio_device = config
+            .audio_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
         Self {
-            device_name: text(&config.device_name).unwrap_or(usual.device_name),
-            audio_device: text(&config.audio_device),
-            exclusive_output: config.exclusive_output,
+            audio_device,
             normalization: config.normalization,
-            // The player refuses to start with less.
-            cache_size_mb: match config.cache_size_mb {
-                Some(0) => 0,
-                Some(size) => size.max(100),
-                None => usual.cache_size_mb,
-            },
         }
     }
 }
@@ -168,10 +142,10 @@ pub struct Settings {
     path: Option<PathBuf>,
     seen: FileStamp,
     pub rules: PlaylistExclusions,
-    /// Crossfade in seconds. Unset leaves the Spotify account setting alone.
+    /// Crossfade in seconds (0..=12), applied locally in the shared audio mixer.
     pub crossfade: Option<u8>,
     pub gx: GxSettings,
-    /// Used when Spotify's player starts.
+    /// Used when the audio engine opens.
     pub player: PlayerSettings,
     /// Used when the engine starts.
     pub mpd: MpdSettings,
@@ -356,21 +330,15 @@ mod tests {
         assert_eq!(
             chosen.player,
             PlayerSettings {
-                device_name: "Desk".into(),
                 audio_device: Some("alsa_output.usb".into()),
-                exclusive_output: true,
                 normalization: Some(Normalization::Quiet),
-                cache_size_mb: 100,
             }
         );
         assert_eq!(chosen.mpd.address.as_deref(), Some("~/mpd.sock"));
         assert_eq!(chosen.mpd.password, None);
         assert_eq!((chosen.gx.songs, chosen.gx.listening_history), (12, false));
-        let blank = read("(spotify:(device_name:\" \",cache_size_mb:0))").player;
-        assert_eq!(
-            (blank.device_name.as_str(), blank.cache_size_mb),
-            ("rspc", 0)
-        );
+        let blank = read("(spotify:(audio_device:\" \"))").player;
+        assert_eq!(blank, PlayerSettings::default());
     }
     #[test]
     fn the_overlap_between_songs_is_read_and_limited() {

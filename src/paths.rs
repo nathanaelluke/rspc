@@ -51,7 +51,7 @@ pub fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
     }
     Ok(file)
 }
-pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -64,7 +64,7 @@ pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<zeroize::Zeroi
         "Invalid private file ownership or type"
     );
     anyhow::ensure!(meta.len() <= max_bytes as u64, "Private file is too large");
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let mut bytes = Vec::new();
     file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= max_bytes, "Private file is too large");
     Ok(bytes)

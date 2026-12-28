@@ -1,5 +1,5 @@
 //! In-process local file and HTTP/HTTPS stream decoder powered by Symphonia.
-use super::sink::{SAMPLE_RATE, SharedMixer};
+use super::sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer};
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -7,8 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,21 +23,26 @@ use symphonia::core::{
 };
 use tokio::sync::mpsc;
 
-enum LocalCmd {
-    Seek(u64),
-    Stop,
-}
+const NO_SEEK: u64 = u64::MAX;
 
 struct ActiveStream {
-    cmd_tx: std_mpsc::Sender<LocalCmd>,
     stop_flag: Arc<AtomicBool>,
+    fading_flag: Arc<AtomicBool>,
+    pending_seek: Arc<AtomicU64>,
+}
+
+impl ActiveStream {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+    }
 }
 
 pub struct LocalPlayback {
     mixer: Arc<SharedMixer>,
     tx: mpsc::UnboundedSender<AudioUpdate>,
     active: parking_lot::Mutex<Option<ActiveStream>>,
-    format: parking_lot::Mutex<String>,
+    fading: parking_lot::Mutex<Option<ActiveStream>>,
+    format: Arc<parking_lot::Mutex<String>>,
 }
 
 impl LocalPlayback {
@@ -47,7 +51,8 @@ impl LocalPlayback {
             mixer,
             tx,
             active: parking_lot::Mutex::new(None),
-            format: parking_lot::Mutex::default(),
+            fading: parking_lot::Mutex::new(None),
+            format: Arc::new(parking_lot::Mutex::default()),
         }
     }
 
@@ -55,21 +60,36 @@ impl LocalPlayback {
         self.format.lock().clone()
     }
 
+    /// Stop active and fading local decoders immediately.
     pub fn stop(&self) {
         if let Some(active) = self.active.lock().take() {
-            active.stop_flag.store(true, Ordering::Release);
-            let _ = active.cmd_tx.send(LocalCmd::Stop);
+            active.stop();
+        }
+        if let Some(fading) = self.fading.lock().take() {
+            fading.stop();
         }
         self.format.lock().clear();
+        self.mixer.wake_writers();
+    }
+
+    /// Move the active local decoder into the fading slot so it keeps feeding
+    /// the outgoing crossfade tail silently (without emitting state events).
+    pub fn handoff_to_fading(&self) {
+        if let Some(old_fading) = self.fading.lock().take() {
+            old_fading.stop();
+        }
+        if let Some(active) = self.active.lock().take() {
+            active.fading_flag.store(true, Ordering::Release);
+            *self.fading.lock() = Some(active);
+        }
     }
 
     pub fn seek(&self, position_ms: u64) -> Result<()> {
         let guard = self.active.lock();
         let active = guard.as_ref().context("no local track is playing")?;
-        active
-            .cmd_tx
-            .send(LocalCmd::Seek(position_ms))
-            .context("local decoder stopped")?;
+        active.pending_seek.store(position_ms, Ordering::Release);
+        drop(guard);
+        self.mixer.wake_writers();
         Ok(())
     }
 
@@ -80,50 +100,94 @@ impl LocalPlayback {
         generation: u64,
         position_ms: u64,
         music_dir: Option<PathBuf>,
+        preserve_fading: bool,
     ) -> Result<()> {
-        self.stop();
+        if preserve_fading {
+            self.handoff_to_fading();
+        } else {
+            self.stop();
+        }
         let target = resolve_source(uri, music_dir.as_deref())?;
-        let (cmd_tx, cmd_rx) = std_mpsc::channel();
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        *self.active.lock() = Some(ActiveStream {
-            cmd_tx,
-            stop_flag: Arc::clone(&stop_flag),
-        });
+        // Local files validate/open eagerly so missing files return an immediate
+        // error. HTTP streams open on the decoder thread so they never block
+        // the async executor or `Engine::control`.
+        let initial = match target {
+            SourceTarget::File(path) => {
+                let opened = open_file(&path)?;
+                if let Some(ref line) = opened.format_line {
+                    *self.format.lock() = line.clone();
+                }
+                DecodeInput::Opened(opened)
+            }
+            SourceTarget::Url(url) => {
+                self.format.lock().clear();
+                DecodeInput::Url(url)
+            }
+        };
 
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let fading_flag = Arc::new(AtomicBool::new(false));
+        let pending_seek = Arc::new(AtomicU64::new(NO_SEEK));
         let mixer = Arc::clone(&self.mixer);
         let tx = self.tx.clone();
-        let format_slot = Arc::new(parking_lot::Mutex::new(String::new()));
-        let format_target = Arc::clone(&format_slot);
-        let self_format = self.format.lock().clone();
-        let _ = self_format;
+        let format_slot = Arc::clone(&self.format);
 
-        // Share format string via callback closure? Keep it simple: update on start.
-        let mixer_for_thread = mixer;
-        let tx_for_err = tx.clone();
-        let stop_for_thread = stop_flag;
-
-        // Open/validate synchronously for local files so missing files fail immediately.
-        let opened = open_source(target)?;
-        if let Some(ref fmt_str) = opened.format_line {
-            *self.format.lock() = fmt_str.clone();
-        }
-        let _ = format_target;
+        let stream = ActiveStream {
+            stop_flag: Arc::clone(&stop_flag),
+            fading_flag: Arc::clone(&fading_flag),
+            pending_seek: Arc::clone(&pending_seek),
+        };
+        *self.active.lock() = Some(stream);
 
         std::thread::Builder::new()
             .name("rspc-local-decode".into())
             .spawn(move || {
-                if let Err(error) = run_decode(
+                let opened = match initial {
+                    DecodeInput::Opened(opened) => opened,
+                    DecodeInput::Url(url) => match open_url(&url) {
+                        Ok(opened) => {
+                            if !stop_flag.load(Ordering::Acquire)
+                                && !fading_flag.load(Ordering::Acquire)
+                                && let Some(ref line) = opened.format_line
+                            {
+                                *format_slot.lock() = line.clone();
+                            }
+                            opened
+                        }
+                        Err(error) => {
+                            if !stop_flag.load(Ordering::Acquire)
+                                && !fading_flag.load(Ordering::Acquire)
+                            {
+                                let _ = tx.send(AudioUpdate {
+                                    backend: Backend::Mpd,
+                                    epoch: request,
+                                    event: AudioEvent::Error(format!("{error:#}")),
+                                });
+                            }
+                            return;
+                        }
+                    },
+                };
+                let ctx = DecodeContext {
+                    mixer: &mixer,
+                    stop_flag: &stop_flag,
+                    fading_flag: &fading_flag,
+                    pending_seek: &pending_seek,
+                    tx: &tx,
+                };
+                let state = DecodeState {
                     opened,
                     request,
                     generation,
                     position_ms,
-                    &mixer_for_thread,
-                    &cmd_rx,
-                    &stop_for_thread,
-                    &tx_for_err,
-                ) && !stop_for_thread.load(Ordering::Acquire)
+                    phase: 0.0,
+                    prev_frame: [0.0, 0.0],
+                };
+                if let Err(error) = run_decode(state, &ctx)
+                    && !stop_flag.load(Ordering::Acquire)
+                    && !fading_flag.load(Ordering::Acquire)
                 {
-                    let _ = tx_for_err.send(AudioUpdate {
+                    let _ = tx.send(AudioUpdate {
                         backend: Backend::Mpd,
                         epoch: request,
                         event: AudioEvent::Error(format!("{error:#}")),
@@ -137,6 +201,11 @@ impl LocalPlayback {
 
 enum SourceTarget {
     File(PathBuf),
+    Url(String),
+}
+
+enum DecodeInput {
+    Opened(OpenedSource),
     Url(String),
 }
 
@@ -177,43 +246,39 @@ struct OpenedSource {
     format_line: Option<String>,
 }
 
-fn open_source(target: SourceTarget) -> Result<OpenedSource> {
+fn open_file(path: &Path) -> Result<OpenedSource> {
     let mut hint = Hint::new();
-    let (mss, seekable) = match target {
-        SourceTarget::File(path) => {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                hint.with_extension(ext);
-            }
-            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            (
-                MediaSourceStream::new(Box::new(file), Default::default()),
-                true,
-            )
-        }
-        SourceTarget::Url(url) => {
-            if let Ok(parsed) = url::Url::parse(&url)
-                && let Some(ext) = Path::new(parsed.path())
-                    .extension()
-                    .and_then(|e| e.to_str())
-            {
-                hint.with_extension(ext);
-            }
-            let response = reqwest::blocking::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .build()?
-                .get(&url)
-                .send()
-                .with_context(|| format!("connecting to {url}"))?
-                .error_for_status()
-                .with_context(|| format!("stream rejected request for {url}"))?;
-            let source = ReadOnlySource::new(response);
-            (
-                MediaSourceStream::new(Box::new(source), Default::default()),
-                false,
-            )
-        }
-    };
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    probe_source(hint, mss, true)
+}
 
+fn open_url(url: &str) -> Result<OpenedSource> {
+    let mut hint = Hint::new();
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(ext) = Path::new(parsed.path())
+            .extension()
+            .and_then(|e| e.to_str())
+    {
+        hint.with_extension(ext);
+    }
+    let response = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?
+        .get(url)
+        .send()
+        .with_context(|| format!("connecting to {url}"))?
+        .error_for_status()
+        .with_context(|| format!("stream rejected request for {url}"))?;
+    let source = ReadOnlySource::new(response);
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
+    probe_source(hint, mss, false)
+}
+
+fn probe_source(hint: Hint, mss: MediaSourceStream, seekable: bool) -> Result<OpenedSource> {
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -248,173 +313,216 @@ fn open_source(target: SourceTarget) -> Result<OpenedSource> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_decode(
-    mut opened: OpenedSource,
+struct DecodeContext<'a> {
+    mixer: &'a SharedMixer,
+    stop_flag: &'a AtomicBool,
+    fading_flag: &'a AtomicBool,
+    pending_seek: &'a AtomicU64,
+    tx: &'a mpsc::UnboundedSender<AudioUpdate>,
+}
+
+struct DecodeState {
+    opened: OpenedSource,
     request: u64,
-    mut generation: u64,
-    initial_position_ms: u64,
-    mixer: &SharedMixer,
-    cmd_rx: &std_mpsc::Receiver<LocalCmd>,
-    stop_flag: &AtomicBool,
-    tx: &mpsc::UnboundedSender<AudioUpdate>,
-) -> Result<()> {
-    if initial_position_ms > 0 && opened.seekable {
-        let _ = opened.format.seek(
+    generation: u64,
+    position_ms: u64,
+    phase: f64,
+    prev_frame: [f32; 2],
+}
+
+impl DecodeState {
+    fn apply_seek(&mut self, target_ms: u64, ctx: &DecodeContext<'_>) {
+        if !self.opened.seekable || ctx.fading_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.opened.format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
-                time: Time::from(initial_position_ms as f64 / 1000.0),
-                track_id: Some(opened.track_id),
+                time: Time::from(target_ms as f64 / 1000.0),
+                track_id: Some(self.opened.track_id),
             },
         );
-        opened.decoder.reset();
+        self.opened.decoder.reset();
+        self.generation = ctx.mixer.clear();
+        self.position_ms = target_ms;
+        self.phase = 0.0;
+        self.prev_frame = [0.0, 0.0];
+        let _ = ctx.tx.send(AudioUpdate {
+            backend: Backend::Mpd,
+            epoch: self.request,
+            event: AudioEvent::Position {
+                request: self.request,
+                position: target_ms,
+            },
+        });
+    }
+}
+
+fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
+    if state.position_ms > 0 && state.opened.seekable {
+        let _ = state.opened.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::from(state.position_ms as f64 / 1000.0),
+                track_id: Some(state.opened.track_id),
+            },
+        );
+        state.opened.decoder.reset();
     }
 
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut started = false;
     let mut last_report = Instant::now();
-    let mut position_ms = initial_position_ms;
-    let mut phase = 0.0_f64;
-    let mut prev_frame = [0.0_f32; 2];
     let mut out_chunk = Vec::with_capacity(4096);
 
-    loop {
-        if stop_flag.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                LocalCmd::Stop => return Ok(()),
-                LocalCmd::Seek(target_ms) => {
-                    if opened.seekable {
-                        let _ = opened.format.seek(
-                            SeekMode::Accurate,
-                            SeekTo::Time {
-                                time: Time::from(target_ms as f64 / 1000.0),
-                                track_id: Some(opened.track_id),
-                            },
-                        );
-                        opened.decoder.reset();
-                        generation = mixer.clear();
-                        position_ms = target_ms;
-                        phase = 0.0;
-                        let _ = tx.send(AudioUpdate {
-                            backend: Backend::Mpd,
-                            epoch: request,
-                            event: AudioEvent::Position {
-                                request,
-                                position: target_ms,
-                            },
-                        });
-                    }
-                }
-            }
-        }
+    let interrupted = || {
+        ctx.stop_flag.load(Ordering::Acquire)
+            || (!ctx.fading_flag.load(Ordering::Acquire)
+                && ctx.pending_seek.load(Ordering::Acquire) != NO_SEEK)
+    };
 
-        let packet = match opened.format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
+    'playback: loop {
+        loop {
+            if ctx.stop_flag.load(Ordering::Acquire) {
+                return Ok(());
             }
-            Err(SymphoniaError::ResetRequired) => {
-                opened.decoder.reset();
+            let seek_to = ctx.pending_seek.swap(NO_SEEK, Ordering::AcqRel);
+            if seek_to != NO_SEEK {
+                state.apply_seek(seek_to, ctx);
+            }
+
+            let packet = match state.opened.format.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    state.opened.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            if packet.track_id() != state.opened.track_id {
                 continue;
             }
-            Err(err) => return Err(err.into()),
-        };
 
-        if packet.track_id() != opened.track_id {
-            continue;
+            if let Some(tb) = state.opened.time_base {
+                let t = tb.calc_time(packet.ts());
+                let decoded_ms = t.seconds * 1000 + (t.frac * 1000.0) as u64;
+                state.position_ms = decoded_ms.saturating_sub(ctx.mixer.buffered_ms());
+            }
+
+            let decoded = match state.opened.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(err) => return Err(err.into()),
+            };
+
+            let spec = *decoded.spec();
+            let src_rate = spec.rate;
+            let src_channels = spec.channels.count().max(1);
+            let frames = decoded.frames();
+            if frames == 0 {
+                continue;
+            }
+
+            let buf = sample_buf
+                .get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
+            if buf.len() < frames * src_channels {
+                *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
+            }
+            buf.copy_interleaved_ref(decoded);
+            let raw = buf.samples();
+
+            out_chunk.clear();
+            resample_to_stereo_44100(
+                raw,
+                src_channels,
+                src_rate,
+                &mut state.phase,
+                &mut state.prev_frame,
+                &mut out_chunk,
+            );
+
+            if !ctx.fading_flag.load(Ordering::Acquire) {
+                if !started {
+                    started = true;
+                    let _ = ctx.tx.send(AudioUpdate {
+                        backend: Backend::Mpd,
+                        epoch: state.request,
+                        event: AudioEvent::State {
+                            request: state.request,
+                            position: state.position_ms,
+                            playing: true,
+                        },
+                    });
+                    last_report = Instant::now();
+                } else if last_report.elapsed() >= Duration::from_millis(500) {
+                    let _ = ctx.tx.send(AudioUpdate {
+                        backend: Backend::Mpd,
+                        epoch: state.request,
+                        event: AudioEvent::Position {
+                            request: state.request,
+                            position: state.position_ms,
+                        },
+                    });
+                    last_report = Instant::now();
+                }
+            }
+
+            match ctx
+                .mixer
+                .push_f32_until(state.generation, &out_chunk, interrupted)
+            {
+                PushOutcome::Pushed => {}
+                PushOutcome::Interrupted => continue,
+                PushOutcome::Superseded => return Ok(()),
+            }
         }
 
-        if let Some(tb) = opened.time_base {
-            let t = tb.calc_time(packet.ts());
-            let decoded_ms = t.seconds * 1000 + (t.frac * 1000.0) as u64;
-            position_ms = decoded_ms.saturating_sub(mixer.buffered_ms());
-        }
-
-        let decoded = match opened.decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(err) => return Err(err.into()),
-        };
-
-        let spec = *decoded.spec();
-        let src_rate = spec.rate;
-        let src_channels = spec.channels.count().max(1);
-        let frames = decoded.frames();
-        if frames == 0 {
-            continue;
-        }
-
-        let buf =
-            sample_buf.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
-        if buf.len() < frames * src_channels {
-            *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
-        }
-        buf.copy_interleaved_ref(decoded);
-        let raw = buf.samples();
-
-        out_chunk.clear();
-        resample_to_stereo_44100(
-            raw,
-            src_channels,
-            src_rate,
-            &mut phase,
-            &mut prev_frame,
-            &mut out_chunk,
-        );
-
-        if !started {
+        if !started && !ctx.fading_flag.load(Ordering::Acquire) {
             started = true;
-            let _ = tx.send(AudioUpdate {
+            let _ = ctx.tx.send(AudioUpdate {
                 backend: Backend::Mpd,
-                epoch: request,
+                epoch: state.request,
                 event: AudioEvent::State {
-                    request,
-                    position: position_ms,
+                    request: state.request,
+                    position: state.position_ms,
                     playing: true,
                 },
             });
-            last_report = Instant::now();
-        } else if last_report.elapsed() >= Duration::from_millis(500) {
-            let _ = tx.send(AudioUpdate {
-                backend: Backend::Mpd,
-                epoch: request,
-                event: AudioEvent::Position {
-                    request,
-                    position: position_ms,
-                },
-            });
-            last_report = Instant::now();
         }
-
-        if !mixer.push_f32(generation, &out_chunk) {
+        if ctx.fading_flag.load(Ordering::Acquire) {
             return Ok(());
         }
+        match ctx.mixer.wait_drained_until(state.generation, interrupted) {
+            DrainOutcome::Drained => {
+                if !ctx.stop_flag.load(Ordering::Acquire)
+                    && !ctx.fading_flag.load(Ordering::Acquire)
+                {
+                    let _ = ctx.tx.send(AudioUpdate {
+                        backend: Backend::Mpd,
+                        epoch: state.request,
+                        event: AudioEvent::Ended {
+                            request: state.request,
+                        },
+                    });
+                }
+                return Ok(());
+            }
+            DrainOutcome::Interrupted => {
+                if ctx.stop_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // A seek arrived while draining near EOF; resume decoding from the new position.
+                continue 'playback;
+            }
+            DrainOutcome::Superseded => return Ok(()),
+        }
     }
-
-    if !started {
-        let _ = tx.send(AudioUpdate {
-            backend: Backend::Mpd,
-            epoch: request,
-            event: AudioEvent::State {
-                request,
-                position: position_ms,
-                playing: true,
-            },
-        });
-    }
-    if mixer.wait_drained(generation) && !stop_flag.load(Ordering::Acquire) {
-        let _ = tx.send(AudioUpdate {
-            backend: Backend::Mpd,
-            epoch: request,
-            event: AudioEvent::Ended { request },
-        });
-    }
-    Ok(())
 }
 
 fn resample_to_stereo_44100(

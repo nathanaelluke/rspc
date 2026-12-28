@@ -135,6 +135,8 @@ fn open_db(directory: &Path) -> Result<Connection> {
          PRAGMA synchronous = NORMAL;
          CREATE TABLE IF NOT EXISTS replies (
              key TEXT PRIMARY KEY,
+             resource TEXT NOT NULL DEFAULT '',
+             version INTEGER NOT NULL DEFAULT 0,
              fetched INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              payload BLOB NOT NULL
@@ -145,17 +147,25 @@ fn open_db(directory: &Path) -> Result<Connection> {
              version INTEGER NOT NULL
          );",
     )?;
+    // Migrate pre-resource databases cleanly without losing cached entries.
+    let has_resource: bool = conn
+        .prepare("PRAGMA table_info(replies)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|col| col == "resource");
+    if !has_resource {
+        conn.execute_batch(
+            "ALTER TABLE replies ADD COLUMN resource TEXT NOT NULL DEFAULT '';
+             ALTER TABLE replies ADD COLUMN version INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_replies_resource ON replies(resource, version);",
+    )?;
     Ok(conn)
 }
 
-fn load_versions(directory: &Path) -> HashMap<Resource, u64> {
-    let path = directory.join(DB_FILE);
-    if !path.is_file() {
-        return HashMap::new();
-    }
-    let Ok(conn) = open_db(directory) else {
-        return HashMap::new();
-    };
+fn load_versions(conn: &Connection) -> HashMap<Resource, u64> {
     let Ok(mut stmt) = conn.prepare("SELECT resource, version FROM versions") else {
         return HashMap::new();
     };
@@ -185,12 +195,21 @@ pub(super) struct Replies {
 }
 impl Replies {
     pub(super) fn new(directory: Option<PathBuf>) -> Self {
-        let versions = directory.as_deref().map(load_versions).unwrap_or_default();
+        let (conn, versions) = match directory.as_deref() {
+            Some(dir) if dir.join(DB_FILE).is_file() => match open_db(dir) {
+                Ok(conn) => {
+                    let versions = load_versions(&conn);
+                    (Some(conn), versions)
+                }
+                Err(_) => (None, HashMap::new()),
+            },
+            _ => (None, HashMap::new()),
+        };
         Self {
             memory: Default::default(),
             directory,
             writing: Mutex::new(()),
-            db: Arc::new(parking_lot::Mutex::new(None)),
+            db: Arc::new(parking_lot::Mutex::new(conn)),
             versions: parking_lot::Mutex::new(versions),
             expired_at: Default::default(),
             generation: AtomicU64::new(0),
@@ -245,14 +264,29 @@ impl Replies {
                 *guard = open_db(&directory).ok();
             }
             let conn = guard.as_ref()?;
-            conn.query_row(
-                "SELECT fetched, payload FROM replies WHERE key = ?1",
-                params![db_key],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()
-            .ok()?
-            .and_then(|(fetched, payload)| Some((u64::try_from(fetched).ok()?, payload)))
+            let found = conn
+                .query_row(
+                    "SELECT fetched, updated_at, payload FROM replies WHERE key = ?1",
+                    params![db_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()??;
+            let now_ts = i64::try_from(now()).unwrap_or(i64::MAX);
+            // Refresh LRU timestamp at most once per hour per entry.
+            if now_ts.saturating_sub(found.1) >= 3600 {
+                let _ = conn.execute(
+                    "UPDATE replies SET updated_at = ?1 WHERE key = ?2",
+                    params![now_ts, db_key],
+                );
+            }
+            Some((u64::try_from(found.0).ok()?, found.2))
         })
         .await
         .ok()??;
@@ -324,6 +358,8 @@ impl Replies {
         }
         let db = Arc::clone(&self.db);
         let db_key = key.db_key();
+        let resource_json = serde_json::to_string(&key.resource).unwrap_or_default();
+        let version = i64::try_from(key.version).unwrap_or(i64::MAX);
         let fetched = i64::try_from(reply.fetched).unwrap_or(i64::MAX);
         let updated = i64::try_from(now()).unwrap_or(i64::MAX);
         let payload = reply.value.get().as_bytes().to_vec();
@@ -334,8 +370,8 @@ impl Replies {
             }
             let conn = guard.as_ref().expect("opened above");
             conn.execute(
-                "INSERT OR REPLACE INTO replies (key, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4)",
-                params![db_key, fetched, updated, payload],
+                "INSERT OR REPLACE INTO replies (key, resource, version, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![db_key, resource_json, version, fetched, updated, payload],
             )?;
             Ok(())
         })
@@ -357,6 +393,30 @@ impl Replies {
         }
         drop(memory);
         let _writing = self.writing.lock().await;
+        let current_version = self.versions.lock().get(resource).copied().unwrap_or(0);
+        if let Some(directory) = self.directory.clone()
+            && let Ok(resource_json) = serde_json::to_string(resource)
+        {
+            let db = Arc::clone(&self.db);
+            let version = i64::try_from(current_version).unwrap_or(i64::MAX);
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if !directory.join(DB_FILE).is_file() {
+                    return Ok(());
+                }
+                let mut guard = db.lock();
+                if guard.is_none() {
+                    *guard = Some(open_db(&directory)?);
+                }
+                if let Some(conn) = guard.as_ref() {
+                    conn.execute(
+                        "DELETE FROM replies WHERE resource = ?1 AND version < ?2",
+                        params![resource_json, version],
+                    )?;
+                }
+                Ok(())
+            })
+            .await??;
+        }
         self.save_versions().await
     }
 
@@ -390,6 +450,7 @@ impl Replies {
             }
             if let Some(conn) = guard.as_ref() {
                 conn.execute("DELETE FROM replies", [])?;
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
             }
             Ok(())
         })
@@ -446,6 +507,7 @@ impl Replies {
             }
             tx.commit()?;
         }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 

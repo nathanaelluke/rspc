@@ -180,7 +180,6 @@ impl Player {
             random: self.random,
             single: self.single,
             volume: Some(self.volume),
-            mpd_volume: false,
         }
     }
 

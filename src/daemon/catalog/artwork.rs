@@ -99,7 +99,7 @@ fn read_cached(path: &Path) -> Option<Vec<u8>> {
     {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some(data.to_vec())
+    Some(data)
 }
 
 fn trim_disk(directory: &Path, max_bytes: u64, max_files: usize) -> Result<()> {

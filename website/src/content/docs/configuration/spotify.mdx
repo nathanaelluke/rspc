@@ -67,6 +67,5 @@ spotify: (
 | --- | --- | --- |
 | `audio_device` | `None` | Output device name passed to `cpal` (ALSA/PipeWire device name on Linux or CoreAudio device name on macOS). Without it, rspc uses the system default output for all sources. |
 | `normalization` | `None` | `Quiet`, `Normal` or `Loud` to normalize Spotify track loudness, or `Off` |
-| `cache_size_mb` | `256` | Retained for backwards compatibility with older configs |
-| `device_name` | `"rspc"` | Retained for backwards compatibility with older configs |
-| `exclusive_output` | `false` | Retained for backwards compatibility with older configs |
+
+Legacy `0.2.0` player keys (`device_name`, `exclusive_output`, `cache_size_mb`) are ignored if present in an older config.

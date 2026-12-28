@@ -18,7 +18,7 @@ edition = "2024"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive", "cargo", "string"] }
-dialoguer = { version = "0.12.0", default-features = false, features = ["password"] }
+dialoguer = { version = "0.12.0", default-features = false }
 strum = { version = "0.27.2", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 
@@ -53,7 +53,6 @@ oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"
 base64 = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-zeroize = "1"
 bytes = "1"
 strsim = "0.11"
 fnv = "1"

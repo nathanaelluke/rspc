@@ -1,5 +1,5 @@
 //! In-process Spotify playback powered by `librespot-playback`.
-use super::sink::{SharedMixer, SpotifySink, UnityVolume};
+use super::sink::{DrainOutcome, SharedMixer, SpotifySink, UnityVolume};
 use crate::{
     config::{Normalization, PlayerSettings},
     playback::{AudioEvent, AudioUpdate, Backend},
@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 pub struct SpotifyPlayback {
     player: Arc<Player>,
+    session_id: String,
     generation: Arc<AtomicU64>,
     active_request: Arc<AtomicU64>,
     events: tokio::task::JoinHandle<()>,
@@ -55,6 +56,7 @@ impl SpotifyPlayback {
             }
         }
 
+        let session_id = session.session_id();
         let generation = Arc::new(AtomicU64::new(mixer.generation()));
         let sink_mixer = Arc::clone(&mixer);
         let sink_gen = Arc::clone(&generation);
@@ -65,53 +67,110 @@ impl SpotifyPlayback {
         let active_request = Arc::new(AtomicU64::new(0));
         let mut channel = player.get_player_event_channel();
         let req_slot = Arc::clone(&active_request);
+        let gen_slot = Arc::clone(&generation);
         let events = tokio::spawn(async move {
             while let Some(event) = channel.recv().await {
                 let request = req_slot.load(Ordering::Acquire);
                 if request == 0 {
                     continue;
                 }
-                let mapped = match event {
-                    PlayerEvent::Playing { position_ms, .. } => Some(AudioEvent::State {
-                        request,
-                        position: u64::from(position_ms),
-                        playing: true,
-                    }),
-                    PlayerEvent::Paused { position_ms, .. } => Some(AudioEvent::State {
-                        request,
-                        position: u64::from(position_ms),
-                        playing: false,
-                    }),
+                match event {
+                    PlayerEvent::Playing { position_ms, .. } => {
+                        let pos = u64::from(position_ms).saturating_sub(mixer.buffered_ms());
+                        if tx
+                            .send(AudioUpdate {
+                                backend: Backend::Spotify,
+                                epoch: request,
+                                event: AudioEvent::State {
+                                    request,
+                                    position: pos,
+                                    playing: true,
+                                },
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    PlayerEvent::Paused { position_ms, .. } => {
+                        let pos = u64::from(position_ms).saturating_sub(mixer.buffered_ms());
+                        if tx
+                            .send(AudioUpdate {
+                                backend: Backend::Spotify,
+                                epoch: request,
+                                event: AudioEvent::State {
+                                    request,
+                                    position: pos,
+                                    playing: false,
+                                },
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     PlayerEvent::PositionChanged { position_ms, .. }
                     | PlayerEvent::Seeked { position_ms, .. }
                     | PlayerEvent::PositionCorrection { position_ms, .. } => {
-                        Some(AudioEvent::Position {
-                            request,
-                            position: u64::from(position_ms),
-                        })
+                        let pos = u64::from(position_ms).saturating_sub(mixer.buffered_ms());
+                        if tx
+                            .send(AudioUpdate {
+                                backend: Backend::Spotify,
+                                epoch: request,
+                                event: AudioEvent::Position {
+                                    request,
+                                    position: pos,
+                                },
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    PlayerEvent::EndOfTrack { .. } => Some(AudioEvent::Ended { request }),
+                    PlayerEvent::EndOfTrack { .. } => {
+                        // Wait for SharedMixer's buffered tail to finish playing
+                        // before signaling Ended, so the last ~1.5s is not cut off.
+                        let end_gen = gen_slot.load(Ordering::Acquire);
+                        let drain_mixer = Arc::clone(&mixer);
+                        let drain_tx = tx.clone();
+                        let drain_req = Arc::clone(&req_slot);
+                        tokio::spawn(async move {
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                drain_mixer.wait_drained_until(end_gen, || false)
+                            })
+                            .await;
+                            if matches!(outcome, Ok(DrainOutcome::Drained))
+                                && drain_req.load(Ordering::Acquire) == request
+                            {
+                                let _ = drain_tx.send(AudioUpdate {
+                                    backend: Backend::Spotify,
+                                    epoch: request,
+                                    event: AudioEvent::Ended { request },
+                                });
+                            }
+                        });
+                    }
                     PlayerEvent::Unavailable { .. } => {
-                        Some(AudioEvent::Error("Spotify track is unavailable".into()))
+                        req_slot.store(0, Ordering::Release);
+                        if tx
+                            .send(AudioUpdate {
+                                backend: Backend::Spotify,
+                                epoch: request,
+                                event: AudioEvent::Error("Spotify track is unavailable".into()),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    _ => None,
-                };
-                if let Some(event) = mapped
-                    && tx
-                        .send(AudioUpdate {
-                            backend: Backend::Spotify,
-                            epoch: request,
-                            event,
-                        })
-                        .is_err()
-                {
-                    break;
+                    _ => {}
                 }
             }
         });
 
         Self {
             player,
+            session_id,
             generation,
             active_request,
             events,
@@ -120,6 +179,10 @@ impl SpotifyPlayback {
 
     pub fn is_invalid(&self) -> bool {
         self.player.is_invalid()
+    }
+
+    pub fn same_session(&self, session: &Session) -> bool {
+        !self.session_id.is_empty() && self.session_id == session.session_id()
     }
 
     pub fn load(&self, uri: &str, request: u64, generation: u64, position_ms: u64) -> Result<()> {
@@ -146,12 +209,20 @@ impl SpotifyPlayback {
         self.player.pause();
     }
 
+    /// Stop emitting events while allowing remaining PCM to fade out smoothly.
+    pub fn detach_for_fade(&self) {
+        self.active_request.store(0, Ordering::Release);
+    }
+
     pub fn stop(&self) {
         self.active_request.store(0, Ordering::Release);
         self.player.stop();
     }
 
-    pub fn seek(&self, position_ms: u64) {
+    /// Update the mixer generation BEFORE seeking so post-seek audio packets
+    /// are accepted by [`SharedMixer`].
+    pub fn seek(&self, generation: u64, position_ms: u64) {
+        self.generation.store(generation, Ordering::Release);
         self.player.seek(position_ms.min(u32::MAX as u64) as u32);
     }
 
@@ -163,6 +234,6 @@ impl SpotifyPlayback {
 
 impl Drop for SpotifyPlayback {
     fn drop(&mut self) {
-        self.events.abort();
+        self.shutdown();
     }
 }

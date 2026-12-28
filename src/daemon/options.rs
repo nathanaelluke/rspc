@@ -48,10 +48,8 @@ pub struct Options {
     pub repeat: bool,
     pub random: bool,
     pub single: Mode,
-    /// Unset until a player reports a volume or the user sets one.
+    /// Unset until the user sets a volume.
     pub volume: Option<u8>,
-    /// The volume was last used with MPD, which may have been turned down since.
-    pub mpd_volume: bool,
 }
 
 pub fn path(queue: &Path) -> PathBuf {
@@ -87,7 +85,6 @@ mod tests {
             random: true,
             single: Mode::Oneshot,
             volume: Some(30),
-            mpd_volume: true,
         };
         options.save(&file).unwrap();
         assert_eq!(Options::load(&file), options);

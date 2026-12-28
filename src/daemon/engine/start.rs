@@ -11,11 +11,30 @@ use anyhow::{Context, Result};
 use std::sync::atomic::Ordering;
 
 impl Engine {
-    /// Start playback of `target` at `position_ms`. Caller holds `control`.
+    /// Start playback of `target` at `position_ms` with an immediate cut. Caller holds `control`.
     pub(in crate::daemon) async fn start(
         &self,
         target: PlayTarget,
         position_ms: u64,
+    ) -> Result<()> {
+        self.start_inner(target, position_ms, None).await
+    }
+
+    /// Start playback of `target` from 0 ms, crossfading from the outgoing track over `seconds`.
+    pub(in crate::daemon) async fn start_crossfade(
+        &self,
+        target: PlayTarget,
+        seconds: u8,
+    ) -> Result<()> {
+        self.start_inner(target, 0, (seconds > 0).then_some(seconds))
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        target: PlayTarget,
+        position_ms: u64,
+        crossfade: Option<u8>,
     ) -> Result<()> {
         let entry = {
             let queue = &self.player.lock().await.queue;
@@ -32,9 +51,8 @@ impl Engine {
         let request = (!silent).then(|| self.request.fetch_add(1, Ordering::Relaxed) + 1);
 
         self.gx.playback_taken_over();
-        let (left, was_playing) = {
+        let left = {
             let mut p = self.player.lock().await;
-            let was_playing = p.phase.is_playing();
             if p.is_stopped() {
                 p.shuffle = None;
             } else if matches!(target, PlayTarget::Shuffled(_))
@@ -53,22 +71,26 @@ impl Engine {
             p.set_position(position_ms);
             p.error.clear();
             p.source = Source::Rspc { backend, request };
-            (left, was_playing)
+            left
         };
         self.mark_dirty();
 
         let result = if let Some(req) = request {
             let audio = self.audio()?;
-            let use_crossfade = was_playing && position_ms == 0;
             match backend {
                 Backend::Spotify => {
                     let session = crate::spotify::connection::playback_session().await?;
                     let settings = self.catalog.settings.lock().player.clone();
-                    audio.play_spotify(session, &settings, uri, req, position_ms, use_crossfade)
+                    audio.play_spotify(session, &settings, uri, req, position_ms, crossfade)
                 }
                 Backend::Mpd => {
                     let music_dir = self.catalog.local.music_directory().await;
-                    audio.play_local(uri, req, position_ms, music_dir, use_crossfade)
+                    let uri = uri.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        audio.play_local(&uri, req, position_ms, music_dir, crossfade)
+                    })
+                    .await
+                    .context("starting local playback failed")?
                 }
             }
         } else {

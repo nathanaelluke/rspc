@@ -254,62 +254,66 @@ pub fn arrange(spots: &[&Position], known: &[Option<Point>]) -> Vec<Point> {
         .collect()
 }
 
-/// Deterministic weighted spring MDS: similar songs attract toward distance 0,
-/// dissimilar songs separate toward distance 1.
+/// Deterministic local-attraction / inverse-distance-repulsion 2D layout.
+/// Uses compact lower-triangle pair storage and short-range repulsion so many
+/// distinct genres settle into separate islands rather than crowding the center.
 fn spring_embed(n: usize, similarity: impl Fn(usize, usize) -> f32) -> Vec<Point> {
     if n < 3 {
         return (0..n).map(|i| [i as f32, 0.0]).collect();
     }
-    // Precompute upper-triangle target distances and weights once.
-    let mut targets = vec![0.0_f32; n * n];
-    let mut weights = vec![0.0_f32; n * n];
-    let mut total_w = vec![0.0_f32; n];
-    for i in 0..n {
+    let pairs = n * (n - 1) / 2;
+    let mut sims = Vec::with_capacity(pairs);
+    for i in 1..n {
         for j in 0..i {
-            let sim = similarity(i, j);
-            let target = (1.0 - sim).powf(0.8);
-            let weight = if sim > 0.3 { 2.5 } else { 0.4 };
-            targets[i * n + j] = target;
-            weights[i * n + j] = weight;
-            total_w[i] += weight;
-            total_w[j] += weight;
+            sims.push(similarity(i, j));
         }
     }
     // Deterministic spiral start avoids symmetry lock.
     let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
-            let r = 0.5 * ((i as f32 + 0.5) / n as f32).sqrt();
+            let r = 0.6 * ((i as f32 + 0.5) / n as f32).sqrt();
             let theta = i as f32 * golden;
             [r * theta.cos(), r * theta.sin()]
         })
         .collect();
-    const STEPS: usize = 80;
+    const STEPS: usize = 90;
     let mut disp = vec![[0.0_f32; 2]; n];
+    let inv_n = 1.0 / n as f32;
     for step in 0..STEPS {
         disp.fill([0.0, 0.0]);
-        for i in 0..n {
-            let row = i * n;
+        let mut idx = 0;
+        for i in 1..n {
             let pi = pos[i];
             for j in 0..i {
+                let sim = sims[idx];
+                idx += 1;
                 let dx = pi[0] - pos[j][0];
                 let dy = pi[1] - pos[j][1];
-                let dist = dx.hypot(dy).max(1e-4);
-                let target = targets[row + j];
-                let force = weights[row + j] * (target - dist) / dist;
-                let fx = force * dx;
-                let fy = force * dy;
+                let dist_sq = dx * dx + dy * dy + 1e-4;
+                let dist = dist_sq.sqrt();
+                // Similar pairs attract; all pairs repel softly at short range
+                // (1 / (d^2 + 0.04)) so 10+ clusters separate into clean islands.
+                let attract = if sim > 0.25 { 3.2 * sim * sim } else { 0.0 };
+                let repel = 0.14 / (dist_sq + 0.04);
+                let net = (repel - attract) / dist;
+                let fx = net * dx;
+                let fy = net * dy;
                 disp[i][0] += fx;
                 disp[i][1] += fy;
                 disp[j][0] -= fx;
                 disp[j][1] -= fy;
             }
         }
-        let rate = 0.45 * (1.0 - step as f32 / (STEPS as f32 * 1.15));
+        let rate = 0.45 * (1.0 - step as f32 / (STEPS as f32 * 1.1));
         for i in 0..n {
-            let inv = rate / total_w[i].max(1e-4);
-            pos[i][0] += disp[i][0] * inv;
-            pos[i][1] += disp[i][1] * inv;
+            let vx = disp[i][0] * inv_n;
+            let vy = disp[i][1] * inv_n;
+            let mag = vx.hypot(vy);
+            let cap = rate.min(0.25);
+            let scale = if mag * rate > cap { cap / mag } else { rate };
+            pos[i][0] += vx * scale;
+            pos[i][1] += vy * scale;
         }
     }
     pos
