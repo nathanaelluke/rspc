@@ -69,6 +69,35 @@ fn private_dir(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    if let Some(parent) = path.parent() {
+        private_dir(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", rand::random::<u64>()));
+    let result = (|| -> io::Result<()> {
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        writer.write_all(bytes)?;
+        writer.sync_all()?;
+        drop(writer);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     ENV.var_os("HOME")
         .filter(|home| !home.is_empty())

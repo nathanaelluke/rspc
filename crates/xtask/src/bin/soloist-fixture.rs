@@ -127,7 +127,8 @@ async fn serve(stream: TcpStream, state: &mut Player, data: &Path) -> Result<()>
     let auth = json!({"type":"auth_state","logged_in":true,"is_active":state.active});
     send(&mut socket, auth).await?;
     let mut clock = tokio::time::interval(Duration::from_millis(10));
-    let mut last_written: Option<Value> = None;
+    let mut last_state: Option<(String, String, bool, u64)> = None;
+    let mut last_position_write = Instant::now();
     loop {
         let request = tokio::select! {
             _ = clock.tick() => None,
@@ -152,16 +153,26 @@ async fn serve(stream: TcpStream, state: &mut Player, data: &Path) -> Result<()>
             state.position = state.duration as f64;
             send(&mut socket, state.snapshot()).await?;
         }
-        let state_json = json!({
-            "uri": state.uri,
-            "status": state.status,
-            "position": state.position,
-            "active": state.active,
-            "volume": state.volume,
-        });
-        if last_written.as_ref() != Some(&state_json) {
-            write(data.join("fixture-state.json"), state_json.clone())?;
-            last_written = Some(state_json);
+        let key = (
+            state.uri.clone(),
+            state.status.clone(),
+            state.active,
+            state.volume,
+        );
+        let state_changed = last_state.as_ref() != Some(&key);
+        let position_due =
+            state.status == "playing" && last_position_write.elapsed() >= Duration::from_millis(50);
+        if state_changed || position_due {
+            let state_json = json!({
+                "uri": state.uri,
+                "status": state.status,
+                "position": state.position,
+                "active": state.active,
+                "volume": state.volume,
+            });
+            write(data.join("fixture-state.json"), state_json)?;
+            last_state = Some(key);
+            last_position_write = Instant::now();
         }
         let Some(request) = request else { continue };
         let Some(name) = request["command"].as_str() else {

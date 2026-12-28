@@ -10,6 +10,7 @@ use std::{
 fn identity(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
+        static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The command name may contain spaces, so count from its closing
         // parenthesis: state is the first field, the start time the 20th.
@@ -18,8 +19,14 @@ fn identity(pid: u32) -> Option<String> {
             return None;
         }
         let started = fields.nth(18)?;
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        Some(format!("{pid} {started} {}", boot.trim()))
+        let boot = BOOT_ID
+            .get_or_init(|| {
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .ok()
+                    .map(|text| text.trim().to_owned())
+            })
+            .as_deref()?;
+        Some(format!("{pid} {started} {boot}"))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -79,6 +86,11 @@ pub(super) fn stop_orphan(data: &Path) {
     let Some(pid) = rustix::process::Pid::from_raw(player_pid) else {
         return;
     };
+    let poll = if cfg!(target_os = "linux") {
+        Duration::from_millis(25)
+    } else {
+        Duration::from_millis(100)
+    };
     for (signal, wait) in [
         (rustix::process::Signal::TERM, 3),
         (rustix::process::Signal::KILL, 2),
@@ -89,7 +101,7 @@ pub(super) fn stop_orphan(data: &Path) {
             if !alive(player) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(poll);
         }
     }
 }

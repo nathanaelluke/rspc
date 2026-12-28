@@ -23,6 +23,7 @@ mod songs;
 mod tests;
 mod views;
 
+pub(crate) use background::run_unbounded as in_background;
 pub use folder::{Contents, Folder};
 pub use gx::{GxLibrary, Played};
 pub use playlists::{PlaylistEdit, PlaylistRange, SaveMode};
@@ -141,8 +142,19 @@ impl Catalog {
     }
 
     pub async fn reload_settings(&self) -> Result<bool> {
-        let changed = self.settings.lock().refresh()?;
+        let (changed, mpd, path) = {
+            let mut settings = self.settings.lock();
+            let changed = settings.refresh()?;
+            (
+                changed,
+                settings.mpd.clone(),
+                settings.path().map(std::path::Path::to_path_buf),
+            )
+        };
         if changed {
+            if !self.account.is_demo() && self.local.configure(&mpd, path.as_deref()) {
+                self.local.reset_connection().await;
+            }
             *self.warming.lock().await = Default::default();
             self.views.forget_playlists().await;
         }

@@ -96,9 +96,14 @@ impl Modal for CatalogModal {
     }
     fn handle_key(&mut self, key: &mut ActionEvent, ctx: &mut Ctx) -> Result<()> {
         if let Some(action) = key.claim_common() {
-            if matches!(action, CommonAction::Close)
-                || matches!(action, CommonAction::Left) && self.stack.path().as_slice().len() <= 1
+            let can_close =
+                !self.stack.current().filter_active && self.stack.current().marked().is_empty();
+            if (matches!(action, CommonAction::Close) && can_close)
+                || (matches!(action, CommonAction::Left) && self.stack.path().as_slice().len() <= 1)
             {
+                for buffer in self.stack.filter_buffer_ids() {
+                    ctx.input.destroy_buffer(buffer);
+                }
                 return self.hide(ctx);
             }
             key.abandon();
@@ -200,6 +205,52 @@ impl BrowserPane<DirOrSong> for CatalogModal {
             Ok(MpdQueryResult::Catalog { modal, data, path })
         });
         Ok(())
+    }
+
+    fn enqueue<'a>(
+        &self,
+        items: impl Iterator<Item = &'a DirOrSong>,
+    ) -> (Vec<crate::shared::mpd_client_ext::Enqueue>, Option<usize>) {
+        use crate::shared::mpd_client_ext::Enqueue;
+
+        let mut dir_found = false;
+        let items: Vec<_> = items
+            .map(|item| match item {
+                DirOrSong::Dir {
+                    full_path,
+                    playlist: true,
+                    ..
+                } => {
+                    dir_found = true;
+                    Enqueue::Playlist {
+                        name: full_path.clone(),
+                    }
+                }
+                DirOrSong::Dir {
+                    full_path,
+                    playlist: false,
+                    ..
+                } => {
+                    dir_found = true;
+                    Enqueue::File {
+                        path: full_path.clone(),
+                    }
+                }
+                DirOrSong::Song(song) => Enqueue::File {
+                    path: song.file.clone(),
+                },
+            })
+            .collect();
+        let hovered = self
+            .stack
+            .current()
+            .selected()
+            .filter(|_| !dir_found)
+            .map(crate::ui::dirstack::DirStackItem::as_path);
+        let hovered_idx = items.iter().position(
+            |item| matches!(item, Enqueue::File { path } if hovered == Some(path.as_str())),
+        );
+        (items, hovered_idx)
     }
 }
 

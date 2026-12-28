@@ -120,9 +120,13 @@ pub async fn current() -> Result<Arc<Client>, Unavailable> {
 }
 pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
     let mut state = manager().lock().await;
-    state
+    let ok = state
         .publish(open_catalog(credentials).await.map(Some))
-        .map(|_| ())
+        .map(|_| ());
+    // Drop the temporary session immediately so CLI login / first-launch does
+    // not keep a live librespot connection open alongside the daemon.
+    state.client = None;
+    ok
 }
 async fn open_cached() -> Result<Option<Client>, OpenError> {
     if let Some(credentials) = login::cache()?.credentials() {

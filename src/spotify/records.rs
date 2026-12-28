@@ -6,7 +6,6 @@ use librespot_metadata::{
     album::Album as SpotifyAlbum, artist::Artist as SpotifyArtist, track::Track,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
 
 /// One part of a list and the length of the whole list. Songs that Spotify no
 /// longer offers can be missing from a page.
@@ -96,14 +95,12 @@ fn credits(artists: &[SpotifyArtist]) -> Vec<ArtistRef> {
     artists.iter().map(credit).collect()
 }
 /// Spotify's catalog says more about release dates, but rspc only shows years.
-fn release_year(album: &SpotifyAlbum) -> String {
-    format!("{:04}", album.date.year().max(0))
+fn release_year(album: &SpotifyAlbum) -> Option<String> {
+    let year = album.date.year();
+    (year > 0).then(|| format!("{year:04}"))
 }
 fn largest_cover(album: &SpotifyAlbum) -> Option<String> {
-    let cover = album
-        .covers
-        .iter()
-        .min_by_key(|image| Reverse(image.width.max(0)))?;
+    let cover = album.covers.iter().max_by_key(|image| image.width.max(0))?;
     Some(format!("https://i.scdn.co/image/{}", cover.id))
 }
 
@@ -113,7 +110,7 @@ impl From<&SpotifyAlbum> for Album {
             id: id(&album.id).unwrap_or_default(),
             name: album.name.clone(),
             artists: credits(&album.artists),
-            release_date: release_year(album),
+            release_date: release_year(album).unwrap_or_default(),
             track_uris: album.tracks().filter_map(|id| id.to_uri().ok()).collect(),
             ..Self::default()
         }
@@ -148,7 +145,7 @@ impl From<&Track> for TrackInfo {
                 .iter()
                 .map(|artist| artist.name.clone())
                 .collect(),
-            release_date: Some(release_year(&track.album)),
+            release_date: release_year(&track.album),
             track_number: track.number.max(0) as u32,
             disc_number: track.disc_number.max(0) as u32,
             image_url: largest_cover(&track.album),

@@ -161,7 +161,7 @@ pub async fn user_playlists(
         let uri = list.contents.items[index].uri();
         let details = list.contents.meta_items.get(index);
         Playlist {
-            id: uri.trim_start_matches("spotify:playlist:").into(),
+            id: uri.strip_prefix("spotify:playlist:").unwrap_or(uri).into(),
             name: details.map_or("", |meta| meta.attributes.name()).into(),
             description: String::new(),
             owner: details.map_or("", |meta| meta.owner_username()).into(),

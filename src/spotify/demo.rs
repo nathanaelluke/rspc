@@ -54,15 +54,21 @@ pub fn tracks() -> Vec<TrackInfo> {
         })
         .collect()
 }
-fn album() -> Album {
+fn album_from(tracks: &[TrackInfo]) -> Album {
     Album {
         id: ALBUM.into(),
         name: "Example Sessions".into(),
-        artists: tracks().remove(0).artist_refs,
+        artists: tracks[0].artist_refs.clone(),
         release_date: "2026-01-01".into(),
-        track_uris: tracks().into_iter().filter_map(|track| track.uri).collect(),
+        track_uris: tracks
+            .iter()
+            .filter_map(|track| track.uri.clone())
+            .collect(),
         ..Album::default()
     }
+}
+fn album() -> Album {
+    album_from(&tracks())
 }
 fn artist() -> Profile {
     Profile {
@@ -81,14 +87,16 @@ fn playlist(number: usize, name: &str) -> Playlist {
 
 impl Default for Demo {
     fn default() -> Self {
+        let base = tracks();
+        let album = album_from(&base);
         Self {
             state: Mutex::new(State {
-                playlists: vec![(playlist(1, "Demo Mix"), tracks())],
+                playlists: vec![(playlist(1, "Demo Mix"), base.clone())],
                 created: 1,
-                liked: tracks(),
-                albums: vec![album()],
+                liked: base.clone(),
+                albums: vec![album],
                 artists: vec![artist()],
-                known: tracks()
+                known: base
                     .into_iter()
                     .filter_map(|track| Some((track.uri.clone()?, track)))
                     .collect(),
@@ -157,12 +165,7 @@ impl Demo {
     pub(super) fn tracks(&self, ids: &[String]) -> Vec<TrackInfo> {
         let known = &self.state.lock().known;
         ids.iter()
-            .filter_map(|id| {
-                known
-                    .values()
-                    .find(|track| track.id.as_ref() == Some(id))
-                    .cloned()
-            })
+            .filter_map(|id| known.get(&format!("spotify:track:{id}")).cloned())
             .collect()
     }
     pub(super) fn people(&self) -> Vec<Profile> {

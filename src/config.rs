@@ -163,6 +163,9 @@ pub struct Settings {
     pub mpd: MpdSettings,
 }
 impl Settings {
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
     pub fn configure(&mut self, path: Option<PathBuf>) -> Result<()> {
         self.path = path;
         self.seen = FileStamp::Unchecked;

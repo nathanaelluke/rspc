@@ -202,6 +202,10 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         if daemon_ready(&paths.socket, args.demo).await? {
+            // Reap the child if it exits while the launcher waits on rspc-ui.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
@@ -212,6 +216,8 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let _ = child.kill();
+    let _ = child.wait();
     bail!("rspc takes too long to start; see {}", paths.log.display())
 }
 fn frontend(args: &Args) -> Result<PathBuf> {
@@ -233,6 +239,7 @@ fn chooses_config(frontend_args: &[OsString]) -> bool {
     let mut args = frontend_args.iter().map(|arg| arg.to_string_lossy());
     while let Some(arg) = args.next().filter(|arg| arg.starts_with('-')) {
         match &*arg {
+            "--" => break,
             "--config" | "--clean" => return true,
             "-a" | "--address" | "-p" | "--password" | "-t" | "--theme" | "--partition" => {
                 args.next();
@@ -360,7 +367,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
             start_daemon(&args, &paths).await?;
             let mut command = tokio::process::Command::new(frontend);
-            if args.config.is_some() || !chooses_config(&args.frontend_args) {
+            if !chooses_config(&args.frontend_args) {
                 command.arg("--config").arg(&paths.config);
             }
             let status = command

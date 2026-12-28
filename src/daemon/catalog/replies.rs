@@ -47,15 +47,12 @@ impl Key {
 pub(super) struct Reply {
     pub(super) fetched: u64,
     value: Box<RawValue>,
-    #[serde(skip)]
-    used: AtomicU64,
 }
 impl Reply {
     pub(super) fn new(value: &impl Serialize) -> Result<Self> {
         Ok(Self {
             fetched: now(),
             value: to_raw_value(value)?,
-            used: Default::default(),
         })
     }
     pub(super) fn value<T: DeserializeOwned>(&self) -> Result<T> {
@@ -69,7 +66,6 @@ impl Reply {
         Self {
             fetched: 0,
             value: self.value.clone(),
-            used: self.used.load(Ordering::Relaxed).into(),
         }
     }
     fn size(&self) -> usize {
@@ -79,7 +75,7 @@ impl Reply {
 
 #[derive(Default)]
 struct Memory {
-    replies: HashMap<Key, Arc<Reply>>,
+    replies: HashMap<Key, (Arc<Reply>, u64)>,
     /// Keys of the replies with single songs, oldest first.
     songs: VecDeque<Key>,
     bytes: usize,
@@ -92,7 +88,7 @@ impl Memory {
             return;
         }
         self.clock += 1;
-        reply.used.store(self.clock, Ordering::Relaxed);
+        let used = self.clock;
         if matches!(key.resource, Resource::Tracks(_)) {
             self.songs.push_back(key.clone());
             if self.songs.len() > MAX_SONG_REPLIES
@@ -105,20 +101,21 @@ impl Memory {
             self.make_room(reply.size());
         }
         self.bytes += reply.size();
-        self.replies.insert(key, reply);
+        self.replies.insert(key, (reply, used));
     }
     /// Drop several at once, so that a large library does not sort the replies
     /// for each new one.
     fn make_room(&mut self, needed: usize) {
+        let target_bytes = (MAX_BYTES / 8 * 7).min(MAX_BYTES.saturating_sub(needed));
         let mut oldest: Vec<_> = self
             .replies
             .iter()
-            .map(|(key, reply)| (reply.used.load(Ordering::Relaxed), key.clone()))
+            .map(|(key, &(_, used))| (used, key.clone()))
             .collect();
         oldest.sort_unstable_by_key(|(used, _)| *used);
         for (_, key) in oldest {
             let few = self.replies.len() <= MAX_REPLIES / 8 * 7;
-            if few && self.bytes + needed <= MAX_BYTES / 8 * 7 {
+            if few && self.bytes <= target_bytes {
                 break;
             }
             self.remove(&key);
@@ -126,7 +123,7 @@ impl Memory {
     }
     fn remove(&mut self, key: &Key) {
         self.songs.retain(|song| song != key);
-        if let Some(reply) = self.replies.remove(key) {
+        if let Some((reply, _)) = self.replies.remove(key) {
             self.bytes -= reply.size();
         }
     }
@@ -139,6 +136,9 @@ pub(super) struct Replies {
     /// Held while files change.
     pub(super) writing: Mutex<()>,
     versions: parking_lot::Mutex<HashMap<Resource, u64>>,
+    /// Timestamp at which each resource was marked expired after a failed edit,
+    /// so replies loaded back from disk are treated as outdated too.
+    expired_at: parking_lot::Mutex<HashMap<Resource, u64>>,
     /// How often everything was dropped.
     generation: AtomicU64,
 }
@@ -154,6 +154,7 @@ impl Replies {
             directory,
             writing: Mutex::new(()),
             versions: parking_lot::Mutex::new(versions.into_iter().collect()),
+            expired_at: Default::default(),
             generation: AtomicU64::new(0),
         }
     }
@@ -174,21 +175,37 @@ impl Replies {
     }
 
     pub(super) async fn in_memory(&self, key: &Key) -> Option<Arc<Reply>> {
-        self.memory.lock().await.replies.get(key).cloned()
+        self.memory
+            .lock()
+            .await
+            .replies
+            .get(key)
+            .map(|(reply, _)| Arc::clone(reply))
     }
     pub(super) async fn get(&self, key: &Key) -> Option<Arc<Reply>> {
         let generation = self.generation();
         {
             let mut memory = self.memory.lock().await;
-            if let Some(reply) = memory.replies.get(key).cloned() {
-                memory.clock += 1;
-                reply.used.store(memory.clock, Ordering::Relaxed);
+            let next_clock = memory.clock + 1;
+            if let Some((reply, used)) = memory.replies.get_mut(key) {
+                let reply = Arc::clone(reply);
+                *used = next_clock;
+                memory.clock = next_clock;
                 return Some(reply);
             }
         }
         let file = self.directory.as_ref()?.join(key.file_name());
         let bytes = tokio::fs::read(file).await.ok()?;
-        let reply = Arc::new(serde_json::from_slice(&bytes).ok()?);
+        let mut reply: Reply = serde_json::from_slice(&bytes).ok()?;
+        if self
+            .expired_at
+            .lock()
+            .get(&key.resource)
+            .is_some_and(|&at| reply.fetched <= at)
+        {
+            reply.fetched = 0;
+        }
+        let reply = Arc::new(reply);
         let mut memory = self.memory.lock().await;
         // Everything may have been dropped while this file was read.
         if generation == self.generation() {
@@ -211,7 +228,7 @@ impl Replies {
         let change = match memory.replies.get(key) {
             None => Change::New,
             // Equal values are always serialized the same way.
-            Some(old) if old.value.get() == reply.value.get() => Change::Same,
+            Some((old, _)) if old.value.get() == reply.value.get() => Change::Same,
             Some(_) => Change::Different,
         };
         memory.insert(key.clone(), Arc::clone(&reply));
@@ -261,7 +278,8 @@ impl Replies {
     /// Request the replies about a resource again, but keep the old ones until
     /// then.
     pub(super) async fn expire(&self, resource: &Resource) {
-        for (key, reply) in &mut self.memory.lock().await.replies {
+        self.expired_at.lock().insert(resource.clone(), now());
+        for (key, (reply, _)) in &mut self.memory.lock().await.replies {
             if key.resource == *resource {
                 *reply = Arc::new(reply.expired());
             }
@@ -353,7 +371,7 @@ mod tests {
         Arc::new(Reply::new(&value).unwrap())
     }
     fn assert_consistent(memory: &Memory) {
-        let bytes: usize = memory.replies.values().map(|reply| reply.size()).sum();
+        let bytes: usize = memory.replies.values().map(|(reply, _)| reply.size()).sum();
         assert_eq!(memory.bytes, bytes);
         assert!(memory.bytes <= MAX_BYTES);
         assert!(memory.replies.len() <= MAX_REPLIES);
@@ -372,7 +390,7 @@ mod tests {
         for index in 0..MAX_REPLIES {
             memory.insert(album(index), reply(index));
         }
-        let used = Arc::clone(&memory.replies[&album(0)]);
+        let used = Arc::clone(&memory.replies[&album(0)].0);
         memory.insert(album(0), used);
         memory.insert(album(MAX_REPLIES), reply("new"));
         assert!(memory.replies.len() > MAX_REPLIES / 2);
@@ -418,7 +436,7 @@ mod tests {
         assert!(memory.replies.contains_key(&liked));
         // Reading one again keeps it, without counting it twice.
         let first = memory.songs[0].clone();
-        let entry = Arc::clone(&memory.replies[&first]);
+        let entry = Arc::clone(&memory.replies[&first].0);
         memory.insert(first.clone(), entry);
         memory.insert(songs(MAX_REPLIES * 3), reply("new"));
         assert!(memory.replies.contains_key(&first));

@@ -148,12 +148,16 @@ impl Modal for MenuModal<'_> {
             match kind {
                 InputResultEvent::Push | InputResultEvent::Pop | InputResultEvent::NoChange => {}
                 InputResultEvent::Confirm => {
-                    if self.sections[self.current_section_idx].confirm(ctx)? {
+                    if let Some(section) = self.sections.get_mut(self.current_section_idx)
+                        && section.confirm(ctx)?
+                    {
                         self.destroy(ctx)?;
                     }
                 }
                 InputResultEvent::Cancel => {
-                    self.sections[self.current_section_idx].unfocus(ctx);
+                    if let Some(section) = self.sections.get_mut(self.current_section_idx) {
+                        section.unfocus(ctx);
+                    }
                 }
             }
         }
@@ -178,11 +182,15 @@ impl Modal for MenuModal<'_> {
                     ctx.render()?;
                 }
                 CommonAction::Right => {
-                    self.sections[self.current_section_idx].right();
+                    if let Some(section) = self.sections.get_mut(self.current_section_idx) {
+                        section.right();
+                    }
                     ctx.render()?;
                 }
                 CommonAction::Left => {
-                    self.sections[self.current_section_idx].left();
+                    if let Some(section) = self.sections.get_mut(self.current_section_idx) {
+                        section.left();
+                    }
                     ctx.render()?;
                 }
                 CommonAction::Top => {
@@ -216,7 +224,9 @@ impl Modal for MenuModal<'_> {
                     self.destroy(ctx)?;
                 }
                 CommonAction::Confirm => {
-                    if self.sections[self.current_section_idx].confirm(ctx)? {
+                    if let Some(section) = self.sections.get_mut(self.current_section_idx)
+                        && section.confirm(ctx)?
+                    {
                         self.destroy(ctx)?;
                     }
                 }
@@ -249,6 +259,10 @@ impl Modal for MenuModal<'_> {
             }
             MouseEventKind::DoubleClick => {
                 if let Some(idx) = self.section_idx_at_position(event.into()) {
+                    if idx != self.current_section_idx {
+                        self.sections[self.current_section_idx].unselect(ctx);
+                    }
+                    self.current_section_idx = idx;
                     let close = self.sections[idx].double_click(event.into(), ctx)?;
                     if close {
                         self.destroy(ctx)?;

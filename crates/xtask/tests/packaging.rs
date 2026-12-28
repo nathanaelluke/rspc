@@ -219,7 +219,7 @@ fn the_cask_has_the_checksum_of_every_archive() -> Result<()> {
     artifacts(tmp.path(), "0.2.0")?;
     let cask = cask("0.2.0", tmp.path())?;
     assert!(cask.starts_with("cask \"rspc\" do\n  version \"0.2.0\"\n"));
-    assert!(!cask.contains("conflicts_with"));
+    assert!(cask.contains("  conflicts_with cask: \"rspc@beta\"\n"));
     assert!(!cask.contains("@x86_64") && !cask.contains("@aarch64"));
     assert!(cask.contains(
         "/nathanaelluke/rspc/releases/download/v0.2.0/rspc-#{version}-aarch64-apple-darwin.tar.gz"

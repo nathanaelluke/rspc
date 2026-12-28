@@ -79,7 +79,8 @@ pub fn push_song(reply: &mut String, entry: &Entry, position: Option<usize>) {
     }
     for (tag, value) in &track.tags {
         if !tag.is_empty() && !tag.contains(['\n', '\r', '\0', ':']) {
-            push_field(reply, &format!("{tag}: "), value);
+            reply.push_str(tag);
+            push_field(reply, ": ", value);
         }
     }
     if let Some(position) = position {

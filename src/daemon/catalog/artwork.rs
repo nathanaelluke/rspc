@@ -45,7 +45,11 @@ impl Catalog {
                 return Ok(Arc::new(cover));
             }
             let cover = Arc::new(self.download(url).await?);
-            self.save_cover(file, Arc::clone(&cover)).await?;
+            let catalog = Arc::clone(self);
+            let to_save = Arc::clone(&cover);
+            tokio::spawn(async move {
+                catalog.save_cover(file, to_save).await;
+            });
             Ok(cover)
         };
         self.covers
@@ -58,17 +62,25 @@ impl Catalog {
         let response = crate::spotify::http().get(url).send().await?;
         artwork_bytes(response.error_for_status()?).await
     }
-    async fn save_cover(&self, file: PathBuf, cover: Arc<Vec<u8>>) -> Result<()> {
+    async fn save_cover(&self, file: PathBuf, cover: Arc<Vec<u8>>) {
         let _writing = self.replies.writing.lock().await;
-        let save = move || -> Result<()> {
-            write_private_file_atomic(&file, cover.as_slice())?;
-            trim_disk(file.parent().unwrap(), MAX_DISK_BYTES, MAX_DISK_FILES)
-        };
-        if let Err(error) = tokio::task::spawn_blocking(save).await? {
-            log::debug!("could not save a cover: {error}");
+        let result =
+            tokio::task::spawn_blocking(move || write_private_file_atomic(&file, cover.as_slice()))
+                .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::debug!("could not save a cover: {error}"),
+            Err(error) => log::debug!("could not save a cover: {error}"),
         }
-        Ok(())
     }
+}
+
+pub(super) fn trim_cache(root: &Path) -> Result<()> {
+    let dir = root.join("artwork");
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    trim_disk(&dir, MAX_DISK_BYTES, MAX_DISK_FILES)
 }
 
 fn read_cached(path: &Path) -> Option<Vec<u8>> {
@@ -92,7 +104,11 @@ fn trim_disk(directory: &Path, max_bytes: u64, max_files: usize) -> Result<()> {
         if entry.path().extension().is_none_or(|ext| ext != "bin") {
             continue;
         }
-        let metadata = entry.metadata()?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         bytes += metadata.len();
         files.push((metadata.modified()?, metadata.len(), entry.path()));
     }
@@ -102,7 +118,11 @@ fn trim_disk(directory: &Path, max_bytes: u64, max_files: usize) -> Result<()> {
         if bytes <= max_bytes && count <= max_files {
             break;
         }
-        std::fs::remove_file(path)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         bytes -= size;
         count -= 1;
     }

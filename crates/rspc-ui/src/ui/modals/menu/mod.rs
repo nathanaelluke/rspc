@@ -44,7 +44,7 @@ pub mod modal;
 mod multi_action_section;
 mod rows;
 
-pub fn song_sort_modal<'a>(context: String, ctx: &Ctx) -> MenuModal<'a> {
+pub fn song_sort_modal<'a>(context: String, has_added_dates: bool, ctx: &Ctx) -> MenuModal<'a> {
     use crate::config::sort_mode::{SongSort, SongSortKey};
     let options = [
         (SongSortKey::Original, "Original order"),
@@ -59,9 +59,14 @@ pub fn song_sort_modal<'a>(context: String, ctx: &Ctx) -> MenuModal<'a> {
             for (by, label) in options {
                 let context = context.clone();
                 section.add_item(label, move |ctx| {
+                    if by == SongSortKey::Recent && !has_added_dates {
+                        status_warn!("Addition dates are unavailable for these songs");
+                        return Ok(());
+                    }
                     ctx.collection_sorts
                         .borrow_mut()
                         .set(&context, SongSort::new(by))?;
+                    status_info!("Songs sorted by {by}");
                     ctx.render()?;
                     Ok(())
                 });

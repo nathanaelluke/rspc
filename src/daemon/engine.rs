@@ -62,6 +62,7 @@ struct LocalAudio {
 pub(super) struct Saved {
     pub queue_path: PathBuf,
     queue_changed: AtomicBool,
+    options_changed: AtomicBool,
     options: parking_lot::Mutex<Options>,
 }
 
@@ -160,6 +161,7 @@ impl Engine {
                 dismissed: None,
                 shuffle: None,
                 skipping: false,
+                song_left: false,
                 volume_source: match options.volume {
                     Some(level) => VolumeSource::Restored {
                         level,
@@ -177,6 +179,7 @@ impl Engine {
             saved: Saved {
                 queue_path,
                 queue_changed: AtomicBool::new(false),
+                options_changed: AtomicBool::new(false),
                 options: parking_lot::Mutex::new(options),
             },
             spotify: Default::default(),
@@ -202,12 +205,16 @@ impl Engine {
     pub fn changed(&self, subsystems: impl IntoIterator<Item = Subsystem>) {
         self.events.send_modify(|changes| {
             for subsystem in subsystems {
+                if matches!(subsystem, Subsystem::Options | Subsystem::Mixer) {
+                    self.saved.options_changed.store(true, Ordering::Relaxed);
+                }
                 *changes.entry(subsystem).or_default() += 1;
             }
         });
     }
     pub fn mark_dirty(&self) {
         self.saved.queue_changed.store(true, Ordering::Relaxed);
+        self.saved.options_changed.store(true, Ordering::Relaxed);
     }
     pub async fn flush(&self) -> Result<()> {
         // The queue has to be saved even if this fails.
@@ -224,14 +231,21 @@ impl Engine {
             }
             result?;
         }
-        let options = self.player.lock().await.options();
-        if *self.saved.options.lock() != options {
-            let path = options::path(&self.saved.queue_path);
-            let latest = options.clone();
-            tokio::task::spawn_blocking(move || latest.save(&path))
-                .await
-                .context("the playback settings could not be saved")??;
-            *self.saved.options.lock() = options;
+        if self.saved.options_changed.swap(false, Ordering::Relaxed) {
+            let options = self.player.lock().await.options();
+            if *self.saved.options.lock() != options {
+                let path = options::path(&self.saved.queue_path);
+                let latest = options.clone();
+                let result = tokio::task::spawn_blocking(move || latest.save(&path))
+                    .await
+                    .context("the playback settings could not be saved")
+                    .and_then(|result| result);
+                if result.is_err() {
+                    self.saved.options_changed.store(true, Ordering::Relaxed);
+                }
+                result?;
+                *self.saved.options.lock() = options;
+            }
         }
         gx
     }
@@ -417,13 +431,13 @@ impl Engine {
                 }
             }
         }
-        let latest = self.playback().await;
         let mut p = self.player.lock().await;
         if p.backend() == backend
             && p.request() == request
             && p.queue.current == state.entry.as_ref().map(|entry| entry.id)
         {
-            p.set_position(latest.position_ms);
+            let position_ms = p.playback().position_ms;
+            p.set_position(position_ms);
             p.set_playing(!pause);
         }
         drop(p);
@@ -439,8 +453,12 @@ impl Engine {
     async fn stop_playing(&self) {
         let left = {
             let mut p = self.player.lock().await;
+            let already_left = p.song_left;
             let left = p.leave_song();
-            if let Some(at) = p.queue.cursor() {
+            if !already_left
+                && !p.is_stopped()
+                && let Some(at) = p.queue.cursor()
+            {
                 p.dismissed = p.queue.entries[at].track.uri.clone();
             }
             p.release(Phase::Stopped);
@@ -604,12 +622,18 @@ impl Engine {
             }
         };
         let mut p = self.player.lock().await;
-        p.set_volume(volume, Instant::now());
-        if let Err(error) = result {
-            p.error = error.to_string();
+        match result {
+            Ok(()) => {
+                p.set_volume(volume, Instant::now());
+                drop(p);
+                self.changed([Subsystem::Mixer]);
+            }
+            Err(error) => {
+                p.error = error.to_string();
+                drop(p);
+                self.changed([Subsystem::Mixer, Subsystem::Player]);
+            }
         }
-        drop(p);
-        self.changed([Subsystem::Mixer]);
     }
     pub async fn skip(&self, direction: Direction) -> Result<()> {
         let _control = self.control.lock().await;
@@ -686,9 +710,21 @@ impl Engine {
 
     pub async fn edit_queue<T>(&self, edit: impl FnOnce(&mut Queue) -> Result<T>) -> Result<T> {
         let _control = self.control.lock().await;
-        let (value, replaced, replacement, paused) = {
+        let (value, replaced, replacement, paused, left) = {
             let mut p = self.player.lock().await;
             let old = p.queue.current;
+            let old_playback = p.playback();
+            let old_uri = old_playback
+                .entry
+                .as_ref()
+                .and_then(|entry| entry.track.uri.clone());
+            let old_left = (!p.is_stopped() && !p.is_loading()).then(|| {
+                old_playback.entry.map(|entry| LeftSong {
+                    track: entry.track,
+                    position_ms: old_playback.position_ms,
+                    skipped: false,
+                })
+            });
             let value = edit(&mut p.queue)?;
             let selected = old != p.queue.current;
             if selected {
@@ -696,18 +732,25 @@ impl Engine {
             }
             // Editing a stopped queue must not start anything.
             let replaced = selected && !p.is_stopped();
-            let replacement = if replaced {
+            let paused = p.phase == Phase::Paused;
+            let (replacement, left) = if replaced {
                 let target = p.replacement();
                 p.queue.current = target
                     .as_ref()
                     .and_then(|target| target.index(&p.queue).ok())
                     .map(|index| p.queue.entries[index].id);
-                target
+                // Detach the deleted song before stop_playing/start so leave_song
+                // does not attribute its elapsed play time to the replacement,
+                // without altering `phase` (which preserves active shuffle state).
+                p.dismissed = old_uri;
+                p.song_left = true;
+                (target, old_left.flatten())
             } else {
-                None
+                (None, None)
             };
-            (value, replaced, replacement, p.phase == Phase::Paused)
+            (value, replaced, replacement, paused, left)
         };
+        self.record_listening(left);
         let transition = if replaced {
             match replacement {
                 Some(_) if paused => {

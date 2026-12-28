@@ -304,71 +304,104 @@ pub(super) const KNOWN_FIELDS: [&str; 16] = [
 
 pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
     let text = String::from_utf8_lossy(bytes);
-    let mut records: Vec<Vec<(&str, &str)>> = Vec::new();
+    let mut out = Vec::new();
+    let mut current: Option<TrackInfo> = None;
+    let mut has_title = false;
+    let mut has_duration = false;
+    let flush = |out: &mut Vec<TrackInfo>, current: &mut Option<TrackInfo>| {
+        if let Some(mut track) = current.take() {
+            if track.artists.is_empty()
+                && let Some(artist) = track.album_artists.first()
+            {
+                track.artists.push(artist.clone());
+            }
+            out.push(track);
+        }
+    };
     for line in text.lines() {
         let Some((k, v)) = line.split_once(": ") else {
             continue;
         };
-        if matches!(k, "file" | "directory" | "playlist") {
-            records.push(Vec::new());
+        if matches!(k, "directory" | "playlist") {
+            flush(&mut out, &mut current);
+            continue;
         }
-        if let Some(record) = records.last_mut() {
-            record.push((k, v));
+        if k == "file" {
+            flush(&mut out, &mut current);
+            has_title = false;
+            has_duration = false;
+            current = Some(TrackInfo {
+                uri: Some(format!("mpd:{v}")),
+                name: v.rsplit('/').next().unwrap_or(v).into(),
+                is_playable: true,
+                is_local: v.starts_with("file://") || !v.contains("://"),
+                ..TrackInfo::default()
+            });
+            continue;
+        }
+        let Some(track) = current.as_mut() else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("Title") {
+            if !has_title {
+                track.name = v.into();
+                has_title = true;
+            }
+        } else if k.eq_ignore_ascii_case("Artist") {
+            track.artists.push(v.into());
+        } else if k.eq_ignore_ascii_case("AlbumArtist") {
+            track.album_artists.push(v.into());
+        } else if k.eq_ignore_ascii_case("Album") {
+            if track.album.is_empty() {
+                track.album = v.into();
+            }
+        } else if k.eq_ignore_ascii_case("Genre") {
+            track.genres.push(v.into());
+        } else if k.eq_ignore_ascii_case("duration") {
+            if !has_duration
+                && let Ok(secs) = v.parse::<f64>()
+                && secs.is_finite()
+                && secs >= 0.0
+            {
+                track.duration_ms = (secs * 1000.0) as u64;
+                has_duration = true;
+            }
+        } else if k.eq_ignore_ascii_case("Time") {
+            if !has_duration
+                && track.duration_ms == 0
+                && let Ok(secs) = v.parse::<f64>()
+                && secs.is_finite()
+                && secs >= 0.0
+            {
+                track.duration_ms = (secs * 1000.0) as u64;
+            }
+        } else if k.eq_ignore_ascii_case("Track") {
+            if track.track_number == 0
+                && let Some(number) = v.split('/').next().and_then(|s| s.parse().ok())
+            {
+                track.track_number = number;
+            }
+        } else if k.eq_ignore_ascii_case("Disc") {
+            if track.disc_number == 0
+                && let Some(number) = v.split('/').next().and_then(|s| s.parse().ok())
+            {
+                track.disc_number = number;
+            }
+        } else if k.eq_ignore_ascii_case("Date") {
+            if track.release_date.is_none() {
+                track.release_date = Some(v.into());
+            }
+        } else if k.eq_ignore_ascii_case("Added") {
+            if track.added_at.is_none() {
+                track.added_at = v.parse().ok();
+            }
+        } else if !KNOWN_FIELDS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(k))
+        {
+            track.tags.push((k.into(), v.into()));
         }
     }
-    records
-        .into_iter()
-        .filter_map(|r| {
-            let values = |key: &'static str| {
-                r.iter()
-                    .filter(move |(k, _)| k.eq_ignore_ascii_case(key))
-                    .map(|(_, v)| *v)
-            };
-            let get = |key| values(key).next();
-            let all = |key| values(key).map(str::to_owned).collect::<Vec<_>>();
-            let file = get("file")?;
-            let mut artists = all("Artist");
-            if artists.is_empty() {
-                artists.extend(get("AlbumArtist").map(str::to_owned));
-            }
-            let duration = get("duration")
-                .or_else(|| get("Time"))
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .unwrap_or(0.0);
-            Some(TrackInfo {
-                uri: Some(format!("mpd:{file}")),
-                name: get("Title")
-                    .unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file))
-                    .into(),
-                artists,
-                album_artists: all("AlbumArtist"),
-                album: get("Album").unwrap_or_default().into(),
-                genres: all("Genre"),
-                duration_ms: (duration * 1000.0) as u64,
-                is_playable: true,
-                is_local: file.starts_with("file://") || !file.contains("://"),
-                track_number: get("Track")
-                    .and_then(|s| s.split('/').next())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0),
-                disc_number: get("Disc")
-                    .and_then(|s| s.split('/').next())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0),
-                release_date: get("Date").map(str::to_owned),
-                added_at: get("Added").and_then(|date| date.parse().ok()),
-                tags: r
-                    .iter()
-                    .filter(|(k, _)| {
-                        !KNOWN_FIELDS
-                            .iter()
-                            .any(|known| known.eq_ignore_ascii_case(k))
-                    })
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
-                ..TrackInfo::default()
-            })
-        })
-        .collect()
+    flush(&mut out, &mut current);
+    out
 }

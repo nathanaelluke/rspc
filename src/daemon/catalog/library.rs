@@ -35,10 +35,7 @@ impl Catalog {
     }
     pub(super) async fn saved_albums_by(self: &Arc<Self>, artist: &str) -> Result<Vec<Album>> {
         let mut albums = self.saved_albums().await?;
-        albums.retain(|album| {
-            let mut artists = album.artists.iter();
-            artists.any(|credit| credit.name.eq_ignore_ascii_case(artist))
-        });
+        albums.retain(|album| album.artists.iter().any(|credit| credit.name == artist));
         Ok(albums)
     }
     /// The artists that the user follows, by name.
@@ -52,8 +49,14 @@ impl Catalog {
     }
 
     pub async fn album_tracks(self: &Arc<Self>, id: &str) -> Result<Vec<TrackInfo>> {
-        let known = |album: &KnownAlbum| album.track_uris.clone();
-        let uris = self.views.albums.lock().await.get(id).map(known);
+        let known = |album: &mut KnownAlbum| album.track_uris.clone();
+        let uris = self
+            .views
+            .albums
+            .lock()
+            .await
+            .get(&id.to_owned())
+            .map(known);
         let uris = match uris {
             Some(uris) => uris,
             None => self.read(&AlbumById(id.to_owned())).await?.track_uris,
@@ -267,8 +270,14 @@ impl Catalog {
     }
     async fn album_name(self: &Arc<Self>, id: &str) -> Result<String> {
         check_id(id)?;
-        let known = |album: &KnownAlbum| album.name.clone();
-        let name = self.views.albums.lock().await.get(id).map(known);
+        let known = |album: &mut KnownAlbum| album.name.clone();
+        let name = self
+            .views
+            .albums
+            .lock()
+            .await
+            .get(&id.to_owned())
+            .map(known);
         match name {
             Some(name) => Ok(name),
             None => Ok(self.read(&AlbumById(id.to_owned())).await?.name),

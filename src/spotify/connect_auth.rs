@@ -149,8 +149,9 @@ pub(crate) async fn authorize(
     );
     let bytes = read_body(response, RESPONSE_LIMIT).await?;
     let reply: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let spotify_ok = reply["spotifyError"].is_null() || reply["spotifyError"].as_i64() == Some(0);
     ensure!(
-        reply["status"] == 101 && reply["spotifyError"].as_u64().unwrap_or(0) == 0,
+        reply["status"] == 101 && spotify_ok,
         "Soloist refused Connect authorization"
     );
     Ok(())

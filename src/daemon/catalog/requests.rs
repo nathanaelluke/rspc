@@ -69,7 +69,7 @@ pub(super) struct ForegroundRequest<'a>(Option<&'a Pace>);
 impl Drop for ForegroundRequest<'_> {
     fn drop(&mut self) {
         if let Some(pace) = self.0
-            && pace.foreground.fetch_sub(1, Ordering::Relaxed) == 1
+            && pace.foreground.fetch_sub(1, Ordering::AcqRel) == 1
         {
             pace.foreground_done.notify_waiters();
         }
@@ -81,7 +81,7 @@ impl Pace {
         if background::is_background() {
             return ForegroundRequest(None);
         }
-        self.foreground.fetch_add(1, Ordering::Relaxed);
+        self.foreground.fetch_add(1, Ordering::AcqRel);
         ForegroundRequest(Some(self))
     }
     pub(super) fn is_paused(&self) -> bool {
@@ -114,9 +114,11 @@ impl Pace {
     }
 
     async fn wait_for_foreground(&self) {
-        while self.foreground.load(Ordering::Relaxed) > 0 {
+        while self.foreground.load(Ordering::Acquire) > 0 {
             let notified = self.foreground_done.notified();
-            if self.foreground.load(Ordering::Relaxed) == 0 {
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.foreground.load(Ordering::Acquire) == 0 {
                 return;
             }
             notified.await;
@@ -137,7 +139,9 @@ impl Pace {
             );
             self.wait_for_foreground().await;
             let freed = self.slots_freed.notified();
-            if self.foreground.load(Ordering::Relaxed) > 0 {
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if self.foreground.load(Ordering::Acquire) > 0 {
                 continue;
             }
             // Acquire 2 permits and release 1 immediately so 1 slot always stays
@@ -151,7 +155,7 @@ impl Pace {
             let delay = {
                 let mut next = self.next_background.lock().await;
                 let now = Instant::now();
-                if self.foreground.load(Ordering::Relaxed) > 0 {
+                if self.foreground.load(Ordering::Acquire) > 0 {
                     drop(slot);
                     self.slots_freed.notify_waiters();
                     continue;
@@ -184,7 +188,9 @@ impl Pace {
         loop {
             self.wait_for_foreground().await;
             let freed = self.slots_freed.notified();
-            if self.foreground.load(Ordering::Relaxed) > 0 {
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if self.foreground.load(Ordering::Acquire) > 0 {
                 continue;
             }
             if self.slots.available_permits() >= 2 {
@@ -265,7 +271,9 @@ impl Catalog {
             .context("Spotify did not answer in time")?;
         self.pace.note(&result);
         let value = result?;
-        self.clear_notice();
+        if !background::is_background() {
+            self.clear_notice();
+        }
         self.keep_reply(generation, key, read, &value).await;
         Ok(value)
     }

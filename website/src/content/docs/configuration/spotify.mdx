@@ -71,12 +71,12 @@ spotify: (
 | Option | Default | Info |
 | --- | --- | --- |
 | `device_name` | `"rspc"` | The name of this computer in the device menu of other Spotify apps |
-| `audio_device` | `None` | Name or ID of the PipeWire output to play on. Without it, Soloist uses the default output. |
+| `audio_device` | `None` | Audio output device passed to Soloist (`-d`), such as a PipeWire node name/ID on Linux or a CoreAudio device name on macOS. Without it, Soloist uses the default output. |
 | `exclusive_output` | `false` | Ask for exclusive use of the audio output. Other programs may not be able to play sound while rspc does. |
 | `normalization` | `None` | `Quiet`, `Normal` or `Loud` to make all songs about equally loud, or `Off` |
 | `cache_size_mb` | `256` | How much music Soloist keeps on disk, at least `100`. `0` for no limit. |
 
-`wpctl status` lists your PipeWire outputs with their ID, and `pw-cli ls Node` has the names. An ID can change after a restart, a name does not.
+On Linux with PipeWire, `wpctl status` lists outputs with their ID and `pw-cli ls Node` shows their names (names stay stable across restarts; IDs can change). On macOS, use the CoreAudio output device name.
 
 Soloist remembers `normalization`. If you take it out of the config again, the last choice stays, so set it to `Off` to turn it off.
 

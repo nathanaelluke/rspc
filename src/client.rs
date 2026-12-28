@@ -47,18 +47,23 @@ async fn send(socket: &Path, command: &str) -> Result<Reply> {
     );
     write.write_all(format!("{command}\n").as_bytes()).await?;
     let mut reply = String::new();
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let limit = (MAX_REPLY - reply.len() + 1) as u64;
+        line.clear();
+        let limit = (MAX_REPLY - reply.len() + 4) as u64;
         let read = (&mut read).take(limit).read_line(&mut line).await?;
         ensure!(read > 0, "the rspc daemon closed the connection");
-        ensure!(
-            reply.len() + line.len() <= MAX_REPLY && line.ends_with('\n'),
-            "the reply of the rspc daemon is too long"
-        );
         if line == "OK\n" {
             return Ok(Reply(reply));
         }
+        ensure!(
+            line.ends_with('\n') || reply.len() + line.len() > MAX_REPLY,
+            "the rspc daemon closed the connection"
+        );
+        ensure!(
+            reply.len() + line.len() <= MAX_REPLY,
+            "the reply of the rspc daemon is too long"
+        );
         if let Some(error) = line.strip_prefix("ACK ") {
             // [code@index] {command} message
             let message = error.split_once("} ").map_or(error, |(_, message)| message);
@@ -70,8 +75,7 @@ async fn send(socket: &Path, command: &str) -> Result<Reply> {
 
 /// What the daemon says about itself, if one is running.
 pub async fn identity(socket: &Path) -> Option<Reply> {
-    let request = request(socket, "rspc_identity");
-    let reply = tokio::time::timeout(Duration::from_secs(1), request).await;
+    let reply = tokio::time::timeout(Duration::from_secs(1), send(socket, "rspc_identity")).await;
     reply
         .ok()?
         .ok()

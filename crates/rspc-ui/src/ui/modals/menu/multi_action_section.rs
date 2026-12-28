@@ -182,7 +182,8 @@ impl Section for MultiActionSection<'_> {
         }
     }
 
-    fn double_click(&mut self, _pos: Position, ctx: &Ctx) -> Result<bool> {
+    fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool> {
+        self.left_click(pos, ctx);
         self.confirm(ctx)
     }
 

@@ -3,6 +3,7 @@ use super::{
     TrackInfo,
     artist_albums::ArtistPage,
     artist_views::ArtistTracks,
+    bounded::Bounded,
     cache::{Cache, Limits},
 };
 use crate::spotify::reads::{Resource, SongList};
@@ -30,7 +31,7 @@ pub(super) struct KnownAlbum {
 }
 
 pub(super) struct Views {
-    pub(super) albums: Mutex<HashMap<String, KnownAlbum>>,
+    pub(super) albums: Mutex<Bounded<String, KnownAlbum>>,
     /// When the user added songs and albums, by URI.
     pub(super) added: Mutex<HashMap<String, DateTime<Utc>>>,
     pub(super) playlists: Cache<(), Names>,
@@ -58,7 +59,7 @@ impl Default for Views {
             fresh_for: FRESH_FOR,
         };
         Self {
-            albums: Default::default(),
+            albums: Mutex::new(Bounded::new(4_096, 200_000)),
             added: Default::default(),
             playlists: names(1),
             people: names(1),

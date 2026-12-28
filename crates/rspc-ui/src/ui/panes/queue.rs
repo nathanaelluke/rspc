@@ -50,7 +50,7 @@ use crate::{
                 open_save_modal, update_selected_liked_songs,
             },
         },
-        panes::{add_to_chosen_playlist, queue_header::QueueHeaderPane},
+        panes::queue_header::QueueHeaderPane,
         widgets::virtualized_table::VirtualizedTable,
     },
 };
@@ -93,6 +93,10 @@ impl QueuePane {
             areas: EnumMap::default(),
             should_center_cursor_on_current: ctx.config.center_current_song_on_change,
         }
+    }
+
+    pub fn owns_input_buffer(&self, id: crate::ui::input::BufferId) -> bool {
+        self.queue.filter_buffer_id == id
     }
 
     fn enqueue_items(&self, all: bool) -> Vec<Enqueue> {
@@ -169,12 +173,20 @@ impl QueuePane {
                 add_song_collection_actions(&mut section, ctx, move |_: &mut Client<'_>| {
                     Ok(selected)
                 });
-                if let Some(song) = self.queue.selected() {
-                    add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
+                let mut seen = HashSet::new();
+                for (_, song) in self.items(false) {
+                    if seen.insert(song.file.clone()) {
+                        add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
+                    }
                 }
-                let items = self.files(true);
-                section.add_item("Add queue to playlist", |ctx| {
-                    add_to_chosen_playlist(items, ctx);
+                let items: Vec<String> = self.files(true);
+                section.add_item("Add queue to playlist", move |ctx| {
+                    crate::ui::modals::menu::open_save_modal(
+                        move |_| Ok(items),
+                        None,
+                        crate::config::keys::actions::DuplicateStrategy::Ask,
+                        ctx,
+                    );
                     Ok(())
                 });
                 section.add_item("Save queue as playlist", move |ctx| {
@@ -199,11 +211,14 @@ impl QueuePane {
                 Some(section)
             })
             .list_section(ctx, |section| {
+                let remove_ids: Vec<u32> = self.items(false).map(|(_, song)| song.id).collect();
                 let section = section
                     .item("Remove", move |ctx| {
-                        if let Some(id) = selected_song_id {
+                        if !remove_ids.is_empty() {
                             ctx.command(move |client| {
-                                client.delete_id(id)?;
+                                for id in remove_ids {
+                                    client.delete_id(id)?;
+                                }
                                 Ok(())
                             });
                         }
@@ -409,7 +424,9 @@ impl Pane for QueuePane {
     fn on_event(&mut self, event: &mut UiEvent, is_visible: bool, ctx: &Ctx) -> Result<()> {
         match event {
             UiEvent::Database => {
-                self.queue.filter_active = false;
+                if !ctx.is_rspc() {
+                    self.queue.filter_active = false;
+                }
                 self.queue.unmark_all();
                 self.refresh_queue(ctx);
             }

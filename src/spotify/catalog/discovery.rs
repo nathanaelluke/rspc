@@ -5,7 +5,10 @@ use super::super::{
     protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
-use super::{collection, entities};
+use super::{
+    collection,
+    entities::{self, parse_entity},
+};
 use crate::model::TrackInfo;
 use librespot_metadata::{Album, Artist, Track};
 use librespot_protocol::extension_kind::ExtensionKind;
@@ -44,6 +47,9 @@ async fn extensions(
     uris: &[String],
     kinds: &[ExtensionKind],
 ) -> anyhow::Result<Vec<(ExtensionKind, String, Vec<u8>)>> {
+    if uris.is_empty() || kinds.is_empty() {
+        return Ok(Vec::new());
+    }
     let client = connection::current().await?;
     let reply = entities::request(&client, uris, kinds).await?;
     Ok(reply
@@ -58,8 +64,6 @@ async fn extensions(
         })
         .collect())
 }
-
-use super::entities::parse_entity;
 
 fn count(value: i64) -> Option<u64> {
     u64::try_from(value).ok().filter(|count| *count > 0)
@@ -119,10 +123,10 @@ fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
 pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Neighbors>> {
     let mut found: HashMap<String, Neighbors> = HashMap::new();
     for (kind, uri, data) in extensions(artists, &[ARTIST, RELATED]).await? {
-        let entry = found.entry(uri.clone()).or_default();
         match kind {
             ARTIST => {
                 if let Some(artist) = parse_entity::<Artist>(&uri, &data) {
+                    let entry = found.entry(uri).or_default();
                     if let Some(top) = artist.top_tracks.first() {
                         entry.top_tracks =
                             top.tracks.iter().filter_map(|t| t.to_uri().ok()).collect();
@@ -135,7 +139,12 @@ pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Nei
                     entry.name = artist.name;
                 }
             }
-            RELATED => entry.related = related(&data),
+            RELATED => {
+                let list = related(&data);
+                if !list.is_empty() {
+                    found.entry(uri).or_default().related = list;
+                }
+            }
             _ => {}
         }
     }
@@ -152,10 +161,18 @@ pub struct Audience {
 pub async fn audiences(artists: &[String]) -> anyhow::Result<HashMap<String, Audience>> {
     let mut found: HashMap<String, Audience> = HashMap::new();
     for (kind, uri, data) in extensions(artists, &[RELATED, REPUTATION]).await? {
-        let entry = found.entry(uri).or_default();
         match kind {
-            RELATED => entry.related = related(&data),
-            REPUTATION => entry.monthly_listeners = monthly_listeners(&data),
+            RELATED => {
+                let list = related(&data);
+                if !list.is_empty() {
+                    found.entry(uri).or_default().related = list;
+                }
+            }
+            REPUTATION => {
+                if let Some(listeners) = monthly_listeners(&data) {
+                    found.entry(uri).or_default().monthly_listeners = Some(listeners);
+                }
+            }
             _ => {}
         }
     }
@@ -196,6 +213,9 @@ pub async fn more_like(songs: &[String]) -> anyhow::Result<Vec<String>> {
         .iter()
         .filter_map(|uri| uri.strip_prefix("spotify:track:"))
         .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let client = connection::current().await?;
     let reply = request::read(|| client.more_like(&ids, BATCH)).await?;
     Ok(reply["recommendedTracks"]

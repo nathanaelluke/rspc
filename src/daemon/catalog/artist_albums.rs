@@ -61,13 +61,14 @@ impl Catalog {
     }
     pub(super) async fn keep_albums(&self, albums: Vec<Album>) {
         let mut known = self.views.albums.lock().await;
-        known.extend(albums.into_iter().map(|album| {
+        for album in albums {
+            let size = album.track_uris.len().max(1);
             let songs = KnownAlbum {
                 name: album.name,
                 track_uris: album.track_uris,
             };
-            (album.id, songs)
-        }));
+            known.insert(album.id, songs, size);
+        }
     }
 
     pub async fn artist_album_page(

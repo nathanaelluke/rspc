@@ -129,7 +129,8 @@ impl Section for ListSection {
         self.rows.click(position);
     }
 
-    fn double_click(&mut self, _pos: Position, ctx: &Ctx) -> Result<bool> {
+    fn double_click(&mut self, pos: Position, ctx: &Ctx) -> Result<bool> {
+        self.rows.click(pos);
         self.confirm(ctx)
     }
 

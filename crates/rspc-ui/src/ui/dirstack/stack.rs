@@ -40,6 +40,13 @@ where
         result
     }
 
+    pub fn filter_buffer_ids(&self) -> impl Iterator<Item = crate::ui::input::BufferId> + '_ {
+        self.dirs
+            .values()
+            .map(|dir| dir.filter_buffer_id)
+            .chain(std::iter::once(self.empty.filter_buffer_id))
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.dirs.len()

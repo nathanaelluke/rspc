@@ -145,6 +145,12 @@ struct Recovery {
     retried: Option<u32>,
 }
 
+struct ActiveOrder {
+    search: u64,
+    inputs: Inputs,
+    count: usize,
+}
+
 #[derive(Default)]
 struct State {
     config: GxSettings,
@@ -155,6 +161,8 @@ struct State {
     search: SearchState,
     recovery: Recovery,
     orders: Vec<Order>,
+    /// Order currently being filled by `Session::fill_order`.
+    active_order: Option<ActiveOrder>,
     /// Counts cleared queues. Songs chosen before the last one are discarded.
     clears: u64,
     /// A map is being built or a search runs.
@@ -168,12 +176,21 @@ struct State {
 impl State {
     /// The next search and its filters. Outstanding orders come first.
     fn next_search(&self) -> (u64, Inputs) {
+        if let Some(order) = &self.active_order
+            && order.search > self.search.finished
+        {
+            return (order.search, order.inputs.clone());
+        }
         let mut orders = self.orders.iter();
         let waiting = orders.find(|order| order.search > self.search.finished);
         waiting.map_or_else(
             || (self.search.requested, self.saved.inputs.clone()),
             |order| (order.search, order.inputs.clone()),
         )
+    }
+    fn waiting_count(&self) -> usize {
+        self.orders.iter().map(|order| order.count).sum::<usize>()
+            + self.active_order.as_ref().map_or(0, |order| order.count)
     }
     fn songs(&self, inputs: &Inputs) -> usize {
         criteria::songs(inputs, self.config.songs).0
@@ -208,6 +225,7 @@ pub struct Gx {
     /// Disabled in demo mode.
     files: Option<Files>,
     state: Mutex<State>,
+    plays_write: Arc<std::sync::Mutex<()>>,
     events: watch::Sender<HashMap<Subsystem, u64>>,
     /// Wakes the task that fills the queue.
     queue_wake: Notify,
@@ -259,6 +277,7 @@ impl Gx {
                 saved,
                 ..Default::default()
             }),
+            plays_write: Arc::new(std::sync::Mutex::new(())),
             events,
             queue_wake: Notify::new(),
             queue_passes: watch::Sender::new(0),
@@ -352,19 +371,32 @@ impl Gx {
             return;
         }
         let play = Play::new(track, ms, skipped);
-        let mut state = self.state();
-        state.recovery.failures = 0;
-        if !state.config.listening_history {
-            return;
-        }
-        state.map.plays += 1;
-        let result = match (&mut state.history, &self.files) {
-            (Some(history), _) => Arc::make_mut(history).add(play),
-            (None, Some(files)) => History::write(&files.plays, &play),
-            (None, None) => Ok(()),
+        let path = {
+            let mut state = self.state();
+            state.recovery.failures = 0;
+            if !state.config.listening_history {
+                return;
+            }
+            state.map.plays += 1;
+            if let Some(history) = &mut state.history {
+                Arc::make_mut(history).record_in_memory(play.clone());
+            }
+            self.files.as_ref().map(|files| files.plays.clone())
         };
-        if let Err(error) = result {
-            log::warn!("{error:#}");
+        let Some(path) = path else {
+            return;
+        };
+        let lock = Arc::clone(&self.plays_write);
+        let write = move || {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = History::write(&path, &play) {
+                log::warn!("{error:#}");
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(write);
+        } else {
+            write();
         }
     }
 
@@ -450,6 +482,7 @@ impl Gx {
         {
             let mut state = self.state();
             state.orders.clear();
+            state.active_order = None;
             state.clears += 1;
             state.out_of_songs = false;
             self.search_changed.notify_waiters();

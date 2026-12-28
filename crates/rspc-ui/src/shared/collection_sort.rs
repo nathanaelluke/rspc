@@ -1,8 +1,5 @@
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -63,7 +60,13 @@ impl CollectionSorts {
 
     pub fn set(&mut self, context: &str, sort: SongSort) -> Result<()> {
         if let Some(file) = &self.file {
-            self.entries = Self::read(file)?;
+            match Self::read(file) {
+                Ok(entries) => self.entries = entries,
+                Err(error) if error.is::<serde_json::Error>() => {
+                    log::warn!(error:?; "Replacing corrupt song sort preferences file");
+                }
+                Err(error) => return Err(error),
+            }
         }
         let entries = self.entries.entry(self.backend.clone()).or_default();
         if sort == SongSort::default() {
@@ -77,23 +80,9 @@ impl CollectionSorts {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let temporary = file.with_extension(format!("{}.tmp", rand::random::<u64>()));
-        let result = (|| -> Result<()> {
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            serde_json::to_writer(&mut writer, &self.entries)?;
-            writer.flush()?;
-            drop(writer);
-            std::fs::rename(&temporary, file)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.context("Could not save song sort preferences")
+        let bytes = serde_json::to_vec(&self.entries)?;
+        super::paths::write_private_file_atomic(file, &bytes)
+            .context("Could not save song sort preferences")
     }
 }
 

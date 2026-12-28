@@ -24,7 +24,17 @@ pub(super) struct Request {
     pub value: Value,
     pub expects_ack: bool,
     pub deadline: Instant,
-    pub done: oneshot::Sender<Result<()>>,
+    pub done: Option<oneshot::Sender<Result<()>>>,
+}
+impl Request {
+    fn finish(self, result: Result<()>) {
+        if let Some(done) = self.done {
+            let _ = done.send(result);
+        }
+    }
+    fn is_cancelled(&self) -> bool {
+        self.done.as_ref().is_some_and(oneshot::Sender::is_closed)
+    }
 }
 
 pub(super) fn command_value(command: &str, extra: Value) -> Value {
@@ -56,7 +66,6 @@ impl Connection {
         let mut check = tokio::time::interval(Duration::from_secs(1));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            self.pending.retain(|request| !request.done.is_closed());
             let deadline = self.pending.front().map(|request| request.deadline);
             let result = tokio::select! {
                 request = requests.recv() => match request {
@@ -79,9 +88,9 @@ impl Connection {
     }
 
     async fn forward(&mut self, request: Request) -> Result<(), Broken> {
-        if request.done.is_closed() || request.deadline <= Instant::now() {
+        if request.is_cancelled() || request.deadline <= Instant::now() {
             let error = anyhow!("Soloist was too busy to react");
-            let _ = request.done.send(Err(error));
+            request.finish(Err(error));
             return Ok(());
         }
         let sending = self.socket.send(frame(&request.value));
@@ -89,13 +98,13 @@ impl Connection {
             Ok(Ok(())) => {}
             _ => {
                 let reason = "Soloist does not take commands";
-                let _ = request.done.send(Err(anyhow!(reason)));
+                request.finish(Err(anyhow!(reason)));
                 return Err(reason);
             }
         }
         if !request.expects_ack {
             // Its answer is a snapshot instead of a result.
-            let _ = request.done.send(Ok(()));
+            request.finish(Ok(()));
         } else {
             self.pending.push_back(request);
         }
@@ -126,16 +135,14 @@ impl Connection {
                 let sent = |request: &Request| request.value["command"].as_str() == command;
                 let index = self.pending.iter().position(sent);
                 if let Some(request) = index.and_then(|index| self.pending.remove(index)) {
-                    let _ = request.done.send(Ok(()));
+                    request.finish(Ok(()));
                 }
                 Ok(())
             }
             Some("error") => {
                 let message = value["message"].as_str().unwrap_or("command failed");
                 match self.pending.pop_front() {
-                    Some(request) => {
-                        let _ = request.done.send(Err(anyhow!("Soloist: {message}")));
-                    }
+                    Some(request) => request.finish(Err(anyhow!("Soloist: {message}"))),
                     None => self.emit(AudioEvent::Error(message.into())),
                 }
                 Ok(())
@@ -153,7 +160,15 @@ impl Connection {
             });
         updates.into_iter().for_each(|update| self.emit(update));
         if let Some(volume) = replaced {
-            self.write("set_volume", json!({"volume":volume})).await?;
+            // Track set_volume in `pending` so its command_result/error is
+            // consumed instead of stealing or failing a caller's command.
+            let request = Request {
+                value: command_value("set_volume", json!({"volume": volume})),
+                expects_ack: true,
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                done: None,
+            };
+            self.forward(request).await?;
         }
         // These events can leave out what is playing.
         let signed_in = value["type"] == "auth_state" && value["logged_in"] == true;
@@ -191,7 +206,7 @@ impl Connection {
     /// false if Soloist is gone.
     async fn recover(&mut self, reason: Broken) -> bool {
         for request in self.pending.drain(..) {
-            let _ = request.done.send(Err(anyhow!("{reason}; try again")));
+            request.finish(Err(anyhow!("{reason}; try again")));
         }
         if let Some(socket) = reconnect(self.endpoint.as_deref()).await {
             self.socket = socket;

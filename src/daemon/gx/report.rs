@@ -105,7 +105,7 @@ impl Gx {
         let (galaxy, inputs) = {
             let state = self.state();
             let saved = &state.saved;
-            let waiting: usize = state.orders.iter().map(|order| order.count).sum();
+            let waiting = state.waiting_count();
             fields.add("gx_endless", u8::from(saved.endless));
             fields.add("gx_working", u8::from(state.working));
             fields.add("gx_searching", u8::from(state.search.running));

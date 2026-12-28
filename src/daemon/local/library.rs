@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc, watch};
 
+enum WirePayload<'a> {
+    Single(&'a str),
+    Batch(&'a [String]),
+}
+
 pub struct Library {
     pub(super) settings: parking_lot::Mutex<Settings>,
     pub(super) wire: Mutex<Option<Wire>>,
@@ -25,12 +30,21 @@ impl Library {
     pub fn new() -> Self {
         Self::with_settings(Settings::none())
     }
-    /// Use the MPD server from the config. Call this before the first request.
-    pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) {
-        *self.settings.lock() = Settings::discover(config, config_file);
+    /// Use the MPD server from the config. Returns whether the connection settings changed.
+    pub fn configure(&self, config: &MpdSettings, config_file: Option<&Path>) -> bool {
+        let next = Settings::discover(config, config_file);
+        let mut current = self.settings.lock();
+        let changed = current.address != next.address || current.password != next.password;
+        *current = next;
+        changed
     }
     pub fn settings(&self) -> Settings {
         self.settings.lock().clone()
+    }
+    /// Drop the cached MPD socket and library cache after MPD settings change.
+    pub async fn reset_connection(&self) {
+        self.wire.lock().await.take();
+        self.invalidate().await;
     }
     #[cfg(test)]
     pub fn set_address(&self, address: String) {
@@ -48,10 +62,9 @@ impl Library {
     }
     pub fn watch(self: &Arc<Self>, tx: mpsc::UnboundedSender<AudioUpdate>) {
         let weak = Arc::downgrade(self);
-        let settings = self.settings();
         let mut done = self.done.subscribe();
         tokio::spawn(async move {
-            loop {
+            while let Some(settings) = weak.upgrade().map(|library| library.settings()) {
                 let connection = tokio::select! {
                     _ = done.changed() => break,
                     connection = Wire::open(&settings) => connection,
@@ -115,35 +128,8 @@ impl Library {
     }
     /// Send a non-idempotent batch of commands in one MPD `command_list`.
     pub async fn write_batch(&self, commands: &[String]) -> Result<Vec<u8>> {
-        let mut slot = self.wire.lock().await;
-        if let Some(wire) = slot.as_mut()
-            && let Err(error) = wire.command("ping").await
-        {
-            slot.take();
-            if !disconnected(&error) {
-                return Err(error);
-            }
-        }
-        if slot.is_none() {
-            *slot = Some(
-                Wire::open(&self.settings())
-                    .await
-                    .context("MPD does not answer. Check mpd.address in rspc's config")?,
-            );
-        }
-        let wire = slot.as_mut().unwrap();
-        let result = wire.command_list(commands).await;
-        if let Err(error) = &result {
-            if !wire.synchronized {
-                slot.take();
-            }
-            if disconnected(error) {
-                return Err(anyhow::anyhow!(
-                    "the connection to MPD broke during the change. Check whether it was made before you try again: {error:#}"
-                ));
-            }
-        }
-        result
+        self.send_wire(WirePayload::Batch(commands), None, false)
+            .await
     }
     /// The volume MPD reports before rspc has taken over its output.
     pub async fn volume(&self) -> Option<u8> {
@@ -166,6 +152,15 @@ impl Library {
     pub(super) async fn request_inner(
         &self,
         command: &str,
+        binary_limit: Option<usize>,
+        read_only: bool,
+    ) -> Result<Vec<u8>> {
+        self.send_wire(WirePayload::Single(command), binary_limit, read_only)
+            .await
+    }
+    async fn send_wire(
+        &self,
+        payload: WirePayload<'_>,
         binary_limit: Option<usize>,
         read_only: bool,
     ) -> Result<Vec<u8>> {
@@ -194,7 +189,10 @@ impl Library {
                 if let Some(limit) = binary_limit {
                     wire.set_binary_limit(limit).await?;
                 }
-                wire.command(command).await
+                match payload {
+                    WirePayload::Single(command) => wire.command(command).await,
+                    WirePayload::Batch(commands) => wire.command_list(commands).await,
+                }
             }
             .await;
             if let Err(error) = &result {
@@ -223,8 +221,11 @@ impl Library {
         let result = async {
             wire.command(&format!("newpartition {partition}")).await?;
             wire.command(&format!("partition {partition}")).await?;
-            for path in paths {
-                wire.command(&format!("add {path}")).await?;
+            if paths.len() == 1 {
+                wire.command(&format!("add {}", paths[0])).await?;
+            } else if !paths.is_empty() {
+                let adds: Vec<_> = paths.iter().map(|path| format!("add {path}")).collect();
+                wire.command_list(&adds).await?;
             }
             match wire.command(&format!("save {name} replace")).await {
                 Err(error) if disconnected(&error) => Err(error.context(

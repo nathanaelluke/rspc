@@ -15,6 +15,9 @@ impl Catalog {
     /// Drop prepared views that are too old to be shown again.
     pub async fn trim_memory(&self) {
         self.views.artists.drop_outdated().await;
+        self.views.songs.drop_outdated().await;
+        self.views.artist_pages.drop_outdated().await;
+        self.views.tags.drop_outdated().await;
         self.tracks.lock().await.prune_unused();
     }
 
@@ -29,6 +32,7 @@ impl Catalog {
             let now = SystemTime::now();
             trim_pages(&root, now, MAX_BYTES)?;
             trim_accounts(&root, now)?;
+            super::artwork::trim_cache(&root)?;
             remove_old_format(&root)
         })
         .await;

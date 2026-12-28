@@ -45,6 +45,8 @@ pub struct InfoListModal {
     pending: Option<InfoRequest>,
     loading: bool,
     min_rows: usize,
+    items_revision: u64,
+    cached_layout: Option<(Rect, Option<u64>, u64, Rect)>,
 }
 
 #[derive(Debug)]
@@ -90,6 +92,8 @@ impl InfoListModal {
             pending: None,
             loading: false,
             min_rows: 0,
+            items_revision: 0,
+            cached_layout: None,
         }
     }
 
@@ -181,6 +185,14 @@ impl InfoListModal {
     }
 
     fn popup_area(&mut self, area: Rect, columns_per_row: Option<f64>) -> Rect {
+        let ratio_bits = columns_per_row.map(f64::to_bits);
+        if let Some((cached_area, cached_ratio, cached_rev, popup)) = self.cached_layout
+            && cached_area == area
+            && cached_ratio == ratio_bits
+            && cached_rev == self.items_revision
+        {
+            return popup;
+        }
         let (w, h) = self.size;
         let max_area = area.centered(constraint!(==w%), constraint!(==h%));
         let height_at = |modal: &mut Self, width| {
@@ -233,7 +245,9 @@ impl InfoListModal {
         {
             height = height.max(((f64::from(width) / ratio).ceil() as u16).min(max_area.height));
         }
-        area.centered(Constraint::Length(width), Constraint::Length(height))
+        let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
+        self.cached_layout = Some((area, ratio_bits, self.items_revision, popup));
+        popup
     }
 }
 
@@ -359,6 +373,7 @@ impl Modal for InfoListModal {
             && *modal == self.id
         {
             std::mem::swap(&mut self.items, items);
+            self.items_revision += 1;
             self.loading = false;
             self.scrolling_state = DirState::default();
             self.scrolling_state.select(Some(0), 0);
@@ -374,6 +389,7 @@ impl Modal for InfoListModal {
                 "Connection restored. Reopen selection info to retry.".into(),
             )]
             .into();
+            self.items_revision += 1;
             self.loading = false;
             ctx.render()?;
         }

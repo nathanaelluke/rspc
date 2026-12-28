@@ -801,6 +801,15 @@ impl<'a> Picker<'a> {
             })
             .collect();
         by_artist.resize(names.len(), 0);
+        let mut last_artists = [usize::MAX; ARTIST_GAP - 1];
+        for (slot, artist) in last_artists
+            .iter_mut()
+            .zip(self.request.artists.iter().rev())
+        {
+            if let Some(&index) = names.get(artist.as_str()) {
+                *slot = index;
+            }
+        }
         let size = self.request.count.min(candidates.len());
         Selection {
             criteria: self.request.criteria,
@@ -810,7 +819,7 @@ impl<'a> Picker<'a> {
             quotas: Quotas::new(self.request.criteria, memory, size),
             by_artist,
             artist_limit: 1 + (self.request.artists.len() + size) / SONGS_PER_REPEATED_ARTIST,
-            last_artists: [usize::MAX; ARTIST_GAP - 1],
+            last_artists,
             chosen: Vec::with_capacity(size),
         }
     }

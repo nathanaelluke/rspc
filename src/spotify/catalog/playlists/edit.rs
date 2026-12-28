@@ -195,6 +195,23 @@ async fn send(client: &Client, target: Target<'_>, changes: &wire::ListChanges) 
     Ok(())
 }
 pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
+    match &change {
+        PlaylistChange::Add { uris, position } => {
+            for uri in uris {
+                validate_uri(uri)?;
+            }
+            if uris.is_empty() && position.is_none() {
+                return Ok(());
+            }
+        }
+        PlaylistChange::Replace { uris } => {
+            for uri in uris {
+                validate_uri(uri)?;
+            }
+        }
+        PlaylistChange::Remove { entries } if entries.is_empty() => return Ok(()),
+        _ => {}
+    }
     let _edit = client.playlists.edits.lock().await;
     let target = Target::Playlist(id);
     let current = if matches!(

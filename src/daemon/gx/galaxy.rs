@@ -116,12 +116,13 @@ impl Store {
     }
     /// Monthly listeners of the song's best-known artist, or nothing if one is unknown.
     pub fn listeners(&self, track: &TrackInfo) -> Option<u64> {
-        let artists = track.artist_refs.iter();
-        let counts = artists.map(|artist| {
+        let mut best = None;
+        for artist in &track.artist_refs {
             let uri = format!("spotify:artist:{}", artist.id.as_ref()?);
-            self.listeners.get(&uri).copied().flatten()
-        });
-        counts.collect::<Option<Vec<u64>>>()?.into_iter().max()
+            let count = self.listeners.get(&uri).copied().flatten()?;
+            best = Some(best.map_or(count, |prev: u64| prev.max(count)));
+        }
+        best
     }
     pub fn add_list(&mut self, songs: Vec<String>) {
         self.lists.push_back(songs);

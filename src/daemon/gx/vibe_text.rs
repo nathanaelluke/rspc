@@ -166,8 +166,7 @@ pub fn without_fillers(term: &str) -> String {
 pub fn same_stem(a: &str, b: &str) -> bool {
     static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
     // The stem of "rainy" is "raini".
-    let stem = |word| STEMMER.stem(word).trim_end_matches('i').to_owned();
-    a == b || stem(a) == stem(b)
+    a == b || STEMMER.stem(a).trim_end_matches('i') == STEMMER.stem(b).trim_end_matches('i')
 }
 
 fn is_genre_or_mood(text: &str) -> bool {
@@ -294,9 +293,11 @@ impl VibeText {
         });
         cut = cut.or_else(|| {
             GENRE_EXCLUSIONS.iter().find_map(|word| {
-                let at = padded.find(&format!(" {word}"))?;
-                let rest = &padded[at + 1 + word.len()..];
-                is_genre_or_mood(rest).then(|| (at, rest.to_owned()))
+                let needle = format!(" {word}");
+                padded.rmatch_indices(&needle).find_map(|(at, _)| {
+                    let rest = &padded[at + needle.len()..];
+                    is_genre_or_mood(rest).then(|| (at, rest.to_owned()))
+                })
             })
         });
         let Some((at, rest)) = cut else {

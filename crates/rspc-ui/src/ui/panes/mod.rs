@@ -50,7 +50,7 @@ use crate::{
     ctx::Ctx,
     mpd::{
         commands::{Song, State, status::OnOffOneshot, volume::Bound},
-        mpd_client::{MpdClient, Tag},
+        mpd_client::Tag,
     },
     shared::{
         ext::{duration::DurationExt, num::NumExt, span::SpanExt},
@@ -61,7 +61,7 @@ use crate::{
     },
     ui::{
         input::InputResultEvent,
-        modals::{input_modal::InputModal, select_modal::SelectModal},
+        modals::input_modal::InputModal,
         panes::{empty::EmptyPane, queue_header::QueueHeaderPane},
         widgets::header::PropertyTemplates,
     },
@@ -380,33 +380,6 @@ fn create_playlist_from(files: Vec<String>, ctx: &Ctx) {
                 Ok(())
             })
     );
-}
-
-/// Lets the user pick the playlist that these songs are added to.
-fn add_to_chosen_playlist(files: Vec<String>, ctx: &Ctx) {
-    let names = |client: &mut crate::mpd::client::Client<'_>| {
-        let playlists = client.list_playlists()?;
-        Ok(playlists.into_iter().map(|p| p.name).collect::<Vec<_>>())
-    };
-    ctx.query_then(names, move |ctx, playlists| {
-        modal!(
-            ctx,
-            SelectModal::builder()
-                .ctx(ctx)
-                .options(playlists)
-                .confirm_label("Add")
-                .title("Select a playlist")
-                .on_confirm(move |ctx, selected, _idx| {
-                    ctx.command(move |client| {
-                        client.add_to_playlist_multiple(&selected, files)?;
-                        Ok(())
-                    });
-                    Ok(())
-                })
-                .build()
-        );
-        Ok(())
-    });
 }
 
 pub(crate) mod browser {

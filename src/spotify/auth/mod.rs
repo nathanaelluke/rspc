@@ -250,11 +250,14 @@ impl SoloistAuth {
             {
                 // Preserve an unexpected rotated grant privately for recovery;
                 // never rewrite the running player's credential store.
-                crate::paths::write_private_file_atomic(
-                    &self.data.with_file_name("soloist-refresh-recovery.json"),
-                    &body,
-                )
+                let recovery = self.data.with_file_name("soloist-refresh-recovery.json");
+                let saved = tokio::task::spawn_blocking(move || {
+                    crate::paths::write_private_file_atomic(&recovery, &body)
+                })
+                .await
                 .map_err(|_| ApiError::unreachable("Cannot save the renewed Spotify login"))?;
+                saved
+                    .map_err(|_| ApiError::unreachable("Cannot save the renewed Spotify login"))?;
                 return Err(ApiError::other(
                     "Soloist needs a new login; run rspc login --repair",
                 ));
@@ -353,18 +356,13 @@ impl SoloistAuth {
             .granted_token
             .as_ref()
             .ok_or_else(|| ApiError::other("Spotify did not grant a Soloist client token"))?;
-        if response.response_type != 1
-            || grant.token.is_empty()
-            || grant.refresh_after_seconds <= 30
-        {
+        let ttl = grant.refresh_after_seconds.min(grant.expires_after_seconds);
+        if response.response_type != 1 || grant.token.is_empty() || ttl <= 30 {
             return Err(ApiError::other(
                 "Unsupported Soloist client-token challenge",
             ));
         }
-        Ok(Grant::new(
-            grant.token.clone(),
-            u64::from(grant.refresh_after_seconds.min(grant.expires_after_seconds)),
-        ))
+        Ok(Grant::new(grant.token.clone(), u64::from(ttl)))
     }
 }
 

@@ -149,13 +149,17 @@ impl History {
     pub fn write(path: &Path, play: &Play) -> Result<()> {
         append(path, std::slice::from_ref(play))
     }
+    /// Record a play in memory without touching disk.
+    pub fn record_in_memory(&mut self, play: Play) {
+        self.songs.entry(play.key()).or_default().add(play);
+    }
     pub fn add(&mut self, play: Play) -> Result<()> {
         let written = match &self.path {
             Some(path) => Self::write(path, &play),
             None => Ok(()),
         };
         // Count the play even if it cannot be saved.
-        self.songs.entry(play.key()).or_default().add(play);
+        self.record_in_memory(play);
         written
     }
 }

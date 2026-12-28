@@ -375,7 +375,7 @@ impl<'ui> Ui<'ui> {
                         ..
                     }) => {
                         log::debug!(command:?; "Running a bound command");
-                        ctx.work_sender.send(WorkRequest::Command(command))?;
+                        dispatch_ui_command(command, ctx);
                     }
                     Ok(_) => status_error!("Not a command: {command}"),
                     Err(err) => status_error!(err:?; "Not a command: {command}"),
@@ -386,69 +386,12 @@ impl<'ui> Ui<'ui> {
                             .title("Execute a command")
                             .on_confirm(|ctx, value| match Args::parse_cli_line(value) {
                                 Ok(Args {
-                                    command:
-                                        Some(Command::SearchYt {
-                                            query,
-                                            provider,
-                                            interactive,
-                                            limit,
-                                            position,
-                                        }),
-                                    ..
-                                }) => {
-                                    let kind: YtDlpHost = provider.into();
-
-                                    let info_msg = format!("Searching '{query}' on {kind}");
-                                    let send_result = ctx.work_sender.send(WorkRequest::SearchYt {
-                                        query,
-                                        kind,
-                                        limit,
-                                        interactive,
-                                        position,
-                                    });
-
-                                    match send_result {
-                                        Ok(()) => {
-                                            status_info!("{info_msg}");
-                                        }
-                                        Err(err) => {
-                                            log::error!("Failed to send SearchYt work: {err}");
-                                        }
-                                    }
-
-                                    Ok(())
-                                }
-
-                                Ok(Args {
-                                    command: Some(Command::AddYt { url, position }),
-                                    ..
-                                }) => {
-                                    let send_result =
-                                        ctx.ytdlp_manager.download_url(&url, position);
-                                    match send_result {
-                                        Ok(()) => {
-                                            if ctx.config.auto_open_downloads {
-                                                modal!(ctx, DownloadsModal::new(ctx));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            status_error!(err:?; "Failed to queue yt-dlp download");
-                                        }
-                                    }
-                                    Ok(())
-                                }
-
-                                Ok(Args {
                                     command: Some(cmd), ..
                                 }) => {
-                                    if ctx.work_sender.send(WorkRequest::Command(cmd)).is_err() {
-                                        log::error!("Failed to send command");
-                                    }
+                                    dispatch_ui_command(cmd, ctx);
                                     Ok(())
                                 }
-
                                 Ok(_) => Ok(()),
-
                                 Err(err) => {
                                     status_error!(err:?; "Not a command: {value}");
                                     Ok(())
@@ -986,9 +929,9 @@ impl<'ui> Ui<'ui> {
                 ctx.liked_song_uris.borrow_mut().take();
                 let rspc = ctx.is_rspc();
                 ctx.input.retain_buffers(|id| {
-                    (rspc
-                        && (self.panes.search.owns_input_buffer(id)
-                            || self.panes.gx.owns_input_buffer(id)))
+                    self.panes.search.owns_input_buffer(id)
+                        || self.panes.gx.owns_input_buffer(id)
+                        || (rspc && self.panes.queue.owns_input_buffer(id))
                         || self.modals.iter().any(|modal| modal.owns_input_buffer(id))
                 });
                 if !rspc {
@@ -1332,6 +1275,44 @@ impl Config {
                 .end_style(scrollbar.ends_style)
                 .thumb_style(scrollbar.thumb_style),
         )
+    }
+}
+
+fn dispatch_ui_command(command: Command, ctx: &Ctx) {
+    match command {
+        Command::SearchYt {
+            query,
+            provider,
+            interactive,
+            limit,
+            position,
+        } => {
+            let kind: YtDlpHost = provider.into();
+            let info_msg = format!("Searching '{query}' on {kind}");
+            match ctx.work_sender.send(WorkRequest::SearchYt {
+                query,
+                kind,
+                limit,
+                interactive,
+                position,
+            }) {
+                Ok(()) => status_info!("{info_msg}"),
+                Err(err) => log::error!("Failed to send SearchYt work: {err}"),
+            }
+        }
+        Command::AddYt { url, position } => match ctx.ytdlp_manager.download_url(&url, position) {
+            Ok(()) => {
+                if ctx.config.auto_open_downloads {
+                    modal!(ctx, DownloadsModal::new(ctx));
+                }
+            }
+            Err(err) => status_error!(err:?; "Failed to queue yt-dlp download"),
+        },
+        cmd => {
+            if ctx.work_sender.send(WorkRequest::Command(cmd)).is_err() {
+                log::error!("Failed to send command");
+            }
+        }
     }
 }
 

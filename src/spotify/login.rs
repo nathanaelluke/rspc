@@ -24,11 +24,19 @@ pub fn audio_available() -> bool {
     super::auth::available()
 }
 pub fn catalog_available() -> Result<bool> {
+    if !cache_path().join("credentials.json").is_file() {
+        return Ok(false);
+    }
     Ok(cache()?.credentials().is_some())
 }
 pub(crate) fn cached_account() -> Option<String> {
     let paired = super::auth::cached_username().ok()?;
-    match cache().ok()?.credentials() {
+    let credentials = cache_path()
+        .join("credentials.json")
+        .is_file()
+        .then(|| cache().ok()?.credentials())
+        .flatten();
+    match credentials {
         Some(credentials) => {
             let username = credentials.username?;
             paired

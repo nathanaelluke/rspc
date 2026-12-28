@@ -23,7 +23,10 @@ const EARLIER_DEFAULTS: [&str; 4] = [
 pub fn install(config: &Path, themes: &Path, state: &Path) -> Result<()> {
     write_if_absent(&themes.join("default.ron"), THEME)?;
     let installed = state.join(INSTALLED);
-    write_if_absent(config, CONFIG)?;
+    if write_if_absent(config, CONFIG)? {
+        let _ = write_private_file_atomic(&installed, sha256(CONFIG.as_bytes()).as_bytes());
+        return Ok(());
+    }
     if let Err(error) = update(config, CONFIG, &installed) {
         eprintln!("Cannot update {}: {error:#}", config.display());
     }
@@ -31,13 +34,16 @@ pub fn install(config: &Path, themes: &Path, state: &Path) -> Result<()> {
 }
 
 /// A file that could not be written completely must not stay behind, because it
-/// would count as the user's own from then on.
-fn write_if_absent(path: &Path, content: &str) -> Result<()> {
+/// would count as the user's own from then on. Returns whether the file was
+/// newly created.
+fn write_if_absent(path: &Path, content: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_private_file_atomic(path, content.as_bytes())
+            write_private_file_atomic(path, content.as_bytes())?;
+            Ok(true)
         }
-        found => Ok(found.map(|_| ())?),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -49,10 +55,10 @@ fn update(config: &Path, content: &str, installed: &Path) -> Result<()> {
         return Ok(());
     }
     let old = fs::read(config)?;
-    let hash = sha256(&old);
+    let old_hash = sha256(&old);
     let last = fs::read_to_string(installed).unwrap_or_default();
-    let is_default = last == hash || EARLIER_DEFAULTS.contains(&hash.as_str());
-    if old != content.as_bytes() {
+    let is_default = last == old_hash || EARLIER_DEFAULTS.contains(&old_hash.as_str());
+    let current_hash = if old != content.as_bytes() {
         if !is_default {
             return Ok(());
         }
@@ -60,10 +66,12 @@ fn update(config: &Path, content: &str, installed: &Path) -> Result<()> {
         backup.push(".old");
         write_private_file_atomic(Path::new(&backup), &old)?;
         write_private_file_atomic(config, content.as_bytes())?;
-    }
-    let hash = sha256(content.as_bytes());
-    if last != hash {
-        write_private_file_atomic(installed, hash.as_bytes())?;
+        sha256(content.as_bytes())
+    } else {
+        old_hash
+    };
+    if last != current_hash {
+        write_private_file_atomic(installed, current_hash.as_bytes())?;
     }
     Ok(())
 }

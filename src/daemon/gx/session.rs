@@ -85,7 +85,7 @@ impl<'a> Session<'a> {
         {
             let mut state = self.gx.state();
             let count = count.unwrap_or_else(|| state.songs(&state.saved.inputs));
-            let waiting: usize = state.orders.iter().map(|order| order.count).sum();
+            let waiting = state.waiting_count();
             let count = count.min(most.saturating_sub(waiting));
             if count > 0 {
                 let (inputs, search) = (state.saved.inputs.clone(), state.search.requested);
@@ -156,17 +156,19 @@ impl<'a> Session<'a> {
             (id, old)
         };
         let result = self.engine.start(PlayTarget::Id(id), 0).await;
+        let gone = if result.is_ok() { old } else { Some(id) };
         {
             let mut player = self.engine.player.lock().await;
             let queue = &mut player.queue;
-            // If the song could not be started, leave the current one alone.
-            let gone = if queue.current == Some(id) {
-                old
-            } else {
-                Some(id)
-            };
+            // If the new song could not be started, restore the previous selection.
+            if result.is_err() && queue.current == Some(id) {
+                queue.current = old;
+            }
             queue.entries.retain(|entry| Some(entry.id) != gone);
             queue.changed();
+        }
+        if let Some(gone) = gone {
+            self.gx.state().saved.planned.retain(|song| song.id != gone);
         }
         self.gx.save();
         self.engine.queue_changed().await;
@@ -287,6 +289,11 @@ impl<'a> Session<'a> {
         }
         let mut order = state.orders.remove(0);
         order.picked_from = Some(state.map.built);
+        state.active_order = Some(super::ActiveOrder {
+            search: order.search,
+            inputs: order.inputs.clone(),
+            count: order.count,
+        });
         Some(ReadyOrder {
             order,
             available,
@@ -312,6 +319,7 @@ impl<'a> Session<'a> {
         let _control = self.engine.control.lock().await;
         let mut ids = Vec::new();
         if self.gx.state().clears != clears {
+            self.gx.state().active_order = None;
             return ids;
         }
         for batch in batches {
@@ -320,6 +328,7 @@ impl<'a> Session<'a> {
             match self.append(batch, false).await {
                 Ok(more) => ids.extend(more),
                 Err(error) => {
+                    self.gx.state().active_order = None;
                     self.gx.set_problem(&format!("{error:#}"));
                     return ids;
                 }
@@ -328,9 +337,12 @@ impl<'a> Session<'a> {
         if more_to_come {
             order.count -= chosen;
             order.search_helped |= chosen > 0;
-            self.gx.state().orders.insert(0, order);
+            let mut state = self.gx.state();
+            state.active_order = None;
+            state.orders.insert(0, order);
             return ids;
         }
+        self.gx.state().active_order = None;
         // Ignore searches for other criteria.
         self.gx.search_changed.notify_waiters();
         self.search_if_few_left(galaxy, &criteria);

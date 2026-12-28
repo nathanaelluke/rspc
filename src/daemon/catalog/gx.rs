@@ -60,31 +60,42 @@ fn unwrap_or_log<T: Default>(part: &str, result: Result<T>) -> T {
 impl Catalog {
     /// Read Spotify's personal playlists, which also cover other devices.
     async fn played(self: &Arc<Self>) -> Vec<(TrackInfo, Played)> {
+        use futures::StreamExt as _;
         let this_year = chrono::Datelike::year(&chrono::Utc::now());
         // One search returns the playlists of the neighboring years too.
         let years = (FIRST_YEAR..=this_year).rev().step_by(2);
         let titles = years.map(|year| format!("Your Top Songs {year}"));
         let titles = titles.chain(["On Repeat".into(), "Repeat Rewind".into()]);
-        let searches = titles.map(|text| async move {
-            let search = Search {
-                text,
-                kind: SearchFor::Playlists,
-                limit: 10,
-            };
-            unwrap_or_log("top songs", self.read(&search).await).playlists
-        });
-        let playlists = futures::future::join_all(searches).await.concat();
+        let playlists = futures::stream::iter(titles)
+            .map(|text| async move {
+                let search = Search {
+                    text,
+                    kind: SearchFor::Playlists,
+                    limit: 10,
+                };
+                unwrap_or_log("top songs", self.read(&search).await).playlists
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await
+            .concat();
         // Titles are not unique, so check that Spotify owns the playlist.
         let personal = playlists.into_iter().filter(|list| list.owner == "spotify");
         let found: HashMap<_, _> = personal
             .filter_map(|list| Some((list.id, Played::read(&list.name, this_year)?)))
             .collect();
-        let lists = found.into_iter().map(|(id, played)| async move {
-            let tracks = unwrap_or_log("top songs", self.songs(&SongList::Playlist(id)).await);
-            let songs = tracks.iter().map(|track| (track.clone(), played));
-            songs.collect::<Vec<_>>()
-        });
-        let mut songs = futures::future::join_all(lists).await.concat();
+        let mut songs = futures::stream::iter(found)
+            .map(|(id, played)| async move {
+                let tracks = unwrap_or_log("top songs", self.songs(&SongList::Playlist(id)).await);
+                tracks
+                    .iter()
+                    .map(|track| (track.clone(), played))
+                    .collect::<Vec<_>>()
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await
+            .concat();
         songs.retain(|(track, _)| !track.name.is_empty());
         songs
     }
@@ -92,6 +103,10 @@ impl Catalog {
     /// Load the library. Missing sections are logged; an entirely empty result is an
     /// error.
     pub async fn gx_library(self: &Arc<Self>) -> Result<GxLibrary> {
+        super::background::run_unbounded(self.gx_library_inner()).await
+    }
+
+    async fn gx_library_inner(self: &Arc<Self>) -> Result<GxLibrary> {
         let mut library = GxLibrary::default();
         let albums = async { self.songs_on(self.saved_albums().await?).await };
         let (liked, albums, recent, local, playlists, played) = tokio::join!(

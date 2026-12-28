@@ -31,7 +31,7 @@ Usage: rspc [OPTIONS] [-- <FRONTEND_ARGS>...] [COMMAND]
 | --- | --- |
 | `daemon` | Run the daemon in the foreground, for example from systemd |
 | `status` | Print what is playing. Does not start the daemon. |
-| `doctor` | Print the state of Spotify, MPD and the audio output, and any errors |
+| `doctor [--raw]` | Print the state of Spotify, MPD and the audio output, and any errors (`--raw` prints unformatted `key: value` fields) |
 | `pair` | [Pair](/rspc/spotify-setup/#pairing-over-spotify-connect) with a Spotify app over Spotify Connect |
 | `stop` | Stop the daemon and the music |
 | `history <PATH>` | Import your listening history from Spotify into GX, from a `.zip` or a folder |

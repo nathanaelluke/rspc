@@ -78,7 +78,21 @@ pub struct Client {
 #[derive(Default)]
 struct Fallback {
     session: Option<Session>,
+    /// Next time to re-probe catalog fallback credentials (after failure or absence).
     retry_at: Option<Instant>,
+    /// Whether `retry_at` represents a transient connection error (vs no credentials).
+    failed: bool,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Authentication::Catalog(session) = &self.auth {
+            session.shutdown();
+        }
+        if let Some(session) = self.fallback.get_mut().session.take() {
+            session.shutdown();
+        }
+    }
 }
 
 impl Client {
@@ -416,16 +430,26 @@ impl Client {
             return Ok(Some(session.clone()));
         }
         if cache.retry_at.is_some_and(|at| Instant::now() < at) {
-            return Err(ApiError::unreachable(
-                "The login for the library could not connect",
-            ));
+            return if cache.failed {
+                Err(ApiError::unreachable(
+                    "The login for the library could not connect",
+                ))
+            } else {
+                Ok(None)
+            };
         }
+        cache.failed = true;
         cache.retry_at = Some(Instant::now() + Duration::from_secs(30));
         let session = super::connection::catalog_fallback(&self.username())
             .await
             .map_err(|_| ApiError::unreachable("The login for the library could not connect"))?;
-        cache.retry_at = None;
-        cache.session = session;
+        cache.failed = false;
+        cache.retry_at = session
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(30));
+        if let Some(old) = std::mem::replace(&mut cache.session, session) {
+            old.shutdown();
+        }
         Ok(cache.session.clone())
     }
 
@@ -582,13 +606,16 @@ pub(super) async fn read_body(
 }
 
 pub(super) fn retry_after(header: &str) -> Option<Duration> {
+    let header = header.trim();
     if let Ok(seconds) = header.parse() {
         return Some(Duration::from_secs(seconds));
     }
     let deadline = chrono::DateTime::parse_from_rfc2822(header).ok()?;
-    (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
-        .to_std()
-        .ok()
+    Some(
+        (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 #[cfg(test)]

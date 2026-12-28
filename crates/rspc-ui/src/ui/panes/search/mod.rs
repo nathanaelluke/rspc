@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Padding},
 };
 
-use super::{Pane, add_to_chosen_playlist, create_playlist_from};
+use super::{Pane, create_playlist_from};
 use crate::{
     MpdQueryResult,
     config::{
@@ -923,9 +923,14 @@ impl SearchPane {
                         Ok(())
                     });
 
-                    let song_files = self.files(true);
+                    let song_files: Vec<String> = self.files(true);
                     section.add_item("Add all to playlist", move |ctx| {
-                        add_to_chosen_playlist(song_files, ctx);
+                        crate::ui::modals::menu::open_save_modal(
+                            move |_| Ok(song_files),
+                            None,
+                            crate::config::keys::actions::DuplicateStrategy::Ask,
+                            ctx,
+                        );
                         Ok(())
                     });
                 }
@@ -942,8 +947,11 @@ impl SearchPane {
                 add_song_collection_actions(&mut section, ctx, move |_: &mut Client<'_>| {
                     Ok(song_files)
                 });
-                if let Some(song) = self.songs_dir.selected() {
-                    add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
+                let mut seen = std::collections::HashSet::new();
+                for (_, song) in self.items(false) {
+                    if seen.insert(song.file.clone()) {
+                        add_saved_library_actions(&mut section, ctx, "track", song.file.clone());
+                    }
                 }
                 Some(section)
             })

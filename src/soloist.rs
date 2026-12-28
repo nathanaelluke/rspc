@@ -56,7 +56,7 @@ impl Shared {
         result
     }
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
         self.changed.notify_waiters();
     }
     /// Wait until the state meets the condition. Returns false if it does not
@@ -65,10 +65,12 @@ impl Shared {
         tokio::time::timeout(limit, async {
             loop {
                 let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 if done(&self.state.lock()) {
                     return true;
                 }
-                if self.closed.load(Ordering::Relaxed) {
+                if self.closed.load(Ordering::Acquire) {
                     return false;
                 }
                 changed.await;
@@ -206,6 +208,7 @@ pub(crate) fn api_key() -> Result<Zeroizing<String>> {
         !trimmed.is_empty(),
         "Soloist API key is empty; run rspc login to add it"
     );
+    check_api_key(trimmed)?;
     Ok(Zeroizing::new(trimmed.to_owned()))
 }
 /// Convert the config options to command line arguments.
@@ -230,14 +233,23 @@ fn arguments(options: &PlayerSettings) -> Vec<String> {
     list
 }
 fn read_key(path: &Path) -> Result<Zeroizing<String>> {
-    match std::fs::read_to_string(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let bytes = match crate::paths::read_private_file(path, 8192) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
             bail!("Soloist API key missing; run rspc login to add it")
         }
-        Ok(key) => Ok(Zeroizing::new(key)),
-        Err(error) => Err(error)
-            .with_context(|| format!("Cannot read the Soloist API key in {}", path.display())),
-    }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Cannot read the Soloist API key in {}", path.display()));
+        }
+    };
+    let key = String::from_utf8(bytes.to_vec())
+        .with_context(|| format!("Cannot read the Soloist API key in {}", path.display()))?;
+    Ok(Zeroizing::new(key))
 }
 /// Reject text that cannot be a key. Spotify checks the key itself at login.
 pub(crate) fn check_api_key(key: &str) -> Result<()> {
@@ -423,6 +435,8 @@ impl Soloist {
         Self::from_socket(1, socket, None, None, tx)
     }
     pub async fn shutdown(&self) {
+        self.shared.close();
+        self.events.abort();
         let child = self.child.lock().take();
         if let Some(mut child) = child
             && let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok())
@@ -438,10 +452,9 @@ impl Soloist {
                 let _ = child.wait().await;
             }
         }
-        self.events.abort();
     }
     pub fn invalid(&self) -> bool {
-        self.shared.closed.load(Ordering::Relaxed)
+        self.shared.closed.load(Ordering::Acquire)
     }
     pub fn logged_in(&self) -> bool {
         self.shared.state.lock().logged_in
@@ -471,7 +484,7 @@ impl Soloist {
             value,
             expects_ack: command != "get_state",
             deadline,
-            done,
+            done: Some(done),
         };
         tokio::time::timeout_at(deadline.into(), async {
             self.tx
@@ -488,31 +501,43 @@ impl Soloist {
             let state = self.shared.state.lock();
             (state.request.id, state.playback.duration, state.active)
         };
-        if !active {
-            self.send("activate", json!({})).await?;
-        }
-        if !self.configured.swap(true, Ordering::Relaxed) {
-            let result = async {
-                self.send("set_shuffle", json!({"enabled":false})).await?;
-                self.send("set_repeat_context", json!({"enabled":false}))
-                    .await?;
-                self.send("set_repeat_track", json!({"enabled":false}))
-                    .await
-            }
-            .await;
-            if let Err(error) = result {
-                self.configured.store(false, Ordering::Relaxed);
-                return Err(error);
-            }
-        }
-        if let Some(volume) = volume
-            && (!active || self.shared.state.lock().volume.current != Some(volume))
-        {
-            self.volume(volume).await?;
+        let setup = async {
             if !active {
-                self.shared.state.lock().volume.start =
-                    Some((volume, Instant::now() + VOLUME_REPLACED));
+                self.send("activate", json!({})).await?;
             }
+            if !self.configured.swap(true, Ordering::Relaxed) {
+                let result = async {
+                    self.send("set_shuffle", json!({"enabled":false})).await?;
+                    self.send("set_repeat_context", json!({"enabled":false}))
+                        .await?;
+                    self.send("set_repeat_track", json!({"enabled":false}))
+                        .await
+                }
+                .await;
+                if let Err(error) = result {
+                    self.configured.store(false, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            if let Some(volume) = volume
+                && (!active || self.shared.state.lock().volume.current != Some(volume))
+            {
+                self.volume(volume).await?;
+                if !active {
+                    self.shared.state.lock().volume.start =
+                        Some((volume, Instant::now() + VOLUME_REPLACED));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = setup {
+            self.shared.update(|state| {
+                if state.request.id == request && state.request.phase == state::Phase::Reserved {
+                    state.stop();
+                }
+            });
+            return Err(error);
         }
         let (arrived, ahead, playing) = self.shared.update(|state| {
             state.begin_request(uri, request, duration);

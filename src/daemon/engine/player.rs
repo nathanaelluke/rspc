@@ -70,6 +70,8 @@ pub struct Player {
     pub(super) volume_source: VolumeSource,
     /// The user asked for the next song.
     pub(super) skipping: bool,
+    /// Set when the active song was already detached and recorded (e.g. deleted from the queue).
+    pub(super) song_left: bool,
 }
 /// Who chose the song that plays.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,7 +253,7 @@ impl Player {
     /// The current song, before another one replaces it.
     pub(super) fn leave_song(&mut self) -> Option<LeftSong> {
         let skipped = std::mem::take(&mut self.skipping);
-        if self.is_stopped() || self.is_loading() {
+        if std::mem::take(&mut self.song_left) || self.is_stopped() || self.is_loading() {
             return None;
         }
         let playback = self.playback();

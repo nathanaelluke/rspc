@@ -90,6 +90,12 @@ enum Outcome {
     Replaced,
 }
 
+enum UpdateOutcome {
+    Idle,
+    Built,
+    Replaced,
+}
+
 pub(super) struct Mapper<'a> {
     gx: &'a Gx,
     catalog: &'a Arc<Catalog>,
@@ -110,18 +116,22 @@ impl<'a> Mapper<'a> {
         let criteria = Gx::criteria(&inputs);
         let result = Box::pin(self.prepare(&criteria, search)).await;
         let galaxy = self.gx.state().map.galaxy.clone();
-        let no_match = galaxy.filter(|_| result.is_ok()).and_then(|galaxy| {
-            busy(|| {
-                let filter = picker::Filter::new(&galaxy, &criteria);
-                filter.unknown(&galaxy).map(str::to_owned)
-            })
-        });
+        let no_match = galaxy
+            .filter(|_| matches!(result, Ok(UpdateOutcome::Built)))
+            .and_then(|galaxy| {
+                busy(|| {
+                    let filter = picker::Filter::new(&galaxy, &criteria);
+                    filter.unknown(&galaxy).map(str::to_owned)
+                })
+            });
         {
             let mut state = self.gx.state();
             state.working = false;
             state.search.running = false;
             state.search.finished = search;
-            state.search.no_match = no_match.map(|term| (inputs, term));
+            if !matches!(result, Ok(UpdateOutcome::Replaced)) {
+                state.search.no_match = no_match.map(|term| (inputs, term));
+            }
             if state.search.requested > search {
                 self.gx.map_wake.notify_one();
             }
@@ -143,13 +153,13 @@ impl<'a> Mapper<'a> {
         }
         self.gx.notify();
         self.gx.queue_wake.notify_one();
-        result
+        result.map(|outcome| !matches!(outcome, UpdateOutcome::Idle))
     }
 
-    async fn prepare(&self, criteria: &Criteria, search: u64) -> Result<bool> {
+    async fn prepare(&self, criteria: &Criteria, search: u64) -> Result<UpdateOutcome> {
         if self.catalog.account.is_demo() {
             self.show_demo().await?;
-            return Ok(false);
+            return Ok(UpdateOutcome::Idle);
         }
         let (current, plays, last_search, retry) = {
             let state = self.gx.state();
@@ -168,7 +178,7 @@ impl<'a> Mapper<'a> {
                 self.needs_search((explored, &searched), galaxy, criteria, retry)
             });
             if plays < PLAYS_PER_REDRAW && !due {
-                return Ok(false);
+                return Ok(UpdateOutcome::Idle);
             }
         } else {
             self.gx.set_working();
@@ -190,11 +200,11 @@ impl<'a> Mapper<'a> {
             Box::pin(self.search(&collection, &mut store, galaxy, criteria, search)).await
         } else {
             self.gx.publish(galaxy);
-            Ok(())
+            Ok(UpdateOutcome::Built)
         };
         // What was found before an error is worth saving.
         self.save_store(store, &collection).await?;
-        result.map(|()| true)
+        result
     }
 
     async fn show_demo(&self) -> Result<()> {
@@ -261,7 +271,7 @@ impl<'a> Mapper<'a> {
         galaxy: Arc<Galaxy>,
         criteria: &Criteria,
         search: u64,
-    ) -> Result<()> {
+    ) -> Result<UpdateOutcome> {
         let matching_before = busy(|| picker::count_matching(&galaxy, criteria));
         let found_before = store.found.len();
         let outcome = Box::pin(self.explore(collection, store, galaxy, criteria, search)).await;
@@ -275,7 +285,9 @@ impl<'a> Mapper<'a> {
             }
             Outcome::Failed(error) => log::warn!("GX: no new songs: {error:#}"),
             // The next search shows what this one found.
-            Outcome::Replaced if store.found.len() <= explore::MAX_FOUND => return Ok(()),
+            Outcome::Replaced if store.found.len() <= explore::MAX_FOUND => {
+                return Ok(UpdateOutcome::Replaced);
+            }
             Outcome::Replaced => {}
         }
         // Known songs can play while new ones are out of reach.
@@ -293,7 +305,8 @@ impl<'a> Mapper<'a> {
         self.gx.publish(galaxy);
         match outcome {
             Outcome::Failed(error) => Err(error),
-            Outcome::Finished | Outcome::Replaced => Ok(()),
+            Outcome::Finished => Ok(UpdateOutcome::Built),
+            Outcome::Replaced => Ok(UpdateOutcome::Replaced),
         }
     }
 
@@ -309,7 +322,9 @@ impl<'a> Mapper<'a> {
     ) -> Outcome {
         let found_before = store.found.len();
         let (playlists, lookup_error) = tokio::select! {
-            result = Box::pin(explore::look_up(self.catalog, criteria, store, now())) => result,
+            result = Box::pin(crate::daemon::catalog::in_background(
+                explore::look_up(self.catalog, criteria, store, now())
+            )) => result,
             () = self.search_replaced(search) => return Outcome::Replaced,
         };
         if store.about != galaxy.about || store.found.len() > found_before {
@@ -358,8 +373,14 @@ impl<'a> Mapper<'a> {
         let mut store = self.read_store().await?;
         let mut changed = false;
         let result = loop {
-            if self.gx.state().search.requested > search {
-                break Ok(false);
+            {
+                let state = self.gx.state();
+                if state.search.requested > search
+                    || state.map.galaxy.is_none()
+                    || !state.orders.is_empty()
+                {
+                    break Ok(false);
+                }
             }
             match explore::refresh(self.catalog, &mut store, now()).await {
                 Ok(true) => changed = true,

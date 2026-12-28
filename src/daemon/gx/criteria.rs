@@ -504,11 +504,12 @@ fn count(text: &str) -> Option<u64> {
     {
         text = text.replace('.', "");
     }
-    // "1,5m" is 1.5 million, "1,500k" uses a thousands separator.
+    // "1,5m" or "0,125m" is a decimal comma; "1,500k" uses a thousands separator.
     if text.contains(',') {
-        let suffix_decimal = text.split_once(',').is_some_and(|(_, rest)| {
+        let suffix_decimal = text.split_once(',').is_some_and(|(first, rest)| {
             let digits = rest.chars().take_while(char::is_ascii_digit).count();
-            (1..=2).contains(&digits) && rest[digits..].len() == 1
+            let suffix = rest[digits..].len() == 1;
+            suffix && ((1..=2).contains(&digits) || (first == "0" && digits > 0))
         });
         if suffix_decimal {
             text = text.replacen(',', ".", 1);
@@ -516,7 +517,9 @@ fn count(text: &str) -> Option<u64> {
             let core = text.trim_end_matches(['k', 'm', 'b']);
             let mut groups = core.split(',');
             let valid_thousands = groups.next().is_some_and(|first| {
-                (1..=3).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_digit())
+                (1..=3).contains(&first.len())
+                    && first != "0"
+                    && first.bytes().all(|b| b.is_ascii_digit())
             }) && groups
                 .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
             if !valid_thousands {

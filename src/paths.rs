@@ -11,7 +11,11 @@ pub fn xdg(var: &str, fallback: &str) -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback)
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(std::env::temp_dir);
+            home.join(fallback)
         })
 }
 pub fn cache() -> PathBuf {
@@ -32,6 +36,7 @@ pub fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {

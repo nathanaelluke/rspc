@@ -22,6 +22,12 @@ fn is_visible((x, y): Point) -> bool {
     (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)
 }
 
+/// Convert a fraction in `[0.0, 1.0)` into an in-bounds index `0..len`.
+/// Guards against IEEE-754 rounding where `1.0_f64.next_down() * len as f64 == len as f64`.
+fn scale_index(frac: f64, len: usize) -> usize {
+    ((frac * len as f64) as usize).min(len - 1)
+}
+
 /// The distance between a point and the center of a cell, in rows.
 pub fn distance_in_rows(point: Point, cell: Position, area: Rect) -> f64 {
     let (x, y) = to_fraction(point);
@@ -51,8 +57,8 @@ pub fn cell(point: Point, area: Rect) -> Option<Position> {
         return None;
     }
     Some(Position {
-        x: area.x + (x * f64::from(area.width)) as u16,
-        y: area.y + (y * f64::from(area.height)) as u16,
+        x: area.x + scale_index(x, usize::from(area.width)) as u16,
+        y: area.y + scale_index(y, usize::from(area.height)) as u16,
     })
 }
 
@@ -87,12 +93,13 @@ impl Dots {
     /// Draw a star as a single dot.
     pub fn draw(&mut self, star: usize, at: Point, color: Color, priority: f64) {
         let at = to_fraction(at);
-        if !is_visible(at) {
+        if !is_visible(at) || self.area.is_empty() {
             return;
         }
         let columns = usize::from(self.area.width);
-        let x = (at.0 * (columns * 2) as f64) as usize;
-        let y = (at.1 * f64::from(self.area.height) * 4.0) as usize;
+        let rows = usize::from(self.area.height);
+        let x = scale_index(at.0, columns * 2);
+        let y = scale_index(at.1, rows * 4);
         let Some(cell) = self.cells.get_mut(y / 4 * columns + x / 2) else {
             return;
         };
@@ -138,9 +145,12 @@ impl Density {
         spread: (f64, f64),
     ) -> Self {
         let mut values = vec![0.0; width * height];
-        for (x, y) in points.map(to_fraction).filter(|at| is_visible(*at)) {
-            let (column, row) = (x * width as f64, y * height as f64);
-            values[row as usize * width + column as usize] += 1.0;
+        if width > 0 && height > 0 {
+            for (x, y) in points.map(to_fraction).filter(|at| is_visible(*at)) {
+                let column = scale_index(x, width);
+                let row = scale_index(y, height);
+                values[row * width + column] += 1.0;
+            }
         }
         let values = blur(&values, width, height, spread.0, true);
         let mut values = blur(&values, width, height, spread.1, false);
@@ -167,13 +177,10 @@ impl Density {
 
     pub fn at(&self, point: Point) -> f64 {
         let (x, y) = to_fraction(point);
-        if !is_visible((x, y)) {
+        if !is_visible((x, y)) || self.width == 0 || self.height == 0 {
             return 0.0;
         }
-        self.at_cell(
-            (x * self.width as f64) as usize,
-            (y * self.height as f64) as usize,
-        )
+        self.at_cell(scale_index(x, self.width), scale_index(y, self.height))
     }
 }
 

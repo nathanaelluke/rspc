@@ -205,6 +205,7 @@ They only run while the interface is open. They get these environment variables,
 | Variable | Info |
 | --- | --- |
 | `CURRENT_SONG`, `FILE` | URI of the current song: `spotify:track:...`, or `mpd:` and the path in your music directory for a local file |
+| `PREV_SONG`, `PREV_ELAPSED` | URI and elapsed playback duration of the previous song. Only for `on_song_change`. |
 | `TITLE`, `ARTIST`, `ALBUM`, ... | All tags of the current song, in upper case |
 | `DURATION` | Its duration, like `3:45` |
 | `STATE` | `Playing`, `Paused` or `Stopped` |

@@ -21,11 +21,30 @@ use crate::{
 
 pub const ERROR_CONFIG_MODAL_ID: &str = "config_error_modal";
 
+fn resolve_theme_path(
+    cli_arg_theme: Option<&std::path::Path>,
+    config_theme: Option<&str>,
+    config_path: &std::path::Path,
+) -> Option<PathBuf> {
+    if let Some(path) = cli_arg_theme {
+        return Some(path.to_path_buf());
+    }
+    let theme_name = config_theme?;
+    let paths = crate::shared::paths::theme_paths(None, config_path, theme_name);
+    paths
+        .iter()
+        .find(|path| path.exists())
+        .cloned()
+        .or_else(|| paths.into_iter().next())
+}
+
 #[must_use = "Returns a drop guard for the config directory watcher"]
 pub(crate) fn init(
     config_path: PathBuf,
     cli_arg_theme: Option<PathBuf>,
-    mut theme_name: Option<String>,
+    cli_arg_address: Option<String>,
+    cli_arg_password: Option<String>,
+    config_theme_name: Option<&str>,
     event_tx: Sender<AppEvent>,
 ) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>> {
     if !config_path.exists() {
@@ -40,6 +59,14 @@ pub(crate) fn init(
         .parent()
         .with_context(|| format!("Invalid config directory {}", config_path.display()))?
         .to_owned();
+
+    let mut theme_path =
+        resolve_theme_path(cli_arg_theme.as_deref(), config_theme_name, &config_path);
+    let extra_theme_dir = theme_path
+        .as_ref()
+        .and_then(|path| path.parent())
+        .filter(|dir| !dir.starts_with(&config_directory) && dir.is_dir())
+        .map(std::path::Path::to_path_buf);
 
     let mut watcher = new_debouncer(
         Duration::from_millis(500),
@@ -56,9 +83,10 @@ pub(crate) fn init(
             for event in events {
                 if !event.paths.iter().any(|path| {
                     path.ends_with(&config_file_name)
-                        || theme_name
-                            .as_ref()
-                            .is_some_and(|theme| path.ends_with(theme))
+                        || theme_path.as_ref().is_some_and(|theme| {
+                            path == theme
+                                || theme.file_name().is_some_and(|name| path.ends_with(name))
+                        })
                 }) {
                     continue;
                 }
@@ -94,7 +122,12 @@ pub(crate) fn init(
                 };
 
                 let Ok(config) = config
-                    .into_config(theme, None, None, true)
+                    .into_config(
+                        theme,
+                        cli_arg_address.clone(),
+                        cli_arg_password.clone(),
+                        true,
+                    )
                     .inspect_err(|err| {
                         show_error(&event_tx, "Failed to convert config file", &err);
                     })
@@ -102,9 +135,12 @@ pub(crate) fn init(
                     continue;
                 };
 
-                // Persist the current theme name for future file events to only trigger when
-                // the currently active theme changes
-                theme_name = config.theme_name.as_ref().map(|c| format!("{c}.ron"));
+                // Persist the active theme path for future file events.
+                theme_path = resolve_theme_path(
+                    cli_arg_theme.as_deref(),
+                    config.theme_name.as_deref(),
+                    &config_path,
+                );
 
                 try_skip!(
                     event_tx.send(AppEvent::UiEvent(
@@ -125,6 +161,9 @@ pub(crate) fn init(
     )?;
 
     watcher.watch(&config_directory, RecursiveMode::Recursive)?;
+    if let Some(dir) = extra_theme_dir {
+        let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+    }
     log::info!(config_directory:? = config_directory.to_str(); "Watching for changes");
 
     Ok(watcher)

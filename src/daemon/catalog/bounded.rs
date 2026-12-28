@@ -74,6 +74,9 @@ impl<K: Clone + Eq + Hash, V> Bounded<K, V> {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     pub(super) fn contains(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }

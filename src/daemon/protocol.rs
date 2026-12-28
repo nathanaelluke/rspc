@@ -75,11 +75,8 @@ impl ClientState {
             Command::Partition => {
                 ensure!(arg(args, 1)? == "default", "rspc has only one partition");
             }
-            Command::Shutdown => {
-                anyhow::bail!("rspc_shutdown cannot be part of a command list")
-            }
-            Command::Close | Command::Idle => {
-                return Err(CommandError::unknown_command(&args[0]).into());
+            Command::Shutdown | Command::Close | Command::Idle => {
+                unreachable!("connection-level command is handled before execute_text")
             }
 
             Command::Status => return Ok(playback::status(engine).await),
@@ -128,8 +125,8 @@ impl ClientState {
             Command::PlaylistInfo | Command::PlaylistId => {
                 return queue::songs(engine, command, args).await;
             }
-            Command::PlChanges => return Ok(queue::all_songs(engine).await),
-            Command::PlChangesPosId => return Ok(queue::all_ids(engine).await),
+            Command::PlChanges => return Ok(queue::changes(engine, args).await),
+            Command::PlChangesPosId => return Ok(queue::change_ids(engine, args).await),
             Command::Add => {
                 queue::add(engine, args).await?;
             }

@@ -154,9 +154,9 @@ pub(super) async fn run_list(
                 return Ok(true);
             }
         };
-        match args[0].as_str() {
-            "close" => return Ok(false),
-            "idle" | "noidle" | "rspc_shutdown" => {
+        match super::Command::parse(&args[0]) {
+            Ok(super::Command::Close) => return Ok(false),
+            Ok(super::Command::Idle | super::Command::NoIdle | super::Command::Shutdown) => {
                 let error = anyhow::Error::from(super::CommandError::argument(
                     "command cannot be used inside a command list",
                 ));

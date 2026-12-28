@@ -512,14 +512,23 @@ fn download_and_add(
     let place = QueuePlace::from(position);
     // Nothing is subscribed to any channel, so this idles until it is ended.
     client.enter_idle(Some(IdleEvent::Message))?;
+    let mut idling = true;
     let downloaded = ytdlp::init_and_download(config, url, |path| {
+        idling = false;
         client.noidle()?;
         let added = client.add_downloaded_file_to_queue(path, config.cache_dir.as_deref(), &place);
         client.enter_idle(Some(IdleEvent::Message))?;
+        idling = true;
         added.context("Failed to add downloaded file to queue")
     });
-    client.noidle()?;
-    downloaded
+    if idling {
+        let end = client.noidle();
+        downloaded?;
+        end?;
+        Ok(())
+    } else {
+        downloaded
+    }
 }
 
 pub fn run_external<K: Into<String>, V: Into<String>>(

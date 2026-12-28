@@ -1,6 +1,7 @@
 //! Parser for the tag predicates emitted by the library browsers and search pane.
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, bail, ensure};
+
 /// How a tag is compared to the value.
 #[derive(Debug, Clone)]
 enum Op {
@@ -11,38 +12,29 @@ enum Op {
     Matches(CaseRegex),
     MatchesNot(CaseRegex),
 }
-use std::sync::OnceLock;
 
-/// A regular expression compiled on demand for either case mode.
+/// A regular expression precompiled for both case-sensitive and case-insensitive matching.
 #[derive(Debug, Clone)]
 struct CaseRegex {
-    pattern: String,
-    sensitive: OnceLock<regex::Regex>,
-    insensitive: OnceLock<regex::Regex>,
+    sensitive: regex::Regex,
+    insensitive: regex::Regex,
 }
 impl CaseRegex {
     fn new(text: &str) -> Result<Self> {
         let sensitive = regex::Regex::new(text)?;
-        let cell = OnceLock::new();
-        let _ = cell.set(sensitive);
+        let insensitive = regex::RegexBuilder::new(text)
+            .case_insensitive(true)
+            .build()?;
         Ok(Self {
-            pattern: text.to_owned(),
-            sensitive: cell,
-            insensitive: OnceLock::new(),
+            sensitive,
+            insensitive,
         })
     }
     fn get(&self, insensitive: bool) -> &regex::Regex {
         if insensitive {
-            self.insensitive.get_or_init(|| {
-                regex::RegexBuilder::new(&self.pattern)
-                    .case_insensitive(true)
-                    .build()
-                    .expect("validated regex pattern")
-            })
+            &self.insensitive
         } else {
-            self.sensitive
-                .get()
-                .expect("case-sensitive regex was validated at parse time")
+            &self.sensitive
         }
     }
 }

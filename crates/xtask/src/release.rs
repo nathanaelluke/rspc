@@ -76,7 +76,7 @@ pub fn cask(
     let release = format!("https://github.com/nathanaelluke/rspc/releases/download/v{version}");
     let name = cask_name(version);
     let conflicts = if name == "rspc" {
-        ""
+        "  conflicts_with cask: \"rspc@beta\"\n"
     } else {
         "  conflicts_with cask: \"rspc\"\n"
     };

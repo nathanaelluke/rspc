@@ -104,12 +104,19 @@ impl<T> Store<T> {
             );
         }
         if cache.len() > CAPACITY {
+            cache.retain(|_, entry| entry.expires > now);
+        }
+        if cache.len() > CAPACITY {
+            let target = CAPACITY * 3 / 4;
+            let remove = cache.len() - target;
             let mut age: Vec<_> = cache
                 .iter()
                 .map(|(id, entry)| (entry.used, id.clone()))
                 .collect();
-            age.sort_unstable();
-            for (_, id) in age.into_iter().take(cache.len() - CAPACITY) {
+            let (oldest, _, _) = age.select_nth_unstable_by_key(remove - 1, |&(used, _)| used);
+            let mut doomed: Vec<String> = oldest.iter().map(|(_, id)| id.clone()).collect();
+            doomed.push(age[remove - 1].1.clone());
+            for id in doomed {
                 cache.remove(&id);
             }
         }

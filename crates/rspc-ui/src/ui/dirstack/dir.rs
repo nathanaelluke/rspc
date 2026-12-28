@@ -155,7 +155,7 @@ where
         self.view_sort != SongSort::default()
     }
 
-    pub fn sort_songs(&mut self, sort: SongSort, scrolloff: usize) {
+    pub fn sort_songs(&mut self, sort: SongSort, scrolloff: usize, ignore_leading_the: bool) {
         if self.view_sort == sort {
             return;
         }
@@ -167,7 +167,7 @@ where
         } else {
             std::mem::take(&mut self.original_order)
         };
-        let options = sort.options();
+        let options = sort.options(ignore_leading_the);
         let mut indexed = std::mem::take(&mut self.items)
             .into_iter()
             .zip(original)
@@ -508,7 +508,7 @@ mod tests {
         #[test]
         fn restoring_sort_before_first_render_starts_at_the_top() {
             let mut dir = Dir::new(playlist().items);
-            dir.sort_songs(SongSort::new(SongSortKey::Recent), 2);
+            dir.sort_songs(SongSort::new(SongSortKey::Recent), 2, false);
             assert_eq!(ids(&dir), [1, 2, 0, 3]);
             assert_eq!(dir.state.get_selected(), Some(0));
             assert_eq!(dir.state.offset(), 0);
@@ -518,10 +518,10 @@ mod tests {
         fn recently_added_keeps_missing_dates_last_in_both_directions() {
             let mut dir = playlist();
             let mut sort = SongSort::new(SongSortKey::Recent);
-            dir.sort_songs(sort, 0);
+            dir.sort_songs(sort, 0, false);
             assert_eq!(ids(&dir), [1, 2, 0, 3]);
             sort.reverse = false;
-            dir.sort_songs(sort, 0);
+            dir.sort_songs(sort, 0, false);
             assert_eq!(ids(&dir), [0, 2, 1, 3]);
         }
 
@@ -531,7 +531,7 @@ mod tests {
             dir.select_idx(2, 0);
             dir.state.mark(0);
             dir.state.mark(2);
-            dir.sort_songs(SongSort::new(SongSortKey::Recent), 0);
+            dir.sort_songs(SongSort::new(SongSortKey::Recent), 0, false);
             assert_eq!(dir.selected().expect("selected duplicate").id, 2);
             assert_eq!(dir.marked(), &BTreeSet::from([1, 2]));
             for (index, song) in dir.items.iter().enumerate() {
@@ -540,7 +540,7 @@ mod tests {
                     usize::try_from(song.id).expect("original position")
                 );
             }
-            dir.sort_songs(SongSort::default(), 0);
+            dir.sort_songs(SongSort::default(), 0, false);
             assert_eq!(ids(&dir), [0, 1, 2, 3]);
             assert_eq!(dir.selected().expect("selected duplicate").id, 2);
             assert_eq!(dir.marked(), &BTreeSet::from([0, 2]));
@@ -555,9 +555,9 @@ mod tests {
                 (SongSortKey::Album, [2, 0, 1, 3]),
                 (SongSortKey::Duration, [3, 0, 2, 1]),
             ] {
-                dir.sort_songs(SongSort::new(by), 0);
+                dir.sort_songs(SongSort::new(by), 0, false);
                 assert_eq!(ids(&dir), expected, "{by}");
-                dir.sort_songs(SongSort::default(), 0);
+                dir.sort_songs(SongSort::default(), 0, false);
                 assert_eq!(ids(&dir), [0, 1, 2, 3]);
             }
         }
@@ -569,7 +569,7 @@ mod tests {
             previous.state.mark(0);
             previous.state.mark(2);
             let sort = SongSort::new(SongSortKey::Recent);
-            previous.sort_songs(sort, 0);
+            previous.sort_songs(sort, 0, false);
             let mut refreshed = playlist();
             refreshed.items.push(Song {
                 id: 4,
@@ -578,7 +578,7 @@ mod tests {
                 ..Default::default()
             });
             refreshed.state.set_content_len(Some(5));
-            refreshed.sort_songs(sort, 0);
+            refreshed.sort_songs(sort, 0, false);
             refreshed.restore_selection(&previous, 0);
             assert_eq!(ids(&refreshed), [4, 1, 2, 0, 3]);
             assert_eq!(refreshed.selected().expect("selected occurrence").id, 2);

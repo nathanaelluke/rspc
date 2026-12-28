@@ -63,6 +63,11 @@ pub(super) fn has_budget() -> bool {
         .try_with(|left| left.get() > 0)
         .unwrap_or(true)
 }
+/// Run a future at background priority (yielding to interactive UI requests)
+/// without the per-pass warming request cap.
+pub(crate) async fn run_unbounded<T>(future: impl Future<Output = T>) -> T {
+    REQUESTS_LEFT.scope(Cell::new(usize::MAX), future).await
+}
 pub(super) fn spend_request() {
     let _ = REQUESTS_LEFT.try_with(|left| left.set(left.get().saturating_sub(1)));
 }

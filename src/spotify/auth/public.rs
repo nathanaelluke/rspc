@@ -59,14 +59,20 @@ impl PublicSession {
         }
         let check_disk = !state.disk_checked;
         state.disk_checked = true;
-        if check_disk
-            && let Ok(bytes) = crate::paths::read_private_file(&self.cache, RESPONSE_LIMIT)
-            && let Ok(saved) = serde_json::from_slice::<CachedGrant>(&bytes)
-            && let Some(grant) = saved.usable()
-        {
-            let token = grant.token.clone();
-            state.grant = Some(grant);
-            return Ok(token);
+        if check_disk {
+            let path = self.cache.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                let bytes = crate::paths::read_private_file(&path, RESPONSE_LIMIT).ok()?;
+                serde_json::from_slice::<CachedGrant>(&bytes).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(grant) = cached.and_then(|saved| saved.usable()) {
+                let token = grant.token.clone();
+                state.grant = Some(grant);
+                return Ok(token);
+            }
         }
         state.retry_at = Some(Instant::now() + FAILURE_DELAY);
         let saved = bootstrap(client).await?;
@@ -75,10 +81,17 @@ impl PublicSession {
             .ok_or_else(|| ApiError::other("Spotify issued an expired anonymous grant"))?;
         // Disk persistence is an optimization; an unwritable cache must not
         // invalidate the working in-memory session.
-        if let Ok(bytes) = serde_json::to_vec(&saved)
-            && crate::paths::write_private_file_atomic(&self.cache, &bytes).is_err()
-        {
-            log::warn!("Could not cache the anonymous Spotify session");
+        if let Ok(bytes) = serde_json::to_vec(&saved) {
+            let path = self.cache.clone();
+            let wrote = tokio::task::spawn_blocking(move || {
+                crate::paths::write_private_file_atomic(&path, &bytes)
+            })
+            .await
+            .ok()
+            .is_some_and(|result| result.is_ok());
+            if !wrote {
+                log::warn!("Could not cache the anonymous Spotify session");
+            }
         }
         let token = grant.token.clone();
         state.grant = Some(grant);
@@ -96,7 +109,7 @@ impl PublicSession {
             state.grant = None;
             state.retry_at = None;
             state.disk_checked = true;
-            let _ = std::fs::remove_file(&self.cache);
+            let _ = tokio::fs::remove_file(&self.cache).await;
         }
     }
 }
@@ -125,7 +138,9 @@ async fn text(client: &Client, url: &str, limit: usize) -> Result<String, ApiErr
         return Err(ApiError::from(status));
     }
     let bytes = read_body(response, limit).await?;
-    decode_text(bytes, limit)
+    tokio::task::spawn_blocking(move || decode_text(bytes, limit))
+        .await
+        .map_err(|_| ApiError::other("Spotify bootstrap decode interrupted"))?
 }
 
 fn decode_text(bytes: Vec<u8>, limit: usize) -> Result<String, ApiError> {

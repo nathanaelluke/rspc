@@ -150,7 +150,6 @@ impl Queue {
             !current.is_some_and(|index| moving.contains(&index)),
             CommandError::argument("cannot move the current song relative to itself")
         );
-        let remaining = self.entries.len() - moving.len();
         let current = current.map(|index| {
             if index >= moving.end {
                 index - moving.len()
@@ -159,9 +158,7 @@ impl Queue {
             }
         });
         let position = if direction == "+" {
-            current
-                .map_or(1.min(remaining), |index| index + 1)
-                .checked_add(offset)
+            current.map_or(0, |index| index + 1).checked_add(offset)
         } else {
             current.unwrap_or(0).checked_sub(offset)
         };

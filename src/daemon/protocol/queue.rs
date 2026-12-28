@@ -70,16 +70,28 @@ pub async fn songs(engine: &Engine, command: Command, args: &[String]) -> Result
         _ => By::Position,
     };
     let (start, end) = by.range(queue, text)?;
+    ensure!(start <= end, CommandError::argument("invalid queue range"));
     Ok(list(&queue.entries, start, end))
 }
-/// Also the reply to what changed since some version: every song is reported.
+/// Reply to `plchanges`: all songs if the client's version differs, empty if current.
 pub async fn all_songs(engine: &Engine) -> String {
     let entries = &engine.player.lock().await.queue.entries;
     list(entries, 0, entries.len())
 }
-pub async fn all_ids(engine: &Engine) -> String {
+pub async fn changes(engine: &Engine, args: &[String]) -> String {
+    let queue = &engine.player.lock().await.queue;
+    if args.get(1).and_then(|v| v.parse::<u32>().ok()) == Some(queue.version) {
+        return String::new();
+    }
+    list(&queue.entries, 0, queue.entries.len())
+}
+pub async fn change_ids(engine: &Engine, args: &[String]) -> String {
+    let queue = &engine.player.lock().await.queue;
+    if args.get(1).and_then(|v| v.parse::<u32>().ok()) == Some(queue.version) {
+        return String::new();
+    }
     let mut reply = String::new();
-    for (i, entry) in engine.player.lock().await.queue.entries.iter().enumerate() {
+    for (i, entry) in queue.entries.iter().enumerate() {
         writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
     }
     reply

@@ -64,14 +64,20 @@ where
     fn restore_sort(&mut self, ctx: &Ctx) {
         if let Some(context) = self.sort_context() {
             let sort = ctx.collection_sorts.borrow().get(&context);
-            self.stack_mut()
-                .current_mut()
-                .sort_songs(sort, ctx.config.scrolloff);
+            self.stack_mut().current_mut().sort_songs(
+                sort,
+                ctx.config.scrolloff,
+                ctx.config.browser_song_sort.ignore_leading_the,
+            );
         }
         if let Some(context) = self.preview_sort_context() {
             let sort = ctx.collection_sorts.borrow().get(&context);
             if let Some(preview) = self.stack_mut().next_mut() {
-                preview.sort_songs(sort, ctx.config.scrolloff);
+                preview.sort_songs(
+                    sort,
+                    ctx.config.scrolloff,
+                    ctx.config.browser_song_sort.ignore_leading_the,
+                );
             }
         }
     }
@@ -962,10 +968,16 @@ where
                     Ok(items.into_iter().map(|song| song.file).collect())
                 });
 
-                if let Some(item) = self.stack().current().selected() {
-                    for (kind, value) in self.library_targets(item) {
-                        add_saved_library_actions(&mut section, ctx, kind, value);
+                let mut targets = Vec::new();
+                for (_, item) in self.items(false) {
+                    for target in self.library_targets(item) {
+                        if !targets.contains(&target) {
+                            targets.push(target);
+                        }
                     }
+                }
+                for (kind, value) in targets {
+                    add_saved_library_actions(&mut section, ctx, kind, value);
                 }
 
                 Some(section)
@@ -978,8 +990,15 @@ where
             .list_section(ctx, move |mut section| {
                 let context = context?;
                 let to_sort = context.clone();
+                let current = self.stack().current();
+                let has_added_dates = !current.loaded
+                    || current.items.is_empty()
+                    || current
+                        .items
+                        .iter()
+                        .any(|item| item.as_song().is_some_and(|song| song.added.is_some()));
                 section.add_item("Sort songs", move |ctx| {
-                    modal!(ctx, song_sort_modal(to_sort, ctx));
+                    modal!(ctx, song_sort_modal(to_sort, has_added_dates, ctx));
                     Ok(())
                 });
                 section.add_item("Reverse sort", move |ctx| {
@@ -987,6 +1006,7 @@ where
                     let mut sort = sorts.get(&context);
                     sort.reverse = !sort.reverse;
                     sorts.set(&context, sort)?;
+                    status_info!("Song sort direction reversed");
                     ctx.render()?;
                     Ok(())
                 });

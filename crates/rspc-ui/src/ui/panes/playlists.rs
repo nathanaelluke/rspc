@@ -102,9 +102,11 @@ impl PlaylistsPane {
                 .get(&format!("playlist:{path}"));
             new_stack.insert(path, songs.into_iter().map(DirOrSong::Song).collect());
             new_stack.enter();
-            new_stack
-                .current_mut()
-                .sort_songs(sort, ctx.config.scrolloff);
+            new_stack.current_mut().sort_songs(
+                sort,
+                ctx.config.scrolloff,
+                ctx.config.browser_song_sort.ignore_leading_the,
+            );
             new_stack
                 .current_mut()
                 .restore_selection(self.stack.current(), ctx.config.scrolloff);

@@ -50,6 +50,8 @@ struct Terminal {
     /// Every different screen so far.
     frames: Vec<u8>,
     output_bytes: usize,
+    /// Trailing bytes from the previous PTY read so split ANSI queries still match.
+    query_tail: Vec<u8>,
 }
 
 impl Terminal {
@@ -85,6 +87,7 @@ impl Terminal {
             screen: String::new(),
             frames: Vec::new(),
             output_bytes: 0,
+            query_tail: Vec::new(),
         };
         Ok((terminal, slave))
     }
@@ -132,20 +135,32 @@ impl Terminal {
 
     /// Answer like xterm when the interface asks what the terminal can do.
     fn answer_queries(&mut self, output: &[u8]) -> Result<()> {
+        let mut window = std::mem::take(&mut self.query_tail);
+        window.extend_from_slice(output);
+        let mut matched = false;
         // Name and version.
-        if contains(output, b"\x1b[>q") {
+        if contains(&window, b"\x1b[>q") {
             self.master.write_all(b"\x1bP>|XTerm(390)\x1b\\")?;
+            matched = true;
         }
         // Keyboard protocol and device attributes.
-        if contains(output, b"\x1b[?u") {
+        if contains(&window, b"\x1b[?u") {
             self.master.write_all(b"\x1b[?0u")?;
+            matched = true;
         }
-        if contains(output, b"\x1b[c") || contains(output, b"\x1b[0c") {
+        if contains(&window, b"\x1b[c") || contains(&window, b"\x1b[0c") {
             self.master.write_all(b"\x1b[?1;2c")?;
+            matched = true;
         }
         // Cursor position.
-        if contains(output, b"\x1b[6n") {
+        if contains(&window, b"\x1b[6n") {
             self.master.write_all(b"\x1b[1;1R")?;
+            matched = true;
+        }
+        if !matched {
+            let keep = window.len().min(7);
+            self.query_tail
+                .extend_from_slice(&window[window.len() - keep..]);
         }
         Ok(())
     }

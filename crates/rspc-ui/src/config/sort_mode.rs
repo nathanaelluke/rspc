@@ -35,7 +35,7 @@ impl SongSort {
         }
     }
 
-    pub fn options(self) -> SortOptions {
+    pub fn options(self, ignore_leading_the: bool) -> SortOptions {
         use SongProperty::{Album, Artist, Disc, Duration, Title, Track};
         let properties = match self.by {
             SongSortKey::Original | SongSortKey::Recent => Vec::new(),
@@ -47,6 +47,7 @@ impl SongSort {
         SortOptions {
             mode: SortMode::Format(properties),
             fold_case: true,
+            ignore_leading_the,
             ..Default::default()
         }
     }

@@ -435,7 +435,9 @@ fn main() -> Result<()> {
                 core::config_watcher::init(
                     path,
                     args.theme,
-                    ctx.config.theme_name.as_ref().map(|n| format!("{n}.ron")),
+                    args.address,
+                    args.password,
+                    ctx.config.theme_name.as_deref(),
                     event_tx.clone(),
                 )
                 .inspect_err(|e| log::warn!("Failed to initialize config watcher: {e}"))

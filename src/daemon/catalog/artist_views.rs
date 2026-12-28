@@ -32,7 +32,12 @@ impl Catalog {
         album: &str,
     ) -> Result<Vec<TrackInfo>> {
         if let Some(artist) = self.views.artists.fresh(&name.to_owned()).await {
-            return Ok(artist.songs.as_ref().clone());
+            return Ok(artist
+                .songs
+                .iter()
+                .filter(|track| track.album == album)
+                .cloned()
+                .collect());
         }
         let Some(id) = self.artist_id(name).await? else {
             return Ok(Vec::new());

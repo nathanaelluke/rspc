@@ -90,7 +90,8 @@ impl Engine {
             if !soloist.is_some_and(|soloist| soloist.is_playing()) {
                 return Ok(());
             }
-            if let Some(local) = self.local.player.read().await.as_ref() {
+            let local = self.local.player.read().await.clone();
+            if let Some(local) = local {
                 local.stop().await?;
             }
             p = self.player.lock().await;
@@ -145,8 +146,12 @@ impl Engine {
             }
             AudioEvent::Error(error) => self.player_failed(p, backend, error).await,
             AudioEvent::Inactive if !p.is_loading() => {
+                let left = p.leave_song();
                 p.release(Phase::Stopped);
+                p.position_ms = 0;
+                p.pending_ids.clear();
                 drop(p);
+                self.record_listening(left);
                 self.changed([Subsystem::Player]);
             }
             AudioEvent::Volume { value, observed_at } => {

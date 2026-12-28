@@ -77,11 +77,52 @@ impl DirectoriesPane {
         }
         let sort = ctx.config.directories_sort.clone();
         let playlist_display_mode = ctx.config.show_playlists_in_browser;
-        let path =
-            (self.root.is_none() && self.is_liked_songs()).then(|| self.stack.path().clone());
-        let root = self.root.or(path.as_ref().map(|_| LIKED_SONGS));
+        if self.root.is_none() && self.rspc && !self.stack.path().is_empty() {
+            // Keep the open folder in place instead of jumping back to root on every like/unlike.
+            let path = self.stack.path().clone();
+            let (request_path, is_playlist) = match self.stack.previous().and_then(|d| d.selected())
+            {
+                Some(DirOrSong::Dir {
+                    full_path,
+                    playlist,
+                    ..
+                }) if !full_path.is_empty() => (full_path.clone(), *playlist),
+                _ => (path.to_string(), false),
+            };
+            let keep_server_order = request_path == LIKED_SONGS;
+            ctx.query()
+                .id(FETCH_DATA)
+                .replace_id(INIT)
+                .target(self.target.clone())
+                .query(move |client| {
+                    let mut data: Vec<_> = if is_playlist {
+                        client
+                            .list_playlist_info(&request_path, None)?
+                            .into_iter()
+                            .map(DirOrSong::Song)
+                            .collect()
+                    } else {
+                        client
+                            .lsinfo(Some(&request_path))?
+                            .into_iter()
+                            .filter_map(|value| value.into_dir_or_song(playlist_display_mode))
+                            .collect()
+                    };
+                    if !is_playlist && !keep_server_order {
+                        data.sort_by(|a, b| {
+                            a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
+                        });
+                    }
+                    Ok(MpdQueryResult::DirOrSong {
+                        data,
+                        path: Some(path),
+                    })
+                });
+            return;
+        }
+        let root = self.root;
         ctx.query()
-            .id(if path.is_some() { FETCH_DATA } else { INIT })
+            .id(INIT)
             .replace_id(INIT)
             .target(self.target.clone())
             .query(move |client| {
@@ -93,7 +134,7 @@ impl DirectoriesPane {
                 if root.is_none() {
                     data.sort_by(|a, b| a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort)));
                 }
-                Ok(MpdQueryResult::DirOrSong { data, path })
+                Ok(MpdQueryResult::DirOrSong { data, path: None })
             });
     }
 
@@ -316,6 +357,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
 
                 let is_playlist = *is_playlist;
                 let request_path = self.request_path(full_path, &next_path.to_string());
+                let keep_server_order = self.rspc && request_path == LIKED_SONGS;
                 let playlist_display_mode = ctx.config.show_playlists_in_browser;
 
                 let sort = ctx.config.directories_sort.clone();
@@ -324,7 +366,7 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                     .replace_id("directories_data")
                     .target(self.target.clone())
                     .query(move |client| {
-                        let data: Vec<_> = if is_playlist {
+                        let mut data: Vec<_> = if is_playlist {
                             client
                                 .list_playlist_info(&request_path, None)?
                                 .into_iter()
@@ -336,11 +378,13 @@ impl BrowserPane<DirOrSong> for DirectoriesPane {
                                 .context("Cannot list the directory")?
                                 .into_iter()
                                 .filter_map(|v| v.into_dir_or_song(playlist_display_mode))
-                                .sorted_by(|a, b| {
-                                    a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
-                                })
                                 .collect()
                         };
+                        if !is_playlist && !keep_server_order {
+                            data.sort_by(|a, b| {
+                                a.with_custom_sort(&sort).cmp(&b.with_custom_sort(&sort))
+                            });
+                        }
 
                         Ok(MpdQueryResult::DirOrSong {
                             data,

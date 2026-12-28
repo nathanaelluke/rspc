@@ -49,10 +49,16 @@ pub async fn load_metadata(
     store: &mut Store,
     uris: impl IntoIterator<Item = String>,
 ) -> Result<()> {
-    let problem = load_song_facts(catalog, &mut store.songs, uris).await.err();
-    let artists: HashSet<String> = store
-        .songs
-        .values()
+    let requested: Vec<String> = uris.into_iter().collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let problem = load_song_facts(catalog, &mut store.songs, requested.iter().cloned())
+        .await
+        .err();
+    let artists: HashSet<String> = requested
+        .iter()
+        .filter_map(|uri| store.songs.get(uri))
         .flat_map(|known| artist_uris(&known.track))
         .collect();
     let loaded = load_artists(catalog, store, artists).await;
@@ -412,10 +418,11 @@ async fn store_found(catalog: &Catalog, store: &mut Store, finds: Found) -> Resu
         related: &mut store.related,
         listeners_checked: &mut store.listeners_checked,
     };
-    let kept = store_found_songs(catalog, &mut store.songs, &mut store.found, finds).await?;
-    let artist_uris: HashSet<String> = store
-        .songs
-        .values()
+    let added = store_found_songs(catalog, &mut store.songs, &mut store.found, finds).await?;
+    let kept = !added.is_empty();
+    let artist_uris: HashSet<String> = added
+        .iter()
+        .filter_map(|uri| store.songs.get(uri))
         .flat_map(|known| artist_uris(&known.track))
         .collect();
     match load_artist_cache(catalog, &mut artists, artist_uris).await {
@@ -432,15 +439,15 @@ async fn store_found_songs(
     songs: &mut HashMap<String, Metadata>,
     found: &mut HashMap<String, Origin>,
     mut finds: Found,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     if finds.songs.is_empty() {
-        return finds.problem.map_or(Ok(false), Err);
+        return finds.problem.map_or(Ok(Vec::new()), Err);
     }
     if let Some(error) = finds.problem {
         log::debug!("GX: some searches failed: {error:#}");
     }
     let learned = load_song_facts(catalog, songs, finds.songs.keys().cloned()).await;
-    let mut kept = false;
+    let mut kept = Vec::new();
     for (uri, origin) in finds.songs {
         if !songs.contains_key(&uri)
             && let Some(track) = finds.tracks.remove(&uri)
@@ -458,14 +465,14 @@ async fn store_found_songs(
             );
         }
         if songs.contains_key(&uri) {
+            kept.push(uri.clone());
             found.entry(uri).or_insert(origin);
-            kept = true;
         }
     }
     match learned {
-        Err(error) if kept => {
+        Err(error) if !kept.is_empty() => {
             log::debug!("GX: some songs are missing details: {error:#}");
-            Ok(true)
+            Ok(kept)
         }
         Ok(()) => Ok(kept),
         Err(error) => Err(error),
@@ -534,20 +541,21 @@ impl<'a> Search<'a> {
             let waiting = &mut self.waiting;
             let trail = search_artists(catalog, self.galaxy, filter, &mut artists, waiting, now);
             let ((answers, kept), trail) = tokio::join!(songs, trail);
-            let artist_uris: HashSet<String> = store
-                .songs
-                .values()
+            let added = kept.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+            let artist_uris: HashSet<String> = added
+                .iter()
+                .filter_map(|uri| store.songs.get(uri))
                 .flat_map(|known| artist_uris(&known.track))
                 .collect();
             let artists_loaded = load_artist_cache(catalog, &mut artists, artist_uris).await;
             self.waiting.optional(trail);
             match kept {
-                Ok(true) => {
+                Ok(added) if !added.is_empty() => {
                     if let Err(error) = artists_loaded {
                         log::debug!("GX: some songs are missing details: {error:#}");
                     }
                 }
-                Ok(false) => {
+                Ok(_) => {
                     if let Err(error) = artists_loaded {
                         self.waiting.problem = Some(error);
                     }

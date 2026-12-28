@@ -39,24 +39,53 @@ pub struct SearchCache {
 
 /// Spotify no longer understands fields such as `artist:`.
 fn without_field_names(input: &str) -> String {
-    input
-        .split_whitespace()
-        .map(|word| {
-            let word = word
-                .split_once(':')
-                .filter(|(prefix, _)| matches!(*prefix, "track" | "artist" | "album" | "isrc"))
-                .map_or(word, |(_, text)| text);
-            word.replace('"', "")
-        })
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = Vec::new();
+    let mut stripping_quotes = false;
+    for raw in input.split_whitespace() {
+        let mut word = raw;
+        if let Some((prefix, text)) = raw.split_once(':')
+            && matches!(
+                prefix.to_ascii_lowercase().as_str(),
+                "track" | "artist" | "album" | "isrc"
+            )
+        {
+            word = text;
+            if let Some(unquoted) = word.strip_prefix('"') {
+                word = unquoted;
+                stripping_quotes = true;
+            }
+        }
+        let cleaned = if stripping_quotes {
+            if let Some(unquoted) = word.strip_suffix('"') {
+                stripping_quotes = false;
+                unquoted
+            } else {
+                word
+            }
+        } else {
+            word
+        };
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out.join(" ")
 }
 async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
     let gate = {
         let mut entries = client.search.entries.lock().await;
         if entries.len() >= 64 {
-            entries.retain(|_, entry| Arc::strong_count(entry) > 1);
+            entries.retain(|_, entry| {
+                Arc::strong_count(entry) > 1
+                    || entry.try_lock().is_ok_and(|guard| {
+                        guard
+                            .as_ref()
+                            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(15))
+                    })
+            });
+            if entries.len() >= 64 {
+                entries.retain(|_, entry| Arc::strong_count(entry) > 1);
+            }
         }
         Arc::clone(entries.entry(key.clone()).or_default())
     };
@@ -81,9 +110,10 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
     let first = client.search.hash.load(Ordering::Relaxed);
     for step in 0..HASHES.len() {
         let index = (first + step) % HASHES.len();
-        let mut answer = match client
-            .search_query("searchDesktop", HASHES[index], variables.clone())
-            .await
+        let mut answer = match crate::spotify::request::read(|| {
+            client.search_query("searchDesktop", HASHES[index], variables.clone())
+        })
+        .await
         {
             Ok(answer) => answer,
             Err(ApiError::Status(StatusCode::PRECONDITION_FAILED)) => continue,
@@ -140,22 +170,21 @@ pub async fn search(client: &Client, search: &Search) -> anyhow::Result<SearchRe
     let found = response(client, &Key { term, limit }).await?;
     let everything = search.kind == SearchFor::Everything;
     let mut results = SearchResults::default();
-    if everything || search.kind == SearchFor::Tracks {
-        let uris = uris(&found["tracksV2"], "/item/data/uri");
-        results.tracks = super::tracks(client, &uris).await?;
-    }
     if everything || search.kind == SearchFor::Playlists {
         results.playlists = items(&found["playlists"]).filter_map(playlist).collect();
     }
     if everything {
-        let (albums, artists) = (
+        let (track_uris, album_uris, artist_uris) = (
+            uris(&found["tracksV2"], "/item/data/uri"),
             uris(&found["albumsV2"], "/data/uri"),
             uris(&found["artists"], "/data/uri"),
         );
-        let (albums, artists) = tokio::try_join!(
-            entities::many::<Album>(client, &albums),
-            entities::many::<Artist>(client, &artists)
+        let (tracks, albums, artists) = tokio::try_join!(
+            super::tracks(client, &track_uris),
+            entities::many::<Album>(client, &album_uris),
+            entities::many::<Artist>(client, &artist_uris)
         )?;
+        results.tracks = tracks;
         results.albums = albums
             .iter()
             .flatten()
@@ -166,6 +195,9 @@ pub async fn search(client: &Client, search: &Search) -> anyhow::Result<SearchRe
             .flatten()
             .map(|artist| artist.as_ref().into())
             .collect();
+    } else if search.kind == SearchFor::Tracks {
+        let track_uris = uris(&found["tracksV2"], "/item/data/uri");
+        results.tracks = super::tracks(client, &track_uris).await?;
     }
     Ok(results)
 }
