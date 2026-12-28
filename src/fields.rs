@@ -1,4 +1,4 @@
-//! Lines of names and values, as in MPD's replies.
+//! Key-value line builder for MPD replies.
 use std::fmt::{Display, Write as _};
 
 /// A value ends with its line.

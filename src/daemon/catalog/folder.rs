@@ -1,4 +1,4 @@
-//! The folders that clients can browse, which they name by path.
+//! Virtual directory tree path routing.
 use super::{Catalog, TrackInfo, browse, check_id, free_label, path_label};
 use crate::{
     daemon::local,

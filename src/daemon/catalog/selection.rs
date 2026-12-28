@@ -1,4 +1,4 @@
-//! Summaries of a selection, which save the interface from loading every song.
+//! Lazy selection summaries for browser menus.
 use super::{Catalog, Folder, TrackInfo, find::prefer_local_tracks};
 use anyhow::Result;
 use std::{collections::HashSet, sync::Arc};
@@ -173,7 +173,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[tokio::test]
-    async fn summaries_cover_virtual_folders_and_curator_profiles() {
+    async fn selection_summaries_cover_folders_and_curators() {
         let catalog = Arc::new(Catalog::new(Account::demo(), None));
         for (kind, value, key, expected) in [
             ("path", "Liked Songs", "Songs", "3"),

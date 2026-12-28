@@ -30,10 +30,9 @@ Use `rspc login` if you skipped the setup or if something is wrong with the logi
 rspc login            # sign in later (or finish setup if skipped earlier)
 rspc login --new-key  # enter a different Soloist API key (stops playback)
 rspc login --repair   # restart Soloist and renew an expired or revoked session (stops playback)
-rspc login --catalog  # authorize catalog access only, without setting up Soloist
 ```
 
-Run `rspc stop` before `rspc login --catalog`. If you have `RSPC_SOLOIST_API_KEY` set, unset it before `rspc login --new-key`.
+If you have `RSPC_SOLOIST_API_KEY` set, unset it before `rspc login --new-key`.
 
 ## Pairing over Spotify Connect
 

@@ -1,4 +1,4 @@
-//! Ties the queue, the players and the clients together.
+//! Core playback engine coordinating queue, backends, and clients.
 mod events;
 mod player;
 mod shuffle;

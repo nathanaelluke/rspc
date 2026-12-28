@@ -1,4 +1,4 @@
-//! The order of the songs in random mode.
+//! Shuffle cycle ordering.
 use crate::daemon::{options::Mode, queue::Queue};
 use std::collections::{HashSet, VecDeque};
 

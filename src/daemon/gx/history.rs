@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_imports_share_one_size_limit_and_skip_symlinks() {
+    fn history_import_limits_size_and_skips_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("endsong_0.json");
         std::fs::write(&first, "[]").unwrap();

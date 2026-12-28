@@ -1,4 +1,4 @@
-//! The songs that rspc played last, in a file of its own.
+//! Persisted recently-played Spotify tracks.
 use crate::model::TrackInfo;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

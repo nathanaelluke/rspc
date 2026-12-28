@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strong_genre_tag_beats_a_nearer_unrelated_cluster() {
+    fn strong_genre_beats_nearer_cluster() {
         use crate::daemon::gx::space::Label;
         let (mut galaxy, _) = demo::galaxy();
         galaxy.labels = vec![

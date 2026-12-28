@@ -30,6 +30,9 @@ pub struct Settings {
     /// Name of the output to use. Only set in rspc's own config.
     #[serde(skip)]
     output: Option<String>,
+    /// Whether rspc may lease an output from MPD's `default` partition.
+    #[serde(skip)]
+    takeover_output: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -37,6 +40,7 @@ impl Default for Settings {
             address: "127.0.0.1:6600".into(),
             password: None,
             output: None,
+            takeover_output: true,
         }
     }
 }
@@ -68,6 +72,7 @@ impl Settings {
             address: std::env::var("RSPC_MPD_ADDRESS").ok(),
             password: std::env::var("RSPC_MPD_PASSWORD").ok(),
             output: std::env::var("RSPC_MPD_OUTPUT").ok(),
+            takeover_output: value.takeover_output,
         });
         if let Some(path) = value.address.strip_prefix("~/")
             && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
@@ -93,6 +98,7 @@ impl Settings {
         if chosen.output.is_some() {
             self.output.clone_from(&chosen.output);
         }
+        self.takeover_output = chosen.takeover_output;
     }
 }
 pub fn quote(text: &str) -> Result<String> {

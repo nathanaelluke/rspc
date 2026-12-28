@@ -1,4 +1,4 @@
-//! Reading from Spotify: from the cache if possible, and never too much at once.
+//! Cached, rate-limited Spotify catalog fetcher.
 use super::{
     Catalog, background,
     replies::{Change, Key, Reply, is_outdated},

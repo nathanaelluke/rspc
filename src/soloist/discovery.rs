@@ -140,7 +140,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_closed_descriptor_or_regular_file_is_not_a_socket() {
+    fn socket_inode_ignores_non_sockets() {
         assert_eq!(socket_inode(Path::new("socket:[123]")), Some(123));
         assert_eq!(socket_inode(Path::new("/tmp/log")), None);
         assert_eq!(socket_inode(Path::new("socket:[bad]")), None);

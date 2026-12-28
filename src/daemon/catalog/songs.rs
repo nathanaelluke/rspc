@@ -1,5 +1,4 @@
-//! Every song seen so far. A library easily has tens of thousands, and those
-//! on one album repeat most of their text, so songs share it here.
+//! Interned track store sharing album and artist metadata across songs.
 use crate::model::{ArtistRef, TrackInfo};
 use std::{
     collections::{HashMap, HashSet},

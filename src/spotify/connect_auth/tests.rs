@@ -27,7 +27,7 @@ fn receiver(info: &proto::AuthInfo) -> Receiver {
 }
 
 #[test]
-fn receiver_identity_and_both_key_bindings_are_required() {
+fn connect_auth_requires_identity_and_key_bindings() {
     let mut info = info();
     assert!(receiver(&info).authorization("test-device").is_ok());
     assert!(receiver(&info).authorization("another-device").is_err());
@@ -131,7 +131,7 @@ async fn the_exchange_binds_the_code_to_the_receiver() {
 }
 
 #[tokio::test]
-async fn refusal_does_not_echo_credentials_or_retry_the_exchange() {
+async fn connect_auth_refusal_redacts_and_does_not_retry() {
     let (endpoint, task) = server(403, r#"{"error_description":"private-account-token"}"#).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let error = exchange(

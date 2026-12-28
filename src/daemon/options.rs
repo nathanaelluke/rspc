@@ -1,5 +1,4 @@
-//! Playback settings that outlive the daemon. They sit beside the queue in a
-//! file of their own, so a volume change does not rewrite a long queue.
+//! Persisted playback options (volume, repeat, random, single, consume).
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -78,7 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_roundtrip_and_damage_falls_back_to_defaults() {
+    fn options_roundtrip_and_fallback_on_corrupt() {
         let dir = tempfile::tempdir().unwrap();
         let file = path(&dir.path().join("queue.json"));
         assert_eq!(file.file_name().unwrap(), "queue.options.json");

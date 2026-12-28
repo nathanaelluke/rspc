@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn old_and_excess_pages_go_while_versions_and_artwork_stay() {
+    fn disk_prune_keeps_versions_and_artwork() {
         let dir = tempfile::tempdir().unwrap();
         for (name, days) in [
             ("a.json", 0),

@@ -1,4 +1,4 @@
-//! What the catalog prepared from Spotify's replies.
+//! Derived catalog view caches.
 use super::{
     TrackInfo,
     artist_albums::ArtistPage,

@@ -157,7 +157,7 @@ async fn start_timing_uses_the_first_playing_event() {
 }
 
 #[tokio::test]
-async fn delayed_end_events_do_not_advance_a_new_play_request() {
+async fn stale_end_event_ignored_after_new_play() {
     let (_dir, engine) = fixture().await;
     engine.play(0).await.unwrap();
     engine.player.lock().await.source = requested(Backend::Spotify, 7);
@@ -185,7 +185,7 @@ async fn delayed_end_events_do_not_advance_a_new_play_request() {
 }
 
 #[tokio::test]
-async fn failed_queue_save_is_retried_without_another_queue_change() {
+async fn failed_queue_save_retries_automatically() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("blocked");
     std::fs::write(&parent, b"not a directory").unwrap();
@@ -200,7 +200,7 @@ async fn failed_queue_save_is_retried_without_another_queue_change() {
 }
 
 #[tokio::test]
-async fn slow_playback_controls_leave_player_state_readable() {
+async fn slow_controls_do_not_block_status_reads() {
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
@@ -374,7 +374,7 @@ async fn late_events_do_not_reach_the_player() {
     assert_eq!(engine.player.lock().await.queue.current, current);
 }
 #[tokio::test]
-async fn mixed_queue_repeat_single_and_consume_keep_stable_entry_ids() {
+async fn mixed_queue_modes_preserve_entry_ids() {
     let (_dir, engine) = fixture().await;
     {
         let mut p = engine.player.lock().await;
@@ -477,7 +477,7 @@ async fn late_reports_do_not_restore_a_cleared_song() {
 }
 
 #[tokio::test]
-async fn remote_snapshot_updates_status_and_keeps_the_queue() {
+async fn remote_snapshot_preserves_queue() {
     let (dir, engine) = fixture().await;
     engine.spotify.epoch.store(1, Ordering::Relaxed);
     engine.player.lock().await.error = "old pairing error".into();
@@ -604,7 +604,7 @@ async fn stale_snapshots_do_not_replace_the_selection() {
     assert!(engine.playback().await.stopped);
 }
 #[tokio::test]
-async fn playback_failure_stops_without_skipping_or_rewriting_queue() {
+async fn playback_failure_stops_without_skip() {
     let (_dir, engine) = fixture().await;
     engine.play(0).await.unwrap();
     let before = engine.player.lock().await.queue.clone();
@@ -619,7 +619,7 @@ async fn playback_failure_stops_without_skipping_or_rewriting_queue() {
     assert!(after.error.contains("refused audio"));
 }
 #[tokio::test]
-async fn unpaired_play_keeps_queue_and_publishes_login_instructions() {
+async fn unpaired_play_reports_login_needed() {
     use futures::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -755,7 +755,7 @@ async fn shuffle_finishes_every_entry_before_stopping() {
 }
 
 #[tokio::test]
-async fn shuffle_repeat_starts_a_full_cycle_after_exhaustion() {
+async fn shuffle_repeat_starts_new_cycle() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     shuffle_option(&engine, "repeat", "1").await;
@@ -782,7 +782,7 @@ async fn shuffle_repeat_starts_a_full_cycle_after_exhaustion() {
 }
 
 #[tokio::test]
-async fn shuffle_queue_edits_preserve_order_and_add_new_ids() {
+async fn shuffle_edits_preserve_order_and_add_ids() {
     let (_dir, engine) = fixture().await;
     shuffle_option(&engine, "random", "1").await;
     engine.play_id(1).await.unwrap();
@@ -918,7 +918,7 @@ async fn shuffle_resets_when_disabled_or_stopped() {
 }
 
 #[tokio::test]
-async fn shuffle_consume_and_oneshot_do_not_reintroduce_finished_ids() {
+async fn shuffle_consume_drops_finished_ids() {
     for repeat in [false, true] {
         for consume in ["1", "oneshot"] {
             let (_dir, engine) = fixture().await;
@@ -958,7 +958,7 @@ async fn shuffle_consume_and_oneshot_do_not_reintroduce_finished_ids() {
 }
 
 #[tokio::test]
-async fn deleting_the_last_playing_track_stops_unless_repeat_is_on() {
+async fn delete_last_track_stops_without_repeat() {
     for paused in [false, true] {
         let (_dir, engine) = fixture().await;
         engine.play_id(3).await.unwrap();
@@ -1184,7 +1184,7 @@ async fn pausing_while_stopped_does_nothing() {
 }
 
 #[tokio::test]
-async fn next_begins_with_the_first_song_when_none_was_selected() {
+async fn next_starts_first_track_from_stopped() {
     let (_dir, engine) = fixture().await;
     engine.skip(Direction::Next).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 1);

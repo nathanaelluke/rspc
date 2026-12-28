@@ -19,7 +19,7 @@ struct Request {
 }
 
 #[tokio::test]
-async fn toggling_tracks_sends_each_membership_change_in_one_write() {
+async fn toggle_tracks_batches_membership_changes() {
     use crate::spotify::protocol::collection::{CollectionItem, PageResponse, WriteRequest};
     let liked = uri("track", 1);
     let unliked = uri("track", 2);
@@ -116,7 +116,7 @@ async fn liking_again_keeps_the_addition_date() {
 }
 
 #[tokio::test]
-async fn unliking_tracks_sends_tombstones_and_preserves_other_likes() {
+async fn unlike_tracks_sends_tombstones() {
     use crate::spotify::protocol::collection::{CollectionItem, PageResponse, WriteRequest};
     let removed = uri("track", 1);
     let kept = uri("track", 2);
@@ -566,7 +566,7 @@ fn metadata(kind: ExtensionKind, uri: String, message: impl Message) -> Vec<u8> 
     .unwrap()
 }
 #[tokio::test]
-async fn parallel_metadata_reads_share_a_batch_and_keep_input_order() {
+async fn parallel_metadata_batches_preserve_order() {
     let song = wire::Track {
         gid: Some(vec![1; 16]),
         name: Some("A song".into()),
@@ -659,7 +659,7 @@ async fn a_repeated_cursor_is_an_error() {
     assert_eq!(task.await.unwrap().len(), 2);
 }
 #[tokio::test]
-async fn search_categories_share_one_response_and_keep_owner_identity() {
+async fn search_categories_share_response_and_owner() {
     let body = serde_json::json!({"data":{"searchV2":{"playlists":{"totalCount":1,"items":[{"data":{"uri":"spotify:playlist:fixture","name":"An owner's mix","ownerV2":{"data":{"username":"fixture-owner","name":"A curator"}}}}]},"artists":{"totalCount":0,"items":[]}}}});
     let (client, task) = server(vec![(200, serde_json::to_vec(&body).unwrap())]).await;
     let query = |kind| Search {

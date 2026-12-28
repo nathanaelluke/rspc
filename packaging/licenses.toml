@@ -14,12 +14,6 @@ ignore-dev-dependencies = true
 ignore-build-dependencies = false
 workarounds = ["chrono", "rustix"]
 
-[exr.clarify]
-license = "BSD-3-Clause"
-[[exr.clarify.files]]
-path = "LICENSE.md"
-checksum = "97e4d3aa7a9e8ac31979c16ca8bb2b628a9cb72c3362185ad2bf4ad77f43551f"
-
 [libm.clarify]
 license = "MIT"
 [[libm.clarify.files]]

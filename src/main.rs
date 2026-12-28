@@ -69,14 +69,11 @@ enum Commands {
     /// Sign in to Spotify in the browser. Opening rspc for the first time does
     /// the same.
     Login {
-        /// Only sign in to the library, without setting up Soloist.
-        #[arg(long)]
-        catalog: bool,
         /// Restart Soloist and sign it in again. This stops the music.
-        #[arg(long, conflicts_with = "catalog")]
+        #[arg(long)]
         repair: bool,
         /// Enter a different Soloist API key. This stops the music.
-        #[arg(long, conflicts_with = "catalog")]
+        #[arg(long)]
         new_key: bool,
     },
 }
@@ -150,7 +147,7 @@ impl Paths {
         ] {
             ensure_private_dir(dir)?;
         }
-        default_config::install(&self.default_config, &themes, &self.state_dir)?;
+        default_config::install(&self.default_config, &themes)?;
         Ok(())
     }
 }
@@ -332,12 +329,7 @@ async fn run_command(mut args: Args, paths: Paths) -> Result<ExitCode> {
             paths.prepare()?;
             pair(&args, &paths).await
         }
-        Commands::Login {
-            catalog: false,
-            repair,
-            new_key,
-            ..
-        } => {
+        Commands::Login { repair, new_key } => {
             paths.prepare()?;
             if repair {
                 if identity(&paths.socket).await.is_some() {
@@ -382,14 +374,6 @@ async fn run_command(mut args: Args, paths: Paths) -> Result<ExitCode> {
                 request(&paths.socket, "rspc_gx_reload").await?;
             }
             Ok(())
-        }
-        Commands::Login { catalog: true, .. } => {
-            anyhow::ensure!(
-                identity(&paths.socket).await.is_none(),
-                "Run `rspc stop` first, which also stops the music."
-            );
-            paths.prepare()?;
-            rspc::setup::catalog().await
         }
     };
     match result {
@@ -508,10 +492,9 @@ mod tests {
     }
 
     #[test]
-    fn demo_cannot_change_credentials_or_import_history() {
+    fn demo_rejects_credential_and_history_commands() {
         for command in [
             &["login"][..],
-            &["login", "--catalog"],
             &["login", "--repair"],
             &["login", "--new-key"],
             &["pair"],
@@ -529,12 +512,10 @@ mod tests {
     }
 
     #[test]
-    fn pairing_repair_and_catalog_login_cannot_run_together() {
-        assert!(Args::try_parse_from(["rspc", "login", "--repair", "--catalog"]).is_err());
+    fn login_flags_parse() {
         assert!(matches!(
             Args::try_parse_from(["rspc", "login"]).unwrap().command,
             Some(Commands::Login {
-                catalog: false,
                 repair: false,
                 new_key: false,
             })
@@ -543,12 +524,7 @@ mod tests {
             Args::try_parse_from(["rspc", "login", "--repair"])
                 .unwrap()
                 .command,
-            Some(Commands::Login {
-                catalog: false,
-                repair: true,
-                new_key: false,
-                ..
-            })
+            Some(Commands::Login { repair: true, .. })
         ));
     }
 }

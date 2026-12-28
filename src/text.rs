@@ -1,4 +1,4 @@
-//! Small conversions of text.
+//! Text formatting and sanitization helpers.
 
 fn is_combining_mark(c: char) -> bool {
     matches!(

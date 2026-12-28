@@ -1,4 +1,4 @@
-//! Starting a song.
+//! Track startup and backend handoff.
 use super::{
     Engine, PlayTarget,
     player::{Phase, Source, VolumeSource},

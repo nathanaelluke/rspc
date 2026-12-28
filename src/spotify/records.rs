@@ -1,4 +1,4 @@
-//! What rspc keeps of Spotify's songs, albums, artists and playlists.
+//! Normalized Spotify catalog record types.
 use crate::model::{ArtistRef, TrackInfo};
 use chrono::{DateTime, Utc};
 use librespot_core::SpotifyUri;

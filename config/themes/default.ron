@@ -219,12 +219,11 @@
         "input_mode": Pane(Property(
             content: [
                 (kind: Transform(Truncate(
-                    content: (kind: Transform(Replace(
-                        content: (kind: Property(Status(InputBuffer())), style: (fg: "#a0a0a0")),
-                        replacements: [
-                            (match: "", replace: (kind: Property(Status(InputMode())), style: (fg: "#a0a0a0"))),
-                        ],
-                    ))),
+                    content: (
+                        kind: Property(Status(InputBuffer())),
+                        style: (fg: "#a0a0a0"),
+                        default: (kind: Property(Status(InputMode())), style: (fg: "#a0a0a0")),
+                    ),
                     length: 6,
                     from_start: true,
                 ))),

@@ -1,4 +1,4 @@
-//! Talking to a running daemon.
+//! Unix-socket client for the rspc daemon.
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::{

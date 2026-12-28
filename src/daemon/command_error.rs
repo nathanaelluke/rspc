@@ -1,4 +1,4 @@
-//! Errors that a client can tell apart by their number.
+//! MPD ACK error codes.
 use std::borrow::Cow;
 
 /// The numbers that MPD uses.

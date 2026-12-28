@@ -18,7 +18,7 @@ use tokio::{
 };
 
 #[tokio::test]
-async fn response_limit_covers_unterminated_lines_and_binary_data() {
+async fn response_limit_enforced_on_lines_and_binary() {
     for data in [b"an unterminated line".as_slice(), b"binary: 3\nabc\n"] {
         let (client, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(data).await.unwrap();
@@ -305,7 +305,7 @@ async fn library_listing_is_dropped_only_after_changes() {
 }
 
 #[tokio::test]
-async fn a_file_url_cannot_smuggle_a_line_break_into_the_song() {
+async fn file_url_rejects_injected_newlines() {
     let directory = tempfile::tempdir().unwrap();
     let library = Library::with_settings(Settings::none());
     let path = directory.path().join("one\nTitle: two.flac");
@@ -375,7 +375,7 @@ async fn interrupted_artwork_reads_restart_the_chunk() {
 }
 
 #[tokio::test]
-async fn first_local_load_preserves_requested_volume_after_reconnect() {
+async fn local_load_preserves_volume_after_reconnect() {
     let directory = tempfile::tempdir().unwrap();
     let address = directory.path().join("mpd.sock");
     let listener = tokio::net::UnixListener::bind(&address).unwrap();
@@ -688,7 +688,7 @@ async fn startup_volume_does_not_retry_other_mpd_errors() {
 }
 
 #[tokio::test]
-async fn startup_volume_stops_retrying_if_the_mixer_never_opens() {
+async fn startup_volume_stops_when_mixer_unavailable() {
     let (client, server) = UnixStream::pair().unwrap();
     let task = tokio::spawn(async move {
         let mut server = BufStream::new(server);
@@ -824,7 +824,7 @@ impl VolumeCase {
 }
 
 #[tokio::test]
-async fn volume_is_set_again_if_the_mixer_opens_with_playback() {
+async fn volume_reapplied_when_mixer_opens() {
     for refusal in [
         "ACK [5@0] {setvol} All outputs are disabled\n",
         "ACK [5@0] {setvol} Failed to set mixer for \"Fixture output\"; disconnected\n",
@@ -850,7 +850,7 @@ async fn track_changes_keep_volume_and_offset() {
 }
 
 #[tokio::test]
-async fn natural_track_end_does_not_restore_stale_engine_volume() {
+async fn natural_end_does_not_restore_stale_volume() {
     let case = VolumeCase {
         previous_status: Some("volume: -1\nstate: stop\n"),
         ..Default::default()
@@ -882,7 +882,7 @@ fn local_genres_survive_the_protocol() {
     assert!(reply.contains("Genre: Jazz\nGenre: Fusion\n"));
 }
 #[test]
-fn quoting_roundtrips_paths_and_rejects_command_injection() {
+fn mpd_quote_roundtrips_and_blocks_injection() {
     let name = "音楽/A \"song\"\\mix.flac";
     let args = super::super::protocol::words(&format!("addid {}", quote(name).unwrap())).unwrap();
     assert_eq!(args, ["addid", name]);
@@ -891,7 +891,7 @@ fn quoting_roundtrips_paths_and_rejects_command_injection() {
     }
 }
 #[test]
-fn mpd_metadata_keeps_multiple_artists_and_namespaces_file_uris() {
+fn mpd_metadata_keeps_artists_and_uri_prefix() {
     let songs = tracks(b"directory: Album\nfile: Album/song.flac\nArtist: First\nArtist: Second\nTitle: Local Song\nAlbum: Album\nTrack: 2/10\nDate: 2020\nTime: 120\nduration: 120.250\nfile: https://example.test/radio\nName: Station\n");
     assert_eq!(songs.len(), 2);
     assert_eq!(songs[0].uri.as_deref(), Some("mpd:Album/song.flac"));
@@ -904,7 +904,7 @@ fn mpd_metadata_keeps_multiple_artists_and_namespaces_file_uris() {
     assert_eq!(songs[1].duration_ms, 0);
 }
 #[test]
-fn settings_read_rmpc_ron_with_unrelated_layout_fields() {
+fn mpd_settings_ignore_unrelated_ron_fields() {
     let text = r##"#![enable(implicit_some)]
 #![enable(unwrap_newtypes)]
 #![enable(unwrap_variant_newtypes)]
@@ -916,7 +916,7 @@ fn settings_read_rmpc_ron_with_unrelated_layout_fields() {
     assert_eq!(settings.address, "127.0.0.1:6600");
 }
 #[tokio::test]
-async fn binary_artwork_preserves_bytes_and_the_next_response() {
+async fn binary_artwork_preserves_trailing_response() {
     let (client, mut server) = UnixStream::pair().unwrap();
     let task = tokio::spawn(async move {
         server
@@ -933,7 +933,7 @@ async fn binary_artwork_preserves_bytes_and_the_next_response() {
     task.await.unwrap();
 }
 #[tokio::test]
-async fn oversized_binary_chunks_are_rejected_before_allocation() {
+async fn oversized_binary_chunk_rejected_early() {
     let (client, mut server) = UnixStream::pair().unwrap();
     server.write_all(b"binary: 1073741824\n").await.unwrap();
     let mut wire = Wire::new(Box::new(client));
@@ -995,7 +995,7 @@ async fn stopping_returns_an_mpd_0_25_output() {
 }
 
 #[tokio::test]
-async fn a_lease_on_a_removed_output_is_dropped_so_spotify_can_play() {
+async fn removed_output_lease_dropped_on_handoff() {
     let directory = tempfile::tempdir().unwrap();
     let lease_path = directory.path().join("lease.json");
     std::fs::write(&lease_path, "{}").unwrap();
@@ -1020,7 +1020,7 @@ async fn a_lease_on_a_removed_output_is_dropped_so_spotify_can_play() {
 }
 
 #[tokio::test]
-async fn a_failed_output_move_keeps_the_lease_for_another_attempt() {
+async fn failed_output_move_retains_lease() {
     let directory = tempfile::tempdir().unwrap();
     let (player, server) = connected_player(
         vec![
@@ -1039,7 +1039,7 @@ async fn a_failed_output_move_keeps_the_lease_for_another_attempt() {
 }
 
 #[test]
-fn the_rspc_config_overrides_the_mpd_server_that_was_found() {
+fn rspc_config_overrides_fallback_mpd_server() {
     let mut settings: Settings =
         ron::from_str("(address:\"/tmp/mpd.sock\",password:Some(\"fixture\"))").unwrap();
     settings.apply(&MpdSettings::default());
@@ -1102,4 +1102,44 @@ fn all_mpd_tags_are_forwarded() {
     };
     assert!(found("(composer == 'Two')") && found("(originaldate == '1970')"));
     assert!(!found("(composer == 'Three')"));
+}
+
+#[tokio::test]
+async fn dedicated_output_skips_default_partition() {
+    let mut mpd = FakeMpd::new();
+    let server = mpd.serve(vec![
+        ("partition \"rspc\"", "OK\n"),
+        (
+            "outputs",
+            "outputid: 0\noutputname: dedicated\nplugin: pipewire\noutputenabled: 1\nOK\n",
+        ),
+    ]);
+    let mut settings = mpd.settings();
+    settings.takeover_output = false;
+    let lease_path = mpd.dir.path().join("lease.json");
+    let wire = Wire::open(&settings).await.unwrap();
+    let player = Player {
+        settings,
+        state: Mutex::new(PlayerState {
+            wire,
+            lease: None,
+            current: None,
+            observed: false,
+            ended: false,
+        }),
+        generation: AtomicU64::new(1),
+        format: parking_lot::Mutex::default(),
+        leased_output: parking_lot::Mutex::new(None),
+        closed: AtomicBool::new(false),
+        tx: mpsc::unbounded_channel().0,
+        done: watch::channel(false).0,
+        lease_path: lease_path.clone(),
+    };
+    let mut state = player.state.lock().await;
+    player.claim(&mut state).await.unwrap();
+    assert!(state.lease.is_none());
+    assert!(player.leased_output.lock().is_none());
+    assert!(!lease_path.exists());
+    drop(state);
+    server.await.unwrap();
 }

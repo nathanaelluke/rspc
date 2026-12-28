@@ -250,7 +250,7 @@ async fn without_an_overlap_nothing_is_queued_early() {
 }
 
 #[tokio::test]
-async fn a_queue_edited_too_late_still_plays_the_right_song() {
+async fn late_queue_edit_plays_updated_track() {
     const OTHER: &str = "spotify:track:other";
     let f = Fixture::new(&[A, B, C], None, 6).await;
     f.go_to(LENGTH - 15_000).await;

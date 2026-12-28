@@ -1,5 +1,4 @@
-//! What the players report: progress, the end of a song, errors and changes that
-//! were made on another device.
+//! Audio backend event handling.
 use super::{
     Engine, PlayTarget,
     player::{Phase, Player, Source, StartTime, VolumeSource},

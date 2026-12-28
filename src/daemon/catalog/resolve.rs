@@ -1,4 +1,4 @@
-//! Turning URIs and folders into songs.
+//! URI and virtual-path track resolution.
 use super::{Catalog, Folder, TrackInfo, check_id};
 use crate::spotify::reads::Tracks;
 use anyhow::{Context, Result, bail, ensure};

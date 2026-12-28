@@ -346,7 +346,7 @@ mod tests {
             .collect()
     }
     #[test]
-    fn moves_validate_positions_and_preserve_existing_attributes() {
+    fn playlist_move_validates_positions_and_attrs() {
         let original = rows();
         let operations = plan(
             &original,
@@ -414,7 +414,7 @@ mod tests {
         );
     }
     #[test]
-    fn the_wire_transaction_keeps_the_base_revision_and_writer() {
+    fn playlist_tx_keeps_base_revision_and_writer() {
         let ops = plan(&rows(), 6, PlaylistChange::Clear, 100).unwrap();
         let change = envelope(&[1, 2, 3], ops, "fixture-user".into(), 100);
         let parsed =
@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_handles_empty_sources_and_destinations() {
+    fn playlist_replace_handles_empty_lists() {
         let original = rows();
         let cleared = plan(
             &original,

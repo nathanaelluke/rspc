@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recorded_player_without_its_daemon_is_stopped() {
+    fn stop_orphan_only_kills_unowned_player() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = sleeper();
         let player = identity(child.id()).unwrap();

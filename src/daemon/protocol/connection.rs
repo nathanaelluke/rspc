@@ -1,5 +1,4 @@
-//! A client's connection: reading commands, lists of them, and waiting for
-//! changes.
+//! Per-client MPD socket loop, command lists, and idle handling.
 use super::{ClientState, Command, reply::fields, words};
 use crate::{
     daemon::{

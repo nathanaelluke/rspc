@@ -452,7 +452,7 @@ mod startup_socket_tests {
     }
 
     #[tokio::test]
-    async fn startup_socket_refuses_live_listener_and_reuses_stale_socket() {
+    async fn socket_bind_reuses_stale_refuses_live() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mpd.sock");
         let listener = UnixListener::bind(&path).unwrap();

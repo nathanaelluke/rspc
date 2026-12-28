@@ -229,7 +229,7 @@ mod tests {
         crate::spotify::demo::tracks().remove(0)
     }
     #[test]
-    fn rejected_batches_do_not_change_the_queue_or_consume_ids() {
+    fn rejected_batch_leaves_queue_and_ids_unchanged() {
         let mut queue = Queue::default();
         queue.add(vec![track()], 0).unwrap();
         let before = serde_json::to_vec(&queue).unwrap();
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(serde_json::to_vec(&queue).unwrap(), before);
     }
     #[test]
-    fn duplicate_tracks_keep_distinct_stable_ids_after_moves() {
+    fn duplicate_tracks_keep_distinct_ids_on_move() {
         let mut q = Queue::default();
         let ids = q.add(vec![track(), track(), track()], 0).unwrap();
         q.current = Some(ids[1]);
@@ -258,7 +258,7 @@ mod tests {
         assert!(q.next_id > 0);
     }
     #[test]
-    fn deleting_the_current_track_selects_only_a_later_one() {
+    fn delete_current_track_advances_or_clears() {
         let mut q = Queue::default();
         let ids = q.add(vec![track(), track(), track()], 0).unwrap();
         q.current = Some(ids[1]);

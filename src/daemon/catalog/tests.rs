@@ -148,7 +148,7 @@ async fn search_falls_back_to_loaded_songs() {
 }
 
 #[tokio::test]
-async fn followed_people_are_shown_without_the_saved_playlists() {
+async fn followed_artists_shown_without_playlists() {
     let (_dir, catalog) = offline();
     catalog.seed(&FollowedPeople, &vec![profile("alice", "Alice")]);
     let people = open(&catalog, "People").await.directories;
@@ -156,7 +156,7 @@ async fn followed_people_are_shown_without_the_saved_playlists() {
 }
 
 #[tokio::test]
-async fn the_library_has_liked_songs_even_if_albums_cannot_be_loaded() {
+async fn liked_songs_load_when_albums_fail() {
     let (_dir, catalog) = offline();
     catalog.seed_songs(SongList::Liked, &[song(0)]);
     catalog.seed_list(SavedAlbums, &[album_of(&[&song(1)])]);
@@ -387,7 +387,7 @@ fn entries_with_the_same_name_all_get_a_label() {
 }
 
 #[tokio::test]
-async fn an_old_reply_is_not_saved_after_clearing_the_cache() {
+async fn stale_reply_ignored_after_cache_clear() {
     let (_dir, catalog) = offline();
     catalog.remember(vec![song(0)]).await;
     catalog.keep_albums(&[album_of(&[&song(0)])]).await;
@@ -758,7 +758,7 @@ async fn read_during_an_edit<L: List, T: Send + 'static>(
 }
 
 #[tokio::test]
-async fn lists_requested_before_an_edit_are_not_kept_after_it() {
+async fn stale_list_dropped_after_playlist_edit() {
     let (_dir, catalog) = offline();
     let reader = Arc::clone(&catalog);
     let list = (Playlists, vec![playlist("old", "Old")]);

@@ -157,7 +157,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn covers_load_from_disk_after_restart_without_network_access() {
+    async fn artwork_loads_from_disk_offline() {
         let dir = tempfile::tempdir().unwrap();
         let account = crate::spotify::Account::spotify(None);
         let catalog = Arc::new(Catalog::new(account, Some(dir.path().into())));
@@ -193,7 +193,7 @@ mod tests {
         assert!(dir.path().join("first.bin").exists());
     }
     #[tokio::test]
-    async fn artwork_downloads_are_bounded_without_a_content_length() {
+    async fn artwork_download_bounded_without_length() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

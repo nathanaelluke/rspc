@@ -1,4 +1,4 @@
-//! What the user saved on Spotify, and changing it.
+//! Spotify saved library reads and mutations.
 use super::{
     Catalog, Folder, SelectionKind, TrackInfo, artist_albums, check_id, views::KnownAlbum,
 };

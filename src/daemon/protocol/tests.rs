@@ -19,7 +19,7 @@ async fn run(engine: &Engine, command: &str) -> Vec<u8> {
 }
 
 #[test]
-fn an_oversized_position_returns_an_error_instead_of_wrapping() {
+fn oversized_position_returns_error() {
     assert!(range(&usize::MAX.to_string(), 3).is_err());
 }
 
@@ -75,7 +75,7 @@ async fn oversized_commands_are_rejected_early() {
 }
 
 #[test]
-fn command_lists_limit_total_bytes_as_well_as_command_count() {
+fn command_list_limits_bytes_and_count() {
     let mut list = CommandList {
         separators: false,
         bytes: 0,
@@ -180,7 +180,7 @@ async fn legacy_filters_match_exactly_or_ignore_case() {
 }
 
 #[tokio::test]
-async fn loading_a_saved_playlist_honors_the_queue_position() {
+async fn playlist_load_honors_insert_position() {
     let (_dir, engine) = fixture().await;
     for command in [
         &["save", "fixture"][..],
@@ -550,7 +550,7 @@ async fn liking_a_song_does_not_disturb_playback() {
 }
 
 #[tokio::test]
-async fn saving_albums_and_following_artists_refresh_the_library_only() {
+async fn library_update_refreshes_library_only() {
     let (_dir, engine) = fixture().await;
     run(&engine, "playid 1").await;
     let queue = run(&engine, "playlistinfo").await;
@@ -674,7 +674,7 @@ async fn unliking_a_song_keeps_queue_and_playlists() {
 }
 
 #[tokio::test]
-async fn rejected_seek_does_not_change_the_track_or_start_playback() {
+async fn rejected_seek_preserves_playback_state() {
     let (_dir, engine) = fixture().await;
     run(&engine, "playid 1").await;
     run(&engine, "pause 1").await;
@@ -715,7 +715,7 @@ async fn boolean_modes_reject_oneshot() {
 }
 
 #[tokio::test]
-async fn deleting_the_paused_song_keeps_its_replacement_paused() {
+async fn delete_paused_track_keeps_paused() {
     let (_dir, engine) = fixture().await;
     for command in ["playid 1", "pause 1", "deleteid 1"] {
         run(&engine, command).await;
@@ -733,7 +733,7 @@ async fn deleting_the_paused_song_keeps_its_replacement_paused() {
 }
 
 #[tokio::test]
-async fn queue_edits_are_saved_even_when_the_replacement_cannot_play() {
+async fn queue_edit_saved_when_replacement_fails() {
     let (_dir, engine) = fixture().await;
     engine.player.lock().await.queue.entries[1].track.uri = Some("unavailable:source".into());
     run(&engine, "playid 1").await;
@@ -754,7 +754,7 @@ async fn queue_edits_are_saved_even_when_the_replacement_cannot_play() {
 }
 
 #[tokio::test]
-async fn extreme_volume_arguments_saturate_instead_of_overflowing() {
+async fn volume_delta_saturates_at_bounds() {
     let (_dir, engine) = fixture().await;
     for (value, expected) in [(i64::MAX, 100), (i64::MIN, 0), (42, 42)] {
         execute(&engine, &words(&format!("volume {value}")).unwrap())
@@ -833,12 +833,12 @@ async fn idle_cancellation_race(fragmented: bool) {
 }
 
 #[tokio::test]
-async fn late_idle_cancellation_keeps_following_commands_in_sync() {
+async fn late_noidle_keeps_stream_in_sync() {
     idle_cancellation_race(false).await;
 }
 
 #[tokio::test]
-async fn fragmented_idle_cancellation_survives_a_player_event() {
+async fn fragmented_noidle_survives_event() {
     idle_cancellation_race(true).await;
 }
 
@@ -976,7 +976,7 @@ async fn playlist_load_honors_ranges() {
 }
 
 #[tokio::test]
-async fn playlist_save_supports_create_replace_and_append_modes() {
+async fn playlist_save_create_replace_append() {
     let (_dir, engine) = fixture().await;
     run(&engine, "save Copy").await;
     let songs = |name: &'static str| {

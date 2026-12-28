@@ -184,7 +184,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn private_files_are_replaced_atomically_and_restrict_access() {
+    fn private_file_atomic_write_permissions() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("private/state.json");
         write_private_file_atomic(&path, b"old").unwrap();
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn large_logs_are_moved_aside_while_writers_keep_their_file() {
+    fn log_rotation_preserves_open_writers() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("daemon.log");
         limit_log(&path, 4).unwrap();

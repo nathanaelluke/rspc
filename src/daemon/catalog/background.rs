@@ -1,5 +1,4 @@
-//! Preparing the library before it is opened. Requests that the user waits for
-//! always come first.
+//! Background catalog prefetcher with foreground priority.
 use super::{Catalog, TrackInfo};
 use crate::spotify::reads::{Resource, SongList};
 use anyhow::Result;
@@ -358,7 +357,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_user_does_not_wait_for_the_background_interval() {
+    async fn foreground_request_preempts_background_sleep() {
         let (_dir, catalog) = offline();
         let later = Instant::now() + Duration::from_secs(60);
         *catalog.pace.next_background.lock().await = later;

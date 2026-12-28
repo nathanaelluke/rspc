@@ -1,7 +1,7 @@
 use super::*;
 use protobuf::MessageField;
 #[test]
-fn folder_rules_apply_to_decoded_paths_and_descendants() {
+fn folder_rules_match_decoded_descendants() {
     let uris = [
         "spotify:playlist:before",
         "spotify:start-group:one:A%2FB+%26%3D",

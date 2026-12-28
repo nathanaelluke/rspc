@@ -1,4 +1,4 @@
-//! A connection to MPD, and what its replies contain.
+//! Async MPD client transport and response parser.
 use super::{
     DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, MAX_RESPONSE_BYTES, PARTITION, Settings, quote,
 };

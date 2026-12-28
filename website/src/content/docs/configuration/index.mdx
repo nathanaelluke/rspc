@@ -16,7 +16,7 @@ You only need to write down what you want to change. Everything you leave out ke
 
 Leave the three `#![enable(...)]` lines at the top of the files as they are. The examples on these pages need them.
 
-As long as you have not edited `config.ron` or `themes/default.ron`, rspc replaces them when a new version has a new default and keeps the old copy with a `.old` suffix. Edited files and symlinks are never overwritten.
+Existing config files and symlinks are never overwritten on upgrade. Run `rspc -- config` or `rspc -- theme` to view the current defaults.
 
 ## Printing the config
 
@@ -62,6 +62,7 @@ mpd: (
 | `address` | `None` | `host:port` or the path of a Unix socket |
 | `password` | `None` | Password for MPD |
 | `output` | `None` | Exact name of the MPD output to play on. Without it, rspc takes the first one that is enabled. |
+| `takeover_output` | `true` | Temporarily lease an output from MPD's `default` partition while playing local tracks. Set to `false` to use only outputs already assigned to the `rspc` partition. |
 
 Without an address rspc [looks for one itself](/rspc/guides/local-music/#connecting-to-mpd).
 

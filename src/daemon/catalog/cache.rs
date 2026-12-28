@@ -1,4 +1,4 @@
-//! Values that were prepared from Spotify's replies.
+//! Single-flight async value cache.
 use super::{background::prepared_at, bounded::Bounded};
 use anyhow::Result;
 use futures::future::BoxFuture;

@@ -607,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn playlists_must_have_every_typed_word_unless_none_does() {
+    fn playlist_lookup_prefers_all_terms() {
         let playlist = |id: &str, name: &str, description: &str| Playlist {
             id: id.into(),
             name: name.into(),

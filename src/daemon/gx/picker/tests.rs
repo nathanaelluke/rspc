@@ -393,7 +393,7 @@ fn vibe_can_match_search_results() {
 }
 
 #[test]
-fn small_selections_repeat_and_empty_ones_give_no_batch() {
+fn picker_handles_small_and_empty_pools() {
     let galaxy = galaxy();
     let small = criteria(&[
         ("sound", "folk"),

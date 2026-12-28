@@ -1,4 +1,4 @@
-//! What clients can wait for changes of.
+//! MPD idle subsystem bitmask and notifications.
 
 /// These are MPD's names, except for GX.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr)]

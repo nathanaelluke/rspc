@@ -1,5 +1,4 @@
-//! Plays one song at a time in an MPD partition of its own, on the output of the
-//! user's partition.
+//! Single-track MPD playback controller on the `rspc` partition.
 use super::{
     PARTITION, Settings, quote,
     wire::{
@@ -210,6 +209,31 @@ impl Player {
         }
     }
     pub(super) async fn claim(&self, p: &mut PlayerState) -> Result<()> {
+        if !self.settings.takeover_output {
+            // Never touch MPD's `default` partition: rely on an output already
+            // assigned to the `rspc` partition.
+            p.wire.enter(PARTITION).await?;
+            let reply = p.wire.command("outputs").await?;
+            let wanted = &self.settings.output;
+            let output = outputs(&reply)
+                .into_iter()
+                .find(|r| {
+                    r.get("plugin").is_none_or(|p| p != "dummy")
+                        && match wanted {
+                            Some(name) => r.get("outputname") == Some(name),
+                            None => r.get("outputenabled").is_some_and(|v| v == "1"),
+                        }
+                })
+                .context(
+                    "No usable MPD output in the `rspc` partition while `mpd.takeover_output` is false",
+                )?;
+            if let Some(id) = output.get("outputid")
+                && output.get("outputenabled").is_some_and(|v| v != "1")
+            {
+                p.wire.command(&format!("enableoutput {id}")).await?;
+            }
+            return Ok(());
+        }
         if let Some(lease) = p.lease.clone() {
             // A saved lease can survive a crash or an MPD restart. Reclaim
             // the recorded output if it has returned to the default partition.

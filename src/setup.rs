@@ -3,9 +3,8 @@
 //! Everything entered or received here is stored on this computer only.
 use crate::{soloist, spotify};
 use anyhow::{Context, Result, ensure};
-use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use std::{
-    io::{BufRead, IsTerminal, Read, Write},
+    io::{BufRead, IsTerminal, Read},
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -23,19 +22,12 @@ fn declined() -> PathBuf {
 struct SetupState {
     has_player: bool,
     has_audio_login: bool,
-    has_catalog_login: bool,
-    has_api_key: bool,
     declined: bool,
 }
 
 impl SetupState {
     fn needs_sign_in(&self) -> bool {
-        // A catalog login without a key is a finished `rspc login --catalog`. With
-        // a key, only the player's authorization is left, and that asks nothing.
-        self.has_player
-            && !self.has_audio_login
-            && !self.declined
-            && (self.has_api_key || !self.has_catalog_login)
+        self.has_player && !self.has_audio_login && !self.declined
     }
 }
 
@@ -44,8 +36,6 @@ pub fn needed() -> bool {
     SetupState {
         has_player: soloist::binary().is_file(),
         has_audio_login: spotify::login::audio_available(),
-        has_catalog_login: spotify::login::catalog_available().unwrap_or(true),
-        has_api_key: soloist::api_key().is_ok(),
         declined: declined().exists(),
     }
     .needs_sign_in()
@@ -141,18 +131,16 @@ fn ask_for_key(optional: bool) -> Result<Option<Zeroizing<String>>> {
     let invitation = open_page(KEY_PAGE, "Sign in on the page that just opened");
     println!("Spotify needs a personal Soloist key from your own Premium account.");
     println!("{invitation}, create a key and copy it:\n  {KEY_PAGE}");
+    let prompt = format!(
+        "Paste the key here (it stays hidden){}",
+        if optional {
+            ", or press Enter to use rspc without Spotify"
+        } else {
+            ""
+        }
+    );
     loop {
-        print!(
-            "Paste the key here (it stays hidden){}: ",
-            if optional {
-                ", or press Enter to use rspc without Spotify"
-            } else {
-                ""
-            }
-        );
-        std::io::stdout().flush()?;
-        let key = clean(&read_hidden()?);
-        println!();
+        let key = clean(&read_hidden(&prompt)?);
         if key.is_empty() {
             ensure!(optional, "No key entered; nothing was changed");
             return Ok(None);
@@ -172,74 +160,24 @@ fn clean(input: &str) -> Zeroizing<String> {
     Zeroizing::new(input.trim().to_owned())
 }
 
-/// Turns off echo and signal keys, and always restores the terminal.
-struct HiddenInput(Termios);
-impl HiddenInput {
-    fn new() -> Result<Self> {
-        let stdin = std::io::stdin();
-        let saved = termios::tcgetattr(&stdin).context("Cannot read terminal settings")?;
-        let mut hidden = saved.clone();
-        hidden.local_modes &= !(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
-        hidden.special_codes[SpecialCodeIndex::VMIN] = 1;
-        hidden.special_codes[SpecialCodeIndex::VTIME] = 0;
-        termios::tcsetattr(&stdin, OptionalActions::Flush, &hidden)
-            .context("Cannot hide terminal input")?;
-        Ok(Self(saved))
-    }
-}
-impl Drop for HiddenInput {
-    fn drop(&mut self) {
-        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &self.0);
-    }
-}
-
-struct RawStdin;
-
-impl Read for RawStdin {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match rustix::io::read(std::io::stdin(), &mut *buf) {
-                Ok(n) => return Ok(n),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(error.into()),
-            }
+fn read_hidden(prompt: &str) -> Result<Zeroizing<String>> {
+    match dialoguer::Password::new()
+        .with_prompt(prompt)
+        .allow_empty_password(true)
+        .report(false)
+        .interact()
+    {
+        Ok(line) => Ok(Zeroizing::new(line)),
+        Err(dialoguer::Error::IO(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            println!("\nCancelled.");
+            Err(Cancelled.into())
         }
-    }
-}
-
-fn read_hidden() -> Result<Zeroizing<String>> {
-    let terminal = HiddenInput::new()?;
-    let mut text = Zeroizing::new(Vec::new());
-    let complete = edit_line(&mut RawStdin, &mut text)?;
-    drop(terminal);
-    if !complete {
-        // Signal keys are off while typing, so Ctrl-C has to be honoured here.
-        println!("\nCancelled.");
-        return Err(Cancelled.into());
-    }
-    Ok(Zeroizing::new(String::from_utf8_lossy(&text).into_owned()))
-}
-
-/// Read one line of raw input. Returns false on Ctrl-C, Ctrl-D or end of input.
-fn edit_line(input: &mut impl Read, text: &mut Vec<u8>) -> Result<bool> {
-    let mut byte = [0u8; 1];
-    loop {
-        if input.read(&mut byte).context("Cannot read the key")? == 0 {
-            return Ok(false);
-        }
-        match byte[0] {
-            b'\r' | b'\n' => return Ok(true),
-            3 | 4 => return Ok(false),
-            8 | 127 => {
-                while text.last().is_some_and(|b| (b & 0xC0) == 0x80) {
-                    text.pop();
-                }
-                text.pop();
-            }
-            21 => text.clear(),
-            byte if (text.len() as u64) < KEY_LIMIT => text.push(byte),
-            _ => {}
-        }
+        Err(error) => Err(error).context("Cannot read the Soloist API key"),
     }
 }
 
@@ -289,43 +227,18 @@ mod tests {
 
     #[test]
     fn sign_in_offered_only_when_incomplete() {
-        let state =
-            |has_player, has_audio_login, has_catalog_login, has_api_key, declined| SetupState {
-                has_player,
-                has_audio_login,
-                has_catalog_login,
-                has_api_key,
-                declined,
-            };
-        assert!(state(true, false, false, false, false).needs_sign_in());
-        assert!(state(true, false, false, true, false).needs_sign_in());
-        assert!(state(true, false, true, true, false).needs_sign_in());
+        let state = |has_player, has_audio_login, declined| SetupState {
+            has_player,
+            has_audio_login,
+            declined,
+        };
+        assert!(state(true, false, false).needs_sign_in());
         for (reason, setup) in [
-            ("signed in", state(true, true, true, true, false)),
-            ("paired from a phone", state(true, true, false, true, false)),
-            ("catalog only", state(true, false, true, false, false)),
-            ("declined", state(true, false, false, false, true)),
-            (
-                "no Spotify player",
-                state(false, false, false, false, false),
-            ),
+            ("signed in", state(true, true, false)),
+            ("declined", state(true, false, true)),
+            ("no Spotify player", state(false, false, false)),
         ] {
             assert!(!setup.needs_sign_in(), "{reason}");
-        }
-    }
-
-    #[test]
-    fn hidden_input_supports_editing_and_cancelling() {
-        for (input, text, complete) in [
-            (&b"key\n"[..], "key", true),
-            (b"kex\x7fy\r", "key", true),
-            (b"wrong\x15key\nignored", "key", true),
-            (b"key\x03", "key", false),
-            (b"key", "key", false),
-        ] {
-            let mut line = Vec::new();
-            assert_eq!(edit_line(&mut &input[..], &mut line).unwrap(), complete);
-            assert_eq!(line, text.as_bytes());
         }
     }
 

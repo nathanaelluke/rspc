@@ -1,4 +1,4 @@
-//! The names of all commands.
+//! Supported MPD and `rspc_*` command registry.
 use crate::daemon::command_error::CommandError;
 
 macro_rules! commands {

@@ -1,4 +1,4 @@
-//! A small account that only exists in memory, for `rspc --demo`.
+//! In-memory demo catalog backend for `rspc --demo`.
 use super::{
     CollectionEdit, PlaylistChange,
     reads::SongList,

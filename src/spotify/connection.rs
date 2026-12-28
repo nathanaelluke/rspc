@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pairing_needs_no_catalog_but_rejects_a_different_account() {
+    fn pairing_rejects_mismatched_account() {
         assert!(check_accounts(Some("listener"), None).is_ok());
         assert!(check_accounts(None, None).is_err());
         let mut cached = Credentials::with_access_token("fixture");

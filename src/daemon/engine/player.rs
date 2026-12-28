@@ -1,4 +1,4 @@
-//! The queue, the options and what is playing, without the players themselves.
+//! Pure playback and queue state machine.
 use super::{PlayTarget, shuffle::Shuffle};
 use crate::{
     daemon::{

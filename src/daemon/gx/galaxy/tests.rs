@@ -212,7 +212,7 @@ fn own_files_replace_the_stream_and_keep_its_dates() {
 }
 
 #[test]
-fn songs_without_genres_are_placed_by_their_playlists() {
+fn genreless_songs_placed_by_playlists() {
     let mut store = Store::default();
     let mut tracks = Vec::new();
     for i in 0..40 {
@@ -251,7 +251,7 @@ fn songs_without_genres_are_placed_by_their_playlists() {
 }
 
 #[test]
-fn audiobooks_are_not_offered_but_music_without_a_genre_is() {
+fn audiobooks_excluded_genreless_music_kept() {
     let mut store = Store::default();
     let origin = || Some(Origin::Artist);
     remember(&mut store, track("0", "Tune", "Known"), "folk", origin());

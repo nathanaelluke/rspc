@@ -1,5 +1,4 @@
-//! Spotify's replies, in memory and on disk. In memory they stay serialized,
-//! because parsed ones take several times the space.
+//! Serialized Spotify reply cache (memory and disk).
 use super::{background, now};
 use crate::{
     config::PlaylistExclusions,
@@ -424,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_is_too_large_only_removes_the_old_one() {
+    fn oversized_reply_evicts_old_cache_entry() {
         let mut memory = Memory::default();
         memory.insert(songs(0), reply("old"));
         memory.insert(songs(1), reply("other"));

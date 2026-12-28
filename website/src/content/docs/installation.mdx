@@ -110,7 +110,7 @@ rspc stop
 rspc
 ```
 
-This also stops the music. Your config in `~/.config/rspc/` is kept. If you never edited `config.ron` or `themes/default.ron`, rspc replaces them with the new defaults and saves the old copies with a `.old` suffix.
+This also stops the music. Your config in `~/.config/rspc/` is kept and never overwritten. Run `rspc -- config` or `rspc -- theme` to inspect the latest defaults.
 
 <Aside type="caution">
     Soloist needs an update every few months or Spotify stops playing. See [Soloist versions](/rspc/spotify-setup/#soloist-versions).

@@ -1,5 +1,4 @@
-//! What only rspc has: the interface uses it for the Spotify library and the
-//! launcher for the setup.
+//! Custom `rspc_*` MPD protocol extension handlers.
 use super::{arg, reply::json};
 use crate::{
     daemon::{Subsystem, catalog::SelectionKind, command_error::CommandError, engine::Engine},

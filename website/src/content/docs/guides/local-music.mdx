@@ -24,7 +24,7 @@ mpd: (
 
 If you change the address, set the password for the new server alongside it. rspc never sends a password saved for a different address. Run `rspc stop` after changing the connection settings.
 
-rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. It takes an enabled output from the `default` partition. Set `mpd.output` to the name of an output if it takes the wrong one.
+rspc makes its own `rspc` partition in MPD, so your existing MPD queue is left alone. By default it temporarily leases an enabled output from the `default` partition while playing local tracks and returns it when paused or stopped. Set `mpd.output` to choose a specific output, or set `mpd.takeover_output: false` if you assign a dedicated output to the `rspc` partition and do not want rspc to touch `default`.
 
 There is a short gap when the queue moves between Spotify and MPD.
 

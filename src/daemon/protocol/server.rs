@@ -1,4 +1,4 @@
-//! What clients ask about the server itself.
+//! MPD server metadata and capability commands.
 use super::reply::fields;
 use crate::daemon::engine::Engine;
 use anyhow::Result;

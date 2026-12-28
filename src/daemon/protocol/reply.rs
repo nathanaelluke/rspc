@@ -1,4 +1,4 @@
-//! The text of replies.
+//! MPD response line formatting.
 use crate::daemon::queue::Entry;
 use anyhow::Result;
 use std::fmt::Write as _;

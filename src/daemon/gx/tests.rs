@@ -527,7 +527,7 @@ fn test_files(dir: &Path) -> Files {
 }
 
 #[tokio::test]
-async fn failed_session_write_is_retried_without_another_edit() {
+async fn failed_gx_session_save_retries() {
     let dir = tempfile::tempdir().unwrap();
     let files = test_files(dir.path());
     let saved = files.saved.clone();
@@ -727,7 +727,7 @@ async fn clearing_the_queue_discards_songs_being_chosen() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn empty_search_backoff_does_not_block_an_explicit_retry() {
+async fn empty_search_backoff_allows_explicit_retry() {
     let fixture = Fixture::new().await;
     let galaxy = Galaxy::default();
     let criteria = Criteria::default();

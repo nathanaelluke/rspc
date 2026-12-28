@@ -1,4 +1,4 @@
-//! The account behind the catalog: a real one on Spotify, or the demo.
+//! Catalog backend dispatch (live Spotify vs demo).
 use super::{
     CollectionEdit, PlaylistChange,
     catalog::{collection, playlists},

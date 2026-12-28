@@ -1,4 +1,4 @@
-//! `rspc doctor`: what works and what does not.
+//! Formatter for `rspc doctor` diagnostic output.
 use crate::client::Reply;
 use std::fmt::Write as _;
 

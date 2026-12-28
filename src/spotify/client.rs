@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_metadata_is_rejected_before_reading_its_body() {
+    async fn oversized_metadata_rejected_early() {
         let client = client();
         let (url, server) =
             response("HTTP/1.1 200 OK\r\nContent-Length: 33554433\r\nConnection: close\r\n\r\n")

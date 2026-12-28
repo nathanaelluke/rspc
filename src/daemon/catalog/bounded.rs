@@ -1,4 +1,4 @@
-//! A map with a size limit, which drops what was not used for the longest time.
+//! Bounded LRU map.
 use std::{collections::HashMap, hash::Hash};
 
 pub(super) struct Bounded<K, V> {

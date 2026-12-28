@@ -313,7 +313,7 @@ mod tests {
         assert!(found("(Title contains 'jóg')", true, true));
     }
     #[test]
-    fn search_is_insensitive_and_multiple_filters_are_anded() {
+    fn filter_search_case_insensitive_and_anded() {
         let track = crate::spotify::demo::tracks().remove(0);
         assert!(matches(
             &track,

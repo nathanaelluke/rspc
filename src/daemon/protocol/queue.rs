@@ -1,4 +1,4 @@
-//! Commands that show and change the queue.
+//! MPD queue inspection and mutation commands.
 use super::{Command, arg, range, reply::push_song};
 use crate::daemon::{
     command_error::CommandError,

@@ -110,13 +110,31 @@ impl From<&SpotifySettings> for PlayerSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// How to reach the MPD server that plays local music.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MpdSettings {
     pub address: Option<String>,
     pub password: Option<String>,
     pub output: Option<String>,
+    /// Allow leasing an output from MPD's `default` partition while playing local tracks.
+    /// Set to `false` if MPD already assigns a dedicated output to the `rspc` partition.
+    #[serde(default = "default_true")]
+    pub takeover_output: bool,
+}
+impl Default for MpdSettings {
+    fn default() -> Self {
+        Self {
+            address: None,
+            password: None,
+            output: None,
+            takeover_output: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -251,7 +269,7 @@ pub(crate) fn parse_settings<T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     #[test]
-    fn trailing_text_is_ignored_only_after_a_complete_config() {
+    fn config_ignores_trailing_text_after_valid_value() {
         let config =
             parse(r#"(spotify: (crossfade: 4), mpd: (address: "/tmp/music.sock")) ) leftover"#)
                 .unwrap();
@@ -260,7 +278,7 @@ mod tests {
         assert!(parse("(spotify: (crossfade: 4) leftover").is_err());
     }
     #[test]
-    fn exclusions_match_names_paths_and_stable_spotify_uris() {
+    fn exclusions_match_names_paths_and_uris() {
         let rules = PlaylistExclusions {
             exclude_folders: vec![
                 "archive".into(),

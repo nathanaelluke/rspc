@@ -925,10 +925,10 @@ impl Property<PropertyKind> {
                 StatusProperty::ActiveTab => {
                     Some(Either::Left(Span::styled(ctx.active_tab.0.as_ref(), style)))
                 }
-                StatusProperty::InputBuffer() => Some(Either::Left(Span::styled(
-                    ctx.key_resolver.buffer_to_string(),
-                    style,
-                ))),
+                StatusProperty::InputBuffer() => {
+                    let buffer = ctx.key_resolver.buffer_to_string();
+                    (!buffer.is_empty()).then(|| Either::Left(Span::styled(buffer, style)))
+                }
                 StatusProperty::InputMode() => Some(Either::Left(Span::styled(
                     ctx.input.mode().discriminant().to_string(),
                     style,

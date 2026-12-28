@@ -1,4 +1,4 @@
-//! The releases of artists who are not in the library, reached through a song.
+//! On-demand browsing of non-library artists and albums.
 use super::{Catalog, TrackInfo, check_id};
 use crate::{
     model::ArtistRef,

@@ -1,4 +1,4 @@
-//! Everything rspc reads from Spotify and keeps in its cache.
+//! Cached Spotify read request and response variants.
 use super::{
     catalog::{self, collection, playlists, search},
     client::Client,

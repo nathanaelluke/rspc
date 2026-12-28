@@ -52,7 +52,7 @@ mod tests {
     use crate::spotify::protocol::soloist_session::Item;
 
     #[test]
-    fn reads_plaintext_username_and_rejects_ambiguous_stores() {
+    fn auth_reads_username_and_rejects_ambiguous_stores() {
         let temp = tempfile::tempdir().unwrap();
         assert!(read_username(temp.path()).unwrap().is_none());
         let path = temp.path().join("cache/dbrts");

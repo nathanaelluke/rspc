@@ -1,4 +1,4 @@
-//! Parts of lists, request errors and the retry policy for idempotent reads.
+//! Pagination slices, request errors, and retry policy.
 use librespot_core::{Error, error::ErrorKind};
 use reqwest::StatusCode;
 

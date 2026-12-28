@@ -100,7 +100,7 @@ impl Default for TrackInfo {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn old_queue_records_keep_their_playability_and_album_defaults() {
+    fn legacy_queue_records_keep_defaults() {
         let old = r#"{"uri":"spotify:track:fixture","name":"Fixture","artists":["An artist"],"album":"A release","duration_ms":1000}"#;
         let track: super::TrackInfo = serde_json::from_str(old).unwrap();
         assert!(track.is_playable);
