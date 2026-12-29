@@ -25,7 +25,7 @@ cask "@NAME@" do
   desc "Terminal music player for Spotify, local files and streams"
   homepage "https://github.com/nathanaelluke/rspc"
 
-@CONFLICTS@
+  conflicts_with cask: "@OTHER@"
   binary "rspc-#{version}/bin/rspc"
 
   caveats <<~EOS

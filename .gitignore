@@ -1,6 +1,5 @@
 # Builds
 /target/
-/crates/rspc-ui/target/
 /dist/
 /result
 /result-*

@@ -1,5 +1,4 @@
 mod client;
-mod default_config;
 mod doctor;
 
 use anyhow::{Result, bail};
@@ -9,7 +8,7 @@ use rspc::paths::{ensure_private_dir, open_private_log, xdg};
 use std::{
     ffi::OsString,
     io::{IsTerminal, Write},
-    os::unix::process::CommandExt,
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     time::Duration,
@@ -24,9 +23,6 @@ struct Args {
     /// Try rspc with a few made-up songs, without Spotify and MPD.
     #[arg(long, global = true)]
     demo: bool,
-    /// Control your own MPD directly, with the config of rmpc and without Spotify.
-    #[arg(long, global = true)]
-    local: bool,
     /// Use this socket to reach the part of rspc that runs in the background.
     #[arg(long, global = true, value_name = "FILE")]
     socket: Option<PathBuf>,
@@ -35,9 +31,9 @@ struct Args {
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
-    /// Commands and options for the interface, see `rspc -- --help`.
-    #[arg(last = true, value_name = "ARGUMENTS")]
-    frontend_args: Vec<OsString>,
+    /// Control the player, for example `rspc -- volume +5`.
+    #[arg(last = true, value_name = "COMMAND")]
+    control: Vec<String>,
 }
 #[derive(Subcommand)]
 enum Commands {
@@ -71,9 +67,6 @@ enum Commands {
 
 impl Args {
     fn validate_mode(&self) -> Result<()> {
-        if self.local && self.demo {
-            bail!("--local and --demo cannot be used together")
-        }
         match self.command {
             Some(Commands::Login { .. }) if self.demo => {
                 bail!("The demo has no Spotify login")
@@ -128,17 +121,25 @@ impl Paths {
     }
 
     fn prepare(&self) -> Result<()> {
-        let themes = self.config_dir.join("themes");
         for dir in [
             &self.config_dir,
             &self.state_dir,
             &self.cache_dir,
             &self.runtime_dir,
-            &themes,
         ] {
             ensure_private_dir(dir)?;
         }
-        default_config::install(&self.default_config, &themes)?;
+        let mut options = std::fs::OpenOptions::new();
+        match options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.default_config)
+        {
+            Ok(mut file) => file.write_all(include_bytes!("../config/config.ron"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 }
@@ -216,91 +217,34 @@ async fn start_daemon(args: &Args, paths: &Paths) -> Result<()> {
     bail!("rspc takes too long to start; see {}", paths.log.display())
 }
 
-/// Whether the options in front of the command already say which config to use.
-/// The interface accepts them only once, and `config -c` means something else.
-fn chooses_config(frontend_args: &[OsString]) -> bool {
-    let mut args = frontend_args.iter().map(|arg| arg.to_string_lossy());
-    while let Some(arg) = args.next().filter(|arg| arg.starts_with('-')) {
-        match &*arg {
-            "--" => break,
-            "--config" | "--clean" => return true,
-            "-a" | "--address" | "-p" | "--password" | "-t" | "--theme" | "--partition" => {
-                args.next();
-            }
-            _ if arg.starts_with("-c") || arg.starts_with("--config=") => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether the UI subcommand runs locally without needing the playback daemon.
-fn runs_without_daemon(frontend_args: &[OsString]) -> bool {
-    let first = frontend_args.first().and_then(|arg| arg.to_str());
-    matches!(
-        first,
-        Some("--help" | "-h" | "-V" | "--version" | "version" | "config" | "theme" | "remote")
-    )
-}
-
-fn local(args: &Args) -> Result<ExitCode> {
-    anyhow::ensure!(
-        args.command.is_none(),
-        "--local has no commands of its own; commands for the interface go after --"
-    );
-    let config = args
-        .config
-        .clone()
-        .unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron"));
-    let mut ui_args = vec![OsString::from("rspc")];
-    if (args.config.is_some() || config.is_file()) && !chooses_config(&args.frontend_args) {
-        ui_args.push(OsString::from("--config"));
-        ui_args.push(config.into_os_string());
-    }
-    if let Some(address) = &args.socket {
-        ui_args.push(OsString::from("--address"));
-        ui_args.push(address.as_os_str().to_owned());
-    }
-    ui_args.extend(args.frontend_args.iter().cloned());
-    rspc_ui::run(ui_args)
-}
-
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
     args.validate_mode()?;
-    if args.local {
-        return local(&args);
-    }
     let paths = Paths::resolve(&args);
-    if args.command.is_none() {
-        paths.prepare()?;
-        if !runs_without_daemon(&args.frontend_args) {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let prepared = runtime.block_on(async {
-                first_launch(&args, &paths).await?;
-                start_daemon(&args, &paths).await
-            });
-            drop(runtime);
-            if let Err(error) = prepared {
-                if error.is::<rspc::setup::Cancelled>() {
-                    return Ok(ExitCode::from(130));
-                }
-                return Err(error);
-            }
-        }
-        let mut ui_args = vec![OsString::from("rspc")];
-        if !chooses_config(&args.frontend_args) {
-            ui_args.push(OsString::from("--config"));
-            ui_args.push(paths.config.as_os_str().to_owned());
-        }
-        ui_args.push(OsString::from("--address"));
-        ui_args.push(paths.socket.as_os_str().to_owned());
-        ui_args.extend(args.frontend_args.iter().cloned());
-        return rspc_ui::run(ui_args);
+    if args.command.is_some() {
+        return run_command(args, paths);
     }
-    run_command(args, paths)
+    paths.prepare()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let prepared = runtime.block_on(async {
+        first_launch(&args).await?;
+        start_daemon(&args, &paths).await
+    });
+    drop(runtime);
+    if let Err(error) = prepared {
+        if error.is::<rspc::setup::Cancelled>() {
+            return Ok(ExitCode::from(130));
+        }
+        return Err(error);
+    }
+    if args.control.is_empty() {
+        rspc::run_ui(&paths.socket, &paths.config)?;
+    } else {
+        print!("{}", rspc::run_command(&paths.socket, &args.control)?);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -391,9 +335,9 @@ async fn stop(paths: &Paths) -> Result<()> {
 
 /// Offer Spotify sign-in before the interface opens, so a new user only has to
 /// run `rspc`. Scripts, demos, and finished setups are unaffected.
-async fn first_launch(args: &Args, _paths: &Paths) -> Result<()> {
+async fn first_launch(args: &Args) -> Result<()> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if args.demo || !args.frontend_args.is_empty() || !interactive || !rspc::setup::needed() {
+    if args.demo || !args.control.is_empty() || !interactive || !rspc::setup::needed() {
         return Ok(());
     }
     if let Err(error) = rspc::setup::sign_in(true).await {
@@ -411,23 +355,6 @@ async fn first_launch(args: &Args, _paths: &Paths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_options_before_the_command_choose_the_config() {
-        for (args, expected) in [
-            ("-c a.ron", true),
-            ("-ca.ron status", true),
-            ("-c=a.ron status", true),
-            ("-a host --config=a.ron status", true),
-            ("--clean", true),
-            ("config -c", false),
-            ("-t theme.ron config -c", false),
-            ("status", false),
-        ] {
-            let args: Vec<OsString> = args.split(' ').map(Into::into).collect();
-            assert_eq!(chooses_config(&args), expected, "{args:?}");
-        }
-    }
 
     #[test]
     fn demo_rejects_credential_and_history_commands() {

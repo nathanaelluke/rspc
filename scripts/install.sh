@@ -44,7 +44,6 @@ done
 if [[ -s "$build_dir/LICENSE-THIRD-PARTY" ]]; then
   install -m644 "$build_dir/LICENSE-THIRD-PARTY" "$dest/share/licenses/rspc/LICENSE-THIRD-PARTY"
 fi
-install -d "$dest/share/rspc/config/themes"
+install -d "$dest/share/rspc/config"
 install -m644 "$root/config/config.ron" "$dest/share/rspc/config/config.ron"
-install -m644 "$root/config/themes/default.ron" "$dest/share/rspc/config/themes/default.ron"
 printf 'Installed rspc in %s/bin\n' "$dest"

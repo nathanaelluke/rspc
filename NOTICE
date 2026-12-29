@@ -1,8 +1,7 @@
 rspc
 
-The frontend in crates/rspc-ui is derived from rmpc 0.11.0, copyright (c) 2024
-mierak and contributors, under BSD-3-Clause. Its license is retained in
-crates/rspc-ui/LICENSE and LICENSE-BSD-3-Clause.
+The interface in src/ui is derived from rmpc 0.11.0, copyright (c) 2024 mierak
+and contributors, under BSD-3-Clause. Its license is in LICENSE-BSD-3-Clause.
 
 The rest of rspc is under the MIT license in LICENSE-MIT.
 

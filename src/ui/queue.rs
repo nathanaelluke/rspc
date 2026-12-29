@@ -1,0 +1,311 @@
+//! The queue next to the album cover.
+use ratatui::{
+    buffer::Buffer,
+    layout::{Constraint, Layout, Position, Rect},
+    text::{Line, Span},
+    widgets::Widget,
+};
+use unicode_width::UnicodeWidthStr;
+
+use super::{
+    Change, Click, Ctx, View, actions,
+    art::Art,
+    client::{Entry, Song, command},
+    input::{TextInput, Typed},
+    keys::Action,
+    list::{List, Row},
+    modal::{Confirm, Info, Item, Menu},
+    widgets::{HIGHLIGHTED, SELECTED, clock, draw_column_line, shorten},
+};
+
+const COLUMNS: [(&str, u16); 4] = [("Artist", 24), ("Title", 36), ("Album", 32), ("Time", 8)];
+
+fn cell(song: &Song, column: usize) -> String {
+    match column {
+        0 => song.tag("artist").unwrap_or_else(|| "Unknown".into()),
+        1 => song.tag("title").unwrap_or_else(|| "Unknown".into()),
+        2 => song.tag("album").unwrap_or_else(|| "Unknown Album".into()),
+        _ => song.duration.map_or_else(|| "-".into(), clock),
+    }
+}
+
+impl Row for Song {
+    fn text(&self) -> String {
+        [0, 1, 2, 3].map(|column| cell(self, column)).join("\n")
+    }
+}
+
+#[derive(Default)]
+pub struct Queue {
+    list: List<Song>,
+    art: Art,
+    header: [Rect; 4],
+    rows: Rect,
+    /// Show the current song in the middle as soon as there is a queue.
+    started: bool,
+}
+
+fn table_columns(area: Rect) -> [Rect; 4] {
+    let widths = COLUMNS.map(|(_, width)| Constraint::Percentage(width));
+    Layout::horizontal(widths).spacing(2).areas(area)
+}
+
+fn draw_cell(buf: &mut Buffer, area: Rect, column: usize, line: Line<'_>) {
+    let line = if column == 3 {
+        line.right_aligned()
+    } else {
+        line
+    };
+    line.render(area, buf);
+}
+
+impl Queue {
+    fn entries(&self, all: bool) -> Vec<Entry> {
+        let songs = self.list.chosen(all).into_iter();
+        songs.map(|(_, song)| Entry::Song(song.clone())).collect()
+    }
+
+    /// Run a command for each group of marked songs, from last to first.
+    fn change_ranges(&self, name: &str, ctx: &mut Ctx) {
+        let ranges = self.list.ranges().into_iter().rev();
+        let commands = ranges.map(|range| format!("{name} {}:{}", range.start(), range.end() + 1));
+        let commands: Vec<_> = commands.collect();
+        ctx.change(move |client| client.run_list(commands).map(|()| String::new()));
+    }
+
+    fn show_current(&mut self, ctx: &Ctx) -> bool {
+        let Some((index, _)) = ctx.song() else {
+            return false;
+        };
+        let center = self.list.cursor == index;
+        self.list.select(index);
+        if center {
+            self.list.center();
+        }
+        true
+    }
+
+    /// Sort by a column, or the other way around if it is sorted already.
+    fn sort(&self, column: usize, ctx: &mut Ctx) {
+        let key = |song: &Song| cell(song, column).to_lowercase();
+        let mut songs: Vec<_> = self
+            .list
+            .items
+            .iter()
+            .map(|song| (key(song), song.id))
+            .collect();
+        let sorted = songs.is_sorted_by(|a, b| a.0 <= b.0);
+        songs.sort_by(|a, b| if sorted { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+        let songs = songs.into_iter().enumerate();
+        let moves = songs.map(|(place, (_, id))| format!("moveid {id} {place}"));
+        let moves: Vec<_> = moves.collect();
+        ctx.change(move |client| client.run_list(moves).map(|()| String::new()));
+    }
+
+    fn open_menu(&self, ctx: &mut Ctx) {
+        let entries = self.entries(false);
+        let all = self.entries(true);
+        let ids = self.list.chosen(false).into_iter().map(|(_, song)| song.id);
+        let remove: Vec<_> = ids.map(|id| format!("deleteid {id}")).collect();
+        let mut song = Vec::new();
+        if let Some(selected) = self.list.selected().cloned() {
+            let id = selected.id;
+            song.push(Item::new("Play", move |ctx| {
+                ctx.send(format!("playid {id}"))
+            }));
+            song.push(Item::new("Show info", move |ctx| {
+                ctx.open(Info::song(&selected))
+            }));
+        }
+        let save = vec![
+            actions::save_item(entries.clone()),
+            Item::new("Add queue to playlist", |ctx| actions::save(ctx, all, "")),
+            Item::new("Save queue as playlist", |ctx| {
+                ctx.open(actions::name_prompt("", |ctx, name| {
+                    ctx.send(command("save", [name]))
+                }));
+            }),
+        ];
+        let edit = vec![
+            Item::new("Remove", |ctx| {
+                ctx.change(move |client| client.run_list(remove).map(|()| String::new()));
+            }),
+            Item::new("Clear queue", |ctx| ctx.send("clear")),
+        ];
+        let library_at = song.len() + 1;
+        let library = actions::Library::new(ctx, entries);
+        let menu = Menu::new(vec![song, save, edit, vec![Item::cancel()]]);
+        ctx.open(menu.library(library, library_at));
+    }
+}
+
+impl View for Queue {
+    fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
+        let [art, line, table] = Layout::horizontal([
+            Constraint::Percentage(32),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        self.art.render(buf, art, ctx);
+        draw_column_line(buf, line.x + 1, line);
+        let [header, mut rows] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table);
+        self.header = table_columns(header);
+        for (column, (name, _)) in COLUMNS.iter().enumerate() {
+            let name = shorten(name, self.header[column].width.into());
+            draw_cell(buf, self.header[column], column, name.into());
+        }
+        if let Some(filter) = self.list.filter_line(rows.width) {
+            filter.render(
+                Rect {
+                    height: rows.height.min(1),
+                    ..rows
+                },
+                buf,
+            );
+            rows.y += 1;
+            rows.height = rows.height.saturating_sub(1);
+        }
+        self.rows = rows;
+        self.list.set_height(rows.height);
+        if !self.started && rows.height > 0 && !self.list.items.is_empty() {
+            self.started = true;
+            self.show_current(ctx);
+            self.list.center();
+        }
+        let matches = self.list.visible_matches();
+        for ((index, (matches, _)), row) in self.list.visible().zip(matches).zip(rows.rows()) {
+            let song = &self.list.items[index];
+            let marked = self.list.marked.contains(&index);
+            for (column, area) in table_columns(row).into_iter().enumerate() {
+                let marker = if marked && column == 0 { "M " } else { "" };
+                let width = usize::from(area.width).saturating_sub(marker.width());
+                let text = Span::from(shorten(&cell(song, column), width));
+                let line = Line::from(vec![Span::styled(marker, HIGHLIGHTED), text]);
+                draw_cell(buf, area, column, line);
+            }
+            if index == self.list.cursor {
+                buf.set_style(row, SELECTED);
+            } else if matches || ctx.status.song == Some(song.id) {
+                buf.set_style(row, HIGHLIGHTED);
+            }
+        }
+    }
+
+    fn poll(&mut self, _ctx: &mut Ctx) {
+        self.art.poll();
+    }
+
+    fn changed(&mut self, change: Change<'_>, ctx: &mut Ctx) {
+        match change {
+            Change::Queue => {
+                self.list.replace(ctx.queue.clone(), |a, b| a.id == b.id);
+            }
+            Change::Library => self.list.unmark(),
+            Change::Song => {
+                let song = ctx.song().map(|(_, song)| song.file.clone());
+                self.art.load(song, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn input(&mut self) -> Option<&mut TextInput> {
+        self.list.filter.as_mut().filter(|filter| filter.typing)
+    }
+
+    fn typed(&mut self, typed: Typed, _ctx: &mut Ctx) {
+        self.list.typed(typed);
+    }
+
+    fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
+        let marked = !self.list.marked.is_empty();
+        match action {
+            Action::QueueDelete if marked => {
+                self.change_ranges("delete", ctx);
+                self.list.unmark();
+                ctx.info("Marked songs removed from queue");
+            }
+            Action::QueueDelete | Action::QueuePlay => {
+                let name = if action == Action::QueuePlay {
+                    "playid"
+                } else {
+                    "deleteid"
+                };
+                match self.list.selected() {
+                    Some(song) => ctx.send(format!("{name} {}", song.id)),
+                    None => ctx.warn("No song selected"),
+                }
+            }
+            Action::QueueClear => {
+                let question =
+                    "Are you sure you want to clear the queue?\nThis action cannot be undone.";
+                let confirm = Confirm::ask(question, "Clear", |ctx| ctx.send("clear"));
+                ctx.open(confirm.size(45, 6));
+            }
+            Action::QueueJumpToCurrent => {
+                if !self.show_current(ctx) {
+                    ctx.info("No song is currently playing");
+                }
+            }
+            Action::QueueShuffle if marked => {
+                self.change_ranges("shuffle", ctx);
+                ctx.info("Shuffled selected songs");
+            }
+            Action::QueueShuffle => {
+                ctx.send("shuffle");
+                ctx.info("Shuffled the queue");
+            }
+            Action::MoveDown | Action::MoveUp => {
+                let moves = self
+                    .list
+                    .move_chosen(action == Action::MoveDown)
+                    .into_iter();
+                let moves = moves
+                    .map(|(range, to)| format!("move {}:{} {to}", range.start(), range.end() + 1));
+                let moves: Vec<_> = moves.collect();
+                ctx.change(move |client| client.run_list(moves).map(|()| String::new()));
+            }
+            Action::ContextMenu => self.open_menu(ctx),
+            _ => {
+                let name = |_| String::new();
+                let done = self.list.navigate(action)
+                    || actions::act(ctx, action, |all| self.entries(all), name);
+                if matches!(action, Action::Add | Action::AddAll) {
+                    self.list.unmark();
+                }
+                return done;
+            }
+        }
+        true
+    }
+
+    fn mouse(&mut self, at: Position, click: Click, ctx: &mut Ctx) {
+        if matches!(click, Click::Left | Click::Double)
+            && let Some(column) = self.header.iter().position(|area| area.contains(at))
+        {
+            self.sort(column, ctx);
+        }
+        if !self.rows.contains(at) {
+            return;
+        }
+        let row = self.list.row_at(self.rows, at.y);
+        let id = row.map(|row| self.list.items[row].id);
+        match (click, id) {
+            (Click::ScrollDown, _) => self.list.scroll(true),
+            (Click::ScrollUp, _) => self.list.scroll(false),
+            (Click::Double, Some(id)) => ctx.send(format!("playid {id}")),
+            (Click::Middle, Some(id)) => ctx.send(format!("deleteid {id}")),
+            (Click::Left | Click::Right, _) => {
+                if let Some(row) = row {
+                    self.list.select(row);
+                }
+                if click == Click::Right {
+                    self.open_menu(ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+}

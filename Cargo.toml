@@ -1,42 +1,21 @@
 [package]
 name = "rspc"
-version.workspace = true
-edition.workspace = true
+version = "0.3.0-beta.1"
+edition = "2024"
 license = "MIT AND BSD-3-Clause"
 description = "A terminal music player for Spotify, local files and streams"
 repository = "https://github.com/nathanaelluke/rspc"
-default-run = "rspc"
-
-[workspace]
-resolver = "2"
-members = ["crates/rspc-ui", "crates/xtask"]
-default-members = ["."]
-
-[workspace.package]
-version = "0.3.0-beta.1"
-edition = "2024"
-
-[workspace.dependencies]
-clap = { version = "4.6", features = ["derive", "cargo", "string"] }
-dialoguer = { version = "0.12.0", default-features = false }
-strum = { version = "0.27.2", features = ["derive"] }
-serde = { version = "1.0", features = ["derive"] }
-
-[workspace.lints.clippy]
+[lints.clippy]
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
-[lints]
-workspace = true
-
 [dependencies]
-rspc-ui = { path = "crates/rspc-ui" }
 anyhow = "1.0"
-clap = { workspace = true }
-serde = { workspace = true }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal", "fs"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 ron = "0.12"
@@ -71,13 +50,26 @@ fnv = "1"
 rust-stemmers = "1"
 rustix = { version = "1.1.3", features = ["process"] }
 flexi_logger = "0.31.7"
-strum = { workspace = true }
+strum = { version = "0.27.2", features = ["derive"] }
+ratatui = "0.30"
+crossterm = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+flate2 = "1.1"
+unicode-width = "0.2"
+unicode-segmentation = "1.12"
+textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
+shell-words = "1.1"
 
 [build-dependencies]
 protobuf-codegen = "3.7"
 
 [dev-dependencies]
 tempfile = "3"
+vt100 = "0.16.2"
+
+[[test]]
+name = "players"
+path = "tests/players/main.rs"
 
 [profile.dev]
 debug = "line-tables-only"

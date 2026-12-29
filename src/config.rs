@@ -168,6 +168,56 @@ impl Default for GxSettings {
     }
 }
 
+/// How the galaxy of GX is divided.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum GxView {
+    #[default]
+    Genre,
+    Released,
+    Plays,
+    Listeners,
+}
+
+/// The options of the interface in the same file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub volume_step: u8,
+    pub gx: GxUiSettings,
+}
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            volume_step: 5,
+            gx: GxUiSettings::default(),
+        }
+    }
+}
+impl UiSettings {
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        let error = || format!("read the config {}", path.display());
+        parse_settings(&std::fs::read_to_string(path).with_context(error)?).with_context(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default)]
+pub struct GxUiSettings {
+    pub songs: usize,
+    pub view: GxView,
+    /// 0 keeps the galaxy still.
+    pub rotation_speed: f64,
+}
+impl Default for GxUiSettings {
+    fn default() -> Self {
+        Self {
+            songs: 5,
+            view: GxView::default(),
+            rotation_speed: 1.0,
+        }
+    }
+}
+
 /// The longest overlap that Spotify offers.
 pub const MAX_CROSSFADE: u8 = 12;
 
@@ -357,14 +407,6 @@ mod tests {
         assert!(settings.refresh().is_err());
         assert!(!settings.refresh().unwrap().any());
     }
-    #[test]
-    fn original_rmpc_example_needs_no_spotify_section() {
-        let config: Config =
-            parse(include_str!("../crates/rspc-ui/assets/example_config.ron")).unwrap();
-        assert!(config.spotify.exclude_folders.is_empty());
-        assert!(config.spotify.exclude_playlists.is_empty());
-    }
-
     #[test]
     fn the_player_local_music_and_gx_can_be_set_up() {
         let read = |text: &str| {

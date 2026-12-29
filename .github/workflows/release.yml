@@ -47,16 +47,14 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
-          cargo build --locked -p xtask
-          version=$(target/debug/xtask version)
+          version=$(scripts/release.sh version)
           test -s "release-notes/v$version.md"
           if [ "$RELEASE_REF_TYPE" = tag ] && [ "$RELEASE_TAG" != "v$version" ]; then
             echo 'Tag and Cargo version differ' >&2
             exit 1
           fi
-          cargo build --release --locked -p rspc
-          cargo test --locked --workspace --lib
-          cargo test --locked --workspace --bins --test '*' -- --test-threads=1
+          cargo build --release --locked
+          cargo test --locked
       - name: Package
         env:
           RELEASE_TARGET: ${{ matrix.target }}
@@ -67,17 +65,16 @@ jobs:
             "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/$ABOUT.tar.gz"
           echo "$ABOUT_SHA256  $RUNNER_TEMP/about.tar.gz" | shasum -a 256 --check
           tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/$ABOUT/cargo-about" generate --locked --workspace --fail \
+          "$RUNNER_TEMP/$ABOUT/cargo-about" generate --locked --fail \
             --config packaging/licenses.toml --output-file target/release/LICENSE-THIRD-PARTY packaging/licenses.hbs
-          target/debug/xtask archive --target "$RELEASE_TARGET" --output dist
+          scripts/release.sh archive "$RELEASE_TARGET" dist
       - name: Verify packaged executables and licenses
         run: |
-          version=$(target/debug/xtask version)
+          version=$(scripts/release.sh version)
           unpacked=$(mktemp -d)
           tar -xzf dist/*.tar.gz -C "$unpacked"
           package="$unpacked/rspc-$version"
           "$package/bin/rspc" --version
-          "$package/bin/rspc" -- version
           test -s "$package/share/licenses/rspc/LICENSE-THIRD-PARTY"
           if [ "$RUNNER_OS" = Linux ] && ldd "$package/bin/rspc" | grep -E 'libssl|libcrypto'; then
             echo 'The Linux build must not need a system OpenSSL' >&2
@@ -104,10 +101,7 @@ jobs:
           merge-multiple: true
       - name: Write the cask and checksums
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          cargo build --locked -p xtask
-          target/debug/xtask cask --artifacts dist --output casks
+          scripts/release.sh cask dist casks
           (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS)
           cp casks/*.rb dist/
       - name: Test generated cask on Apple Silicon
@@ -124,10 +118,9 @@ jobs:
           brew tap nathanaelluke/rspc-release-test "$tap"
           tap="$(brew --repository nathanaelluke/rspc-release-test)"
           brew style --cask "nathanaelluke/rspc-release-test/$cask"
-          target/debug/xtask cask --artifacts dist --output "$tap/Casks" --downloads "file://$PWD/dist"
+          scripts/release.sh cask dist "$tap/Casks" "file://$PWD/dist"
           brew install --cask "nathanaelluke/rspc-release-test/$cask"
           rspc --version
-          rspc -- version
           brew uninstall --cask "nathanaelluke/rspc-release-test/$cask"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
