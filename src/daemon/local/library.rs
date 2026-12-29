@@ -225,14 +225,14 @@ impl Library {
         }
         let mut retried = false;
         loop {
-            if slot.is_none() {
-                *slot = Some(
+            let wire = match slot.as_mut() {
+                Some(wire) => wire,
+                None => slot.insert(
                     Wire::open(&self.settings())
                         .await
                         .context("MPD does not answer. Check mpd.address in rspc's config")?,
-                );
-            }
-            let wire = slot.as_mut().unwrap();
+                ),
+            };
             let result = async {
                 if let Some(limit) = binary_limit {
                     wire.set_binary_limit(limit).await?;

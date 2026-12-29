@@ -71,7 +71,35 @@ impl Reply {
     }
 }
 
+fn is_corrupt(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
 fn open_db(directory: &Path) -> Result<Connection> {
+    match open_db_inner(directory) {
+        Ok(conn) => Ok(conn),
+        Err(err)
+            if err
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(is_corrupt) =>
+        {
+            log::warn!(
+                "corrupt catalog cache in {}; rebuilding cleanly",
+                directory.display()
+            );
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(directory.join(format!("{DB_FILE}{suffix}")));
+            }
+            open_db_inner(directory)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn open_db_inner(directory: &Path) -> Result<Connection> {
     ensure_private_dir(directory)?;
     let path = directory.join(DB_FILE);
     let conn = Connection::open(&path)?;
@@ -110,6 +138,13 @@ fn open_db(directory: &Path) -> Result<Connection> {
         "CREATE INDEX IF NOT EXISTS idx_replies_resource ON replies(resource, version);",
     )?;
     Ok(conn)
+}
+
+fn ensure_db<'a>(guard: &'a mut Option<Connection>, directory: &Path) -> Result<&'a Connection> {
+    if guard.is_none() {
+        *guard = Some(open_db(directory)?);
+    }
+    Ok(guard.as_ref().expect("opened above"))
 }
 
 fn load_versions(conn: &Connection) -> HashMap<Resource, u64> {
@@ -167,9 +202,6 @@ impl Replies {
     }
     /// Point the cache at a new account directory (after live login/logout).
     pub(super) async fn switch_directory(&self, next: Option<PathBuf>) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        self.expired_at.lock().clear();
-        *self.memory.lock().await = Memory::default();
         let _writing = self.writing.lock().await;
         *self.directory.lock() = next.clone();
         let db = Arc::clone(&self.db);
@@ -190,7 +222,10 @@ impl Replies {
         })
         .await
         .unwrap_or_default();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.expired_at.lock().clear();
         *self.versions.lock() = versions;
+        *self.memory.lock().await = Memory::default();
     }
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
@@ -234,10 +269,7 @@ impl Replies {
                 return None;
             }
             let mut guard = db.lock();
-            if guard.is_none() {
-                *guard = open_db(&directory).ok();
-            }
-            let conn = guard.as_ref()?;
+            let conn = ensure_db(&mut guard, &directory).ok()?;
             let found = conn
                 .query_row(
                     "SELECT fetched, updated_at, payload FROM replies WHERE key = ?1",
@@ -339,10 +371,7 @@ impl Replies {
         let payload = reply.value.get().as_bytes().to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut guard = db.lock();
-            if guard.is_none() {
-                *guard = Some(open_db(&directory)?);
-            }
-            let conn = guard.as_ref().expect("opened above");
+            let conn = ensure_db(&mut guard, &directory)?;
             conn.execute(
                 "INSERT OR REPLACE INTO replies (key, resource, version, fetched, updated_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![db_key, resource_json, version, fetched, updated, payload],
@@ -378,15 +407,11 @@ impl Replies {
                     return Ok(());
                 }
                 let mut guard = db.lock();
-                if guard.is_none() {
-                    *guard = Some(open_db(&directory)?);
-                }
-                if let Some(conn) = guard.as_ref() {
-                    conn.execute(
-                        "DELETE FROM replies WHERE resource = ?1 AND version < ?2",
-                        params![resource_json, version],
-                    )?;
-                }
+                let conn = ensure_db(&mut guard, &directory)?;
+                conn.execute(
+                    "DELETE FROM replies WHERE resource = ?1 AND version < ?2",
+                    params![resource_json, version],
+                )?;
                 Ok(())
             })
             .await??;
@@ -419,13 +444,9 @@ impl Replies {
                 return Ok(());
             }
             let mut guard = db.lock();
-            if guard.is_none() {
-                *guard = Some(open_db(&directory)?);
-            }
-            if let Some(conn) = guard.as_ref() {
-                conn.execute("DELETE FROM replies", [])?;
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
-            }
+            let conn = ensure_db(&mut guard, &directory)?;
+            conn.execute("DELETE FROM replies", [])?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
             Ok(())
         })
         .await;
@@ -446,12 +467,7 @@ impl Replies {
             return Ok(());
         }
         let mut guard = self.db.lock();
-        if guard.is_none() {
-            *guard = Some(open_db(&directory)?);
-        }
-        let Some(conn) = guard.as_ref() else {
-            return Ok(());
-        };
+        let conn = ensure_db(&mut guard, &directory)?;
         let cutoff = i64::try_from(now_secs.saturating_sub(max_age_secs)).unwrap_or(0);
         conn.execute("DELETE FROM replies WHERE updated_at < ?1", params![cutoff])?;
         let total: i64 = conn.query_row(
@@ -500,10 +516,7 @@ impl Replies {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut guard = db.lock();
-            if guard.is_none() {
-                *guard = Some(open_db(&directory)?);
-            }
-            let conn = guard.as_ref().expect("opened above");
+            let conn = ensure_db(&mut guard, &directory)?;
             let tx = conn.unchecked_transaction()?;
             for (resource, version) in snapshot {
                 tx.execute(
@@ -802,5 +815,19 @@ mod tests {
             .switch_directory(Some(dir2.path().to_path_buf()))
             .await;
         assert!(replies.get(&k).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn corrupt_sqlite_cache_is_rebuilt_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DB_FILE), b"not a valid sqlite database").unwrap();
+        let replies = Arc::new(Replies::new(Some(dir.path().to_path_buf())));
+        let k = key(Resource::Album("healed".into()), 0);
+        replies.save(&k, 0, reply("fresh")).await.unwrap();
+        let hit = replies
+            .get(&k)
+            .await
+            .expect("rebuilt DB serves saved entry");
+        assert_eq!(hit.value::<String>().unwrap(), "fresh");
     }
 }

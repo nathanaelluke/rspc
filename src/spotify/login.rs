@@ -91,10 +91,15 @@ pub async fn begin_login() -> Result<DeviceLogin> {
             super::endpoints::DEVICE_AUTH_URL.into(),
         )?)
         .set_token_uri(TokenUrl::new(super::endpoints::TOKEN_URL.into())?);
-    let http = reqwest::Client::builder()
+    let mut http_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_url) = proxy()
+        && let Ok(p) = reqwest::Proxy::all(proxy_url.as_str())
+    {
+        http_builder = http_builder.proxy(p);
+    }
+    let http = http_builder.build()?;
     let scopes = [
         "streaming",
         "user-library-read",
