@@ -26,6 +26,7 @@ cask "@NAME@" do
   homepage "https://github.com/nathanaelluke/rspc"
 
   conflicts_with cask: "@OTHER@"
+
   binary "rspc-#{version}/bin/rspc"
 
   caveats <<~EOS
