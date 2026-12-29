@@ -174,7 +174,7 @@ fn parse(bytes: &[u8]) -> impl Iterator<Item = Play> {
 
 fn append(path: &Path, plays: &[Play]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        crate::paths::ensure_private_dir(parent)?;
+        crate::paths::create_folder(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .read(true)

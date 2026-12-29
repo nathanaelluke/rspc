@@ -724,7 +724,8 @@ fn read_queue(client: &mut Client) -> Result<Vec<Song>> {
 
 /// Send a command as people type it, such as `volume +5`, and return the reply.
 pub fn run_command(socket: &Path, words: &[String]) -> Result<String> {
-    execute_words(&mut Client::connect(socket)?, words)
+    let limit = Duration::from_secs(45);
+    execute_words(&mut Client::connect(socket, Some(limit))?, words)
 }
 
 fn execute_words(client: &mut Client, words: &[String]) -> Result<String> {

@@ -48,8 +48,10 @@ pub fn command<S: AsRef<str>>(name: &str, args: impl IntoIterator<Item = S>) -> 
 pub struct Client(BufReader<UnixStream>);
 
 impl Client {
-    pub fn connect(socket: &Path) -> Result<Self> {
+    /// Give up on a reply after `limit`.
+    pub fn connect(socket: &Path, limit: Option<Duration>) -> Result<Self> {
         let stream = UnixStream::connect(socket).context("rspc is not running")?;
+        stream.set_read_timeout(limit)?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut client = Self(BufReader::new(stream));
         let greeting = client.line()?;
@@ -68,7 +70,8 @@ impl Client {
 
     fn line(&mut self) -> Result<String> {
         let mut line = String::new();
-        self.0.read_line(&mut line)?;
+        let read = self.0.read_line(&mut line);
+        read.context("rspc does not answer")?;
         anyhow::ensure!(line.pop() == Some('\n'), "The connection was closed");
         Ok(line)
     }
@@ -426,7 +429,7 @@ impl Worker {
                 let (_, job) = queue.pop_front().expect("waited for it");
                 drop(queue);
                 if !connection.as_mut().is_some_and(Client::is_open) {
-                    connection = Client::connect(&socket).ok();
+                    connection = Client::connect(&socket, None).ok();
                 }
                 // Dropping a job without a connection reports its failure.
                 if let Some(client) = &mut connection
@@ -476,7 +479,7 @@ pub fn watch(socket: PathBuf, events: Sender<Event>) {
         let idle = "idle database stored_playlist playlist player mixer options rspc_gx";
         let mut connected = false;
         loop {
-            let watched = Client::connect(&socket).and_then(|mut client| {
+            let watched = Client::connect(&socket, None).and_then(|mut client| {
                 connected = true;
                 events.send(Event::Connected)?;
                 loop {

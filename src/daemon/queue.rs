@@ -107,7 +107,7 @@ impl Queue {
         Ok(queue)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::paths::write_private_file_atomic(path, &serde_json::to_vec(self)?)
+        crate::paths::save_json(path, self)
     }
     pub fn changed(&mut self) {
         self.version = self.version.wrapping_add(1) & 0x7fff_ffff;

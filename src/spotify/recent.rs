@@ -1,6 +1,5 @@
 //! Persisted recently-played Spotify tracks.
 use crate::model::TrackInfo;
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -17,7 +16,7 @@ struct Played {
 }
 
 fn read(file: &Path) -> Vec<Played> {
-    crate::paths::read_json_or_default(file)
+    crate::paths::load_json(file)
 }
 
 impl Recent {
@@ -51,13 +50,10 @@ impl Recent {
             },
         );
         recent.truncate(MAX_SONGS);
-        if let Err(error) = save(file, recent) {
+        if let Err(error) = crate::paths::save_json(file, recent) {
             log::warn!("saving recently played songs: {error:#}");
         }
     }
-}
-fn save(file: &Path, recent: &[Played]) -> Result<()> {
-    crate::paths::write_private_file_atomic(file, &serde_json::to_vec(recent)?)
 }
 
 #[cfg(test)]

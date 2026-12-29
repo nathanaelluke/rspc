@@ -58,7 +58,7 @@ pub fn path(queue: &Path) -> PathBuf {
 
 impl Options {
     pub fn load(path: &Path) -> Self {
-        let options: Self = crate::paths::read_json_or_default(path);
+        let options: Self = crate::paths::load_json(path);
         Self {
             volume: options.volume.map(|volume| volume.min(100)),
             ..options
@@ -66,7 +66,7 @@ impl Options {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        crate::paths::write_private_file_atomic(path, &serde_json::to_vec(self)?)
+        crate::paths::save_json(path, self)
     }
 }
 

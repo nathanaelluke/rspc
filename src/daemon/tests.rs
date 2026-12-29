@@ -4,7 +4,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn options(dir: &Path, socket: &str) -> DaemonOptions {
     DaemonOptions {
-        config: Some(dir.join("config.ron")),
+        config: dir.join("config.ron"),
         socket: dir.join(socket),
         queue: dir.join(format!("{socket}.json")),
         demo: true,

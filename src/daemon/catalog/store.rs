@@ -2,7 +2,7 @@
 use super::now;
 use crate::{
     config::PlaylistExclusions,
-    paths::ensure_private_dir,
+    paths::create_folder,
     spotify::reads::{Read, Resource},
 };
 use anyhow::Result;
@@ -50,7 +50,7 @@ struct State {
 fn open(directory: Option<&Path>) -> Result<Connection> {
     let db = match directory {
         Some(directory) => {
-            ensure_private_dir(directory)?;
+            create_folder(directory)?;
             Connection::open(directory.join(FILE))?
         }
         None => Connection::open_in_memory()?,

@@ -18,7 +18,7 @@ mod vibe;
 mod vibe_text;
 
 use super::Subsystem;
-use crate::{config::GxSettings, model::TrackInfo, paths::read_json_or_default};
+use crate::{config::GxSettings, model::TrackInfo, paths::load_json};
 use anyhow::{Context, Result, ensure};
 use criteria::{Criteria, Inputs};
 use galaxy::Galaxy;
@@ -290,7 +290,7 @@ impl Gx {
     pub fn new(files: Option<Files>, events: watch::Sender<HashMap<Subsystem, u64>>) -> Self {
         let saved = files
             .as_ref()
-            .map(|files| read_json_or_default::<Saved>(&files.saved))
+            .map(|files| load_json::<Saved>(&files.saved))
             .unwrap_or_default();
         Self {
             files,
@@ -342,9 +342,7 @@ impl Gx {
         }
         let saved = self.state().saved.clone();
         let path = files.saved.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            crate::paths::write_private_file_atomic(&path, &serde_json::to_vec(&saved)?)
-        });
+        let written = tokio::task::spawn_blocking(move || crate::paths::save_json(&path, &saved));
         let written = written.await.map_err(Into::into).and_then(|result| result);
         if written.is_err() {
             self.save();

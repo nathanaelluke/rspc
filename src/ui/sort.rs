@@ -107,7 +107,7 @@ impl Sorts {
     }
 
     pub fn load() -> Self {
-        Self(crate::paths::read_json_or_default(&Self::file()))
+        Self(crate::paths::load_json(&Self::file()))
     }
 
     pub fn get(&self, context: &str) -> SongSort {
@@ -118,8 +118,7 @@ impl Sorts {
         self.0.insert(context.to_owned(), sort);
         self.0.retain(|_, sort| *sort != SongSort::default());
         let saved = serde_json::to_vec(&self.0).map_err(anyhow::Error::from);
-        let saved =
-            saved.and_then(|json| crate::paths::write_private_file_atomic(&Self::file(), &json));
+        let saved = saved.and_then(|json| crate::paths::save(&Self::file(), &json));
         if let Err(error) = saved {
             log::warn!("The order of songs cannot be saved: {error:#}");
         }

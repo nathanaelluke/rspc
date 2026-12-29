@@ -38,7 +38,7 @@ pub enum Subsystem {
 }
 
 pub struct DaemonOptions {
-    pub config: Option<PathBuf>,
+    pub config: PathBuf,
     pub socket: PathBuf,
     pub queue: PathBuf,
     pub demo: bool,
@@ -283,8 +283,7 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         let gx = gx::Files::next_to(&options.queue);
         Engine::new(catalog, Some(gx), options.queue, tx).await?
     };
-    let config = || crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron");
-    engine.catalog.settings.lock().path = Some(options.config.unwrap_or_else(config));
+    engine.catalog.settings.lock().path = Some(options.config);
     engine.reload_settings().await;
     if !options.demo {
         let mpd = engine.catalog.settings.lock().mpd.clone();

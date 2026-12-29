@@ -27,6 +27,11 @@ pub fn parse(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines().filter_map(|line| line.split_once(": "))
 }
 
+/// The first value with this name.
+pub fn get<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    parse(text).find_map(|(key, value)| (key == name).then_some(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

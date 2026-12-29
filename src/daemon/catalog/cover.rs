@@ -1,6 +1,6 @@
 //! Covers of songs, which are kept in files.
 use super::Catalog;
-use crate::paths::write_private_file_atomic;
+use crate::paths::save;
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -38,7 +38,7 @@ impl Catalog {
         }
         let cover = self.download(url).await?;
         if let Some(file) = file
-            && let Err(error) = write_private_file_atomic(&file, &cover)
+            && let Err(error) = save(&file, &cover)
         {
             log::debug!("could not save a cover: {error}");
         }

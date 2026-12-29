@@ -95,7 +95,7 @@ pub fn save_api_key(key: &str) -> Result<()> {
             && trimmed.bytes().all(|b| b.is_ascii_graphic()),
         "that does not look like a valid Soloist API key"
     );
-    crate::paths::write_private_file_atomic(&key_file(), format!("{trimmed}\n").as_bytes())
+    crate::paths::save(&key_file(), format!("{trimmed}\n").as_bytes())
 }
 
 pub fn has_credentials() -> bool {
@@ -131,8 +131,8 @@ const NOT_INSTALLED: &str = "Soloist is not installed. Install spotify-soloist (
 async fn soloist() -> Result<Command> {
     let binary = binary().context(NOT_INSTALLED)?;
     let (data, cache) = (data_dir(), cache_dir());
-    crate::paths::ensure_private_dir(&data)?;
-    crate::paths::ensure_private_dir(&cache)?;
+    crate::paths::create_folder(&data)?;
+    crate::paths::create_folder(&cache)?;
     if let Some(key) = api_key() {
         store_api_key(&binary, &data, &key).await?;
     }
@@ -187,7 +187,7 @@ impl SoloistPlayer {
     pub async fn start(settings: &PlayerSettings, volume: u8, updates: Updates) -> Result<Self> {
         let mut command = soloist().await?;
         let log_path = crate::paths::state().join("soloist.log");
-        let log = crate::paths::open_private_log(&log_path)?;
+        let log = crate::paths::open_log(&log_path)?;
         command
             .args(["-n", &settings.device_name])
             .args(["-z", &settings.cache_size_mb.to_string()])

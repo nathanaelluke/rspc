@@ -627,7 +627,7 @@ async fn failed_gx_session_save_retries() {
     assert!(gx.flush().await.is_err());
     std::fs::remove_dir(&saved).unwrap();
     gx.flush().await.unwrap();
-    assert!(read_json_or_default::<Saved>(&saved).endless);
+    assert!(load_json::<Saved>(&saved).endless);
 }
 
 #[tokio::test(flavor = "multi_thread")]

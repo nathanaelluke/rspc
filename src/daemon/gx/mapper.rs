@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     daemon::{catalog::Catalog, engine::Engine},
-    paths::read_json_or_default,
+    paths::load_json,
     spotify::discover,
 };
 use anyhow::{Context, Result, ensure};
@@ -529,21 +529,16 @@ impl<'a> Mapper<'a> {
             return Ok(Store::default().current());
         };
         let path = files.store.clone();
-        Ok(
-            tokio::task::spawn_blocking(move || read_json_or_default::<Store>(&path).current())
-                .await?,
-        )
+        Ok(tokio::task::spawn_blocking(move || load_json::<Store>(&path).current()).await?)
     }
     async fn write_store(&self, store: Store) -> Result<()> {
         let Some(files) = &self.gx.files else {
             return Ok(());
         };
         let path = files.store.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::paths::write_private_file_atomic(&path, &serde_json::to_vec(&store)?)
-        })
-        .await?
-        .context("save the map")
+        tokio::task::spawn_blocking(move || crate::paths::save_json(&path, &store))
+            .await?
+            .context("save the map")
     }
     async fn read_cached_map(&self) -> Option<SavedMap> {
         let path = self.gx.files.as_ref()?.map.clone();
@@ -572,7 +567,7 @@ impl<'a> Mapper<'a> {
                 searched,
                 galaxy: (*galaxy).clone(),
             };
-            crate::paths::write_private_file_atomic(&path, &serde_json::to_vec(&snapshot)?)
+            crate::paths::save_json(&path, &snapshot)
         })
         .await?
         .context("save cached GX map")

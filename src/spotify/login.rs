@@ -17,12 +17,12 @@ pub fn cache() -> Result<Cache> {
 }
 pub fn cache_with_audio_limit(audio_limit_mb: Option<u32>) -> Result<Cache> {
     let path = cache_path();
-    crate::paths::ensure_private_dir(&path)?;
+    crate::paths::create_folder(&path)?;
     let (audio_dir, limit) = match audio_limit_mb {
         Some(0) | None => (None, None),
         Some(mb) => {
             let dir = path.join("audio");
-            crate::paths::ensure_private_dir(&dir)?;
+            crate::paths::create_folder(&dir)?;
             (Some(dir), Some(u64::from(mb) * 1024 * 1024))
         }
     };
