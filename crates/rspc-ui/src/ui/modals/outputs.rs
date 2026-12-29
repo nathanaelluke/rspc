@@ -139,7 +139,7 @@ impl Modal for OutputsModal {
             .border_style(ctx.config.as_border_style())
             .title_alignment(ratatui::prelude::Alignment::Center)
             .title("Outputs");
-        let block = if ctx.is_rspc() {
+        let block = if !ctx.supported_commands.contains("toggleoutput") {
             block.title_bottom(" Read only · use rspc --local to change MPD outputs ")
         } else {
             block

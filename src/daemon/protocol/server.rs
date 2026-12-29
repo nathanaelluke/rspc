@@ -1,10 +1,36 @@
 //! MPD server metadata and capability commands.
-use super::{CommandError, reply::fields};
-use crate::daemon::engine::Engine;
+use super::{Command, CommandError, arg, reply::fields};
+use crate::{daemon::engine::Engine, fields::on_one_line};
 use anyhow::Result;
+use std::fmt::Write as _;
 
-pub const OUTPUTS: &str =
-    "outputid: 0\noutputname: rspc audio\noutputenabled: 1\nplugin: in-process\n";
+pub async fn outputs(engine: &Engine) -> String {
+    let mut reply = String::new();
+    for output in engine.outputs().await {
+        writeln!(
+            reply,
+            "outputid: {}\noutputname: {}\noutputenabled: {}\nplugin: {}",
+            output.id,
+            on_one_line(&output.name),
+            u8::from(output.enabled),
+            output.plugin
+        )
+        .unwrap();
+    }
+    reply
+}
+
+pub async fn set_output(engine: &Engine, command: Command, args: &[String]) -> Result<()> {
+    let id: u32 = arg(args, 1)?
+        .parse()
+        .map_err(|_| CommandError::argument("invalid output id"))?;
+    let enable = match command {
+        Command::EnableOutput => Some(true),
+        Command::DisableOutput => Some(false),
+        _ => None,
+    };
+    engine.set_output(id, enable).await
+}
 
 const TAGS: [&str; 10] = [
     "Artist",

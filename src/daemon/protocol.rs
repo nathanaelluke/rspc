@@ -72,7 +72,10 @@ impl ClientState {
             Command::Commands => return Ok(fields("command: ", Command::NAMES)),
             Command::TagTypes => return self.tags.command(&args[1..]),
             Command::Config => return Ok("music_directory: /rspc\n".into()),
-            Command::Outputs => return Ok(server::OUTPUTS.into()),
+            Command::Outputs => return Ok(server::outputs(engine).await),
+            Command::EnableOutput | Command::DisableOutput | Command::ToggleOutput => {
+                server::set_output(engine, command, args).await?;
+            }
             Command::Decoders => return server::decoders(engine).await,
             Command::ListPartitions | Command::GetPartitions => {
                 return Ok("partition: default\n".into());

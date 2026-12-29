@@ -320,6 +320,43 @@ impl Engine {
         }
     }
 
+    pub async fn outputs(&self) -> Vec<crate::audio::sink::OutputDevice> {
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio {
+            return audio.outputs().await;
+        }
+        let active = self.catalog.settings.lock().player.audio_device.clone();
+        let force_null = self.catalog.account.is_demo();
+        if force_null {
+            return crate::audio::sink::enumerate_outputs(active.as_deref(), true);
+        }
+        tokio::task::spawn_blocking(move || {
+            crate::audio::sink::enumerate_outputs(active.as_deref(), false)
+        })
+        .await
+        .unwrap_or_else(|_| crate::audio::sink::enumerate_outputs(None, true))
+    }
+
+    pub async fn set_output(&self, id: u32, enable: Option<bool>) -> Result<()> {
+        let volume = self.playback().await.volume;
+        let audio = self.audio(volume)?;
+        let Some(next_device) = audio.select_output(id, enable).await else {
+            return Err(crate::daemon::command_error::CommandError::not_found(
+                "No such audio output",
+            )
+            .into());
+        };
+        let player_settings = {
+            let mut settings = self.catalog.settings.lock();
+            settings.player.audio_device = next_device;
+            settings.player.clone()
+        };
+        let playing = self.playback().await.playing;
+        audio.apply_player_settings(&player_settings, playing).await;
+        self.changed([Subsystem::Output]);
+        Ok(())
+    }
+
     pub async fn shutdown_audio(&self) {
         let audio = self.audio.lock().take();
         if let Some(audio) = audio {

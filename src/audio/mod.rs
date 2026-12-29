@@ -1,12 +1,13 @@
 //! Unified audio engine for Spotify (Soloist or in-process librespot), local
 //! files, and HTTP streams.
 mod local;
+mod resample;
 pub mod sink;
 pub mod soloist;
 mod spotify;
 
 use crate::{
-    config::{PlayerSettings, SpotifyBackend},
+    config::{Normalization, PlayerSettings, SpotifyBackend},
     fields::Fields,
     model::TrackInfo,
     playback::{AudioUpdate, Backend},
@@ -14,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result};
 use librespot_core::session::Session;
 use local::LocalPlayback;
-use sink::SharedMixer;
+use sink::{OutputDevice, SharedMixer};
 use soloist::SoloistPlayback;
 use spotify::SpotifyPlayback;
 use std::{
@@ -260,6 +261,51 @@ impl AudioEngine {
         }
     }
 
+    pub async fn outputs(&self) -> Vec<OutputDevice> {
+        let active = self.audio_device.lock().clone();
+        let force_null = self.force_null;
+        if force_null {
+            return sink::enumerate_outputs(active.as_deref(), true);
+        }
+        tokio::task::spawn_blocking(move || sink::enumerate_outputs(active.as_deref(), false))
+            .await
+            .unwrap_or_else(|_| sink::enumerate_outputs(None, true))
+    }
+
+    /// Switch the active audio output by MPD output ID.
+    /// Returns `None` if `id` does not match any enumerated output.
+    pub async fn select_output(&self, id: u32, enable: Option<bool>) -> Option<Option<String>> {
+        let outputs = self.outputs().await;
+        let target = outputs.into_iter().find(|o| o.id == id)?;
+        let next_device = match enable {
+            Some(false) => {
+                if target.enabled && target.id != 0 {
+                    None
+                } else {
+                    self.audio_device.lock().clone()
+                }
+            }
+            Some(true) => (target.id != 0).then_some(target.name),
+            None => {
+                if target.enabled && target.id != 0 {
+                    None
+                } else {
+                    (target.id != 0).then_some(target.name)
+                }
+            }
+        };
+        {
+            let mut dev = self.audio_device.lock();
+            if *dev != next_device {
+                *dev = next_device.clone();
+                if let Some(output) = self.output.get() {
+                    output.mixer.set_output_device(next_device.clone());
+                }
+            }
+        }
+        Some(next_device)
+    }
+
     pub async fn play_local(
         &self,
         uri: &str,
@@ -267,6 +313,7 @@ impl AudioEngine {
         position_ms: u64,
         music_dir: Option<PathBuf>,
         crossfade_secs: Option<u8>,
+        normalization: Option<Normalization>,
     ) -> Result<()> {
         let uri_owned = uri.to_owned();
         let prepared = tokio::task::spawn_blocking(move || {
@@ -290,9 +337,14 @@ impl AudioEngine {
         };
         output.mixer.set_paused(false);
         *self.active_backend.lock() = Some(Backend::Mpd);
-        output
-            .local
-            .start_prepared(prepared, request, generation, position_ms, fade > 0)
+        output.local.start_prepared(
+            prepared,
+            request,
+            generation,
+            position_ms,
+            fade > 0,
+            normalization,
+        )
     }
 
     pub async fn play_spotify_soloist(
@@ -598,7 +650,7 @@ mod tests {
             .await
             .unwrap();
         audio
-            .play_local(&format!("mpd:{}", wav.display()), 2, 0, None, None)
+            .play_local(&format!("mpd:{}", wav.display()), 2, 0, None, None, None)
             .await
             .unwrap();
         player.assert_shutdown();
@@ -617,7 +669,7 @@ mod tests {
         audio.set_volume(75).await.unwrap();
         assert_eq!(audio.volume(), 75);
         audio
-            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None, None)
             .await
             .unwrap();
         assert_eq!(audio.output.get().unwrap().mixer.volume(), 75);
@@ -651,7 +703,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
-            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None, None)
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -780,23 +832,13 @@ mod tests {
     }
 
     #[test]
-    fn input_catmull_rom_resampler_handles_96khz_cleanly() {
-        let mut phase = 0.0;
-        let mut hist = [[0.0; 2]; 4];
-        let mut primed = false;
+    fn input_sinc_resampler_handles_96khz_cleanly() {
+        let mut resampler = resample::SincResampler::new();
         let mut out = Vec::new();
         let input = vec![0.4_f32; 4096];
-        local::resample_to_stereo_44100(
-            &input,
-            2,
-            96_000,
-            &mut phase,
-            &mut hist,
-            &mut primed,
-            &mut out,
-        );
+        resampler.process_interleaved(&input, 2, 96_000, SAMPLE_RATE, 1.0, &mut out);
         assert!(!out.is_empty());
-        for &s in &out[10..] {
+        for &s in &out[32..out.len() - 32] {
             assert!((s - 0.4).abs() < 0.01, "expected ~0.4, got {s}");
         }
     }
@@ -810,7 +852,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
-            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None, None)
             .await
             .unwrap();
         // Wait for Playing, then let the decoder hit EOF and enter wait_drained.
@@ -872,7 +914,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
-            .play_local(&format!("mpd:{}", first.display()), 1, 0, None, None)
+            .play_local(&format!("mpd:{}", first.display()), 1, 0, None, None, None)
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -894,7 +936,14 @@ mod tests {
 
         // Crossfade into the second track over 1 second.
         audio
-            .play_local(&format!("mpd:{}", second.display()), 2, 0, None, Some(1))
+            .play_local(
+                &format!("mpd:{}", second.display()),
+                2,
+                0,
+                None,
+                Some(1),
+                None,
+            )
             .await
             .unwrap();
         let mut req2_playing = false;
@@ -961,7 +1010,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
-            .play_local(&format!("http://{addr}/live.wav"), 1, 0, None, None)
+            .play_local(&format!("http://{addr}/live.wav"), 1, 0, None, None, None)
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

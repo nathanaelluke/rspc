@@ -3,10 +3,15 @@ mod decode;
 mod probe;
 mod stream;
 
-use super::sink::SharedMixer;
-use crate::playback::{AudioEvent, AudioUpdate, Backend};
+use super::{resample::SincResampler, sink::SharedMixer};
+use crate::{
+    config::Normalization,
+    playback::{AudioEvent, AudioUpdate, Backend},
+};
 use anyhow::{Context, Result, ensure};
-use decode::{DecodeContext, DecodeState, OpenedSource, probe_source, run_decode};
+use decode::{
+    DecodeContext, DecodeState, OpenedSource, probe_source, replay_gain_linear, run_decode,
+};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -18,8 +23,6 @@ use std::{
 use symphonia::core::{io::MediaSourceStream, probe::Hint};
 use tokio::{sync::mpsc, task::AbortHandle};
 
-#[cfg(test)]
-pub(in crate::audio) use decode::resample_to_stereo_44100;
 pub use probe::{probe_metadata, read_embedded_artwork};
 
 pub(super) const NO_SEEK: u64 = u64::MAX;
@@ -115,6 +118,7 @@ impl LocalPlayback {
         generation: u64,
         position_ms: u64,
         preserve_fading: bool,
+        normalization: Option<Normalization>,
     ) -> Result<()> {
         if preserve_fading {
             self.handoff_to_fading();
@@ -192,14 +196,14 @@ impl LocalPlayback {
                     pending_seek: &pending_seek,
                     tx: &tx,
                 };
+                let gain = replay_gain_linear(opened.replay_gain_db, normalization);
                 let state = DecodeState {
                     opened,
                     request,
                     generation,
                     position_ms,
-                    phase: 0.0,
-                    hist: [[0.0; 2]; 4],
-                    primed: false,
+                    gain,
+                    resampler: SincResampler::new(),
                 };
                 let outcome = run_decode(state, &ctx);
                 if let Some(abort) = abort_slot.lock().take() {

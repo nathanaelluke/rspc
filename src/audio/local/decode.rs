@@ -1,7 +1,12 @@
-//! Symphonia + pure-Rust Opus packet decoder loop and Catmull-Rom input resampler.
+//! Symphonia + pure-Rust Opus packet decoder loop, ReplayGain extraction,
+//! and single-pass windowed-sinc resampling to the mixer's native sample rate.
 use super::NO_SEEK;
 use crate::{
-    audio::sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer, catmull_rom},
+    audio::{
+        resample::SincResampler,
+        sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer},
+    },
+    config::Normalization,
     playback::{AudioEvent, AudioUpdate, Backend},
 };
 use anyhow::{Context, Result};
@@ -95,6 +100,52 @@ pub(super) struct OpenedSource {
     pub(super) time_base: Option<symphonia::core::units::TimeBase>,
     pub(super) seekable: bool,
     pub(super) format_line: Option<String>,
+    pub(super) replay_gain_db: Option<f32>,
+}
+
+/// Parse a ReplayGain dB string (e.g. `"-6.42 dB"`, `"+1.5dB"`, `"-3.0"`).
+pub(super) fn parse_replay_gain_db(raw: &str) -> Option<f32> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
+    let val: f32 = trimmed.parse().ok()?;
+    (val.is_finite() && (-30.0..=30.0).contains(&val)).then_some(val)
+}
+
+/// Convert a file's ReplayGain tag + user normalization preference to a linear gain factor.
+pub(super) fn replay_gain_linear(
+    gain_db: Option<f32>,
+    normalization: Option<Normalization>,
+) -> f32 {
+    let Some(gain_db) = gain_db else {
+        return 1.0;
+    };
+    let pregain = match normalization {
+        Some(Normalization::Off) => return 1.0,
+        Some(Normalization::Quiet) => -3.0,
+        Some(Normalization::Normal) | None => 0.0,
+        Some(Normalization::Loud) => 3.0,
+    };
+    10.0_f32.powf((gain_db + pregain) / 20.0).clamp(0.1, 4.0)
+}
+
+fn extract_replay_gain(tags: &[symphonia::core::meta::Tag]) -> (Option<f32>, Option<f32>) {
+    let mut track = None;
+    let mut album = None;
+    for tag in tags {
+        let key = tag.key.to_ascii_lowercase();
+        let val = tag.value.to_string();
+        if key == "replaygain_track_gain" || key == "r128_track_gain" {
+            if let Some(db) = parse_replay_gain_db(&val) {
+                track = Some(db);
+            }
+        } else if (key == "replaygain_album_gain" || key == "r128_album_gain")
+            && let Some(db) = parse_replay_gain_db(&val)
+        {
+            album = Some(db);
+        }
+    }
+    (track, album)
 }
 
 pub(super) fn probe_source(
@@ -102,7 +153,7 @@ pub(super) fn probe_source(
     mss: MediaSourceStream,
     seekable: bool,
 ) -> Result<OpenedSource> {
-    let probed = symphonia::default::get_probe()
+    let mut probed = symphonia::default::get_probe()
         .format(
             &hint,
             mss,
@@ -110,6 +161,21 @@ pub(super) fn probe_source(
             &MetadataOptions::default(),
         )
         .context("unsupported or unreadable audio format")?;
+    let mut track_gain = None;
+    let mut album_gain = None;
+    if let Some(meta) = probed.metadata.get()
+        && let Some(rev) = meta.current()
+    {
+        let (t, a) = extract_replay_gain(rev.tags());
+        track_gain = track_gain.or(t);
+        album_gain = album_gain.or(a);
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        let (t, a) = extract_replay_gain(rev.tags());
+        track_gain = track_gain.or(t);
+        album_gain = album_gain.or(a);
+    }
+    let replay_gain_db = track_gain.or(album_gain);
     let format = probed.format;
     let track = format
         .tracks()
@@ -148,6 +214,7 @@ pub(super) fn probe_source(
         time_base,
         seekable,
         format_line,
+        replay_gain_db,
     })
 }
 
@@ -164,9 +231,8 @@ pub(super) struct DecodeState {
     pub(super) request: u64,
     pub(super) generation: u64,
     pub(super) position_ms: u64,
-    pub(super) phase: f64,
-    pub(super) hist: [[f32; 2]; 4],
-    pub(super) primed: bool,
+    pub(super) gain: f32,
+    pub(super) resampler: SincResampler,
 }
 
 impl DecodeState {
@@ -187,9 +253,7 @@ impl DecodeState {
         self.opened.decoder.reset();
         self.generation = generation;
         self.position_ms = target_ms;
-        self.phase = 0.0;
-        self.hist = [[0.0; 2]; 4];
-        self.primed = false;
+        self.resampler.reset();
         let _ = ctx.tx.send(AudioUpdate {
             backend: Backend::Mpd,
             epoch: self.request,
@@ -266,13 +330,13 @@ pub(super) fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Res
             };
 
             out_chunk.clear();
-            resample_to_stereo_44100(
+            let dst_rate = ctx.mixer.sample_rate();
+            state.resampler.process_interleaved(
                 raw,
                 src_channels,
                 src_rate,
-                &mut state.phase,
-                &mut state.hist,
-                &mut state.primed,
+                dst_rate,
+                state.gain,
                 &mut out_chunk,
             );
 
@@ -356,78 +420,23 @@ pub(super) fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Res
     }
 }
 
-/// 4-point Catmull-Rom cubic resampler from any source sample rate to 44.1 kHz stereo.
-pub(in crate::audio) fn resample_to_stereo_44100(
-    input: &[f32],
-    channels: usize,
-    src_rate: u32,
-    phase: &mut f64,
-    hist: &mut [[f32; 2]; 4],
-    primed: &mut bool,
-    out: &mut Vec<f32>,
-) {
-    let frame_at = |i: usize| -> [f32; 2] {
-        let base = i * channels;
-        if channels == 1 {
-            let s = input[base];
-            [s, s]
-        } else {
-            [input[base], input[base + 1]]
-        }
-    };
-    let total_frames = input.len() / channels;
-    if total_frames == 0 {
-        return;
-    }
-    if src_rate == SAMPLE_RATE {
-        out.reserve(total_frames * 2);
-        for i in 0..total_frames {
-            let f = frame_at(i);
-            out.push(f[0]);
-            out.push(f[1]);
-        }
-        let last = frame_at(total_frames - 1);
-        *hist = [last; 4];
-        *primed = true;
-        return;
-    }
-    if !*primed {
-        let first = frame_at(0);
-        *hist = [first; 4];
-        *primed = true;
-    }
-    let step = f64::from(src_rate) / f64::from(SAMPLE_RATE);
-    let mut pos = *phase;
-    let mut cursor = 0_usize;
-    while pos < total_frames as f64 {
-        let target = pos as usize;
-        while cursor <= target && cursor < total_frames {
-            let next = frame_at(cursor);
-            hist[0] = hist[1];
-            hist[1] = hist[2];
-            hist[2] = hist[3];
-            hist[3] = next;
-            cursor += 1;
-        }
-        let t = (pos - target as f64) as f32;
-        out.push(catmull_rom(hist[0][0], hist[1][0], hist[2][0], hist[3][0], t).clamp(-1.0, 1.0));
-        out.push(catmull_rom(hist[0][1], hist[1][1], hist[2][1], hist[3][1], t).clamp(-1.0, 1.0));
-        pos += step;
-    }
-    while cursor < total_frames {
-        let next = frame_at(cursor);
-        hist[0] = hist[1];
-        hist[1] = hist[2];
-        hist[2] = hist[3];
-        hist[3] = next;
-        cursor += 1;
-    }
-    *phase = pos - total_frames as f64;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_gain_parses_db_and_respects_normalization_mode() {
+        assert_eq!(parse_replay_gain_db("-6.0 dB"), Some(-6.0));
+        assert_eq!(parse_replay_gain_db("+1.5dB"), Some(1.5));
+        assert_eq!(parse_replay_gain_db("invalid"), None);
+        assert!((replay_gain_linear(Some(-6.0), Some(Normalization::Off)) - 1.0).abs() < 1e-6);
+        assert!((replay_gain_linear(None, Some(Normalization::Normal)) - 1.0).abs() < 1e-6);
+        let normal = replay_gain_linear(Some(-6.0), Some(Normalization::Normal));
+        let loud = replay_gain_linear(Some(-6.0), Some(Normalization::Loud));
+        let quiet = replay_gain_linear(Some(-6.0), Some(Normalization::Quiet));
+        assert!(quiet < normal && normal < loud);
+        assert!((normal - 0.5011872).abs() < 1e-4);
+    }
 
     #[test]
     fn superseded_seek_preserves_new_track_and_emits_nothing() {
@@ -442,9 +451,8 @@ mod tests {
                 request: 1,
                 generation,
                 position_ms: 0,
-                phase: 0.0,
-                hist: [[0.0; 2]; 4],
-                primed: false,
+                gain: 1.0,
+                resampler: SincResampler::new(),
             };
             let (tx, mut rx) = mpsc::unbounded_channel();
             let ctx = DecodeContext {

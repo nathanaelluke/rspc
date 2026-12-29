@@ -129,8 +129,9 @@ impl Engine {
             }
             Backend::Mpd => {
                 let music_dir = self.catalog.local.music_directory().await;
+                let normalization = self.catalog.settings.lock().player.normalization;
                 audio
-                    .play_local(uri, req, position_ms, music_dir, crossfade)
+                    .play_local(uri, req, position_ms, music_dir, crossfade, normalization)
                     .await
             }
         }

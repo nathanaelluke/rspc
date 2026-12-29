@@ -1,6 +1,6 @@
-//! Audio output drivers (`cpal` with auto-recovery, headless `null`) and
-//! batch-pulling 4-point Catmull-Rom cubic resampler.
-use super::{CHANNELS, SAMPLE_RATE, SharedMixer};
+//! Audio output drivers (`cpal` with native sample rate & auto-recovery, headless `null`)
+//! and output device enumeration.
+use super::{CHANNELS, SharedMixer};
 use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
@@ -11,34 +11,89 @@ use std::{
     time::Duration,
 };
 
+/// Descriptor for an available audio output exposed via MPD's `outputs` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: u32,
+    pub name: String,
+    pub enabled: bool,
+    pub plugin: &'static str,
+}
+
+/// Enumerate audio output devices for `outputs` / `enableoutput` / `toggleoutput`.
+/// In null/test mode, exposes a single virtual output without probing host audio.
+pub fn enumerate_outputs(active_device: Option<&str>, force_null: bool) -> Vec<OutputDevice> {
+    let use_null = force_null
+        || cfg!(test)
+        || std::env::var("RSPC_AUDIO_BACKEND")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("null") || v.eq_ignore_ascii_case("none"));
+    if use_null {
+        return vec![OutputDevice {
+            id: 0,
+            name: "rspc audio".into(),
+            enabled: true,
+            plugin: "in-process",
+        }];
+    }
+    let mut names = Vec::new();
+    if let Ok(devices) = cpal::default_host().output_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name()
+                && !name.is_empty()
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    let mut out = Vec::with_capacity(names.len() + 1);
+    let matched_named = active_device.is_some_and(|want| names.iter().any(|n| n == want));
+    out.push(OutputDevice {
+        id: 0,
+        name: "System Default".into(),
+        enabled: !matched_named,
+        plugin: "cpal",
+    });
+    for (idx, name) in names.into_iter().enumerate() {
+        let enabled = active_device.is_some_and(|want| want == name);
+        out.push(OutputDevice {
+            id: (idx + 1) as u32,
+            name,
+            enabled,
+            plugin: "cpal",
+        });
+    }
+    out
+}
+
 /// Real-time headless drain loop for tests and `RSPC_AUDIO_BACKEND=null`.
 pub(super) fn null_driver(mixer: Arc<SharedMixer>) {
-    // 20 ms at 44.1 kHz = 882 stereo frames.
-    let mut scratch = vec![0.0_f32; 882 * CHANNELS];
+    // 20 ms chunks at the mixer's current sample rate.
+    let mut scratch = Vec::new();
     while !mixer.is_stopped() {
+        let frames = (mixer.sample_rate() as usize) / 50;
+        scratch.resize(frames * CHANNELS, 0.0);
         mixer.pull_stereo_44100(&mut scratch);
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Batch-pulling 4-point Catmull-Rom cubic resampler from 44.1 kHz to `dst_rate`.
-/// Pulls from [`SharedMixer`] at most once per audio callback buffer.
+/// Test-only adapter matching the legacy output resampler signature, backed by
+/// [`crate::audio::resample::SincResampler`].
+#[cfg(test)]
 pub(in crate::audio) struct ResamplerState {
-    src_rate: u32,
     dst_rate: u32,
-    phase: f64,
-    /// Four-frame sliding window `[h0, h1, h2, h3]` for cubic Hermite interpolation.
-    hist: [[f32; 2]; 4],
+    sinc: crate::audio::resample::SincResampler,
     src_buf: Vec<f32>,
 }
 
+#[cfg(test)]
 impl ResamplerState {
     pub(in crate::audio) fn new(dst_rate: u32) -> Self {
         Self {
-            src_rate: SAMPLE_RATE,
             dst_rate,
-            phase: 1.0,
-            hist: [[0.0; 2]; 4],
+            sinc: crate::audio::resample::SincResampler::new(),
             src_buf: Vec::new(),
         }
     }
@@ -49,69 +104,25 @@ impl ResamplerState {
         out_frames: usize,
         out: &mut Vec<f32>,
     ) {
-        out.resize(out_frames * 2, 0.0);
+        out.clear();
         if out_frames == 0 {
             return;
         }
-        if self.src_rate == self.dst_rate {
+        let src_rate = mixer.sample_rate();
+        if src_rate == self.dst_rate {
+            out.resize(out_frames * 2, 0.0);
             mixer.pull_stereo_44100(out);
             return;
         }
-        let step = f64::from(self.src_rate) / f64::from(self.dst_rate);
-        let mut sim_phase = self.phase;
-        let mut needed = 0_usize;
-        for _ in 0..out_frames {
-            while sim_phase >= 1.0 {
-                needed += 1;
-                sim_phase -= 1.0;
-            }
-            sim_phase += step;
-        }
+        let needed = ((out_frames as f64) * f64::from(src_rate) / f64::from(self.dst_rate)).ceil()
+            as usize
+            + 32;
         self.src_buf.resize(needed * 2, 0.0);
-        if needed > 0 {
-            mixer.pull_stereo_44100(&mut self.src_buf);
-        }
-        let mut cursor = 0_usize;
-        for pair in out.as_chunks_mut::<2>().0 {
-            while self.phase >= 1.0 {
-                let next = [self.src_buf[cursor * 2], self.src_buf[cursor * 2 + 1]];
-                cursor += 1;
-                self.hist[0] = self.hist[1];
-                self.hist[1] = self.hist[2];
-                self.hist[2] = self.hist[3];
-                self.hist[3] = next;
-                self.phase -= 1.0;
-            }
-            let t = self.phase as f32;
-            pair[0] = catmull_rom(
-                self.hist[0][0],
-                self.hist[1][0],
-                self.hist[2][0],
-                self.hist[3][0],
-                t,
-            )
-            .clamp(-1.0, 1.0);
-            pair[1] = catmull_rom(
-                self.hist[0][1],
-                self.hist[1][1],
-                self.hist[2][1],
-                self.hist[3][1],
-                t,
-            )
-            .clamp(-1.0, 1.0);
-            self.phase += step;
-        }
+        mixer.pull_stereo_44100(&mut self.src_buf);
+        self.sinc
+            .process_interleaved(&self.src_buf, CHANNELS, src_rate, self.dst_rate, 1.0, out);
+        out.resize(out_frames * 2, 0.0);
     }
-}
-
-#[inline]
-pub(in crate::audio) fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * y1)
-        + (-y0 + y2) * t
-        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
 }
 
 fn open_cpal_stream(
@@ -138,6 +149,9 @@ fn open_cpal_stream(
     let dst_rate = supported.sample_rate().0;
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
+    // Run the shared mixer directly at the hardware device's native sample rate
+    // so sources are resampled at most once (with zero resampling on the RT callback).
+    mixer.set_sample_rate(dst_rate);
 
     let broken_flag = Arc::clone(broken);
     let err_fn = move |err| {
@@ -145,7 +159,6 @@ fn open_cpal_stream(
         broken_flag.store(true, Ordering::Release);
     };
     let m = Arc::clone(mixer);
-    let mut resampler = ResamplerState::new(dst_rate);
     let mut scratch = Vec::with_capacity(4096);
 
     let stream = match sample_format {
@@ -153,7 +166,8 @@ fn open_cpal_stream(
             &config,
             move |data: &mut [f32], _| {
                 let frames = data.len() / channels;
-                resampler.fill_stereo(&m, frames, &mut scratch);
+                scratch.resize(frames * CHANNELS, 0.0);
+                m.pull_stereo_44100(&mut scratch);
                 write_channels(data, &scratch, channels, |s| s);
             },
             err_fn,
@@ -163,7 +177,8 @@ fn open_cpal_stream(
             &config,
             move |data: &mut [f64], _| {
                 let frames = data.len() / channels;
-                resampler.fill_stereo(&m, frames, &mut scratch);
+                scratch.resize(frames * CHANNELS, 0.0);
+                m.pull_stereo_44100(&mut scratch);
                 write_channels(data, &scratch, channels, f64::from);
             },
             err_fn,
@@ -173,7 +188,8 @@ fn open_cpal_stream(
             &config,
             move |data: &mut [i16], _| {
                 let frames = data.len() / channels;
-                resampler.fill_stereo(&m, frames, &mut scratch);
+                scratch.resize(frames * CHANNELS, 0.0);
+                m.pull_stereo_44100(&mut scratch);
                 write_channels(data, &scratch, channels, |s| {
                     (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
                 });
@@ -185,7 +201,8 @@ fn open_cpal_stream(
             &config,
             move |data: &mut [i32], _| {
                 let frames = data.len() / channels;
-                resampler.fill_stereo(&m, frames, &mut scratch);
+                scratch.resize(frames * CHANNELS, 0.0);
+                m.pull_stereo_44100(&mut scratch);
                 write_channels(data, &scratch, channels, |s| {
                     (f64::from(s.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32
                 });
@@ -197,7 +214,8 @@ fn open_cpal_stream(
             &config,
             move |data: &mut [u16], _| {
                 let frames = data.len() / channels;
-                resampler.fill_stereo(&m, frames, &mut scratch);
+                scratch.resize(frames * CHANNELS, 0.0);
+                m.pull_stereo_44100(&mut scratch);
                 write_channels(data, &scratch, channels, |s| {
                     ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX)) as u16
                 });

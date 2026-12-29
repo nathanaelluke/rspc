@@ -1,6 +1,7 @@
-//! Shared 44.1 kHz stereo f32 dual-channel mixer and Spotify sink adapter.
+//! Shared native-rate stereo f32 dual-channel mixer and Spotify sink adapter.
 mod output;
 
+use super::resample::SincResampler;
 use anyhow::{Context, Result};
 use librespot_playback::{
     audio_backend::{Sink, SinkError, SinkResult},
@@ -21,12 +22,14 @@ use std::{
 
 #[cfg(test)]
 pub(in crate::audio) use output::ResamplerState;
-pub(in crate::audio) use output::catmull_rom;
+pub use output::{OutputDevice, enumerate_outputs};
 
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const CHANNELS: usize = 2;
-/// Ring capacity (~1.5 seconds of 44.1 kHz stereo f32 per channel).
-const MAX_RING_SAMPLES: usize = (SAMPLE_RATE as usize) * CHANNELS * 3 / 2;
+
+fn ring_capacity(rate: u32) -> usize {
+    (rate.max(8_000) as usize) * CHANNELS * 3 / 2
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushOutcome {
@@ -56,7 +59,7 @@ impl Default for MainChannel {
     fn default() -> Self {
         Self {
             generation: 0,
-            ring: VecDeque::with_capacity(MAX_RING_SAMPLES),
+            ring: VecDeque::with_capacity(ring_capacity(SAMPLE_RATE)),
             fade_in_pos: 0,
             fade_in_total: 0,
             fade_in_started: false,
@@ -81,6 +84,7 @@ struct MixerState {
 pub struct SharedMixer {
     state: Mutex<MixerState>,
     space_avail: Condvar,
+    sample_rate: AtomicU32,
     volume: AtomicU32,
     paused: AtomicBool,
     stopped: AtomicBool,
@@ -100,6 +104,7 @@ impl SharedMixer {
             let mixer = Arc::new(Self {
                 state: Mutex::new(MixerState::default()),
                 space_avail: Condvar::new(),
+                sample_rate: AtomicU32::new(SAMPLE_RATE),
                 volume: AtomicU32::new(100),
                 paused: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
@@ -123,6 +128,7 @@ impl SharedMixer {
         let mixer = Arc::new(Self {
             state: Mutex::new(MixerState::default()),
             space_avail: Condvar::new(),
+            sample_rate: AtomicU32::new(SAMPLE_RATE),
             volume: AtomicU32::new(100),
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -151,7 +157,7 @@ impl SharedMixer {
         };
         mixer.set_device_label(label.clone());
         *mixer.driver.lock() = Some(handle);
-        log::info!("opened audio output ({label})");
+        log::info!("opened audio output ({label}, {} Hz)", mixer.sample_rate());
         Ok(mixer)
     }
 
@@ -160,6 +166,7 @@ impl SharedMixer {
         Arc::new(Self {
             state: Mutex::new(MixerState::default()),
             space_avail: Condvar::new(),
+            sample_rate: AtomicU32::new(SAMPLE_RATE),
             volume: AtomicU32::new(100),
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -169,6 +176,22 @@ impl SharedMixer {
             reopen_requested: AtomicBool::new(false),
             driver: Mutex::new(None),
         })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire).max(8_000)
+    }
+
+    pub(super) fn set_sample_rate(&self, rate: u32) {
+        let rate = rate.max(8_000);
+        let prev = self.sample_rate.swap(rate, Ordering::AcqRel);
+        if prev != rate {
+            let mut state = self.state.lock();
+            state.main.ring.clear();
+            state.fading = None;
+            drop(state);
+            self.space_avail.notify_all();
+        }
     }
 
     pub(super) fn is_stopped(&self) -> bool {
@@ -274,8 +297,10 @@ impl SharedMixer {
         if seconds == 0 {
             return self.begin_hard_cut();
         }
+        let rate = self.sample_rate();
+        let cap = ring_capacity(rate);
         let mut state = self.state.lock();
-        let total_frames = (seconds as usize) * (SAMPLE_RATE as usize);
+        let total_frames = (seconds as usize) * (rate as usize);
         let old_gen = state.main.generation;
         let old_ring = std::mem::take(&mut state.main.ring);
         state.fading = if old_gen != 0 {
@@ -292,7 +317,7 @@ impl SharedMixer {
         let generation = state.next_generation;
         state.main = MainChannel {
             generation,
-            ring: VecDeque::with_capacity(MAX_RING_SAMPLES),
+            ring: VecDeque::with_capacity(cap),
             fade_in_pos: 0,
             fade_in_total: if state.fading.is_some() {
                 total_frames
@@ -346,7 +371,8 @@ impl SharedMixer {
             } else {
                 return PushOutcome::Superseded;
             };
-            let room = MAX_RING_SAMPLES.saturating_sub(ring.len());
+            let cap = ring_capacity(self.sample_rate());
+            let room = cap.saturating_sub(ring.len());
             if room == 0 {
                 self.space_avail
                     .wait_for(&mut state, Duration::from_millis(25));
@@ -390,7 +416,7 @@ impl SharedMixer {
     /// Milliseconds of audio currently buffered ahead of playback on the main channel.
     pub fn buffered_ms(&self) -> u64 {
         let samples = self.state.lock().main.ring.len();
-        ((samples / CHANNELS) as u64) * 1000 / u64::from(SAMPLE_RATE)
+        ((samples / CHANNELS) as u64) * 1000 / u64::from(self.sample_rate())
     }
 
     fn gain(&self) -> f32 {
@@ -459,11 +485,12 @@ impl SharedMixer {
             pair[0] = (l * gain).clamp(-1.0, 1.0);
             pair[1] = (r * gain).clamp(-1.0, 1.0);
         }
-        if state.main.ring.len() < MAX_RING_SAMPLES / 2
+        let half_cap = ring_capacity(self.sample_rate()) / 2;
+        if state.main.ring.len() < half_cap
             || state
                 .fading
                 .as_ref()
-                .is_some_and(|f| f.ring.len() < MAX_RING_SAMPLES / 2)
+                .is_some_and(|f| f.ring.len() < half_cap)
         {
             should_notify = true;
         }
@@ -480,12 +507,14 @@ impl Drop for SharedMixer {
     }
 }
 
-/// Adapts `librespot-playback` PCM output directly into [`SharedMixer`] without
-/// per-packet heap allocations.
+/// Adapts `librespot-playback` 44.1 kHz PCM output into [`SharedMixer`] at the
+/// mixer's native sample rate using single-pass windowed-sinc resampling.
 pub struct SpotifySink {
     mixer: Arc<SharedMixer>,
     generation: Arc<AtomicU64>,
-    scratch: Vec<f32>,
+    resampler: SincResampler,
+    raw: Vec<f32>,
+    resampled: Vec<f32>,
 }
 
 impl SpotifySink {
@@ -493,7 +522,9 @@ impl SpotifySink {
         Self {
             mixer,
             generation,
-            scratch: Vec::with_capacity(4096),
+            resampler: SincResampler::new(),
+            raw: Vec::with_capacity(4096),
+            resampled: Vec::with_capacity(4096),
         }
     }
 }
@@ -503,9 +534,23 @@ impl Sink for SpotifySink {
         let generation = self.generation.load(Ordering::Acquire);
         match packet {
             AudioPacket::Samples(samples) => {
-                self.scratch.clear();
-                self.scratch.extend(samples.iter().map(|&s| s as f32));
-                let _ = self.mixer.push_f32(generation, &self.scratch);
+                self.raw.clear();
+                self.raw.extend(samples.iter().map(|&s| s as f32));
+                let dst_rate = self.mixer.sample_rate();
+                if dst_rate == SAMPLE_RATE {
+                    let _ = self.mixer.push_f32(generation, &self.raw);
+                } else {
+                    self.resampled.clear();
+                    self.resampler.process_interleaved(
+                        &self.raw,
+                        CHANNELS,
+                        SAMPLE_RATE,
+                        dst_rate,
+                        1.0,
+                        &mut self.resampled,
+                    );
+                    let _ = self.mixer.push_f32(generation, &self.resampled);
+                }
                 Ok(())
             }
             AudioPacket::Raw(_) => Err(SinkError::InvalidParams(

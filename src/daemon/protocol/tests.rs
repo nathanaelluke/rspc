@@ -1468,3 +1468,23 @@ async fn tagtypes_filters_song_metadata_per_client() {
         );
     }
 }
+
+#[tokio::test]
+async fn output_commands_list_select_and_validate_ids() {
+    let (_dir, engine) = fixture().await;
+    let listed = String::from_utf8(run(&engine, "outputs").await).unwrap();
+    assert!(listed.contains("outputid: 0\n"), "{listed}");
+    assert!(listed.contains("outputenabled: 1\n"), "{listed}");
+
+    let mut events = engine.events.subscribe();
+    events.borrow_and_update();
+    run(&engine, "enableoutput 0").await;
+    assert!(events.borrow_and_update().contains_key(&Subsystem::Output));
+    run(&engine, "toggleoutput 0").await;
+    run(&engine, "disableoutput 0").await;
+
+    let missing = try_run(&engine, "enableoutput 999").await.unwrap_err();
+    assert!(failure("enableoutput", 0, &missing).starts_with("ACK [50@0]"));
+    let invalid = try_run(&engine, "toggleoutput nope").await.unwrap_err();
+    assert!(failure("toggleoutput", 0, &invalid).starts_with("ACK [2@0]"));
+}
