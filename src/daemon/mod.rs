@@ -79,6 +79,21 @@ async fn remove_stale_socket(path: &Path) -> Result<()> {
 }
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
+fn format_log(
+    writer: &mut dyn std::io::Write,
+    now: &mut flexi_logger::DeferredNow,
+    record: &log::Record,
+) -> std::io::Result<()> {
+    write!(
+        writer,
+        "{} [{}] {}: {}",
+        now.now_utc_owned().to_rfc3339(),
+        record.level(),
+        record.target(),
+        record.args()
+    )
+}
+
 struct Connected(Arc<Engine>);
 impl Connected {
     fn new(engine: Arc<Engine>) -> Self {
@@ -256,7 +271,7 @@ async fn serve_clients(
 
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let _ = flexi_logger::Logger::try_with_str("info")
-        .map(|logger| logger.format(flexi_logger::opt_format).start());
+        .map(|logger| logger.log_to_stderr().format(format_log).start());
     let (lock, listener, socket) = open_socket(&options.socket).await?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let engine = if options.demo {

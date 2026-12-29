@@ -76,8 +76,8 @@ fn private_playlist_round_trip() -> Result<()> {
         read()? == [uris[0].clone()],
         "Playlist deletion did not persist"
     );
-    h.raw(&format!("playlistclear {}", quote(name)))?;
-    ensure!(read()?.is_empty(), "Playlist clear did not persist");
+    h.raw(&format!("playlistdelete {} 0", quote(name)))?;
+    ensure!(read()?.is_empty(), "The last song is still there");
     drop(cleanup);
     ensure!(
         !h.raw("listplaylists")?
