@@ -1,5 +1,5 @@
 //! A list with a cursor, marks and a filter.
-use ratatui::{layout::Rect, style::Style, text::Line};
+use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line, widgets::Widget};
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
 use super::{
@@ -323,13 +323,26 @@ impl<T: Row> List<T> {
             .collect()
     }
 
-    pub fn filter_line(&mut self, width: u16) -> Option<Line<'static>> {
+    /// The filter while the user types it.
+    pub fn input(&mut self) -> Option<&mut TextInput> {
+        self.filter.as_mut().filter(|filter| filter.typing)
+    }
+
+    /// Draw the filter in the first row, if there is one. Returns the area below.
+    pub fn render_filter(&mut self, buf: &mut Buffer, area: Rect) -> Rect {
         const PREFIX: &str = "[FILTER]: ";
+        let (Some(filter), Some(row)) = (&mut self.filter, area.rows().next()) else {
+            return area;
+        };
         let style = Style::new().fg(LINE);
-        let filter = self.filter.as_mut()?;
         let mut line = Line::styled(PREFIX, style);
-        line.extend(filter.spans(width.saturating_sub(PREFIX.len() as u16), style));
-        Some(line)
+        line.extend(filter.spans(area.width.saturating_sub(PREFIX.len() as u16), style));
+        line.render(row, buf);
+        Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        }
     }
 }
 

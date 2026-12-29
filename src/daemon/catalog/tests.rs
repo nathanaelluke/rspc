@@ -171,13 +171,12 @@ fn local_copies_replace_songs_on_spotify() {
         prefer_local(vec![spotify.clone()], vec![without_disc.clone()]),
         [without_disc]
     );
-    let changes: [fn(&mut TrackInfo); 11] = [
+    let changes: [fn(&mut TrackInfo); 10] = [
         |song| song.album = "Other release".into(),
         |song| song.artists = vec!["Other artist".into()],
         |song| song.duration_ms += 10_000,
         |song| song.track_number = 2,
         |song| song.disc_number = 2,
-        |song| song.is_playable = false,
         |song| song.duration_ms = 0,
         |song| song.name.push_str("(live)"),
         |song| song.artists = vec![" ".into()],

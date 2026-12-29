@@ -157,7 +157,7 @@ pub(super) fn choose_artists(
     onward: bool,
 ) -> Vec<String> {
     let listeners = |uri: &String| store.listeners.get(uri).copied().flatten();
-    if onward || filter.limits_artist_size() {
+    if onward || filter.criteria.listeners.is_some() {
         let mut artists = artists;
         artists.retain(|uri| filter.artist_can_seed(listeners(uri)));
         artists.truncate(count);

@@ -191,7 +191,7 @@ impl<'a> StarBuilder<'a> {
             Arc::make_mut(&mut track).added_at = own.added_at;
         }
         let metadata_track = known.map_or(&track, |known| &known.track);
-        if self.is_banned(&track) || self.is_banned(metadata_track) || !track.is_playable {
+        if self.is_banned(&track) || self.is_banned(metadata_track) {
             return None;
         }
         let tags = match known {

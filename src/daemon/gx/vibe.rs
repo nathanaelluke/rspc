@@ -93,20 +93,18 @@ impl<'a> VibeMatcher<'a> {
         let least = least.max(MIN_SIMILARITY);
         Some((middle, least))
     }
-    fn belongs(&self, star: &Star) -> bool {
-        self.by_artist(star) || self.songs.is_some_and(|songs| songs.contains(&star.key))
-    }
     pub fn by_artist(&self, star: &Star) -> bool {
         (self.artist.as_ref()).is_some_and(|name| by(star, name))
     }
     pub fn fits(&self, star: &Star) -> bool {
-        self.belongs(star)
+        self.by_artist(star)
+            || self.songs.is_some_and(|songs| songs.contains(&star.key))
             || !self.kinds.is_empty() && self.tagged(&star.tags)
             || (self.place.as_ref())
                 .is_some_and(|(middle, least)| star.spot.similarity(middle) >= *least)
     }
     fn tagged(&self, tags: &[(String, f32)]) -> bool {
-        (self.kinds.iter()).all(|names| tags.iter().any(|(tag, _)| names.contains(tag.as_str())))
+        self.kinds.iter().all(|names| has_tag(names, tags))
     }
     /// Whether songs with these tags can be used as seeds. Only genres can be checked
     /// without a map position.
@@ -138,6 +136,10 @@ impl<'a> VibeMatcher<'a> {
     }
 }
 
+fn has_tag(names: &HashSet<&str>, tags: &[(String, f32)]) -> bool {
+    tags.iter().any(|(tag, _)| names.contains(tag.as_str()))
+}
+
 fn matching_tags<'a>(galaxy: &'a Galaxy, term: &str) -> Vec<HashSet<&'a str>> {
     let names = || galaxy.words.names().iter().map(String::as_str);
     let whole: HashSet<&str> = names().filter(|name| contains_words(name, term)).collect();
@@ -151,14 +153,7 @@ fn matching_tags<'a>(galaxy: &'a Galaxy, term: &str) -> Vec<HashSet<&'a str>> {
             names().filter(has).collect()
         })
         .collect();
-    let has = |star: &&Star| {
-        let tagged = |names: &HashSet<&str>| {
-            star.tags
-                .iter()
-                .any(|(tag, _)| names.contains(tag.as_str()))
-        };
-        kinds.iter().all(tagged)
-    };
+    let has = |star: &&Star| kinds.iter().all(|names| has_tag(names, &star.tags));
     // Ignore texts that match almost no song.
     if kinds.is_empty() || galaxy.stars.iter().filter(has).take(MIN_SONGS).count() < MIN_SONGS {
         return Vec::new();

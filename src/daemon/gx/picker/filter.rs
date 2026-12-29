@@ -1,5 +1,5 @@
 //! Filters GX stars against user criteria and counts matching candidates.
-use super::{CANDIDATES_PER_PICK, MIN_CANDIDATES, PickHistory};
+use super::{CANDIDATES_PER_PICK, PickHistory};
 use crate::daemon::gx::{
     criteria::{Criteria, artist_size, played, wants},
     galaxy::{Galaxy, Metadata, Star},
@@ -56,14 +56,9 @@ pub fn usable_during_search(new: usize) -> usize {
     new / CANDIDATES_PER_PICK
 }
 
-/// Whether there are enough songs without another search.
-pub fn has_enough(new: usize, count: usize) -> bool {
-    new >= MIN_CANDIDATES.max(2 * count)
-}
-
 /// Checks songs against the criteria.
 pub struct Filter<'a> {
-    criteria: &'a Criteria,
+    pub criteria: &'a Criteria,
     pub(super) vibes: Vec<VibeMatcher<'a>>,
     without: Vec<Exclusion<'a>>,
 }
@@ -111,12 +106,6 @@ impl<'a> Filter<'a> {
         } else {
             listeners.is_none_or(|count| artist_size(count) == 0)
         }
-    }
-    pub fn sized(&self) -> bool {
-        self.criteria.sized()
-    }
-    pub fn limits_artist_size(&self) -> bool {
-        self.criteria.listeners.is_some()
     }
     pub(super) fn strength(&self, star: &Star) -> f32 {
         let strengths = self.vibes.iter().map(|vibe| vibe.strength(star));

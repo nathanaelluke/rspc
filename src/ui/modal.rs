@@ -17,10 +17,7 @@ use super::{
     input::{TextInput, Typed},
     keys::{Action, SECTIONS},
     list::{List, Row},
-    widgets::{
-        self, DIM, HIGHLIGHTED, LINE, SELECTED, TEXT, clock, draw_buttons, draw_rule, draw_text,
-        popup,
-    },
+    widgets::{DIM, HIGHLIGHTED, LINE, SELECTED, TEXT, clock, draw_rule, draw_text, popup},
 };
 use crate::text::form_encoded;
 
@@ -228,13 +225,8 @@ impl View for Menu {
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {
-        if self
-            .items
-            .filter
-            .as_ref()
-            .is_some_and(|filter| filter.typing)
-        {
-            return self.items.filter.as_mut();
+        if self.items.input().is_some() {
+            return self.items.input();
         }
         match self.items.items.get_mut(self.items.cursor) {
             Some(Item::Input(_, input, _)) if input.typing => Some(input),
@@ -269,8 +261,8 @@ impl View for Menu {
 
     fn mouse(&mut self, at: Position, click: Click, ctx: &mut Ctx) {
         match click {
-            Click::ScrollDown => _ = self.action(Action::Down, ctx),
-            Click::ScrollUp => _ = self.action(Action::Up, ctx),
+            Click::Scroll(true) => _ = self.action(Action::Down, ctx),
+            Click::Scroll(false) => _ = self.action(Action::Up, ctx),
             Click::Left | Click::Double => {
                 let row = self.rows.iter().find(|(area, _)| area.contains(at));
                 if let Some((_, index)) = row {
@@ -304,22 +296,24 @@ impl Buttons {
         let count = self.labels.len();
         self.selected = (self.selected + if forward { 1 } else { count - 1 }) % count;
     }
-    /// Draw the buttons and the line above them, which joins the frame.
-    fn render(&mut self, buf: &mut Buffer, area: Rect, active: Style) {
+    /// Draw the buttons at the bottom of a popup, and a line above them.
+    fn render(&mut self, buf: &mut Buffer, popup: Rect, active: Style) {
+        let area = Rect {
+            y: popup.bottom() - 3,
+            ..popup
+        };
         draw_rule(buf, area, 0);
         buf.set_string(area.x, area.y, "├", Style::new().fg(LINE));
         buf.set_string(area.right() - 1, area.y, "┤", Style::new().fg(LINE));
-        let styles: Vec<_> = (0..self.labels.len())
-            .map(|index| {
-                if index == self.selected {
-                    active
-                } else {
-                    Style::new()
-                }
-            })
-            .collect();
         let row = Rect::new(area.x + 1, area.y + 1, area.width - 2, 1);
-        self.areas = draw_buttons(buf, row, &self.labels, &styles);
+        let widths = self.labels.iter().map(|_| Constraint::Fill(1));
+        self.areas = Layout::horizontal(widths).split(row).to_vec();
+        for (index, area) in self.areas.iter().enumerate() {
+            Line::from(self.labels[index]).centered().render(*area, buf);
+            if index == self.selected {
+                buf.set_style(*area, active);
+            }
+        }
     }
     fn at(&self, at: Position) -> Option<usize> {
         self.areas.iter().position(|area| area.contains(at))
@@ -393,12 +387,7 @@ impl View for Confirm {
                 TEXT.into(),
             );
         }
-        let bottom = Rect {
-            y: area.bottom() - 3,
-            height: 3,
-            ..area
-        };
-        self.buttons.render(buf, bottom, SELECTED);
+        self.buttons.render(buf, area, SELECTED);
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
@@ -417,8 +406,7 @@ impl View for Confirm {
             (Some(index), Click::Left) => self.buttons.selected = index,
             (Some(index), Click::Double) => self.press(index, ctx),
             (None, Click::Double) => ctx.close(),
-            (Some(_), Click::ScrollUp) => self.buttons.step(false),
-            (Some(_), Click::ScrollDown) => self.buttons.step(true),
+            (Some(_), Click::Scroll(down)) => self.buttons.step(down),
             _ => {}
         }
     }
@@ -488,12 +476,7 @@ impl View for Prompt {
         } else {
             SELECTED
         };
-        let bottom = Rect {
-            y: area.bottom() - 3,
-            height: 3,
-            ..area
-        };
-        self.buttons.render(buf, bottom, active);
+        self.buttons.render(buf, area, active);
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {
@@ -645,8 +628,7 @@ impl Table {
 
     fn mouse(&mut self, at: Position, click: Click) -> bool {
         match click {
-            Click::ScrollDown => self.rows.scroll(true),
-            Click::ScrollUp => self.rows.scroll(false),
+            Click::Scroll(down) => self.rows.scroll(down),
             Click::Left | Click::Double if self.area.contains(at) => {
                 if let Some(index) = self.rows.row_at(self.area, at.y) {
                     self.rows.select(index);
@@ -669,26 +651,8 @@ pub struct Info {
 
 impl Info {
     pub fn song(song: &Song) -> Self {
-        let mut entries = vec![["File".into(), song.file.clone()]];
-        if !song.file_name().is_empty() {
-            entries.push(["Filename".into(), song.file_name().into()]);
-        }
-        let rows = |name: &str, tag: &str| {
-            let values = song.tags.get(tag).into_iter().flatten();
-            values
-                .map(|value| [name.to_owned(), value.clone()])
-                .collect::<Vec<_>>()
-        };
-        for (tag, name) in Song::MAIN_TAGS {
-            entries.extend(rows(name, tag));
-        }
-        entries.extend(
-            song.duration
-                .map(|duration| ["Duration".into(), clock(duration)]),
-        );
-        entries.extend(song.other_tags().flat_map(|tag| rows(tag, tag)));
         Self {
-            table: Table::new(entries, [30, 70]),
+            table: Table::new(song.details().concat(), [30, 70]),
             song: Some(song.file.clone()),
             pending: None,
         }
@@ -773,7 +737,7 @@ impl Info {
             } else {
                 format!("rspc://catalog/artist/{id}/{}", form_encoded(value))
             };
-            ctx.open(Catalog(Browser::catalog(path, value)));
+            ctx.open(Browser::catalog(path, value));
         } else {
             ctx.goto(if album { ALBUMS } else { ARTISTS }, value);
         }
@@ -866,7 +830,7 @@ impl View for Help {
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {
-        self.0.rows.filter.as_mut().filter(|filter| filter.typing)
+        self.0.rows.input()
     }
 
     fn typed(&mut self, typed: Typed, _ctx: &mut Ctx) {
@@ -886,45 +850,5 @@ impl View for Help {
 
     fn mouse(&mut self, at: Position, click: Click, _ctx: &mut Ctx) {
         self.0.mouse(at, click);
-    }
-}
-
-/// An artist or album that does not have to be in the library.
-struct Catalog(Browser);
-
-impl View for Catalog {
-    fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
-        let area = area.inner(Margin::new(2, 1));
-        let inner = popup(buf, area, "");
-        let title = format!(" {} · Spotify catalog ", self.0.title());
-        let text = widgets::shorten(&title, inner.width.into());
-        buf.set_string(inner.x, area.y, text, Style::new().fg(LINE));
-        self.0.render(buf, inner, ctx);
-    }
-    fn poll(&mut self, ctx: &mut Ctx) {
-        self.0.poll(ctx);
-    }
-    fn changed(&mut self, change: Change<'_>, ctx: &mut Ctx) {
-        self.0.changed(change, ctx);
-    }
-    fn input(&mut self) -> Option<&mut TextInput> {
-        self.0.input()
-    }
-    fn typed(&mut self, typed: Typed, ctx: &mut Ctx) {
-        self.0.typed(typed, ctx);
-    }
-    fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
-        if action == Action::Left && self.0.at_top() {
-            ctx.close();
-            return true;
-        }
-        let done = self.0.action(action, ctx);
-        if !done && action == Action::Close {
-            ctx.close();
-        }
-        true
-    }
-    fn mouse(&mut self, at: Position, click: Click, ctx: &mut Ctx) {
-        self.0.mouse(at, click, ctx);
     }
 }

@@ -170,7 +170,6 @@ impl GxLibrary {
             let mut seen = HashSet::new();
             tracks.retain(|track| {
                 !track.name.is_empty()
-                    && track.is_playable
                     && track.uri.as_ref().is_some_and(|uri| {
                         (uri.starts_with("spotify:track:") || uri.starts_with("mpd:"))
                             && seen.insert(uri.clone())

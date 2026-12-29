@@ -16,14 +16,14 @@ use selection::{Candidate, Quotas, Selection, density, free_songs};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub use filter::{Filter, count_matching, count_new, has_enough, usable_during_search, wanted};
+pub use filter::{Filter, count_matching, count_new, usable_during_search, wanted};
 
 /// Days before a known song is picked again.
 const REST_DAYS: i64 = 3;
 /// Recently picked songs, which are not picked again.
 const RECENT_PICKS: usize = 400;
 /// Search for more songs below this many candidates.
-const MIN_CANDIDATES: usize = 40;
+pub const MIN_CANDIDATES: usize = 40;
 /// Tag weight from which a song clearly belongs to a genre.
 pub const CLEAR_GENRE: f32 = 0.6;
 /// Candidates needed per pick while a search is still running.
@@ -447,7 +447,7 @@ impl<'a> Picker<'a> {
             value += ARTIST_TASTE_WEIGHT * artist_taste.ln_1p().min(3.0);
             // Lower hits unless popularity was requested, since the user probably
             // knows them.
-            if let Some(plays) = star.plays.filter(|_| !self.filter.sized()) {
+            if let Some(plays) = star.plays.filter(|_| !self.filter.criteria.sized()) {
                 let hit = (plays as f32 / HIT_PLAYS).log10().clamp(0.0, 1.0);
                 value -= hit
                     * if artist_taste > 0.0 {

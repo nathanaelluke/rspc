@@ -104,7 +104,6 @@ fn initial_map() -> Galaxy {
                 name: format!("Song {i}"),
                 artists: vec![format!("Artist {i}")],
                 uri: Some(format!("spotify:track:demo{i}")),
-                is_playable: true,
                 ..Default::default()
             })
             .collect(),
@@ -254,7 +253,7 @@ async fn orders_are_partly_filled_during_a_search() {
                 state.saved.inputs.clone(),
             )
         };
-        f.engine.gx.count_new(&galaxy, &Gx::criteria(&inputs))
+        f.engine.gx.count_new(&galaxy, &Gx::criteria(&inputs), 0.0)
     };
     let first = picker::usable_during_search(fresh);
     assert!((1..19).contains(&first), "{first}");

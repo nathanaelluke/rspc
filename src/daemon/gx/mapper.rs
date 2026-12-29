@@ -84,17 +84,10 @@ pub async fn keep_map_current(engine: Arc<Engine>) {
     }
 }
 
-/// How a search ended.
-enum Outcome {
-    Finished,
-    Failed(anyhow::Error),
-    /// The filters changed before it was over.
-    Replaced,
-}
-
 enum UpdateOutcome {
     Idle,
     Built,
+    /// The filters changed before the search was over.
     Replaced,
 }
 
@@ -274,7 +267,7 @@ impl<'a> Mapper<'a> {
         (!found_nothing || retry)
             && criteria::wants(criteria.heard, false)
             && (!criteria.vibes.iter().all(known)
-                || self.gx.count_new(galaxy, criteria) < MIN_UNPLAYED)
+                || self.gx.count_new(galaxy, criteria, 0.0) < MIN_UNPLAYED)
     }
 
     /// Load the library, the listening history and the metadata of their songs.
@@ -323,23 +316,22 @@ impl<'a> Mapper<'a> {
         let found_before = store.found.len();
         let outcome = Box::pin(self.explore(collection, store, galaxy, criteria, search)).await;
         match &outcome {
-            Outcome::Finished => {
+            Ok(true) => {
                 let count = store.found.len().saturating_sub(found_before);
                 log::info!("GX: found {count} new songs");
                 if now() - store.explored > EXPLORE_AFTER {
                     store.explored = now();
                 }
             }
-            Outcome::Failed(error) => log::warn!("GX: no new songs: {error:#}"),
             // The next search shows what this one found.
-            Outcome::Replaced if store.found.len() <= explore::MAX_FOUND => {
+            Ok(false) if store.found.len() <= explore::MAX_FOUND => {
                 return Ok(UpdateOutcome::Replaced);
             }
-            Outcome::Replaced => {}
+            _ => {}
         }
         // Known songs can play while new ones are out of reach.
         let mut galaxy = draw(collection, store).await?;
-        if matches!(outcome, Outcome::Finished) {
+        if matches!(outcome, Ok(true)) {
             // Some may be in the queue by now, so count all songs that match.
             if busy(|| picker::count_matching(&galaxy, criteria)) <= matching_before {
                 store.searched.insert(criteria.key(), now());
@@ -350,15 +342,16 @@ impl<'a> Mapper<'a> {
         }
         busy(|| explore::trim(&mut galaxy, criteria, store));
         self.gx.publish(galaxy);
-        match outcome {
-            Outcome::Failed(error) => Err(error),
-            Outcome::Finished => Ok(UpdateOutcome::Built),
-            Outcome::Replaced => Ok(UpdateOutcome::Replaced),
-        }
+        Ok(if outcome? {
+            UpdateOutcome::Built
+        } else {
+            UpdateOutcome::Replaced
+        })
     }
 
     /// Run the steps of a search. The map is updated after each one, so that the
-    /// first songs can play while the search goes on.
+    /// first songs can play while the search goes on. Returns false if another search
+    /// replaced it.
     async fn explore(
         &self,
         collection: &Arc<Collection>,
@@ -366,22 +359,17 @@ impl<'a> Mapper<'a> {
         mut galaxy: Arc<Galaxy>,
         criteria: &Criteria,
         search: u64,
-    ) -> Outcome {
+    ) -> Result<bool> {
         let found_before = store.found.len();
         let (playlists, lookup_error) = tokio::select! {
             result = Box::pin(crate::daemon::catalog::in_background(
                 explore::look_up(self.catalog, criteria, store, now())
             )) => result,
-            () = self.search_replaced(search) => return Outcome::Replaced,
+            () = self.search_replaced(search) => return Ok(false),
         };
         if store.about != galaxy.about || store.found.len() > found_before {
-            match draw(collection, store).await {
-                Ok(drawn) => {
-                    galaxy = Arc::new(drawn);
-                    self.gx.publish(Arc::clone(&galaxy));
-                }
-                Err(error) => return Outcome::Failed(error),
-            }
+            galaxy = Arc::new(draw(collection, store).await?);
+            self.gx.publish(Arc::clone(&galaxy));
         }
         let mut steps = busy(|| {
             explore::Search::new(self.catalog, &galaxy, criteria, &playlists, store, now())
@@ -389,17 +377,13 @@ impl<'a> Mapper<'a> {
         loop {
             let step = tokio::select! {
                 step = Box::pin(steps.step(store, now())) => step,
-                () = self.search_replaced(search) => return Outcome::Replaced,
+                () = self.search_replaced(search) => return Ok(false),
             };
-            match step {
-                Ok(true) => match draw(collection, store).await {
-                    Ok(drawn) => self.gx.publish(drawn),
-                    Err(error) => return Outcome::Failed(error),
-                },
+            if !step? {
                 // Without an answer to the lookup, the text is still unknown.
-                Ok(false) => return lookup_error.map_or(Outcome::Finished, Outcome::Failed),
-                Err(error) => return Outcome::Failed(error),
+                return lookup_error.map_or(Ok(true), Err);
             }
+            self.gx.publish(draw(collection, store).await?);
         }
     }
 
@@ -409,11 +393,8 @@ impl<'a> Mapper<'a> {
             let changed = self.gx.search_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
-                let state = self.gx.state();
-                if state.next_search().0 != search {
-                    return;
-                }
+            if self.gx.state().next_search().0 != search {
+                return;
             }
             changed.await;
         }

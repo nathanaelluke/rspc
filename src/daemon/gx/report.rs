@@ -72,7 +72,7 @@ impl Gx {
             fields.add(&format!("gx_{name}"), inputs.get(name));
         }
         let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
-            let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
+            let fit = self.count_new(&galaxy, &Self::criteria(&inputs), 0.0);
             (galaxy.stars.len(), galaxy.unheard(), fit)
         });
         fields.add("gx_map", songs);

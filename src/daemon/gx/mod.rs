@@ -317,10 +317,7 @@ impl Gx {
     }
 
     /// Number of new songs that match and were not picked lately.
-    fn count_new(&self, galaxy: &Galaxy, criteria: &Criteria) -> usize {
-        self.count_new_from(galaxy, criteria, 0.0)
-    }
-    fn count_new_from(&self, galaxy: &Galaxy, criteria: &Criteria, min_strength: f32) -> usize {
+    fn count_new(&self, galaxy: &Galaxy, criteria: &Criteria, min_strength: f32) -> usize {
         // Release the session lock before counting.
         let memory = self.state().saved.memory.clone();
         let history = self.history.read();
@@ -346,8 +343,8 @@ impl Gx {
         } else {
             picker::CLEAR_GENRE
         };
-        let new = self.count_new_from(galaxy, criteria, min_strength);
-        if picker::has_enough(new, count) {
+        let new = self.count_new(galaxy, criteria, min_strength);
+        if new >= picker::MIN_CANDIDATES.max(2 * count) {
             count
         } else if clear {
             picker::usable_during_search(new).min(count)

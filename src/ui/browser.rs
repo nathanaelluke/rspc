@@ -4,6 +4,7 @@ use anyhow::Result;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Margin, Position, Rect},
+    style::Style,
 };
 use std::collections::HashMap;
 
@@ -16,7 +17,7 @@ use super::{
     list::List,
     modal::{Confirm, Item, Menu, Prompt},
     sort::{SongSort, SortKey, compare_in_album},
-    widgets::{count, draw_column_line},
+    widgets::{LINE, count, draw_column_line, popup, shorten},
 };
 use crate::{
     model::{ArtistAlbum, ArtistAlbumPage},
@@ -217,7 +218,7 @@ impl Browser {
         }
     }
 
-    /// Browse a single folder.
+    /// Browse a single folder in a popup.
     pub fn catalog(path: String, name: &str) -> Self {
         let mut browser = Self::new(Kind::Catalog);
         let folder = Folder {
@@ -232,14 +233,6 @@ impl Browser {
         root.load(vec![Entry::Folder(folder)], Vec::new());
         browser.path = vec![name.to_owned()];
         browser
-    }
-
-    pub fn title(&self) -> &str {
-        self.path.first().map_or("", String::as_str)
-    }
-
-    pub fn at_top(&self) -> bool {
-        self.path.len() <= 1
     }
 
     /// The open list. It stays empty until it is loaded.
@@ -460,11 +453,7 @@ impl Browser {
             ctx.warn("Open a playlist or album to sort its songs");
             return;
         };
-        if by == Some(SortKey::Recent) && !self.has_dates() {
-            ctx.warn("Addition dates are unavailable for these songs");
-            return;
-        }
-        change_sort(&context, by, ctx);
+        change_sort(&context, by, self.has_dates(), ctx);
     }
 
     fn has_dates(&mut self) -> bool {
@@ -644,17 +633,13 @@ impl Browser {
                 let items = SortKey::ALL.iter().map(|&(key, label)| {
                     let context = by.clone();
                     Item::new(label, move |ctx| {
-                        if key == SortKey::Recent && !has_dates {
-                            ctx.warn("Addition dates are unavailable for these songs");
-                        } else {
-                            change_sort(&context, Some(key), ctx);
-                        }
+                        change_sort(&context, Some(key), has_dates, ctx)
                     })
                 });
                 ctx.open(Menu::new(vec![items.collect()]));
             }));
             sort.push(Item::new("Reverse sort", move |ctx| {
-                change_sort(&context, None, ctx)
+                change_sort(&context, None, has_dates, ctx)
             }));
         }
         // The library knows folders better than all of their songs.
@@ -680,22 +665,20 @@ fn rename(playlist: String, ctx: &mut Ctx) {
 }
 
 /// Sort by something else, or reverse the order.
-fn change_sort(context: &str, by: Option<SortKey>, ctx: &mut Ctx) {
-    let sort = by.map_or_else(
-        || {
-            let sort = ctx.sorts.get(context);
-            SongSort {
-                reverse: !sort.reverse,
-                ..sort
-            }
-        },
-        SongSort::new,
-    );
+fn change_sort(context: &str, by: Option<SortKey>, has_dates: bool, ctx: &mut Ctx) {
+    if by == Some(SortKey::Recent) && !has_dates {
+        ctx.warn("Addition dates are unavailable for these songs");
+        return;
+    }
+    let mut sort = ctx.sorts.get(context);
+    if let Some(by) = by {
+        sort = SongSort::new(by);
+        ctx.info(format!("Songs sorted by {}", by.name()));
+    } else {
+        sort.reverse = !sort.reverse;
+        ctx.info("Song sort direction reversed");
+    }
     ctx.sorts.set(context, sort);
-    ctx.info(match by {
-        Some(by) => format!("Songs sorted by {}", by.name()),
-        None => "Song sort direction reversed".into(),
-    });
 }
 
 /// Three columns with a line between them, but none next to an empty first one.
@@ -713,7 +696,15 @@ pub fn columns(buf: &mut Buffer, area: Rect, first: bool) -> [Rect; 3] {
 }
 
 impl View for Browser {
-    fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
+    fn render(&mut self, buf: &mut Buffer, mut area: Rect, ctx: &mut Ctx) {
+        if self.kind == Kind::Catalog {
+            let frame = area.inner(Margin::new(2, 1));
+            area = popup(buf, frame, "");
+            let name = self.path.first().map_or("", String::as_str);
+            let title = format!(" {name} · Spotify catalog ");
+            let title = shorten(&title, area.width.into());
+            buf.set_string(area.x, frame.y, title, Style::new().fg(LINE));
+        }
         self.fetch(ctx);
         self.sort_level(&self.path.clone(), ctx);
         let columns = columns(buf, area, !self.path.is_empty());
@@ -774,7 +765,7 @@ impl View for Browser {
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {
-        self.list().filter.as_mut().filter(|filter| filter.typing)
+        self.list().input()
     }
 
     fn typed(&mut self, typed: Typed, _ctx: &mut Ctx) {
@@ -787,6 +778,7 @@ impl View for Browser {
             Action::Right => self.open(false, ctx),
             Action::Confirm if self.list().marked.is_empty() => self.open(true, ctx),
             Action::Confirm => {}
+            Action::Left if self.kind == Kind::Catalog && self.path.len() <= 1 => ctx.close(),
             Action::Left => _ = self.path.pop(),
             Action::MoveDown | Action::MoveUp => self.move_songs(action == Action::MoveDown, ctx),
             Action::Delete => self.delete(ctx),
@@ -803,8 +795,12 @@ impl View for Browser {
                 return actions::act(ctx, action, |_| entries.clone(), |_| String::new());
             }
             _ => {
-                return self.list().navigate(action)
+                let done = self.list().navigate(action)
                     || actions::act(ctx, action, |all| self.chosen(all), |all| self.name(all));
+                if !done && action == Action::Close && self.kind == Kind::Catalog {
+                    ctx.close();
+                }
+                return done || self.kind == Kind::Catalog;
             }
         }
         true
@@ -829,8 +825,7 @@ impl View for Browser {
         } else if current.contains(at) {
             let row = self.list().row_at(current, at.y);
             match click {
-                Click::ScrollDown => self.list().scroll(true),
-                Click::ScrollUp => self.list().scroll(false),
+                Click::Scroll(down) => self.list().scroll(down),
                 Click::Double if row.is_some() => self.open(false, ctx),
                 Click::Double => {}
                 Click::Left | Click::Middle | Click::Right => {

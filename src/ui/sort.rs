@@ -18,22 +18,15 @@ pub enum SortKey {
 impl SortKey {
     pub const ALL: [(Self, &'static str); 6] = [
         (Self::Original, "Original order"),
-        (Self::Recent, "Recently added"),
+        (Self::Recent, "Date added"),
         (Self::Title, "Title"),
         (Self::Artist, "Artist"),
         (Self::Album, "Album"),
         (Self::Duration, "Duration"),
     ];
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Original => "original order",
-            Self::Recent => "date added",
-            Self::Title => "title",
-            Self::Artist => "artist",
-            Self::Album => "album",
-            Self::Duration => "duration",
-        }
+    pub fn name(self) -> String {
+        Self::ALL[self as usize].1.to_lowercase()
     }
 }
 

@@ -1,10 +1,10 @@
 //! Colors, and small things to draw.
 use ratatui::{
     buffer::Buffer,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Color, Style},
     text::Line,
-    widgets::{Block, BorderType, Clear, Paragraph, Widget},
+    widgets::{Block, BorderType, Clear, Widget},
 };
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
@@ -59,16 +59,6 @@ pub fn popup(buf: &mut Buffer, area: Rect, title: &str) -> Rect {
     let inner = block.inner(area);
     block.render(area, buf);
     inner
-}
-
-/// Centered buttons of equal width. Returns their areas.
-pub fn draw_buttons(buf: &mut Buffer, area: Rect, labels: &[&str], styles: &[Style]) -> Vec<Rect> {
-    let areas = Layout::horizontal(labels.iter().map(|_| Constraint::Fill(1))).split(area);
-    for ((label, style), area) in labels.iter().zip(styles).zip(areas.iter()) {
-        let line = Line::from(*label).centered();
-        Paragraph::new(line).style(*style).render(*area, buf);
-    }
-    areas.to_vec()
 }
 
 /// The text in at most this many columns, with dots at the end if it is longer.

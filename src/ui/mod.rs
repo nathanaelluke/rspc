@@ -27,7 +27,10 @@ use crossterm::{
 };
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{
+        Constraint::{Fill, Length},
+        Layout, Position, Rect,
+    },
     style::Style,
     text::{Line, Span},
     widgets::{Block, Widget},
@@ -77,8 +80,8 @@ pub enum Click {
     Double,
     Middle,
     Right,
-    ScrollUp,
-    ScrollDown,
+    /// Whether it goes down.
+    Scroll(bool),
 }
 
 /// A tab or a popup.
@@ -494,8 +497,8 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Right) => Click::Right,
             MouseEventKind::Down(MouseButton::Middle) => Click::Middle,
-            MouseEventKind::ScrollDown => Click::ScrollDown,
-            MouseEventKind::ScrollUp => Click::ScrollUp,
+            MouseEventKind::ScrollDown => Click::Scroll(true),
+            MouseEventKind::ScrollUp => Click::Scroll(false),
             _ => return,
         };
         if !self.modals.is_empty() || self.content.contains(at) {
@@ -546,13 +549,8 @@ impl App {
         Block::new()
             .style(Style::new().fg(TEXT).bg(BACKGROUND))
             .render(area, buf);
-        let [top, tabs, content, bottom] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Fill(1),
-            Constraint::Length(2),
-        ])
-        .areas(area);
+        let [top, tabs, content, bottom] =
+            Layout::vertical([Length(1), Length(2), Fill(1), Length(2)]).areas(area);
         self.render_top(buf, top);
         self.render_tabs(buf, tabs);
         self.content = Rect {
@@ -571,13 +569,13 @@ impl App {
     fn render_top(&self, buf: &mut Buffer, area: Rect) {
         let status = &self.ctx.status;
         let [state, line, _, song, _, other_line, volume] = Layout::horizontal([
-            Constraint::Length(10),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(10),
+            Length(10),
+            Length(1),
+            Length(1),
+            Fill(1),
+            Length(1),
+            Length(1),
+            Length(10),
         ])
         .areas(area);
         buf.set_style(area, Style::new().bg(BAR));
@@ -643,15 +641,15 @@ impl App {
         };
         buf.set_style(inner, Style::new().bg(BAR));
         let [_, mode, _, switches, _, line, progress, other_line, songs] = Layout::horizontal([
-            Constraint::Length(1),
-            Constraint::Length(6),
-            Constraint::Length(1),
-            Constraint::Length(6),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(15),
+            Length(1),
+            Length(6),
+            Length(1),
+            Length(6),
+            Length(1),
+            Length(1),
+            Fill(1),
+            Length(1),
+            Length(15),
         ])
         .areas(inner);
         for area in [line, other_line] {
@@ -689,9 +687,9 @@ impl App {
         let elapsed = format!(" {} ", widgets::clock(status.elapsed));
         let duration = format!(" {} ", widgets::clock(status.duration));
         let [before, bar, after] = Layout::horizontal([
-            Constraint::Length(elapsed.len() as u16),
-            Constraint::Fill(1),
-            Constraint::Length(duration.len() as u16),
+            Length(elapsed.len() as u16),
+            Fill(1),
+            Length(duration.len() as u16),
         ])
         .areas(progress);
         Line::styled(elapsed, TEXT).render(before, buf);

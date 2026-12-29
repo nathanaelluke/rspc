@@ -237,7 +237,7 @@ impl View for Search {
 
     fn input(&mut self) -> Option<&mut TextInput> {
         if self.browsing {
-            self.results.filter.as_mut().filter(|filter| filter.typing)
+            self.results.input()
         } else {
             self.form.input()
         }
@@ -289,11 +289,9 @@ impl View for Search {
         let clicked = matches!(click, Click::Left | Click::Double);
         if !self.browsing {
             match click {
-                Click::ScrollDown | Click::ScrollUp => {
+                Click::Scroll(down) => {
                     self.stop_typing(ctx);
-                    let down = click == Click::ScrollDown;
-                    self.form
-                        .navigate(if down { Action::Down } else { Action::Up });
+                    self.form.scroll(down);
                 }
                 _ if clicked && right.contains(at) && !self.results.items.is_empty() => {
                     self.stop_typing(ctx);
@@ -317,8 +315,7 @@ impl View for Search {
             .row_at(middle, at.y)
             .filter(|_| middle.contains(at));
         match click {
-            Click::ScrollDown => self.results.scroll(true),
-            Click::ScrollUp => self.results.scroll(false),
+            Click::Scroll(down) => self.results.scroll(down),
             Click::Left | Click::Double if left.contains(at) => {
                 self.browsing = false;
                 self.form.focus_at(at);

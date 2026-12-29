@@ -337,7 +337,7 @@ impl<'a> Session<'a> {
     }
 
     fn search_if_few_left(&self, galaxy: &Galaxy, criteria: &Criteria) {
-        if self.gx.count_new(galaxy, criteria) < super::MIN_UNPLAYED {
+        if self.gx.count_new(galaxy, criteria, 0.0) < super::MIN_UNPLAYED {
             self.gx.map_wake.notify_one();
         }
     }

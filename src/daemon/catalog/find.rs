@@ -68,9 +68,7 @@ impl Catalog {
         };
         let mut known: Vec<_> = {
             let known = self.tracks.lock();
-            let songs = known
-                .values()
-                .filter(|song| !song.is_local && song.is_playable);
+            let songs = known.values().filter(|song| !song.is_local);
             songs
                 .filter(|song| filter::matches(song, filters))
                 .cloned()
@@ -192,12 +190,6 @@ fn may_be_the_same(a: &TrackInfo, b: &TrackInfo) -> bool {
 /// Replace songs on Spotify by the user's own files of them. Different releases,
 /// recordings and files stay apart.
 pub(super) fn prefer_local(spotify: Vec<TrackInfo>, local: Vec<TrackInfo>) -> Vec<TrackInfo> {
-    if local.is_empty() {
-        return spotify;
-    }
-    if spotify.is_empty() {
-        return local;
-    }
     fn key(track: &TrackInfo) -> Option<(String, String, Vec<String>)> {
         let names = track.artists.iter().map(|artist| normalized(artist));
         let mut artists: Vec<_> = names.filter(|artist| !artist.is_empty()).collect();
@@ -210,7 +202,6 @@ pub(super) fn prefer_local(spotify: Vec<TrackInfo>, local: Vec<TrackInfo>) -> Ve
     let mut copies = HashMap::<_, Vec<usize>>::new();
     for (index, track) in local.iter().enumerate() {
         if track.is_local
-            && track.is_playable
             && let Some(key) = key(track)
         {
             copies.entry(key).or_default().push(index);

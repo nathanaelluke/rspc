@@ -48,7 +48,6 @@ impl Play {
 #[serde(default)]
 pub struct Listening {
     pub plays: u32,
-    pub first: Option<i64>,
     pub last: Option<i64>,
     /// Plays per month, counted from year 0.
     pub months: BTreeMap<i32, u32>,
@@ -69,7 +68,6 @@ impl Listening {
             return;
         }
         self.plays += 1;
-        self.first = Some(self.first.map_or(play.at, |at| at.min(play.at)));
         self.last = Some(self.last.map_or(play.at, |at| at.max(play.at)));
         *self.months.entry(month(play.at)).or_default() += 1;
     }
@@ -200,10 +198,12 @@ enum Exported {
     Full {
         ts: DateTime<Utc>,
         ms_played: u64,
-        master_metadata_track_name: Option<String>,
-        master_metadata_album_artist_name: Option<String>,
-        spotify_track_uri: Option<String>,
-        #[serde(default)]
+        #[serde(rename = "master_metadata_track_name")]
+        title: Option<String>,
+        #[serde(rename = "master_metadata_album_artist_name")]
+        artist: Option<String>,
+        #[serde(rename = "spotify_track_uri")]
+        uri: Option<String>,
         reason_end: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
@@ -213,6 +213,7 @@ enum Exported {
         track_name: String,
         ms_played: u64,
     },
+    Other(serde::de::IgnoredAny),
 }
 impl Exported {
     fn play(self) -> Option<Play> {
@@ -220,15 +221,15 @@ impl Exported {
             Self::Full {
                 ts,
                 ms_played,
-                master_metadata_track_name,
-                master_metadata_album_artist_name,
-                spotify_track_uri,
+                title,
+                artist,
+                uri,
                 reason_end,
             } => Some(Play {
                 at: ts.timestamp(),
-                uri: spotify_track_uri,
-                title: master_metadata_track_name?,
-                artist: master_metadata_album_artist_name?,
+                uri,
+                title: title?,
+                artist: artist?,
                 ms: ms_played,
                 skipped: ms_played < HEARD_MS && reason_end.as_deref() == Some("fwdbtn"),
             }),
@@ -248,6 +249,7 @@ impl Exported {
                 ms: ms_played,
                 skipped: false,
             }),
+            Self::Other(_) => None,
         }
     }
 }
@@ -287,13 +289,6 @@ fn export_files(source: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(files)
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ExportEntry {
-    Play(Exported),
-    Ignore(serde::de::IgnoredAny),
-}
-
 /// Add Spotify's record of past plays. Importing the same file twice adds
 /// nothing. Returns the number of new plays.
 pub fn import(source: &Path, history: &Path) -> Result<usize> {
@@ -310,17 +305,10 @@ pub fn import(source: &Path, history: &Path) -> Result<usize> {
         parse(&old).map(|play| (play.at / 60, play.key())).collect();
     let mut plays = Vec::new();
     for file in files {
-        let entries: Vec<ExportEntry> =
+        let entries: Vec<Exported> =
             serde_json::from_slice(&file).context("this is not a Spotify streaming history")?;
-        plays.extend(
-            entries
-                .into_iter()
-                .filter_map(|entry| match entry {
-                    ExportEntry::Play(exported) => exported.play(),
-                    ExportEntry::Ignore(_) => None,
-                })
-                .filter(|play| known.insert((play.at / 60, play.key()))),
-        );
+        let entries = entries.into_iter().filter_map(Exported::play);
+        plays.extend(entries.filter(|play| known.insert((play.at / 60, play.key()))));
     }
     plays.sort_by_key(|play| play.at);
     if !plays.is_empty() {
@@ -379,10 +367,7 @@ mod tests {
         assert_eq!(loaded.songs(), history.songs());
         let a = &loaded.songs()[&key("A", "Fixture")];
         assert_eq!((a.plays, a.months.len()), (2, 2));
-        assert_eq!(
-            (a.first, a.last),
-            (Some(1_700_000_000), Some(1_710_000_000))
-        );
+        assert_eq!(a.last, Some(1_710_000_000));
         // Four seconds are not enough to know a song.
         assert_eq!(loaded.songs()[&key("B", "Fixture")].plays, 0);
     }

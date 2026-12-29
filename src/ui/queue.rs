@@ -145,25 +145,15 @@ impl View for Queue {
         .areas(area);
         self.art.render(buf, art, ctx);
         draw_column_line(buf, line.x + 1, line);
-        let [header, mut rows] =
+        let [header, rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table);
         self.header = table_columns(header);
         for (column, (name, _)) in COLUMNS.iter().enumerate() {
             let name = shorten(name, self.header[column].width.into());
             draw_cell(buf, self.header[column], column, name.into());
         }
-        if let Some(filter) = self.list.filter_line(rows.width) {
-            filter.render(
-                Rect {
-                    height: rows.height.min(1),
-                    ..rows
-                },
-                buf,
-            );
-            rows.y += 1;
-            rows.height = rows.height.saturating_sub(1);
-        }
-        self.rows = rows;
+        self.rows = self.list.render_filter(buf, rows);
+        let rows = self.rows;
         self.list.set_height(rows.height);
         if !self.started && rows.height > 0 && !self.list.items.is_empty() {
             self.started = true;
@@ -208,7 +198,7 @@ impl View for Queue {
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {
-        self.list.filter.as_mut().filter(|filter| filter.typing)
+        self.list.input()
     }
 
     fn typed(&mut self, typed: Typed, _ctx: &mut Ctx) {
@@ -290,8 +280,7 @@ impl View for Queue {
         let row = self.list.row_at(self.rows, at.y);
         let id = row.map(|row| self.list.items[row].id);
         match (click, id) {
-            (Click::ScrollDown, _) => self.list.scroll(true),
-            (Click::ScrollUp, _) => self.list.scroll(false),
+            (Click::Scroll(down), _) => self.list.scroll(down),
             (Click::Double, Some(id)) => ctx.send(format!("playid {id}")),
             (Click::Middle, Some(id)) => ctx.send(format!("deleteid {id}")),
             (Click::Left | Click::Right, _) => {

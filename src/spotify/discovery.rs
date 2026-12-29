@@ -32,13 +32,14 @@ pub struct Facts {
     pub tags: Vec<(String, f32)>,
 }
 
-/// Related artists.
+/// What Spotify knows about an artist. Only what was asked for is set.
 #[derive(Default)]
-pub struct Neighbors {
+pub struct ArtistFacts {
+    pub name: String,
     pub top_tracks: Vec<String>,
     pub albums: Vec<String>,
     pub related: Vec<String>,
-    pub name: String,
+    pub monthly_listeners: Option<u64>,
 }
 
 /// Songs that no longer exist are missing from the result.
@@ -92,12 +93,28 @@ fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
     found
 }
 
+/// The songs, albums and related artists of each artist.
 pub async fn neighbors(
     client: Arc<Client>,
     artists: Vec<String>,
-) -> Result<HashMap<String, Neighbors>> {
-    let mut found: HashMap<String, Neighbors> = HashMap::new();
-    for (kind, uri, data) in extensions(&client, &artists, &[ARTIST, RELATED]).await? {
+) -> Result<HashMap<String, ArtistFacts>> {
+    artist_facts(&client, &artists, &[ARTIST, RELATED]).await
+}
+/// The size and the related artists of each artist.
+pub async fn audiences(
+    client: Arc<Client>,
+    artists: Vec<String>,
+) -> Result<HashMap<String, ArtistFacts>> {
+    artist_facts(&client, &artists, &[RELATED, REPUTATION]).await
+}
+
+async fn artist_facts(
+    client: &Client,
+    artists: &[String],
+    kinds: &[ExtensionKind],
+) -> Result<HashMap<String, ArtistFacts>> {
+    let mut found: HashMap<String, ArtistFacts> = HashMap::new();
+    for (kind, uri, data) in extensions(client, artists, kinds).await? {
         match kind {
             ARTIST => {
                 if let Some(artist) = parse::<Artist>(&uri, &data) {
@@ -114,32 +131,6 @@ pub async fn neighbors(
                     entry.name = artist.name;
                 }
             }
-            RELATED => {
-                let list = related(&data);
-                if !list.is_empty() {
-                    found.entry(uri).or_default().related = list;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(found)
-}
-
-/// What is known about the size and the surroundings of an artist.
-#[derive(Default)]
-pub struct Audience {
-    pub monthly_listeners: Option<u64>,
-    pub related: Vec<String>,
-}
-
-pub async fn audiences(
-    client: Arc<Client>,
-    artists: Vec<String>,
-) -> Result<HashMap<String, Audience>> {
-    let mut found: HashMap<String, Audience> = HashMap::new();
-    for (kind, uri, data) in extensions(&client, &artists, &[RELATED, REPUTATION]).await? {
-        match kind {
             RELATED => {
                 let list = related(&data);
                 if !list.is_empty() {

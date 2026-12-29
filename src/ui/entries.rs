@@ -9,7 +9,7 @@ use ratatui::{
 use super::{
     client::{Entry, Song},
     list::{List, Row},
-    widgets::{HIGHLIGHTED, SELECTED, STRONG, WHITE, clock},
+    widgets::{HIGHLIGHTED, SELECTED, STRONG, WHITE},
 };
 
 #[derive(Clone)]
@@ -66,18 +66,8 @@ impl List<Placed> {
     }
 
     /// Draw the list next to a border on its right. Returns where the rows are.
-    pub fn render(&mut self, buf: &mut Buffer, mut area: Rect) -> Rect {
-        if let Some(line) = self.filter_line(area.width) {
-            line.render(
-                Rect {
-                    height: area.height.min(1),
-                    ..area
-                },
-                buf,
-            );
-            area.y += 1;
-            area.height = area.height.saturating_sub(1);
-        }
+    pub fn render(&mut self, buf: &mut Buffer, area: Rect) -> Rect {
+        let area = self.render_filter(buf, area);
         let area = Rect {
             x: area.x + 1,
             width: area.width.saturating_sub(2),
@@ -111,32 +101,21 @@ pub fn preview_list(buf: &mut Buffer, area: Rect, items: &[Placed]) {
 
 /// Draw everything about a song.
 pub fn preview_song(buf: &mut Buffer, area: Rect, song: &Song) {
-    let row = |name: &str, value: &str| {
-        Line::from(vec![
-            Span::styled(format!(" {name}"), WHITE),
-            format!(": {value}").into(),
-        ])
+    let row = |[name, value]: [String; 2]| {
+        let name = Span::styled(format!(" {name}"), WHITE);
+        Line::from(vec![name, format!(": {value}").into()])
     };
-    let mut lines = vec![Line::styled(" --- [Info]", STRONG), row("File", &song.file)];
-    lines.push(row("Filename", song.file_name()));
-    let tags = |tag: &str| song.tags.get(tag).into_iter().flatten();
-    for (tag, name) in Song::MAIN_TAGS {
-        lines.extend(tags(tag).map(|value| row(name, value)));
-    }
-    lines.extend(
-        song.duration
-            .map(|duration| row("Duration", &clock(duration))),
-    );
-    lines.extend(
-        song.modified
-            .map(|time| row("Last Modified", &time.to_string())),
-    );
-    lines.extend(song.added.map(|time| row("Added", &time.to_string())));
-    lines.extend([Line::default(), Line::styled(" --- [Tags]", STRONG)]);
-    for tag in song.other_tags() {
-        lines.extend(tags(tag).map(|value| row(tag, value)));
-    }
-    for (line, row) in lines.into_iter().zip(area.rows()) {
+    let heading = |text| Line::styled(text, STRONG);
+    let [main, others] = song.details();
+    let times = [("Last Modified", song.modified), ("Added", song.added)];
+    let times = times
+        .into_iter()
+        .filter_map(|(name, time)| Some([name.into(), time?.to_string()]));
+    let lines = std::iter::once(heading(" --- [Info]"))
+        .chain(main.into_iter().chain(times).map(row))
+        .chain([Line::default(), heading(" --- [Tags]")])
+        .chain(others.into_iter().map(row));
+    for (line, row) in lines.zip(area.rows()) {
         line.render(row, buf);
     }
 }

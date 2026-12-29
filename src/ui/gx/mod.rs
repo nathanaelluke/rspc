@@ -333,11 +333,9 @@ impl View for Gx {
                     ctx.send(command("rspc_gx_play", [view.as_str(), region]));
                 }
             }
-            Click::ScrollDown | Click::ScrollUp if self.form_area.contains(at) => {
+            Click::Scroll(down) if self.form_area.contains(at) => {
                 self.stop_typing(ctx);
-                let down = click == Click::ScrollDown;
-                self.form
-                    .navigate(if down { Action::Down } else { Action::Up });
+                self.form.scroll(down);
             }
             _ => {}
         }

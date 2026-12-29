@@ -36,7 +36,6 @@ pub fn info(path: &Path) -> Option<TrackInfo> {
         uri: Some(format!("mpd:{}", path.display())),
         name: path.file_stem()?.to_string_lossy().into_owned(),
         duration_ms: duration.seconds * 1000 + (duration.frac * 1000.0).round() as u64,
-        is_playable: true,
         ..Default::default()
     };
     let add = |list: &mut Vec<String>, value: String| {

@@ -126,6 +126,10 @@ impl Form {
         found
     }
 
+    pub fn scroll(&mut self, down: bool) {
+        self.navigate(if down { Action::Down } else { Action::Up });
+    }
+
     pub fn navigate(&mut self, action: Action) -> bool {
         let mut others: Box<dyn Iterator<Item = usize>> = match action {
             Action::Down => Box::new(self.focused + 1..self.rows.len()),

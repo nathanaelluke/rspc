@@ -238,15 +238,25 @@ impl Song {
         }
     }
 
-    pub const MAIN_TAGS: [(&str, &str); 3] =
-        [("title", "Title"), ("artist", "Artist"), ("album", "Album")];
-
-    pub fn other_tags(&self) -> impl Iterator<Item = &str> {
-        let main = |tag: &str| Self::MAIN_TAGS.iter().any(|(main, _)| *main == tag);
-        self.tags
-            .keys()
-            .map(String::as_str)
-            .filter(move |tag| !main(tag))
+    /// What there is to tell about the song: the main things, and all other tags.
+    pub fn details(&self) -> [Vec<[String; 2]>; 2] {
+        const MAIN: [(&str, &str); 3] =
+            [("title", "Title"), ("artist", "Artist"), ("album", "Album")];
+        let row = |name: &str, value: &str| [name.to_owned(), value.to_owned()];
+        let mut main = vec![row("File", &self.file), row("Filename", self.file_name())];
+        for (tag, name) in MAIN {
+            let values = self.tags.get(tag).into_iter().flatten();
+            main.extend(values.map(|value| row(name, value)));
+        }
+        let duration = self.duration.map(super::widgets::clock);
+        main.extend(duration.map(|duration| row("Duration", &duration)));
+        let mut others = Vec::new();
+        for (tag, values) in &self.tags {
+            if !MAIN.iter().any(|(main, _)| main == tag) {
+                others.extend(values.iter().map(|value| row(tag, value)));
+            }
+        }
+        [main, others]
     }
 
     pub fn tag(&self, name: &str) -> Option<String> {

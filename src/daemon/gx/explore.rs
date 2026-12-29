@@ -223,7 +223,6 @@ async fn store_found(catalog: &Catalog, store: &mut Store, mut finds: Found) -> 
     for uri in &finds.songs {
         if !store.songs.contains_key(uri)
             && let Some(track) = finds.tracks.remove(uri)
-            && track.is_playable
             && !track.artists.is_empty()
         {
             // Leave plays, listeners and tags unknown. A later lookup retries
@@ -309,7 +308,7 @@ impl<'a> Search<'a> {
     }
 
     fn plan_follow_ups(&mut self, mut answers: Vec<Vec<String>>, store: &Store) {
-        let sized = self.filter.sized();
+        let sized = self.filter.criteria.sized();
         if !sized {
             answers.shuffle(&mut rand::rng());
         }
@@ -373,7 +372,7 @@ impl<'a> Search<'a> {
 /// Take top songs and some album tracks, so that the results are not only hits.
 async fn songs_by(
     catalog: &Catalog,
-    artists: impl Iterator<Item = discover::Neighbors>,
+    artists: impl Iterator<Item = discover::ArtistFacts>,
     top: usize,
     albums: usize,
     finds: &mut Found,
@@ -426,13 +425,10 @@ mod tests {
         let catalog = Catalog::new(Account::demo(), None);
         let mut store = Store::default();
         let mut finds = Found::default();
-        for id in ["playable", "unavailable"] {
-            let mut track = fixtures::track(id, "Song", "Artist");
-            track.is_playable = id == "playable";
-            let uri = track.uri.clone().unwrap();
-            finds.songs.insert(uri.clone());
-            finds.tracks.insert(uri, track);
-        }
+        let track = fixtures::track("playable", "Song", "Artist");
+        let uri = track.uri.clone().unwrap();
+        finds.songs.insert(uri.clone());
+        finds.tracks.insert(uri, track);
         store_found(&catalog, &mut store, finds).await.unwrap();
         assert_eq!(store.found.len(), 1);
         let known = &store.songs["spotify:track:playable"];

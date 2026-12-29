@@ -35,7 +35,6 @@ impl Catalog {
             uri: format!("{ARTIST_ALBUM}spotify/{}?{query}", album.id),
             name: album.name,
             date: album.release_date,
-            original_date: String::new(),
         });
         let next = offset + PAGE_SIZE;
         let page_of_albums = ArtistAlbumPage {
@@ -77,21 +76,18 @@ impl Catalog {
                 continue;
             }
             let date = song.release_date.as_deref().unwrap_or_default();
-            let original = original_date(song);
             albums
-                .entry((song.album.clone(), date.to_owned(), original.to_owned()))
+                .entry((song.album.clone(), date.to_owned()))
                 .or_insert_with(|| {
                     let query = Serializer::new(String::new())
                         .append_pair("artist", artist)
                         .append_pair("album", &song.album)
                         .append_pair("date", date)
-                        .append_pair("original", original)
                         .finish();
                     ArtistAlbum {
                         uri: format!("{ARTIST_ALBUM}local?{query}"),
                         name: song.album.clone(),
                         date: date.to_owned(),
-                        original_date: original.to_owned(),
                     }
                 });
         }
@@ -112,7 +108,6 @@ impl Catalog {
                 songs.retain(|song| {
                     song.album == value("album")
                         && song.release_date.as_deref().unwrap_or_default() == value("date")
-                        && original_date(song) == value("original")
                 });
                 songs
             }
@@ -170,8 +165,4 @@ impl Catalog {
         self.keep_albums(&albums);
         Ok(albums)
     }
-}
-
-fn original_date(song: &TrackInfo) -> &str {
-    song.tag("OriginalDate").next().unwrap_or_default()
 }

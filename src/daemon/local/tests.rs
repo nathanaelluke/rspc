@@ -158,7 +158,7 @@ fn tags_have_their_place() {
     assert_eq!(song.genres, ["Jazz", "Fusion"]);
     assert_eq!((song.duration_ms, song.track_number), (120_250, 2));
     assert_eq!(song.release_date.as_deref(), Some("2020"));
-    assert_eq!(song.tag("composer").collect::<Vec<_>>(), ["One"]);
+    assert!(song.tags.contains(&("Composer".into(), "One".into())));
     assert!(song.is_local && !radio.is_local);
     assert_eq!(radio.name, "radio");
 }
