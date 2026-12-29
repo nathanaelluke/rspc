@@ -416,6 +416,9 @@ impl Keys {
     /// Change what keys do. Each of the user's keys has an action or a list of them.
     /// The rest still applies if one is wrong.
     pub fn customize(&mut self, config: &RawValue) -> Result<(), String> {
+        if config.get_ron().trim_start().starts_with('(') {
+            return Err("Your `keybinds` are from rspc 0.2 and have to be written anew".into());
+        }
         let config: BTreeMap<String, Box<RawValue>> = config
             .into_rust()
             .map_err(|error| format!("`keybinds` in the config is wrong: {error}"))?;
@@ -568,6 +571,11 @@ mod tests {
             );
         }
         // This is how versions before 0.3.0 had it.
-        assert!(customized("(global: {\"q\": Quit})").1.is_err());
+        assert!(
+            customized("(global: {\"q\": Quit})")
+                .1
+                .unwrap_err()
+                .contains("0.2")
+        );
     }
 }
