@@ -10,6 +10,7 @@ pub(crate) const GX_ENDLESS: &str = "rspc_gx_endless";
 pub(crate) const GX_PLAY: &str = "rspc_gx_play";
 pub(crate) const ARTIST_ALBUMS: &str = "rspc_artist_albums";
 pub(crate) const SELECTION_INFO: &str = "rspc_selection_info";
+pub(crate) const PLAYLIST_CREATE: &str = "rspc_playlist_create";
 pub(crate) const LIBRARY_ADD: &str = "rspc_library_add";
 pub(crate) const LIBRARY_REMOVE: &str = "rspc_library_remove";
 pub(crate) const LIBRARY_TOGGLE: &str = "rspc_library_toggle";

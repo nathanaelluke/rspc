@@ -699,3 +699,33 @@ fn config_sets_view_song_count_and_rotation(mut ctx: Ctx) {
         "a galaxy that stands still is drawn again"
     );
 }
+
+#[rstest]
+fn reconnect_discards_edits_from_the_previous_connection(mut ctx: Ctx) {
+    let mut pane = pane(&mut ctx);
+    pane.set("sound", "lost", &ctx);
+    assert!(!pane.pending.is_empty());
+    pane.on_event(&mut UiEvent::Reconnected, false, &ctx)
+        .expect("reconnect");
+    assert_eq!(pane.map.version, None);
+    let mut session = session();
+    session.inputs.insert("sound".into(), "folk".into());
+    pane.on_query_finished(SESSION, MpdQueryResult::GxSession(session), true, &ctx)
+        .expect("new session");
+    assert_eq!(pane.session.inputs["sound"], "folk");
+    assert!(pane.pending.is_empty());
+}
+
+#[rstest]
+fn genre_highlighting_and_clicks_respect_quoted_vibe_terms(mut ctx: Ctx) {
+    let mut pane = pane(&mut ctx);
+    let jazz = &test_map().regions["genre"][0];
+    let literals = r#""rock, jazz, blues", “pop; jazz; folk”"#;
+    pane.set("sound", literals, &ctx);
+    assert!(!map::is_selected(&pane.session, jazz));
+    pane.toggle(jazz, &ctx);
+    assert!(map::is_selected(&pane.session, jazz));
+    assert_eq!(pane.session.inputs["sound"], format!("{literals}, jazz"));
+    pane.toggle(jazz, &ctx);
+    assert_eq!(pane.session.inputs["sound"], literals);
+}

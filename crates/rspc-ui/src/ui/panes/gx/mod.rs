@@ -78,6 +78,19 @@ fn needs_timer(next_frame: &mut Option<Instant>, now: Instant, interval: Duratio
     needed
 }
 
+/// Keep literal names (including their quotes) intact, as in the daemon's Vibe parser.
+fn vibe_terms(text: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    text.split(move |ch| {
+        if matches!(ch, '"' | '“' | '”') {
+            quoted = !quoted;
+        }
+        !quoted && matches!(ch, ',' | ';')
+    })
+    .map(str::trim)
+    .filter(|term| !term.is_empty())
+}
+
 impl GxPane {
     pub fn new(ctx: &Ctx) -> Self {
         Self {
@@ -197,15 +210,10 @@ impl GxPane {
 
     /// Add a genre to the Vibe box, or remove it.
     fn toggle_genre(&mut self, name: &str, ctx: &Ctx) {
-        let genres = self.session.inputs.get("sound").cloned();
-        let genres = genres.unwrap_or_default();
-        let mut genres: Vec<_> = genres
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .collect();
+        let text = self.session.inputs.get("sound").map_or("", String::as_str);
+        let mut genres: Vec<_> = vibe_terms(text).collect();
         let count = genres.len();
-        genres.retain(|item| !map::list_contains(item, name));
+        genres.retain(|item| !item.eq_ignore_ascii_case(name));
         if genres.len() == count {
             genres.push(name);
         }
@@ -327,6 +335,7 @@ impl Pane for GxPane {
             UiEvent::Reconnected => {
                 // The version numbers of another player process start again.
                 self.map.version = None;
+                self.pending.clear();
                 if is_visible {
                     self.refresh(ctx);
                 }

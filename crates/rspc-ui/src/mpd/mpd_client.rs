@@ -203,6 +203,9 @@ pub trait MpdCommand {
 }
 
 pub trait MpdClient: Sized {
+    fn is_rspc(&self) -> bool;
+    fn create_rspc_playlist(&mut self, name: &str, items: &[String]) -> MpdResult<()>;
+
     fn library_items(
         &mut self,
         kind: super::commands::library::SelectionKind,
@@ -402,6 +405,30 @@ fn read_json<T: serde::de::DeserializeOwned>(client: &mut Client<'_>) -> MpdResu
 }
 
 impl MpdClient for Client<'_> {
+    fn is_rspc(&self) -> bool {
+        Client::is_rspc(self)
+    }
+
+    fn create_rspc_playlist(&mut self, name: &str, items: &[String]) -> MpdResult<()> {
+        let command = format!(
+            "{} {} {}",
+            super::rspc::PLAYLIST_CREATE,
+            name.quote_and_escape(),
+            items.iter().map(|uri| uri.quote_and_escape()).join(" ")
+        );
+        // Leave room for the newline. Splitting a create into several writes
+        // could leave a partially populated playlist.
+        if command.len() >= 65_536 {
+            return Err(MpdError::Generic(
+                "Playlist selection is too large for one command".into(),
+            ));
+        }
+        self.with_catalog_timeout(|client| {
+            client.execute(&command)?;
+            client.read_ok()
+        })
+    }
+
     fn gx_session(&mut self) -> MpdResult<GxSession> {
         self.execute(super::rspc::GX)?;
         read_json(self)

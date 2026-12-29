@@ -19,12 +19,20 @@ enum WirePayload<'a> {
     Batch(&'a [String]),
 }
 
+#[derive(Default)]
+struct UpdateTracker {
+    job: Option<u32>,
+    watching: bool,
+    seq: u64,
+}
+
 pub struct Library {
     pub(super) settings: parking_lot::Mutex<Settings>,
     pub(super) wire: Mutex<Option<Wire>>,
     pub(super) cached: Mutex<Option<(Instant, Arc<Vec<TrackInfo>>)>>,
     pub(super) unavailable: Mutex<Option<Instant>>,
     pub(super) discovered_music_dir: parking_lot::Mutex<Option<PathBuf>>,
+    update: parking_lot::Mutex<UpdateTracker>,
     pub(super) done: watch::Sender<bool>,
     pub(super) reload: watch::Sender<u64>,
 }
@@ -47,6 +55,29 @@ impl Library {
     }
     pub fn settings(&self) -> Settings {
         self.settings.lock().clone()
+    }
+    /// Active MPD database update job id, when known via the idle watcher.
+    pub fn updating_db(&self) -> Option<u32> {
+        self.update.lock().job
+    }
+    /// Trigger an MPD `update` or `rescan` and track its job until MPD reports completion.
+    /// Returns `(job_id, tracked_by_watcher)`.
+    pub async fn start_update(&self, command: &str) -> Result<(u32, bool)> {
+        let seq_before = self.update.lock().seq;
+        let reply = self.write(command).await?;
+        let job = fields(&reply)
+            .get("updating_db")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(1);
+        let mut tracker = self.update.lock();
+        if tracker.watching {
+            if tracker.seq == seq_before {
+                tracker.job = Some(job);
+            }
+            Ok((job, true))
+        } else {
+            Ok((job, false))
+        }
     }
     pub async fn is_connected(&self) -> bool {
         if self.settings.lock().address.is_empty() {
@@ -103,6 +134,7 @@ impl Library {
             cached: Mutex::new(None),
             unavailable: Mutex::new(None),
             discovered_music_dir: parking_lot::Mutex::new(None),
+            update: parking_lot::Mutex::new(UpdateTracker::default()),
             done,
             reload,
         }
@@ -126,6 +158,11 @@ impl Library {
                     continue;
                 }
                 if let Ok(mut wire) = connection {
+                    if let Some(library) = weak.upgrade() {
+                        library.update.lock().watching = true;
+                    } else {
+                        return;
+                    }
                     loop {
                         let response = async {
                             wire.stream
@@ -135,7 +172,15 @@ impl Library {
                             wire.response().await
                         };
                         let response = tokio::select! {
-                            _ = done.changed() => return,
+                            _ = done.changed() => {
+                                if let Some(library) = weak.upgrade() {
+                                    let mut tracker = library.update.lock();
+                                    tracker.watching = false;
+                                    tracker.job = None;
+                                    tracker.seq = tracker.seq.wrapping_add(1);
+                                }
+                                return;
+                            }
                             _ = reload.changed() => {
                                 reloaded = true;
                                 break;
@@ -147,12 +192,37 @@ impl Library {
                         };
                         // Saving a playlist does not change the files, and
                         // loading them again would reset what is on screen.
-                        let files = String::from_utf8_lossy(&response)
-                            .lines()
-                            .any(|line| matches!(line, "changed: database" | "changed: update"));
+                        let text = String::from_utf8_lossy(&response);
+                        let saw_update = text.lines().any(|line| line == "changed: update");
+                        let files =
+                            saw_update || text.lines().any(|line| line == "changed: database");
+                        let mut connection_broken = false;
+                        let update_job = if saw_update {
+                            let status = async {
+                                wire.stream.write_all(b"status\n").await?;
+                                wire.stream.flush().await?;
+                                wire.response().await
+                            };
+                            match status.await {
+                                Ok(reply) => fields(&reply)
+                                    .get("updating_db")
+                                    .and_then(|value| value.parse::<u32>().ok()),
+                                Err(_) => {
+                                    connection_broken = true;
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let Some(library) = weak.upgrade() else {
                             return;
                         };
+                        if saw_update {
+                            let mut tracker = library.update.lock();
+                            tracker.job = update_job;
+                            tracker.seq = tracker.seq.wrapping_add(1);
+                        }
                         // This may wait for a long listing, so it must not
                         // happen where the events of the player are handled.
                         if files {
@@ -169,6 +239,15 @@ impl Library {
                         {
                             return;
                         }
+                        if connection_broken {
+                            break;
+                        }
+                    }
+                    if let Some(library) = weak.upgrade() {
+                        let mut tracker = library.update.lock();
+                        tracker.watching = false;
+                        tracker.job = None;
+                        tracker.seq = tracker.seq.wrapping_add(1);
                     }
                 }
                 if reloaded {

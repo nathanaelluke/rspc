@@ -534,16 +534,10 @@ fn scatter(index: usize, ratio: f64) -> f64 {
 pub fn is_selected(session: &GxSession, region: &GxRegion) -> bool {
     let text = session.inputs.get(&region.input).map_or("", String::as_str);
     if region.input == "sound" {
-        list_contains(text, &region.text)
+        super::vibe_terms(text).any(|term| term.eq_ignore_ascii_case(&region.text))
     } else {
         text == region.text
     }
-}
-
-/// Whether a comma-separated list contains this name.
-pub fn list_contains(list: &str, name: &str) -> bool {
-    list.split([',', ';'])
-        .any(|item| item.trim().eq_ignore_ascii_case(name))
 }
 
 /// Draw a centered line of text and return its area.

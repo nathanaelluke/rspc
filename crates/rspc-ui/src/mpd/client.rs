@@ -482,6 +482,52 @@ mod tests {
     }
 
     #[test]
+    fn rspc_creates_a_playlist_with_one_selection_command() {
+        let (mut client, mut peer) = pair();
+        client.supported_commands.insert("rspc_identity".into());
+        peer.write_all(b"OK\n").expect("one reply");
+        client
+            .create_playlist(
+                "Local Playlists/my \"mix\"",
+                vec!["mpd:a b".into(), "mpd:c".into()],
+            )
+            .expect("create playlist");
+        drop(client);
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert_eq!(
+            sent,
+            "rspc_playlist_create \"Local Playlists/my \\\"mix\\\"\" \"mpd:a b\" \"mpd:c\"\n"
+        );
+    }
+
+    #[test]
+    fn mixed_playlist_selections_send_no_commands() {
+        let (mut client, mut peer) = pair();
+        client.supported_commands.insert("rspc_identity".into());
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        for (name, first, last) in [
+            ("mix", "spotify:track:a", "mpd:b"),
+            ("mix", "spotify:track:a", "spotify:album:b"),
+            ("Local Playlists/mix", "mpd:a", "spotify:track:b"),
+        ] {
+            let songs = vec![first.to_owned(), last.to_owned()];
+            assert!(
+                client
+                    .add_to_playlist_multiple(name, songs.clone())
+                    .is_err()
+            );
+            assert!(client.create_playlist(name, songs).is_err());
+        }
+        drop(client);
+        let mut sent = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut sent).expect("commands");
+        assert!(sent.is_empty(), "{sent}");
+    }
+
+    #[test]
     fn a_rejected_command_abandons_its_command_list() {
         let (mut client, mut peer) = pair();
         client

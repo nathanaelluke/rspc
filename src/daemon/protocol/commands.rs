@@ -32,6 +32,7 @@ commands! {
     LibraryRemove = "rspc_library_remove",
     LibraryToggle = "rspc_library_toggle",
     LibraryItems = "rspc_library_items",
+    PlaylistCreate = "rspc_playlist_create",
     LibraryUpdate = "rspc_library_update",
     Gx = "rspc_gx",
     GxStars = "rspc_gx_stars",

@@ -188,7 +188,9 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     write.write_all(b"OK MPD 0.24.0\n").await?;
-    let mut pending: Option<CommandList> = None;
+    // A rejected list still owns the stream through its terminator. Report
+    // only the first error, when the client expects the list's reply.
+    let mut pending: Option<Result<CommandList>> = None;
     let mut client = ClientState::new();
     let mut events = Events::new(&engine);
     // Shared with the idle wait so a cancelled read keeps any partial command.
@@ -199,7 +201,12 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
             Ok(text) => text,
             Err(error) => {
                 line.clear();
-                pending = None;
+                if let Some(list) = &mut pending {
+                    if list.is_ok() {
+                        *list = Err(error.into());
+                    }
+                    continue;
+                }
                 write
                     .write_all(unparsable(0, &error.into()).as_bytes())
                     .await?;
@@ -219,31 +226,35 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
                     .await?;
                 continue;
             };
+            let list = match list {
+                Ok(list) => list,
+                Err(error) => {
+                    write.write_all(unparsable(0, &error).as_bytes()).await?;
+                    continue;
+                }
+            };
             if !run_list(list, &mut client, &engine, &mut write).await? {
                 return Ok(());
             }
             continue;
         }
-        if name == "command_list_begin" || name == "command_list_ok_begin" {
-            if pending.is_some() {
-                pending = None;
-                write
-                    .write_all(unparsable(0, &anyhow::anyhow!("nested command list")).as_bytes())
-                    .await?;
-                continue;
+        let begin = matches!(name, "command_list_begin" | "command_list_ok_begin");
+        if let Some(state) = &mut pending {
+            if let Ok(list) = state {
+                if begin {
+                    *state = Err(anyhow::anyhow!("nested command list"));
+                } else if let Err(error) = list.push(args, command_bytes) {
+                    *state = Err(error);
+                }
             }
-            pending = Some(CommandList {
+            continue;
+        }
+        if begin {
+            pending = Some(Ok(CommandList {
                 separators: name == "command_list_ok_begin",
                 bytes: 0,
                 commands: Vec::new(),
-            });
-            continue;
-        }
-        if let Some(list) = &mut pending {
-            if let Err(error) = list.push(args, command_bytes) {
-                pending = None;
-                write.write_all(unparsable(0, &error).as_bytes()).await?;
-            }
+            }));
             continue;
         }
         let args = match args {

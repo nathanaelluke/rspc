@@ -156,6 +156,21 @@ pub enum Enqueue {
     },
 }
 
+fn validate_playlist_songs(name: &str, items: &[String]) -> Result<(), MpdError> {
+    if name.starts_with("Local Playlists/") {
+        if items.iter().any(|uri| uri.starts_with("spotify:")) {
+            return Err(MpdError::Generic(
+                "Local playlists cannot contain Spotify songs".into(),
+            ));
+        }
+    } else if items.iter().any(|uri| !uri.starts_with("spotify:track:")) {
+        return Err(MpdError::Generic(
+            "Spotify playlists can only contain Spotify tracks".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
     fn play_position_safe(&mut self, queue_len: usize) -> Result<(), MpdError> {
         match self.play_pos(queue_len) {
@@ -257,6 +272,9 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
             return Ok(());
         }
 
+        if self.is_rspc() {
+            validate_playlist_songs(playlist_name, &song_paths)?;
+        }
         self.send_start_cmd_list()?;
         for path in song_paths {
             self.send_add_to_playlist(playlist_name, &path)?;
@@ -363,17 +381,20 @@ impl<T: MpdClient + MpdCommand + ProtoClient> MpdClientExt for T {
         if items.is_empty() {
             return Ok(());
         }
-        self.send_start_cmd_list()?;
-        // MPD does not allow creating empty playlists. We work
-        // around it here by saving the current queue and then
-        // clearing the newly created playlist.
-        self.send_save_queue_as_playlist(name, None)?;
-        self.send_clear_playlist(name)?;
-        for item in &items {
-            self.send_add_to_playlist(name, item)?;
+        if self.is_rspc() {
+            validate_playlist_songs(name, &items)?;
+            self.create_rspc_playlist(name, &items)?;
+        } else {
+            // Plain MPD has no command to create a playlist from a selection.
+            self.send_start_cmd_list()?;
+            self.send_save_queue_as_playlist(name, None)?;
+            self.send_clear_playlist(name)?;
+            for item in &items {
+                self.send_add_to_playlist(name, item)?;
+            }
+            self.send_execute_cmd_list()?;
+            self.read_ok()?;
         }
-        self.send_execute_cmd_list()?;
-        self.read_ok()?;
 
         status_info!("Created playlist {name} with {} items", items.len());
 

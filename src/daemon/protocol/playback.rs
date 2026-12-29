@@ -1,16 +1,19 @@
 //! Playback and its modes.
-use super::{Command, song};
+use super::{Command, TagTypes, reply::push_song};
 use crate::{
     daemon::{command_error::CommandError, engine::Engine, options::Mode},
     fields::Fields,
 };
 use anyhow::{Result, bail};
 
-pub async fn current_song(engine: &Engine) -> String {
+pub async fn current_song(engine: &Engine, tags: TagTypes) -> String {
     let player = engine.player.lock().await;
     let queue = &player.queue;
-    let index = queue.cursor();
-    index.map_or_else(String::new, |i| song(&queue.entries[i], Some(i)))
+    let mut reply = String::new();
+    if let Some(i) = queue.cursor() {
+        push_song(&mut reply, &queue.entries[i], Some(i), tags);
+    }
+    reply
 }
 
 /// Without an argument, playing and paused take turns.
@@ -93,6 +96,9 @@ pub async fn status(engine: &Engine) -> String {
     reply.add("duration", seconds(song.map_or(0, |song| song.duration_ms)));
     if let Some(overlap) = engine.crossfade().filter(|seconds| *seconds > 0) {
         reply.add("xfade", overlap);
+    }
+    if let Some(job) = engine.catalog.local.updating_db() {
+        reply.add("updating_db", job);
     }
     if let Some(index) = queue.cursor() {
         reply.add("song", index);

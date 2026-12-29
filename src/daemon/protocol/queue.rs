@@ -1,5 +1,5 @@
 //! MPD queue inspection and mutation commands.
-use super::{Command, arg, range, reply::push_song};
+use super::{Command, TagTypes, arg, range, reply::push_song};
 use crate::daemon::{
     command_error::CommandError,
     engine::Engine,
@@ -56,48 +56,58 @@ pub async fn stats(engine: &Engine) -> String {
     )
 }
 
-fn list(entries: &[Entry], start: usize, end: usize) -> String {
+fn list(entries: &[Entry], start: usize, end: usize, tags: TagTypes) -> String {
     let count = end.saturating_sub(start);
     let mut reply = String::with_capacity(count.min(entries.len()).min(4096) * 256);
     for (i, entry) in entries.iter().enumerate().skip(start).take(count) {
-        push_song(&mut reply, entry, Some(i));
+        push_song(&mut reply, entry, Some(i), tags);
     }
     reply
 }
-pub async fn songs(engine: &Engine, command: Command, args: &[String]) -> Result<String> {
-    let Some(text) = args.get(1) else {
-        return Ok(all_songs(engine).await);
-    };
+pub async fn songs(
+    engine: &Engine,
+    command: Command,
+    args: &[String],
+    tags: TagTypes,
+) -> Result<String> {
     let queue = &engine.player.lock().await.queue;
     let by = match command {
         Command::PlaylistId => By::Id,
         _ => By::Position,
     };
-    let (start, end) = by.range(queue, text)?;
-    ensure!(start <= end, CommandError::argument("invalid queue range"));
-    Ok(list(&queue.entries, start, end))
+    let (start, end) = match args.get(1) {
+        Some(text) => by.range(queue, text)?,
+        None => (0, queue.entries.len()),
+    };
+    Ok(list(&queue.entries, start, end, tags))
 }
-/// Reply to `plchanges`: all songs if the client's version differs, empty if current.
-pub async fn all_songs(engine: &Engine) -> String {
-    let entries = &engine.player.lock().await.queue.entries;
-    list(entries, 0, entries.len())
-}
-pub async fn changes(engine: &Engine, args: &[String]) -> Result<String> {
-    let version = args.get(1).map(|v| v.parse::<u32>()).transpose()?;
+
+/// Without a per-song version history, report the requested slice whenever
+/// the client's version differs. Positions always refer to the entire queue.
+pub async fn changes(
+    engine: &Engine,
+    command: Command,
+    args: &[String],
+    tags: TagTypes,
+) -> Result<String> {
+    let version = arg(args, 1)?.parse::<u32>()?;
+    ensure!(
+        args.len() <= 3,
+        CommandError::argument("unexpected queue arguments")
+    );
+    let (start, end) = match args.get(2) {
+        Some(text) => range(text, usize::MAX)?,
+        None => (0, usize::MAX),
+    };
     let queue = &engine.player.lock().await.queue;
-    if version == Some(queue.version) {
+    if version == queue.version {
         return Ok(String::new());
     }
-    Ok(list(&queue.entries, 0, queue.entries.len()))
-}
-pub async fn change_ids(engine: &Engine, args: &[String]) -> Result<String> {
-    let version = args.get(1).map(|v| v.parse::<u32>()).transpose()?;
-    let queue = &engine.player.lock().await.queue;
-    if version == Some(queue.version) {
-        return Ok(String::new());
+    if command == Command::PlChanges {
+        return Ok(list(&queue.entries, start, end, tags));
     }
     let mut reply = String::new();
-    for (i, entry) in queue.entries.iter().enumerate() {
+    for (i, entry) in queue.entries.iter().enumerate().take(end).skip(start) {
         writeln!(reply, "cpos: {i}\nId: {}", entry.id).unwrap();
     }
     Ok(reply)

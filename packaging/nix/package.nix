@@ -10,6 +10,8 @@ rustPlatform.buildRustPackage {
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
       ../../packaging/aur ../../packaging/rspc.service
       ../../packaging/homebrew
+      ../../flake.nix ../../packaging/nix/package.nix
+      ../../.github/workflows/ci.yml ../../.github/workflows/release.yml
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;

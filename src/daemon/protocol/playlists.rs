@@ -1,5 +1,5 @@
 //! Playlists on Spotify and in MPD.
-use super::{Command, arg, library::list_songs, open_range, range, reply::fields};
+use super::{Command, TagTypes, arg, library::list_songs, open_range, range, reply::fields};
 use crate::daemon::{
     Subsystem,
     catalog::{PlaylistEdit, SaveMode},
@@ -22,7 +22,7 @@ pub async fn names(engine: &Engine) -> Result<String> {
     Ok(fields("playlist: ", names))
 }
 
-pub async fn songs(engine: &Engine, args: &[String]) -> Result<String> {
+pub async fn songs(engine: &Engine, args: &[String], tags: TagTypes) -> Result<String> {
     let mut tracks = engine.catalog.playlist_tracks(arg(args, 1)?).await?;
     if let Some(text) = args.get(2) {
         let (start, end) = range(text, tracks.len())?;
@@ -33,7 +33,7 @@ pub async fn songs(engine: &Engine, args: &[String]) -> Result<String> {
         tracks.truncate(end);
         tracks.drain(..start);
     }
-    Ok(list_songs(engine, tracks).await)
+    Ok(list_songs(engine, tracks, tags).await)
 }
 
 /// Add a playlist to the queue, or as much of it as there is in the range.
@@ -72,6 +72,24 @@ pub async fn edit(engine: &Engine, command: Command, args: &[String]) -> Result<
         _ => PlaylistEdit::Delete,
     };
     catalog.edit_playlist(name, edit).await?;
+    engine.changed([Subsystem::StoredPlaylist]);
+    Ok(())
+}
+
+/// Resolve the entire selection before creating anything. The queue may
+/// contain unrelated tracks, including songs from a different source.
+pub async fn create(engine: &Engine, args: &[String]) -> Result<()> {
+    let name = arg(args, 1)?;
+    ensure!(args.len() > 2, CommandError::argument("expected song URIs"));
+    let mut tracks = Vec::new();
+    for uri in &args[2..] {
+        ensure!(!uri.is_empty(), CommandError::argument("empty song URI"));
+        tracks.extend(engine.catalog.resolve(uri).await?);
+    }
+    engine
+        .catalog
+        .playlist_save(name, tracks, SaveMode::Create)
+        .await?;
     engine.changed([Subsystem::StoredPlaylist]);
     Ok(())
 }

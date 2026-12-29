@@ -20,7 +20,9 @@ use commands::Command;
 pub use connection::serve;
 use queue::By;
 use reply::fields;
+#[cfg(test)]
 pub use reply::song;
+use server::TagTypes;
 
 const MIN_BINARY_LIMIT: usize = 64;
 const MAX_BINARY_LIMIT: usize = 8_400_896;
@@ -28,6 +30,7 @@ const MAX_BINARY_LIMIT: usize = 8_400_896;
 struct ClientState {
     binary_limit: usize,
     ignore_diacritics: bool,
+    tags: TagTypes,
 }
 
 impl ClientState {
@@ -35,6 +38,7 @@ impl ClientState {
         Self {
             binary_limit: super::local::DEFAULT_BINARY_LIMIT,
             ignore_diacritics: false,
+            tags: TagTypes::ALL,
         }
     }
 
@@ -59,13 +63,14 @@ impl ClientState {
             Command::BinaryLimit => return self.set_binary_limit(args).map(|()| String::new()),
             Command::StringNormalization => return self.string_normalization(&args[1..]),
             Command::Find | Command::Search | Command::FindAdd | Command::SearchAdd => {
-                return library::find(engine, command, args, self.ignore_diacritics).await;
+                return library::find(engine, command, args, self.ignore_diacritics, self.tags)
+                    .await;
             }
 
             Command::Ping | Command::Password | Command::NoIdle => {}
             Command::NotCommands | Command::Channels | Command::UrlHandlers => {}
             Command::Commands => return Ok(fields("command: ", Command::NAMES)),
-            Command::TagTypes => return Ok(server::tag_types(args)),
+            Command::TagTypes => return self.tags.command(&args[1..]),
             Command::Config => return Ok("music_directory: /rspc\n".into()),
             Command::Outputs => return Ok(server::OUTPUTS.into()),
             Command::Decoders => return server::decoders(engine).await,
@@ -80,7 +85,7 @@ impl ClientState {
             }
 
             Command::Status => return Ok(playback::status(engine).await),
-            Command::CurrentSong => return Ok(playback::current_song(engine).await),
+            Command::CurrentSong => return Ok(playback::current_song(engine, self.tags).await),
             Command::GetVol => {
                 return Ok(format!("volume: {}\n", engine.playback().await.volume));
             }
@@ -133,10 +138,11 @@ impl ClientState {
 
             Command::Stats => return Ok(queue::stats(engine).await),
             Command::PlaylistInfo | Command::PlaylistId => {
-                return queue::songs(engine, command, args).await;
+                return queue::songs(engine, command, args, self.tags).await;
             }
-            Command::PlChanges => return queue::changes(engine, args).await,
-            Command::PlChangesPosId => return queue::change_ids(engine, args).await,
+            Command::PlChanges | Command::PlChangesPosId => {
+                return queue::changes(engine, command, args, self.tags).await;
+            }
             Command::Add => {
                 queue::add(engine, args).await?;
             }
@@ -152,10 +158,10 @@ impl ClientState {
 
             Command::List => return library::tags(engine, args).await,
             Command::LsInfo | Command::ListFiles | Command::ListAll | Command::ListAllInfo => {
-                return library::browse(engine, command, args).await;
+                return library::browse(engine, command, args, self.tags).await;
             }
             Command::Update | Command::Rescan => {
-                return Ok(library::update(engine, &args[0]).await);
+                return library::update(engine, args).await;
             }
 
             Command::ListPlaylists => return playlists::names(engine).await,
@@ -164,8 +170,9 @@ impl ClientState {
                 let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
                 return Ok(fields("file: ", uris));
             }
-            Command::ListPlaylistInfo => return playlists::songs(engine, args).await,
+            Command::ListPlaylistInfo => return playlists::songs(engine, args, self.tags).await,
             Command::Load => playlists::load(engine, args).await?,
+            Command::PlaylistCreate => playlists::create(engine, args).await?,
             Command::Save => playlists::save(engine, args).await?,
             Command::PlaylistAdd
             | Command::PlaylistDelete

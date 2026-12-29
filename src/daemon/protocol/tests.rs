@@ -1083,3 +1083,388 @@ async fn string_normalization_belongs_to_the_client() {
         assert!(answer.is_err(), "{command}");
     }
 }
+
+#[tokio::test]
+async fn rejected_command_list_discards_until_end() {
+    let (_dir, engine) = fixture().await;
+    let (mut read, mut write, task) = framing_client(Arc::clone(&engine)).await;
+
+    // Nested command list must discard the subsequent `clear` through `command_list_end`.
+    write
+        .write_all(b"command_list_begin\ncommand_list_begin\nclear\ncommand_list_end\nping\n")
+        .await
+        .unwrap();
+    let reply = framing_reply(&mut read).await;
+    assert!(
+        reply.starts_with(b"ACK [2@0] {} "),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(framing_reply(&mut read).await, b"OK\n");
+    assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
+
+    // Invalid UTF-8 inside a list must also discard `clear` until `command_list_end`.
+    let mut bad_utf8 = b"command_list_ok_begin\n".to_vec();
+    bad_utf8.extend_from_slice(b"add \xff\n");
+    bad_utf8.extend_from_slice(b"clear\ncommand_list_end\nping\n");
+    write.write_all(&bad_utf8).await.unwrap();
+    let reply = framing_reply(&mut read).await;
+    assert!(
+        reply.starts_with(b"ACK [2@0] {} "),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(framing_reply(&mut read).await, b"OK\n");
+    assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
+
+    // Exceeding MAX_COMMAND_LIST_LENGTH must discard `clear` until `command_list_end`.
+    let mut huge = String::from("command_list_begin\n");
+    for _ in 0..=MAX_COMMAND_LIST_LENGTH {
+        huge.push_str("ping\n");
+    }
+    huge.push_str("clear\ncommand_list_end\nping\n");
+    write.write_all(huge.as_bytes()).await.unwrap();
+    let reply = framing_reply(&mut read).await;
+    assert!(
+        reply.starts_with(b"ACK [2@0] {} "),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(framing_reply(&mut read).await, b"OK\n");
+    assert_eq!(engine.player.lock().await.queue.entries.len(), 3);
+
+    write.write_all(b"close\n").await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rspc_playlist_create_ignores_queue_and_validates_inputs() {
+    let (_dir, engine) = fixture().await;
+    // Empty the queue first so plain `save` could not have produced the songs.
+    run(&engine, "clear").await;
+    let mut events = engine.events.subscribe();
+    events.borrow_and_update();
+    run(
+        &engine,
+        "rspc_playlist_create \"Fresh Mix\" spotify:track:demo2 spotify:track:demo3",
+    )
+    .await;
+    assert!(
+        events
+            .borrow_and_update()
+            .contains_key(&Subsystem::StoredPlaylist)
+    );
+    let uris: Vec<_> = engine
+        .catalog
+        .playlist_tracks("Fresh Mix")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|t| t.uri)
+        .collect();
+    assert_eq!(uris, ["spotify:track:demo2", "spotify:track:demo3"]);
+    assert!(engine.player.lock().await.queue.entries.is_empty());
+
+    // Reject duplicate name, missing URIs, and empty URI.
+    for cmd in [
+        "rspc_playlist_create \"Fresh Mix\" spotify:track:demo1",
+        "rspc_playlist_create \"Empty\"",
+        "rspc_playlist_create \"Blank\" \"\"",
+    ] {
+        assert!(try_run(&engine, cmd).await.is_err(), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn update_forwards_path_propagates_errors_and_tracks_job_in_status() {
+    let (dir, mut engine) = fixture().await;
+    let socket = dir.path().join("mpd-update.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let catalog = Arc::get_mut(&mut Arc::get_mut(&mut engine).unwrap().catalog).unwrap();
+    catalog
+        .local
+        .set_address(socket.to_string_lossy().into_owned());
+
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+    let (idle_ready_tx, idle_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel();
+    engine.catalog.local.watch(watch_tx);
+
+    let server = tokio::spawn(async move {
+        // Accept watcher connection first.
+        let (watch_stream, _) = listener.accept().await.unwrap();
+        let (wr, mut ww) = watch_stream.into_split();
+        let mut wr = BufReader::new(wr);
+        ww.write_all(b"OK MPD 0.24.0\n").await.unwrap();
+        let mut line = String::new();
+        wr.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "idle database stored_playlist update\n");
+        let _ = idle_ready_tx.send(());
+
+        // Accept command connection for `update "jazz"` and `rescan` error.
+        let (cmd_stream, _) = listener.accept().await.unwrap();
+        let (cr, mut cw) = cmd_stream.into_split();
+        let mut cr = BufReader::new(cr);
+        cw.write_all(b"OK MPD 0.24.0\n").await.unwrap();
+
+        let mut cmd = String::new();
+        cr.read_line(&mut cmd).await.unwrap();
+        assert_eq!(cmd, "update \"jazz\"\n");
+        cw.write_all(b"updating_db: 7\nOK\n").await.unwrap();
+
+        // Notify watcher that update started (still running).
+        ww.write_all(b"changed: update\nOK\n").await.unwrap();
+        line.clear();
+        wr.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "status\n");
+        ww.write_all(b"state: stop\nupdating_db: 7\nOK\n")
+            .await
+            .unwrap();
+        line.clear();
+        wr.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "idle database stored_playlist update\n");
+
+        // Wait until the test verifies `updating_db: 7` in daemon status, then finish job.
+        let _ = finish_rx.await;
+        ww.write_all(b"changed: update\nOK\n").await.unwrap();
+        line.clear();
+        wr.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "status\n");
+        ww.write_all(b"state: stop\nOK\n").await.unwrap();
+
+        // Next write returns an MPD error that must propagate.
+        cmd.clear();
+        cr.read_line(&mut cmd).await.unwrap();
+        assert_eq!(cmd, "ping\n");
+        cw.write_all(b"OK\n").await.unwrap();
+        cmd.clear();
+        cr.read_line(&mut cmd).await.unwrap();
+        assert_eq!(cmd, "rescan \"missing\"\n");
+        cw.write_all(b"ACK [50@0] {rescan} No such directory\n")
+            .await
+            .unwrap();
+    });
+
+    idle_ready_rx.await.unwrap();
+    let reply = String::from_utf8(run(&engine, "update \"Local Files/jazz\"").await).unwrap();
+    assert_eq!(reply, "updating_db: 7\n");
+
+    // Wait for watcher to process the start event and verify `status` reports updating_db: 7.
+    tokio::time::timeout(std::time::Duration::from_secs(2), watch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let status = String::from_utf8(run(&engine, "status").await).unwrap();
+    assert!(status.contains("updating_db: 7\n"), "{status}");
+
+    // Complete the job and verify `status` clears `updating_db`.
+    let _ = finish_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(2), watch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let status = String::from_utf8(run(&engine, "status").await).unwrap();
+    assert!(!status.contains("updating_db:"), "{status}");
+
+    // MPD failures and extra args must be reported as errors.
+    assert!(
+        try_run(&engine, "rescan \"Local Files/missing\"")
+            .await
+            .is_err()
+    );
+    assert!(try_run(&engine, "update one two").await.is_err());
+    drop(engine);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn find_and_findadd_honor_sort_window_and_reject_bad_modifiers() {
+    let (_dir, engine) = fixture().await;
+    engine.catalog.liked().await.unwrap();
+
+    // Sorted descending by Title with window 0:1 returns only "Second Window".
+    let found = String::from_utf8(
+        run(
+            &engine,
+            "find \"(Artist == 'The Example Ensemble')\" sort -Title window 0:1",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(found.matches("file: ").count(), 1, "{found}");
+    assert!(found.contains("Title: Second Window\n"), "{found}");
+
+    // Sorted ascending by Title with window 1:2 returns only "Morning Light".
+    let found = String::from_utf8(
+        run(
+            &engine,
+            "find Artist \"The Example Ensemble\" sort Title window 1:2",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(found.matches("file: ").count(), 1, "{found}");
+    assert!(found.contains("Title: Morning Light\n"), "{found}");
+
+    // `findadd` respects sort + window + position when inserting into queue.
+    run(&engine, "clear").await;
+    run(
+        &engine,
+        "findadd \"(Artist == 'The Example Ensemble')\" sort -Title window 0:1 position 0",
+    )
+    .await;
+    let queue = String::from_utf8(run(&engine, "playlistinfo").await).unwrap();
+    assert_eq!(queue.matches("file: ").count(), 1, "{queue}");
+    assert!(queue.contains("Title: Second Window\n"), "{queue}");
+
+    // Reject unknown modifiers, `position` on `find`, reversed window, and filterless modifiers.
+    for cmd in [
+        "find \"(Artist == 'The Example Ensemble')\" bogus 1",
+        "find \"(Artist == 'The Example Ensemble')\" position 0",
+        "find \"(Artist == 'The Example Ensemble')\" window 2:1",
+        "find \"(Artist == 'The Example Ensemble')\" sort UnknownTag",
+        "find \"(Artist == 'The Example Ensemble')\" sort",
+        "find sort Title",
+        "findadd \"(Artist == 'The Example Ensemble')\" bogus 1",
+    ] {
+        let error = try_run(&engine, cmd).await.unwrap_err();
+        assert!(
+            failure("find", 0, &error).starts_with("ACK [2@0]"),
+            "{cmd}: {error:#}"
+        );
+    }
+    // Failed `findadd` must not mutate the queue.
+    assert_eq!(
+        String::from_utf8(run(&engine, "playlistinfo").await).unwrap(),
+        queue
+    );
+}
+
+#[tokio::test]
+async fn plchanges_and_plchangesposid_honor_ranges() {
+    let (_dir, engine) = fixture().await;
+    let changes = String::from_utf8(run(&engine, "plchanges 0 1:2").await).unwrap();
+    assert_eq!(changes.matches("file: ").count(), 1, "{changes}");
+    assert!(changes.contains("file: spotify:track:demo2\n"), "{changes}");
+    assert!(changes.contains("Pos: 1\nId: 2\n"), "{changes}");
+
+    let posids = String::from_utf8(run(&engine, "plchangesposid 0 1:2").await).unwrap();
+    assert_eq!(posids, "cpos: 1\nId: 2\n");
+
+    let version = engine.player.lock().await.queue.version;
+    assert!(
+        run(&engine, &format!("plchanges {version} 0:1"))
+            .await
+            .is_empty()
+    );
+    assert!(
+        run(&engine, &format!("plchangesposid {version} 0:1"))
+            .await
+            .is_empty()
+    );
+
+    for cmd in ["plchanges", "plchanges 0 2:1", "plchanges 0 0:1 extra"] {
+        assert!(try_run(&engine, cmd).await.is_err(), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn tagtypes_filters_song_metadata_per_client() {
+    let (_dir, engine) = fixture().await;
+    let mut filtered = ClientState::new();
+    let mut other = ClientState::new();
+
+    filtered
+        .execute(&engine, &words("tagtypes clear").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        filtered
+            .execute(&engine, &words("tagtypes").unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let bare = String::from_utf8(
+        filtered
+            .execute(&engine, &words("playlistinfo 0").unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(bare.contains("file: spotify:track:demo1\n"), "{bare}");
+    assert!(!bare.contains("Title:"), "{bare}");
+    assert!(!bare.contains("Artist:"), "{bare}");
+
+    filtered
+        .execute(&engine, &words("tagtypes enable Title").unwrap())
+        .await
+        .unwrap();
+    let title_only = String::from_utf8(
+        filtered
+            .execute(&engine, &words("playlistinfo 0").unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        title_only.contains("Title: Morning Light\n"),
+        "{title_only}"
+    );
+    assert!(!title_only.contains("Artist:"), "{title_only}");
+
+    // Another client still receives all tags.
+    let full = String::from_utf8(
+        other
+            .execute(&engine, &words("playlistinfo 0").unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(full.contains("Title: Morning Light\n"), "{full}");
+    assert!(full.contains("Artist: The Example Ensemble\n"), "{full}");
+
+    filtered
+        .execute(&engine, &words("tagtypes reset Artist").unwrap())
+        .await
+        .unwrap();
+    let artist_only = String::from_utf8(
+        filtered
+            .execute(&engine, &words("playlistinfo 0").unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        artist_only.contains("Artist: The Example Ensemble\n"),
+        "{artist_only}"
+    );
+    assert!(!artist_only.contains("Title:"), "{artist_only}");
+
+    filtered
+        .execute(&engine, &words("tagtypes all").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered
+            .execute(&engine, &words("playlistinfo 0").unwrap())
+            .await
+            .unwrap(),
+        full.as_bytes()
+    );
+
+    for bad in [
+        "tagtypes bogus",
+        "tagtypes enable",
+        "tagtypes enable NotATag",
+        "tagtypes clear extra",
+    ] {
+        assert!(
+            filtered
+                .execute(&engine, &words(bad).unwrap())
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
