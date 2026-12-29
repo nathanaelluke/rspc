@@ -112,6 +112,7 @@ impl AudioEngine {
         music_dir: Option<PathBuf>,
         crossfade_secs: Option<u8>,
     ) -> Result<()> {
+        let prepared = LocalPlayback::prepare(uri, music_dir.as_deref())?;
         let fade = crossfade_secs.unwrap_or(0);
         self.stop_fading_spotify();
         let generation = if fade > 0 {
@@ -129,7 +130,7 @@ impl AudioEngine {
         self.mixer.set_paused(false);
         *self.active_backend.lock() = Some(Backend::Mpd);
         self.local
-            .load(uri, request, generation, position_ms, music_dir, fade > 0)
+            .start_prepared(prepared, request, generation, position_ms, fade > 0)
     }
 
     pub fn play_spotify(
@@ -141,6 +142,10 @@ impl AudioEngine {
         position_ms: u64,
         crossfade_secs: Option<u8>,
     ) -> Result<()> {
+        // Validate the URI before altering active/fading mixer state.
+        anyhow::Context::with_context(librespot_core::SpotifyUri::from_uri(uri), || {
+            format!("invalid Spotify URI: {uri}")
+        })?;
         let fade = crossfade_secs.unwrap_or(0);
         self.stop_fading_spotify();
         let generation = if fade > 0 {

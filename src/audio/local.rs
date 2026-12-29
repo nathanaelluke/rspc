@@ -129,13 +129,24 @@ impl LocalPlayback {
         Ok(())
     }
 
-    pub fn load(
+    pub(super) fn prepare(uri: &str, music_dir: Option<&Path>) -> Result<PreparedLocal> {
+        let target = resolve_source(uri, music_dir)?;
+        // Local files validate/open eagerly so missing or corrupt files return
+        // an immediate error before touching the mixer or fading track. HTTP
+        // streams open on the decoder thread so they never block Tokio.
+        let input = match target {
+            SourceTarget::File(path) => DecodeInput::Opened(open_file(&path)?),
+            SourceTarget::Url(url) => DecodeInput::Url(url),
+        };
+        Ok(PreparedLocal { input })
+    }
+
+    pub(super) fn start_prepared(
         &self,
-        uri: &str,
+        prepared: PreparedLocal,
         request: u64,
         generation: u64,
         position_ms: u64,
-        music_dir: Option<PathBuf>,
         preserve_fading: bool,
     ) -> Result<()> {
         if preserve_fading {
@@ -143,23 +154,17 @@ impl LocalPlayback {
         } else {
             self.stop();
         }
-        let target = resolve_source(uri, music_dir.as_deref())?;
-        // Local files validate/open eagerly so missing files return an immediate
-        // error. HTTP streams open on the decoder thread so they never block
-        // the async executor or `Engine::control`.
-        let initial = match target {
-            SourceTarget::File(path) => {
-                let opened = open_file(&path)?;
+        match &prepared.input {
+            DecodeInput::Opened(opened) => {
                 if let Some(ref line) = opened.format_line {
                     *self.format.lock() = line.clone();
+                } else {
+                    self.format.lock().clear();
                 }
-                DecodeInput::Opened(opened)
             }
-            SourceTarget::Url(url) => {
-                self.format.lock().clear();
-                DecodeInput::Url(url)
-            }
-        };
+            DecodeInput::Url(_) => self.format.lock().clear(),
+        }
+        let initial = prepared.input;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let fading_flag = Arc::new(AtomicBool::new(false));
@@ -238,6 +243,10 @@ impl LocalPlayback {
 enum SourceTarget {
     File(PathBuf),
     Url(String),
+}
+
+pub(super) struct PreparedLocal {
+    input: DecodeInput,
 }
 
 enum DecodeInput {

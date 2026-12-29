@@ -15,12 +15,7 @@ fn is_transition(event: &AudioEvent) -> bool {
 }
 
 impl Engine {
-    pub async fn audio_event(
-        &self,
-        backend: Backend,
-        _epoch: u64,
-        event: AudioEvent,
-    ) -> Result<()> {
+    pub async fn audio_event(&self, backend: Backend, epoch: u64, event: AudioEvent) -> Result<()> {
         if let AudioEvent::LibraryChanged { files } = event {
             self.changed([Subsystem::StoredPlaylist]);
             if files {
@@ -57,7 +52,7 @@ impl Engine {
                     return Err(error);
                 }
             }
-            AudioEvent::Error(error) => {
+            AudioEvent::Error(error) if p.request() == Some(epoch) => {
                 drop(p);
                 let name = match backend {
                     Backend::Spotify => "Spotify",

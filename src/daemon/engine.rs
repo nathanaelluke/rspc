@@ -169,19 +169,29 @@ impl Engine {
         Self::new(catalog, None, queue_path, tx).await
     }
 
-    /// Lazily open the shared audio engine. Uses the headless null sink in
-    /// unit tests, demo mode, or when `RSPC_AUDIO_BACKEND=null`.
-    pub(super) fn audio(&self) -> Result<Arc<AudioEngine>> {
-        let mut slot = self.audio.lock();
-        if let Some(audio) = slot.as_ref() {
+    /// Lazily open the shared audio engine off the async worker pool so audio
+    /// device initialization never stalls Tokio. Caller holds `control`.
+    pub(super) async fn audio(&self, volume: u8) -> Result<Arc<AudioEngine>> {
+        if let Some(audio) = self.audio.lock().as_ref() {
             return Ok(Arc::clone(audio));
         }
         let device = self.catalog.settings.lock().player.audio_device.clone();
         let force_null = cfg!(test) || self.catalog.account.is_demo();
-        let audio = AudioEngine::open(device.as_deref(), force_null, self.tx.clone())?;
-        let volume = self.saved.options.lock().volume.unwrap_or(100).min(100);
-        audio.set_volume(volume);
-        audio.set_crossfade(self.crossfade().unwrap_or(0));
+        let tx = self.tx.clone();
+        let crossfade = self.crossfade().unwrap_or(0);
+        let audio = tokio::task::spawn_blocking(move || {
+            let audio = AudioEngine::open(device.as_deref(), force_null, tx)?;
+            audio.set_volume(volume.min(100));
+            audio.set_crossfade(crossfade);
+            Ok::<_, anyhow::Error>(audio)
+        })
+        .await
+        .context("opening audio output failed")??;
+        let mut slot = self.audio.lock();
+        if let Some(existing) = slot.as_ref() {
+            audio.shutdown();
+            return Ok(Arc::clone(existing));
+        }
         *slot = Some(Arc::clone(&audio));
         Ok(audio)
     }

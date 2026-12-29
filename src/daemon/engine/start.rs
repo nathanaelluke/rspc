@@ -51,7 +51,7 @@ impl Engine {
         let request = (!silent).then(|| self.request.fetch_add(1, Ordering::Relaxed) + 1);
 
         self.gx.playback_taken_over();
-        let left = {
+        let (left, volume) = {
             let mut p = self.player.lock().await;
             if p.is_stopped() {
                 p.shuffle = None;
@@ -71,28 +71,13 @@ impl Engine {
             p.set_position(position_ms);
             p.error.clear();
             p.source = Source::Rspc { backend, request };
-            left
+            (left, p.volume)
         };
         self.mark_dirty();
 
         let result = if let Some(req) = request {
-            let audio = self.audio()?;
-            match backend {
-                Backend::Spotify => {
-                    let session = crate::spotify::connection::playback_session().await?;
-                    let settings = self.catalog.settings.lock().player.clone();
-                    audio.play_spotify(session, &settings, uri, req, position_ms, crossfade)
-                }
-                Backend::Mpd => {
-                    let music_dir = self.catalog.local.music_directory().await;
-                    let uri = uri.to_owned();
-                    tokio::task::spawn_blocking(move || {
-                        audio.play_local(&uri, req, position_ms, music_dir, crossfade)
-                    })
-                    .await
-                    .context("starting local playback failed")?
-                }
-            }
+            self.start_audio(backend, uri, req, position_ms, crossfade, volume)
+                .await
         } else {
             Ok(())
         };
@@ -108,6 +93,34 @@ impl Engine {
         }
         self.changed([Subsystem::Player]);
         Ok(())
+    }
+
+    async fn start_audio(
+        &self,
+        backend: Backend,
+        uri: &str,
+        req: u64,
+        position_ms: u64,
+        crossfade: Option<u8>,
+        volume: u8,
+    ) -> Result<()> {
+        let audio = self.audio(volume).await?;
+        match backend {
+            Backend::Spotify => {
+                let session = crate::spotify::connection::playback_session().await?;
+                let settings = self.catalog.settings.lock().player.clone();
+                audio.play_spotify(session, &settings, uri, req, position_ms, crossfade)
+            }
+            Backend::Mpd => {
+                let music_dir = self.catalog.local.music_directory().await;
+                let uri = uri.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    audio.play_local(&uri, req, position_ms, music_dir, crossfade)
+                })
+                .await
+                .context("starting local playback failed")?
+            }
+        }
     }
 
     async fn preload_next_spotify(&self) {

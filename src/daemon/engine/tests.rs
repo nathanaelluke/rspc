@@ -663,3 +663,73 @@ async fn reload_auth_stops_spotify_but_preserves_local_playback() {
         "reload_auth must not interrupt local playback"
     );
 }
+
+#[tokio::test]
+async fn stale_error_epoch_does_not_interrupt_current_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let engine = Engine::offline(dir.path().join("q.json"), tx)
+        .await
+        .unwrap();
+    let track = crate::spotify::demo::tracks().remove(0);
+    engine.edit_queue(|q| q.add(vec![track], 0)).await.unwrap();
+    {
+        let mut p = engine.player.lock().await;
+        p.queue.current = Some(1);
+        p.phase = Phase::Playing;
+        p.source = requested(Backend::Mpd, 2);
+    }
+
+    // Error from superseded request 1 must be ignored.
+    engine
+        .audio_event(Backend::Mpd, 1, AudioEvent::Error("old stream died".into()))
+        .await
+        .unwrap();
+    let pb = engine.playback().await;
+    assert!(pb.playing, "stale error must not stop active track");
+    assert!(pb.error.is_empty(), "stale error must not overwrite error");
+
+    // Error matching active request 2 must stop playback and record the error.
+    engine
+        .audio_event(Backend::Mpd, 2, AudioEvent::Error("file vanished".into()))
+        .await
+        .unwrap();
+    let pb = engine.playback().await;
+    assert!(pb.stopped);
+    assert!(pb.error.contains("file vanished"));
+}
+
+#[tokio::test]
+async fn volume_set_before_first_play_applies_to_lazy_audio_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let engine = Engine::offline(dir.path().join("q.json"), tx)
+        .await
+        .unwrap();
+    engine.volume(Change::To(25)).await;
+    let vol = engine.playback().await.volume;
+    assert_eq!(vol, 25);
+    let audio = engine.audio(vol).await.unwrap();
+    assert_eq!(
+        audio.volume(),
+        25,
+        "lazily opened AudioEngine must inherit live player volume, not stale saved options"
+    );
+}
+
+#[tokio::test]
+async fn failed_local_start_records_error_and_leaves_stopped_not_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let engine = Engine::offline(dir.path().join("q.json"), tx)
+        .await
+        .unwrap();
+    let mut track = crate::spotify::demo::tracks().remove(0);
+    track.uri = Some(format!("mpd:{}", dir.path().join("missing.wav").display()));
+    engine.edit_queue(|q| q.add(vec![track], 0)).await.unwrap();
+    let err = engine.play(0).await.unwrap_err();
+    assert!(err.to_string().contains("not found"));
+    let pb = engine.playback().await;
+    assert!(pb.stopped, "failed start must transition to Stopped");
+    assert!(!pb.error.is_empty());
+}
