@@ -121,13 +121,7 @@ impl Harness {
     pub fn isolated(demo: bool) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
-        for key in [
-            "TMUX",
-            "RSPC_MPD_CONFIG",
-            "RSPC_MPD_MUSIC_DIR",
-            "RSPC_MPD_PASSWORD",
-            "RSPC_MPD_ADDRESS",
-        ] {
+        for key in ["TMUX", "RSPC_MPD_PASSWORD", "RSPC_MPD_ADDRESS"] {
             env.remove(std::ffi::OsStr::new(key));
         }
         env.insert("RSPC_AUDIO_BACKEND".into(), "null".into());
@@ -226,12 +220,8 @@ impl Harness {
     pub fn doctor(&self) -> Result<String> {
         self.raw("rspc_diagnostics")
     }
-    pub fn selection_info(&self, kind: &str, value: &str) -> Result<Vec<(String, String)>> {
-        let reply = self.raw(&format!(
-            "rspc_selection_info {} {}",
-            quote(kind),
-            quote(value)
-        ))?;
+    pub fn selection_info(&self, path: &str) -> Result<Vec<(String, String)>> {
+        let reply = self.raw(&format!("rspc_selection_info {}", quote(path)))?;
         let json = reply
             .trim()
             .strip_prefix("selection_info: ")

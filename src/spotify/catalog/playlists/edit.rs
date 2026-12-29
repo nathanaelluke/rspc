@@ -100,18 +100,12 @@ fn envelope(base: &[u8], ops: Vec<wire::Op>, user: String, now: i64) -> wire::Li
 }
 
 fn selected(rows: &[Item], entries: Vec<(usize, String)>) -> Result<BTreeMap<usize, Item>> {
-    let mut chosen = BTreeMap::new();
-    for (position, uri) in entries {
-        let item = rows
-            .get(position)
-            .filter(|item| item.uri() == uri)
-            .context("Someone changed the playlist. Open it again first")?;
-        ensure!(
-            chosen.insert(position, item.clone()).is_none(),
-            "A playlist position was selected twice"
-        );
-    }
-    Ok(chosen)
+    let select = |(position, uri): (usize, String)| {
+        let item = rows.get(position).filter(|item| item.uri() == uri);
+        let item = item.context("Someone changed the playlist. Open it again first")?;
+        Ok((position, item.clone()))
+    };
+    entries.into_iter().map(select).collect()
 }
 /// Merge adjacent deletions, highest index first, so positions stay valid.
 fn removals(chosen: &BTreeMap<usize, Item>) -> Result<Vec<wire::Op>> {
@@ -132,40 +126,11 @@ fn removals(chosen: &BTreeMap<usize, Item>) -> Result<Vec<wire::Op>> {
         .map(|(start, items)| deletion(start, items))
         .collect()
 }
-fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Result<Vec<wire::Op>> {
+fn plan(rows: &[Item], change: PlaylistChange, now: i64) -> Result<Vec<wire::Op>> {
     match change {
         PlaylistChange::Rename(name) => Ok(vec![rename(&name)]),
-        PlaylistChange::Clear => {
-            if rows.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![deletion(0, rows.to_vec())?])
-            }
-        }
-        PlaylistChange::Add { uris, position } => {
-            ensure!(
-                position.is_none_or(|at| at <= length),
-                "The playlist has no such position"
-            );
-            let items = new_items(uris, now)?;
-            if items.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![insertion(items, position)?])
-            }
-        }
-        PlaylistChange::Replace { uris } => {
-            let items = new_items(uris, now)?;
-            let mut operations = Vec::new();
-            if !rows.is_empty() {
-                operations.push(deletion(0, rows.to_vec())?);
-            }
-            if !items.is_empty() {
-                operations.push(insertion(items, Some(0))?);
-            }
-            Ok(operations)
-        }
-        PlaylistChange::Remove { entries } => removals(&selected(rows, entries)?),
+        PlaylistChange::Add(uris) => Ok(vec![insertion(new_items(uris, now)?, None)?]),
+        PlaylistChange::Remove(entries) => removals(&selected(rows, entries)?),
         PlaylistChange::Move { entries, to } => {
             let chosen = selected(rows, entries)?;
             ensure!(
@@ -173,9 +138,7 @@ fn plan(rows: &[Item], length: usize, change: PlaylistChange, now: i64) -> Resul
                 "The playlist has no such position"
             );
             let mut operations = removals(&chosen)?;
-            if !chosen.is_empty() {
-                operations.push(insertion(chosen.into_values().collect(), Some(to))?);
-            }
+            operations.push(insertion(chosen.into_values().collect(), Some(to))?);
             Ok(operations)
         }
     }
@@ -202,66 +165,25 @@ async fn send(
     Ok(())
 }
 pub async fn edit(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
-    match &change {
-        PlaylistChange::Add { uris, position } => {
-            for uri in uris {
-                validate_uri(uri)?;
-            }
-            if uris.is_empty() && position.is_none() {
-                return Ok(());
-            }
-        }
-        PlaylistChange::Replace { uris } => {
-            for uri in uris {
-                validate_uri(uri)?;
-            }
-        }
-        PlaylistChange::Remove { entries } | PlaylistChange::Move { entries, .. }
-            if entries.is_empty() =>
-        {
-            return Ok(());
-        }
-        _ => {}
-    }
     let _edit = client.playlists.edits.lock().await;
     edit_locked(client, id, change).await
 }
 async fn edit_locked(client: &Client, id: &str, change: PlaylistChange) -> Result<()> {
-    let invalidate_root = matches!(change, PlaylistChange::Rename(_));
+    let is_renaming = matches!(change, PlaylistChange::Rename(_));
     let target = Target::Playlist(id);
-    let current = if matches!(
-        &change,
-        PlaylistChange::Add { .. } | PlaylistChange::Rename(_)
-    ) {
-        super::fetch(
-            client,
-            target,
-            request::Window {
-                offset: 0,
-                limit: 1,
-            },
-        )
-        .await?
+    let current = if is_renaming || matches!(change, PlaylistChange::Add(_)) {
+        let window = request::Window {
+            offset: 0,
+            limit: 1,
+        };
+        super::fetch(client, target, window).await?
     } else {
         complete(client, target).await?
     };
     let now = chrono::Utc::now().timestamp_millis();
-    let operations = plan(
-        &current.contents.items,
-        current.length().max(0) as usize,
-        change,
-        now,
-    )?;
-    if !operations.is_empty() {
-        send(
-            client,
-            target,
-            &envelope(current.revision(), operations, client.username(), now),
-            invalidate_root,
-        )
-        .await?;
-    }
-    Ok(())
+    let operations = plan(&current.contents.items, change, now)?;
+    let changes = envelope(current.revision(), operations, client.username(), now);
+    send(client, target, &changes, is_renaming).await
 }
 async fn create_locked(client: &Client, name: &str) -> Result<String> {
     let id = SpotifyId::from_raw(uuid::Uuid::new_v4().as_bytes())?.to_base62()?;
@@ -295,15 +217,7 @@ pub async fn create_with(client: &Client, name: &str, uris: Vec<String>) -> Resu
     if uris.is_empty() {
         return Ok(());
     }
-    let added = edit_locked(
-        client,
-        &id,
-        PlaylistChange::Add {
-            uris,
-            position: None,
-        },
-    )
-    .await;
+    let added = edit_locked(client, &id, PlaylistChange::Add(uris)).await;
     if added.is_err()
         && let Err(error) = unlist_locked(client, &format!("spotify:playlist:{id}")).await
     {
@@ -345,202 +259,61 @@ mod tests {
             .map(|n| stamped(format!("fixture-{n}"), n, None))
             .collect()
     }
+    fn entries(positions: &[usize]) -> Vec<(usize, String)> {
+        positions
+            .iter()
+            .map(|at| (*at, format!("fixture-{at}")))
+            .collect()
+    }
     #[test]
-    fn playlist_move_validates_positions_and_attrs() {
+    fn moved_songs_keep_their_order_and_attributes() {
         let original = rows();
-        let operations = plan(
-            &original,
-            original.len(),
-            PlaylistChange::Move {
-                entries: vec![(3, "fixture-3".into()), (1, "fixture-1".into())],
-                to: 0,
-            },
-            99,
-        )
-        .unwrap();
+        let change = PlaylistChange::Move {
+            entries: entries(&[3, 1]),
+            to: 0,
+        };
+        let operations = plan(&original, change, 99).unwrap();
         assert_eq!(operations[0].rem.from_index(), 3);
         assert_eq!(operations[1].rem.from_index(), 1);
-        assert_eq!(
-            operations[2].add.items,
-            [original[1].clone(), original[3].clone()]
-        );
-        assert!(
-            plan(
-                &original,
-                original.len(),
-                PlaylistChange::Remove {
-                    entries: vec![(2, "stale".into())]
-                },
-                99
-            )
-            .is_err()
-        );
-        assert!(
-            plan(
-                &original,
-                original.len(),
-                PlaylistChange::Move {
-                    entries: vec![(1, "fixture-1".into()), (1, "fixture-1".into())],
-                    to: 0
-                },
-                99
-            )
-            .is_err()
-        );
+        let moved = [original[1].clone(), original[3].clone()];
+        assert_eq!(operations[2].add.items, moved);
+        let stale = PlaylistChange::Remove(vec![(2, "stale".into())]);
+        assert!(plan(&original, stale, 99).is_err());
     }
     #[test]
     fn adjacent_deletions_are_merged() {
-        let changes = plan(
-            &rows(),
-            6,
-            PlaylistChange::Remove {
-                entries: vec![
-                    (1, "fixture-1".into()),
-                    (2, "fixture-2".into()),
-                    (5, "fixture-5".into()),
-                ],
-            },
-            99,
-        )
-        .unwrap();
-        assert_eq!(changes.len(), 2);
+        let change = PlaylistChange::Remove(entries(&[1, 2, 5]));
+        let changes = plan(&rows(), change, 99).unwrap();
+        let removed = |op: &wire::Op| (op.rem.from_index(), op.rem.length());
         assert_eq!(
-            (changes[0].rem.from_index(), changes[0].rem.length()),
-            (5, 1)
-        );
-        assert_eq!(
-            (changes[1].rem.from_index(), changes[1].rem.length()),
-            (1, 2)
+            changes.iter().map(removed).collect::<Vec<_>>(),
+            [(5, 1), (1, 2)]
         );
     }
     #[test]
-    fn playlist_tx_keeps_base_revision_and_writer() {
-        let ops = plan(&rows(), 6, PlaylistChange::Clear, 100).unwrap();
+    fn a_change_names_its_revision_and_writer() {
+        let id = SpotifyId::from_raw(&[1; 16]).unwrap().to_base62().unwrap();
+        let song = format!("spotify:track:{id}");
+        let ops = plan(&rows(), PlaylistChange::Add(vec![song.clone()]), 100).unwrap();
         let change = envelope(&[1, 2, 3], ops, "fixture-user".into(), 100);
-        let parsed =
-            wire::ListChanges::parse_from_bytes(&change.write_to_bytes().unwrap()).unwrap();
-        assert_eq!(parsed.base_revision(), [1, 2, 3]);
-        assert_eq!(parsed.deltas[0].info.user(), "fixture-user");
-        assert_eq!(parsed.deltas[0].ops[0].rem.length(), 6);
-        assert!(parsed.want_sync_result());
-    }
-
-    fn uri(kind: &str, value: u8) -> String {
-        format!(
-            "spotify:{kind}:{}",
-            SpotifyId::from_raw(&[value; 16])
-                .unwrap()
-                .to_base62()
-                .unwrap()
-        )
-    }
-
-    #[test]
-    fn replacement_is_one_checked_revision() {
-        let original = rows();
-        let uris = vec![uri("track", 1), uri("episode", 2), uri("track", 1)];
-        let operations = plan(
-            &original,
-            original.len(),
-            PlaylistChange::Replace { uris: uris.clone() },
-            100,
-        )
-        .unwrap();
-        let change = envelope(&[1, 2, 3], operations, "fixture-user".into(), 100);
-        let parsed =
-            wire::ListChanges::parse_from_bytes(&change.write_to_bytes().unwrap()).unwrap();
-        assert_eq!(parsed.base_revision(), [1, 2, 3]);
-        assert_eq!(parsed.deltas.len(), 1);
-        assert_eq!(parsed.deltas[0].info.user(), "fixture-user");
-        assert!(parsed.want_sync_result());
-        let operations = &parsed.deltas[0].ops;
-        assert_eq!(operations.len(), 2);
-        assert_eq!(operations[0].kind(), Kind::REM);
-        assert_eq!(operations[0].rem.from_index(), 0);
-        assert_eq!(operations[0].rem.length(), original.len() as i32);
-        assert_eq!(operations[0].rem.items, original);
-        assert_eq!(operations[1].kind(), Kind::ADD);
-        assert_eq!(operations[1].add.from_index(), 0);
+        let sent = wire::ListChanges::parse_from_bytes(&change.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(sent.base_revision(), [1, 2, 3]);
+        assert_eq!(sent.deltas[0].info.user(), "fixture-user");
+        let add = &sent.deltas[0].ops[0].add;
+        assert!(sent.want_sync_result() && add.add_last());
         assert_eq!(
-            operations[1]
-                .add
-                .items
-                .iter()
-                .map(Item::uri)
-                .collect::<Vec<_>>(),
-            uris
+            (add.items[0].uri(), add.items[0].attributes.timestamp()),
+            (&*song, 100)
         );
-        assert!(
-            operations[1]
-                .add
-                .items
-                .iter()
-                .all(|item| item.attributes.timestamp() == 100)
-        );
-        let mut applied = original;
-        let removal = &operations[0].rem;
-        applied.drain(
-            removal.from_index() as usize..(removal.from_index() + removal.length()) as usize,
-        );
-        let addition = &operations[1].add;
-        let at = addition.from_index() as usize;
-        applied.splice(at..at, addition.items.clone());
-        assert_eq!(applied.iter().map(Item::uri).collect::<Vec<_>>(), uris);
-    }
-
-    #[test]
-    fn playlist_replace_handles_empty_lists() {
-        let original = rows();
-        let cleared = plan(
-            &original,
-            original.len(),
-            PlaylistChange::Replace { uris: vec![] },
-            100,
-        )
-        .unwrap();
-        assert_eq!(cleared.len(), 1);
-        assert_eq!(cleared[0].kind(), Kind::REM);
-        assert_eq!(cleared[0].rem.items, original);
-        let track = uri("track", 1);
-        let inserted = plan(
-            &[],
-            0,
-            PlaylistChange::Replace {
-                uris: vec![track.clone()],
-            },
-            100,
-        )
-        .unwrap();
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(inserted[0].kind(), Kind::ADD);
-        assert_eq!(inserted[0].add.from_index(), 0);
-        assert_eq!(inserted[0].add.items[0].uri(), track);
-        assert!(
-            plan(&[], 0, PlaylistChange::Replace { uris: vec![] }, 100)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn replacement_rejects_invalid_uris() {
-        let original = rows();
         for invalid in [
-            "mpd:file.flac".into(),
-            "spotify:track:invalid".into(),
-            uri("album", 2),
-            uri("artist", 2),
+            "mpd:file.flac",
+            "spotify:track:invalid",
+            &format!("spotify:album:{id}"),
         ] {
-            let result = plan(
-                &original,
-                original.len(),
-                PlaylistChange::Replace {
-                    uris: vec![uri("track", 1), invalid.clone()],
-                },
-                100,
+            assert!(
+                plan(&[], PlaylistChange::Add(vec![invalid.into()]), 1).is_err(),
+                "{invalid}"
             );
-            assert!(result.is_err(), "{invalid}");
-            assert_eq!(original, rows());
         }
     }
 }

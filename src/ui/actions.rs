@@ -106,7 +106,12 @@ fn show_info(ctx: &mut Ctx, entries: Vec<Entry>) {
             if let [Entry::Folder(folder)] = entries.as_slice()
                 && let [path] = folder.paths.as_slice()
             {
-                return client.json(&command("rspc_selection_info", ["path", path]));
+                // Folders with songs have nothing to tell but what their songs do.
+                let info: Vec<[String; 2]> =
+                    client.json(&command("rspc_selection_info", [path]))?;
+                if !info.is_empty() {
+                    return Ok(info);
+                }
             }
             Ok(Info::summary(&songs_of(client, &entries)?))
         })));
@@ -355,13 +360,8 @@ fn read_state(client: &mut Client, entries: &[Entry]) -> Result<State> {
     let mut asked = HashSet::new();
     let mut found = HashSet::new();
     for entry in entries {
-        let kind = if entry.song().is_some() {
-            "track"
-        } else {
-            "path"
-        };
         for path in entry.paths().iter().filter(|path| asked.insert(*path)) {
-            match client.json::<Vec<Saved>>(&command("rspc_library_items", [kind, path])) {
+            match client.json::<Vec<Saved>>(&command("rspc_library_items", [path])) {
                 Ok(items) => {
                     let new = items
                         .into_iter()

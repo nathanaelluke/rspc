@@ -64,7 +64,7 @@ async fn queued_play_ids_survive_an_earlier_queue_reorder() {
     let (_dir, engine) = fixture().await;
     engine.play_id(2).await.unwrap();
     engine
-        .edit_queue(|queue| queue.move_range(0, 1, "2"))
+        .edit_queue(|queue| queue.move_range(0..1, 2))
         .await
         .unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 2);
@@ -119,7 +119,8 @@ async fn playback_failure_stops_without_skip() {
 }
 
 async fn shuffle_option(engine: &Engine, name: &str, value: &str) {
-    super::super::protocol::execute(engine, &[name.into(), value.into()])
+    let command = format!("{name} {value}");
+    super::super::protocol::execute(engine, &command)
         .await
         .unwrap();
 }
@@ -159,25 +160,6 @@ async fn playlist_event_only_when_a_track_is_consumed() {
         consumed.get(&Subsystem::Options)
     );
     assert_eq!(engine.player.lock().await.queue.entries.len(), 2);
-}
-
-#[tokio::test]
-async fn status_predicts_the_next_shuffled_song() {
-    let (_dir, engine) = fixture().await;
-    shuffle_option(&engine, "random", "1").await;
-    engine.play_id(3).await.unwrap();
-    let status = super::super::protocol::execute(&engine, &["status".into()])
-        .await
-        .unwrap();
-    let next = String::from_utf8(status)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("nextsongid: "))
-        .expect("an unplayed track remains")
-        .parse::<u32>()
-        .unwrap();
-    engine.finished().await.unwrap();
-    assert_eq!(engine.playback().await.entry.unwrap().id, next);
 }
 
 async fn shuffle_pending(engine: &Engine) -> Vec<u32> {
@@ -260,7 +242,7 @@ async fn shuffle_edits_preserve_order_and_add_ids() {
     assert_eq!(pending[0], 2);
     assert_eq!(shuffle_ids(&pending[1..]), shuffle_ids(&added));
     engine
-        .edit_queue(|queue| queue.move_range(0, 2, "3"))
+        .edit_queue(|queue| queue.move_range(0..2, 3))
         .await
         .unwrap();
     assert_eq!(shuffle_pending(&engine).await, pending);
@@ -268,7 +250,7 @@ async fn shuffle_edits_preserve_order_and_add_ids() {
         .edit_queue(|queue| {
             for id in [1, 2] {
                 let index = queue.index(id)?;
-                queue.delete(index, index + 1)?;
+                queue.delete(index..index + 1)?;
             }
             Ok(())
         })
@@ -299,7 +281,7 @@ async fn deleting_the_current_song_keeps_the_shuffle() {
         if paused {
             engine.pause(Some(true)).await.unwrap();
         }
-        engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+        engine.edit_queue(|queue| queue.delete(2..3)).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, 4);
         assert_eq!(engine.playback().await.playing, !paused);
         assert_eq!(shuffle_pending(&engine).await, [2]);
@@ -327,9 +309,9 @@ async fn explicit_selections_keep_the_shuffle() {
     assert_eq!(shuffle_pending(&engine).await, [2]);
     engine.play_id(3).await.unwrap();
     assert_eq!(shuffle_pending(&engine).await, [2]);
-    engine.seek_id(2, 12.0).await.unwrap();
+    engine.play_id(2).await.unwrap();
     assert!(shuffle_pending(&engine).await.is_empty());
-    engine.seek_position(1, 15.0).await.unwrap();
+    engine.seek(Change::To(15.0)).await.unwrap();
     engine.pause(Some(true)).await.unwrap();
     engine.pause(Some(false)).await.unwrap();
     assert!(shuffle_pending(&engine).await.is_empty());
@@ -429,7 +411,7 @@ async fn delete_last_track_stops_without_repeat() {
         if paused {
             engine.pause(Some(true)).await.unwrap();
         }
-        engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+        engine.edit_queue(|queue| queue.delete(2..3)).await.unwrap();
         let state = engine.playback().await;
         assert!(state.stopped);
         assert!(state.entry.is_none());
@@ -441,7 +423,7 @@ async fn delete_last_track_stops_without_repeat() {
         if paused {
             engine.pause(Some(true)).await.unwrap();
         }
-        engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+        engine.edit_queue(|queue| queue.delete(2..3)).await.unwrap();
         let state = engine.playback().await;
         assert_eq!(state.entry.unwrap().id, 1);
         assert_eq!((state.stopped, state.playing), (false, !paused));
@@ -454,9 +436,9 @@ async fn deleting_the_last_row_continues_the_shuffle() {
     shuffle_option(&engine, "random", "1").await;
     engine.play_id(1).await.unwrap();
     engine.play_id(3).await.unwrap();
-    engine.edit_queue(|queue| queue.delete(2, 3)).await.unwrap();
+    engine.edit_queue(|queue| queue.delete(2..3)).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 2);
-    engine.edit_queue(|queue| queue.delete(1, 2)).await.unwrap();
+    engine.edit_queue(|queue| queue.delete(1..2)).await.unwrap();
     assert!(engine.playback().await.stopped);
 }
 
@@ -498,7 +480,7 @@ async fn previous_skips_deleted_songs_when_shuffled() {
     for id in [1, 2, 3] {
         engine.play_id(id).await.unwrap();
     }
-    engine.edit_queue(|queue| queue.delete(1, 2)).await.unwrap();
+    engine.edit_queue(|queue| queue.delete(1..2)).await.unwrap();
     engine.skip(Direction::Previous).await.unwrap();
     assert_eq!(engine.playback().await.entry.unwrap().id, 1);
 
@@ -590,7 +572,7 @@ async fn editing_a_stopped_endless_queue_starts_nothing() {
     let kept = engine
         .edit_queue(|queue| {
             let end = queue.entries.len();
-            queue.delete(0, end - 1)?;
+            queue.delete(0..end - 1)?;
             Ok(1)
         })
         .await
@@ -618,15 +600,6 @@ async fn playback_settings_survive_a_restart() {
     }
     assert_eq!(engine.playback().await.volume, 30);
     assert_eq!(engine.player.lock().await.options().volume, Some(30));
-}
-
-#[tokio::test]
-async fn crossfade_override_clamps_and_updates_status() {
-    let (_dir, engine) = fixture().await;
-    engine.set_crossfade(99);
-    assert_eq!(engine.crossfade(), Some(crate::config::MAX_CROSSFADE));
-    engine.set_crossfade(5);
-    assert_eq!(engine.crossfade(), Some(5));
 }
 
 #[tokio::test]
@@ -847,7 +820,6 @@ async fn soloist_rejections_do_not_commit_pause_resume_or_volume() {
     engine.player.lock().await.phase = Phase::Paused;
     assert!(engine.pause(Some(false)).await.is_err());
     assert!(!engine.playback().await.playing);
-    engine.clear_error().await;
     engine.volume(Change::To(10)).await;
     assert_eq!(engine.playback().await.volume, 100);
     assert_eq!(audio.volume(), 100);

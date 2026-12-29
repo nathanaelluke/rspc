@@ -10,20 +10,20 @@ use super::{
     catalog::Catalog,
     gx::{self, Gx},
     options::{self, Mode, Options},
-    queue::{POSITION_OUT_OF_RANGE, Queue},
+    queue::Queue,
 };
 use crate::{
     audio::AudioEngine,
     playback::{AudioUpdate, Direction},
     spotify::Account,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -48,15 +48,12 @@ pub struct Engine {
     pub player: Mutex<Player>,
     pub events: watch::Sender<HashMap<Subsystem, u64>>,
     pub shutdown: watch::Sender<bool>,
-    pub started: Instant,
     /// Number of connected frontends.
     pub clients: watch::Sender<usize>,
     pub(super) announced_notice: parking_lot::Mutex<Option<String>>,
     pub(super) saved: Saved,
     pub(super) audio: parking_lot::Mutex<Option<Arc<AudioEngine>>>,
     pub(super) request: AtomicU64,
-    crossfade_override: AtomicU8,
-    pub(super) has_crossfade_override: AtomicBool,
     pub(super) control: Mutex<()>,
     pub gx: Gx,
     pub(super) tx: mpsc::UnboundedSender<AudioUpdate>,
@@ -114,9 +111,7 @@ impl Engine {
     ) -> Result<Arc<Self>> {
         let queue = Queue::load(&queue_path)?;
         let options = Options::load(&options::path(&queue_path));
-        catalog
-            .remember(queue.entries.iter().map(|e| e.track.clone()).collect())
-            .await;
+        catalog.remember(queue.entries.iter().map(|e| e.track.clone()).collect());
         let catalog = Arc::new(catalog);
         let (events, _) = watch::channel(HashMap::new());
         let (shutdown, _) = watch::channel(false);
@@ -143,7 +138,6 @@ impl Engine {
             gx: Gx::new(gx_files, events.clone()),
             events,
             shutdown,
-            started: Instant::now(),
             clients: watch::Sender::new(0),
             announced_notice: parking_lot::Mutex::new(None),
             saved: Saved {
@@ -154,8 +148,6 @@ impl Engine {
             },
             audio: parking_lot::Mutex::new(None),
             request: AtomicU64::new(0),
-            crossfade_override: AtomicU8::new(0),
-            has_crossfade_override: AtomicBool::new(false),
             control: Mutex::new(()),
             tx,
         }))
@@ -185,21 +177,7 @@ impl Engine {
     }
 
     pub fn crossfade(&self) -> Option<u8> {
-        if self.has_crossfade_override.load(Ordering::Relaxed) {
-            Some(self.crossfade_override.load(Ordering::Relaxed))
-        } else {
-            self.catalog.settings.lock().crossfade
-        }
-    }
-
-    pub fn set_crossfade(&self, seconds: u8) {
-        let clamped = seconds.min(crate::config::MAX_CROSSFADE);
-        self.crossfade_override.store(clamped, Ordering::Relaxed);
-        self.has_crossfade_override.store(true, Ordering::Relaxed);
-        if let Some(audio) = self.audio.lock().as_ref() {
-            audio.set_crossfade(clamped);
-        }
-        self.changed([Subsystem::Options]);
+        self.catalog.settings.lock().crossfade
     }
 
     pub fn changed(&self, subsystems: impl IntoIterator<Item = Subsystem>) {
@@ -216,20 +194,6 @@ impl Engine {
     pub fn mark_dirty(&self) {
         self.saved.queue_changed.store(true, Ordering::Relaxed);
         self.saved.options_changed.store(true, Ordering::Relaxed);
-    }
-
-    pub async fn clear_error(&self) {
-        self.player.lock().await.error.clear();
-        self.catalog.clear_notice();
-        self.changed([Subsystem::Player]);
-    }
-
-    pub fn audio_format(&self) -> String {
-        self.audio
-            .lock()
-            .as_ref()
-            .map(|a| a.format())
-            .unwrap_or_default()
     }
 
     pub async fn playback(&self) -> Playback {
@@ -343,6 +307,23 @@ impl Engine {
         Ok(())
     }
 
+    pub async fn set_mode(&self, name: &str, mode: Mode) {
+        let _control = self.control.lock().await;
+        let mut player = self.player.lock().await;
+        let on = mode != Mode::Off;
+        let changed = match name {
+            "repeat" => std::mem::replace(&mut player.repeat, on) != on,
+            "random" => std::mem::replace(&mut player.random, on) != on,
+            "single" => std::mem::replace(&mut player.single, mode) != mode,
+            _ => std::mem::replace(&mut player.queue.consume, mode) != mode,
+        };
+        drop(player);
+        if changed {
+            self.sync_pending().await;
+            self.modes_changed(name == "consume");
+        }
+    }
+
     pub async fn stop(&self) {
         let _control = self.control.lock().await;
         self.stop_playing().await;
@@ -379,39 +360,6 @@ impl Engine {
 
     pub async fn seek(&self, to: Change<f64>) -> Result<()> {
         let _control = self.control.lock().await;
-        self.seek_current(to).await
-    }
-
-    pub async fn seek_id(&self, id: u32, seconds: f64) -> Result<()> {
-        self.seek_target(PlayTarget::Id(id), seconds).await
-    }
-
-    pub async fn seek_position(&self, index: usize, seconds: f64) -> Result<()> {
-        self.seek_target(PlayTarget::Position(index), seconds).await
-    }
-
-    async fn seek_target(&self, target: PlayTarget, seconds: f64) -> Result<()> {
-        let _control = self.control.lock().await;
-        let (id, position_ms, start_playback) = {
-            let p = self.player.lock().await;
-            let entry = p
-                .queue
-                .entries
-                .get(target.index(&p.queue)?)
-                .context(POSITION_OUT_OF_RANGE)?;
-            (
-                entry.id,
-                seek_position_ms(seconds, 0, entry.track.duration_ms)?,
-                p.is_stopped() || p.queue.current != Some(entry.id),
-            )
-        };
-        if start_playback {
-            return self.start(PlayTarget::Id(id), position_ms).await;
-        }
-        self.seek_current(Change::To(seconds)).await
-    }
-
-    async fn seek_current(&self, to: Change<f64>) -> Result<()> {
         let (state, backend, request) = {
             let p = self.player.lock().await;
             (p.playback(), p.backend(), p.request())

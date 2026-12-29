@@ -155,7 +155,7 @@ impl<'a> Session<'a> {
         })
         .with_context(|| format!("no songs are in {region}"))?;
         let track = star.track.as_ref().clone();
-        let track = self.engine.catalog.remember(vec![track]).await;
+        let track = self.engine.catalog.remember(vec![track]);
         let track = track.into_iter().next().context("missing song")?;
 
         let _control = self.engine.control.lock().await;
@@ -404,7 +404,7 @@ impl<'a> Session<'a> {
 
     /// Add a batch at the end of the queue.
     async fn append(&self, next: ChosenBatch, endless: bool) -> Result<Vec<u32>> {
-        let tracks = self.engine.catalog.remember(next.tracks).await;
+        let tracks = self.engine.catalog.remember(next.tracks);
         let ids = {
             let mut player = self.engine.player.lock().await;
             let end = player.queue.entries.len();
@@ -486,7 +486,7 @@ impl<'a> Session<'a> {
             let Ok(index) = player.queue.index(failed) else {
                 return Ok(());
             };
-            player.queue.delete(index, index + 1)?;
+            player.queue.delete(index..index + 1)?;
             player.replacement()
         };
         self.engine.queue_changed().await;

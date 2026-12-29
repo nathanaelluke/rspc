@@ -1,86 +1,70 @@
 //! The user's music on Spotify and from MPD, as one library.
-mod artist_albums;
-mod artist_views;
-mod artwork;
-mod background;
-mod bounded;
-mod browse;
-mod cache;
-mod disk;
+mod cover;
 mod find;
 mod folder;
 mod gx;
 mod library;
-mod people;
 mod playlists;
-mod replies;
+mod releases;
 mod requests;
-mod resolve;
-mod selection;
-mod song_lists;
-mod songs;
+mod store;
 #[cfg(test)]
 mod tests;
-mod views;
+mod warm;
 
-pub(crate) use background::run_unbounded as in_background;
 pub use folder::{Contents, Folder};
 pub use gx::{GxLibrary, Played};
-pub use playlists::{PlaylistEdit, PlaylistRange, SaveMode};
-pub use selection::SelectionKind;
+pub use playlists::PlaylistEdit;
+pub(crate) use requests::in_background;
 
-use self::{
-    cache::{Cache, Gates},
-    replies::{Key, Replies},
-    requests::Pace,
-    songs::Songs,
-    views::Views,
-};
 use super::filter;
 use crate::{
+    config::{Settings, SettingsChanges},
     model::TrackInfo,
-    spotify::{Account, reads::Resource},
+    spotify::{Account, connection::is_signed_out, records::Album},
+    text::form_encoded,
 };
 use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use requests::{Pace, is_background};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{Arc, Weak},
 };
-use tokio::sync::Mutex;
+use store::Store;
+
+const MAX_KNOWN_SONGS: usize = 50_000;
+const MAX_KNOWN_ALBUMS: usize = 10_000;
 
 pub struct Catalog {
-    pub settings: parking_lot::Mutex<crate::config::Settings>,
+    pub settings: Mutex<Settings>,
     pub local: Arc<super::local::Library>,
     pub account: Account,
-    replies: Arc<Replies>,
+    store: Store,
     pace: Pace,
-    /// For requests that are on their way.
-    requests: Gates<Key>,
-    views: Views,
-    /// Every song seen so far.
-    tracks: Mutex<Songs>,
-    covers: Cache<String, Arc<Vec<u8>>>,
-    warming: Mutex<background::WarmPlan>,
+    /// Keep the same request from being sent twice at the same time.
+    gates: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    refreshing: Mutex<HashSet<String>>,
+    /// Every song seen so far, by URI.
+    tracks: Mutex<HashMap<String, TrackInfo>>,
+    /// By ID.
+    albums: Mutex<HashMap<String, Album>>,
+    /// When the user added songs and albums, by URI.
+    added: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Counts changes that the interface has to show.
-    content_revision: AtomicU64,
+    pub changes: tokio::sync::watch::Sender<u64>,
     /// Why results are missing from replies that still succeeded.
-    notice: parking_lot::Mutex<Option<String>>,
+    notice: Mutex<Option<String>>,
 }
 
-/// Where the cache for the account that is signed in belongs.
-pub fn directory() -> PathBuf {
-    let account = crate::spotify::login::cached_account();
-    crate::paths::cache()
-        .join("catalog-v3")
-        .join(account_directory(account.as_deref()))
-}
-fn account_directory(account: Option<&str>) -> String {
-    match account {
-        Some(account) => crate::hash::sha256(account.as_bytes()),
-        // Never show one account's library to another.
-        None => uuid::Uuid::new_v4().to_string(),
-    }
+/// Where the cache of the account that is signed in belongs. Without a known one,
+/// nothing is kept, so that nobody sees the library of someone else.
+pub fn directory() -> Option<PathBuf> {
+    let account = crate::spotify::login::cached_account()?;
+    let name = format!("user-{}", form_encoded(&account));
+    Some(crate::paths::cache().join("catalog-v4").join(name))
 }
 
 impl Catalog {
@@ -88,16 +72,16 @@ impl Catalog {
     pub fn new(account: Account, directory: Option<PathBuf>) -> Self {
         Self {
             settings: Default::default(),
-            local: Arc::new(super::local::Library::new()),
+            local: Arc::new(super::local::Library::default()),
             account,
-            replies: Arc::new(Replies::new(directory)),
+            store: Store::new(directory),
             pace: Default::default(),
-            requests: Default::default(),
-            views: Default::default(),
+            gates: Default::default(),
+            refreshing: Default::default(),
             tracks: Default::default(),
-            covers: artwork::memory_cache(),
-            warming: Default::default(),
-            content_revision: AtomicU64::new(0),
+            albums: Default::default(),
+            added: Default::default(),
+            changes: Default::default(),
             notice: Default::default(),
         }
     }
@@ -105,74 +89,79 @@ impl Catalog {
     /// Explain why Spotify's part of a result is missing. People who never signed
     /// in see nothing.
     pub fn report_partial(&self, error: &anyhow::Error) {
-        if background::is_background() || crate::spotify::connection::is_signed_out(error) {
+        if is_background() || is_signed_out(error) {
             return;
         }
         log::warn!("showing local music only: {error:#}");
-        self.notice
-            .lock()
-            .get_or_insert_with(|| format!("{error}; showing local music only"));
+        let mut notice = self.notice.lock();
+        notice.get_or_insert_with(|| format!("{error}; showing local music only"));
     }
     pub fn notice(&self) -> Option<String> {
         self.notice.lock().clone()
     }
-    pub fn clear_notice(&self) {
-        *self.notice.lock() = None;
-    }
 
     /// Forget everything that was loaded.
-    pub async fn invalidate(self: &Arc<Self>) {
+    pub async fn invalidate(&self) {
         self.local.invalidate().await;
-        self.replies.clear().await;
-        self.views.clear().await;
-        self.tracks.lock().await.clear();
-        *self.warming.lock().await = Default::default();
+        self.store.clear();
+        self.forget_songs();
     }
-
-    /// Switch the on-disk cache directory and clear in-memory views after login/logout.
-    pub async fn reload_auth(&self, next_directory: Option<PathBuf>) {
-        self.clear_notice();
-        self.replies.switch_directory(next_directory).await;
-        self.views.clear().await;
-        self.tracks.lock().await.clear();
-        *self.warming.lock().await = Default::default();
+    fn forget_songs(&self) {
+        self.tracks.lock().clear();
+        self.albums.lock().clear();
+        self.added.lock().clear();
     }
-    /// Load a resource again that was edited.
-    async fn forget(&self, resource: &Resource) -> Result<()> {
-        self.replies.outdate(resource);
-        self.views.forget(resource).await;
-        self.replies.drop_outdated(resource).await
-    }
-    /// Load a resource again after a failed edit, which Spotify may still have
-    /// made. What is already loaded stays readable offline.
-    async fn expire(&self, resource: &Resource) {
-        self.replies.expire(resource).await;
-        self.views.forget(resource).await;
-    }
-
-    pub async fn reload_settings(&self) -> Result<crate::config::SettingsChanges> {
-        let (changes, mpd, path) = {
-            let mut settings = self.settings.lock();
-            let changes = settings.refresh()?;
-            (
-                changes,
-                settings.mpd.clone(),
-                settings.path().map(std::path::Path::to_path_buf),
-            )
-        };
-        if changes.mpd && !self.account.is_demo() && self.local.configure(&mpd, path.as_deref()) {
-            self.local.reset_connection().await;
+    /// Remove old replies and covers from the disk.
+    pub fn trim(&self) {
+        if let Err(error) = self.store.trim() {
+            log::debug!("trimming the cache: {error:#}");
         }
-        if changes.rules {
-            *self.warming.lock().await = Default::default();
-            self.views.forget_playlists().await;
+    }
+    /// Use the cache of another account after a login or logout.
+    pub fn reload_auth(&self) {
+        *self.notice.lock() = None;
+        self.store.switch(directory());
+        self.forget_songs();
+    }
+
+    pub async fn reload_settings(&self) -> Result<SettingsChanges> {
+        let (changes, mpd) = {
+            let mut settings = self.settings.lock();
+            (settings.refresh()?, settings.mpd.clone())
+        };
+        if changes.mpd && !self.account.is_demo() {
+            self.local.configure(&mpd).await;
         }
         Ok(changes)
     }
-    pub async fn remember(&self, tracks: Vec<TrackInfo>) -> Vec<TrackInfo> {
-        self.tracks.lock().await.remember(&tracks);
-        self.account.introduce(&tracks);
-        tracks
+
+    pub fn remember(&self, songs: Vec<TrackInfo>) -> Vec<TrackInfo> {
+        let mut known = self.tracks.lock();
+        for song in &songs {
+            if let Some(uri) = &song.uri {
+                known.insert(uri.clone(), song.clone());
+            }
+        }
+        if known.len() > MAX_KNOWN_SONGS {
+            let mut index = 0;
+            known.retain(|_, _| {
+                index += 1;
+                index % 4 != 0
+            });
+        }
+        drop(known);
+        self.account.introduce(&songs);
+        songs
+    }
+    fn known(&self, uri: &str) -> Option<TrackInfo> {
+        self.tracks.lock().get(uri).cloned()
+    }
+    fn keep_albums(&self, albums: &[Album]) {
+        let mut known = self.albums.lock();
+        if known.len() > MAX_KNOWN_ALBUMS {
+            known.clear();
+        }
+        known.extend(albums.iter().map(|album| (album.id.clone(), album.clone())));
     }
 }
 
@@ -193,15 +182,11 @@ fn insert_named(items: &mut BTreeMap<String, String>, mut name: String, id: Stri
     let label = free_label(&name, |label| items.contains_key(label));
     items.insert(label, id);
 }
-/// A name as one part of a path that the interface shows.
-fn path_label(name: &str) -> String {
-    name.replace(['\n', '\r', '\0'], " ").replace('/', "∕")
-}
 fn check_id(id: &str) -> Result<()> {
     let valid = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric());
     ensure!(valid, "invalid Spotify ID");
     Ok(())
 }
 fn now() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
+    Utc::now().timestamp().max(0) as u64
 }

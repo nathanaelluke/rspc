@@ -212,7 +212,6 @@ impl Engine {
     pub async fn tick(&self) -> Result<()> {
         self.announce_notice();
         let crossfade = self.crossfade();
-        let config_crossfade = self.catalog.settings.lock().crossfade;
         match self.catalog.reload_settings().await {
             Ok(changes) => {
                 if changes.rules || changes.mpd {
@@ -228,13 +227,10 @@ impl Engine {
                         let playing = self.playback().await.playing;
                         audio.apply_player_settings(&player_settings, playing).await;
                     }
-                    self.changed([Subsystem::Player, Subsystem::Output]);
+                    self.changed([Subsystem::Player]);
                 }
             }
             Err(error) => log::warn!("{error:#}"),
-        }
-        if self.catalog.settings.lock().crossfade != config_crossfade {
-            self.has_crossfade_override.store(false, Ordering::Relaxed);
         }
         let next_crossfade = self.crossfade();
         if let Some(audio) = self.audio.lock().as_ref() {
@@ -323,43 +319,6 @@ impl Engine {
         }
     }
 
-    pub async fn outputs(&self) -> Vec<crate::audio::sink::OutputDevice> {
-        let audio = self.audio.lock().clone();
-        if let Some(audio) = audio {
-            return audio.outputs().await;
-        }
-        let active = self.catalog.settings.lock().player.audio_device.clone();
-        let force_null = self.catalog.account.is_demo();
-        if force_null {
-            return crate::audio::sink::enumerate_outputs(active.as_deref(), true);
-        }
-        tokio::task::spawn_blocking(move || {
-            crate::audio::sink::enumerate_outputs(active.as_deref(), false)
-        })
-        .await
-        .unwrap_or_else(|_| crate::audio::sink::enumerate_outputs(None, true))
-    }
-
-    pub async fn set_output(&self, id: u32, enable: Option<bool>) -> Result<()> {
-        let volume = self.playback().await.volume;
-        let audio = self.audio(volume)?;
-        let Some(next_device) = audio.select_output(id, enable).await else {
-            return Err(crate::daemon::command_error::CommandError::not_found(
-                "No such audio output",
-            )
-            .into());
-        };
-        let player_settings = {
-            let mut settings = self.catalog.settings.lock();
-            settings.player.audio_device = next_device;
-            settings.player.clone()
-        };
-        let playing = self.playback().await.playing;
-        audio.apply_player_settings(&player_settings, playing).await;
-        self.changed([Subsystem::Output]);
-        Ok(())
-    }
-
     pub async fn shutdown_audio(&self) {
         let audio = self.audio.lock().take();
         if let Some(audio) = audio {
@@ -382,18 +341,13 @@ impl Engine {
             audio.reset_spotify().await;
         }
         self.catalog.account.reset_session().await;
-        let next_dir = crate::daemon::catalog::directory();
-        self.catalog.reload_auth(Some(next_dir)).await;
+        self.catalog.reload_auth();
         self.gx.reload();
         self.changed([
             Subsystem::Database,
             Subsystem::StoredPlaylist,
             Subsystem::Player,
         ]);
-    }
-
-    pub fn watch_local(&self) {
-        self.catalog.local.watch(self.tx.clone());
     }
 
     pub async fn diagnostics(&self) -> String {
@@ -442,8 +396,10 @@ impl Engine {
                 };
             fields.add("spotify_playback", sp_backend);
         }
-        let mpd_configured = !self.catalog.local.settings().address.is_empty();
-        fields.add("mpd_configured", u8::from(mpd_configured));
+        fields.add(
+            "mpd_configured",
+            u8::from(self.catalog.local.is_configured()),
+        );
         let mpd_connected = self.catalog.local.is_connected().await;
         fields.add("mpd_connected", u8::from(mpd_connected));
         crate::spotify::client::diagnostics(&mut fields);

@@ -1,12 +1,22 @@
-use super::{command_error::CommandError, options::Mode};
+use super::options::Mode;
 use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{ops::Range, path::Path};
 
-pub const POSITION_OUT_OF_RANGE: CommandError =
-    CommandError::argument("queue position out of range");
-const RANGE_OUT_OF_BOUNDS: CommandError = CommandError::argument("queue range out of bounds");
+const NO_SUCH_POSITION: &str = "there is no such position";
+
+/// The part of a list that a command means, which can be open-ended.
+pub fn within(range: Range<usize>, length: usize) -> Result<Range<usize>> {
+    let end = if range.end == usize::MAX {
+        length
+    } else {
+        range.end
+    };
+    ensure!(range.start < end && end <= length, NO_SUCH_POSITION);
+    Ok(range.start..end)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -106,7 +116,7 @@ impl Queue {
         self.entries
             .iter()
             .position(|e| e.id == id)
-            .with_context(|| CommandError::not_found(format!("no such queue ID: {id}")))
+            .with_context(|| format!("no song in the queue has the ID {id}"))
     }
     pub fn cursor(&self) -> Option<usize> {
         self.current.and_then(|id| self.index(id).ok())
@@ -132,47 +142,8 @@ impl Queue {
         }
         false
     }
-    /// Where a command wants to put songs. Without a position, at the end.
-    pub fn position_or_end(&self, text: Option<&String>) -> Result<usize> {
-        text.map_or(Ok(self.entries.len()), |text| self.position(text))
-    }
-    pub fn position(&self, text: &str) -> Result<usize> {
-        self.position_excluding(text, 0..0)
-    }
-    fn position_excluding(&self, text: &str, moving: Range<usize>) -> Result<usize> {
-        let parse_digits = |s: &str| -> Result<usize> {
-            ensure!(
-                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
-                CommandError::argument("invalid queue position")
-            );
-            Ok(s.parse()?)
-        };
-        if !text.starts_with(['+', '-']) {
-            return parse_digits(text);
-        }
-        let (direction, offset) = text.split_at(1);
-        let offset = parse_digits(offset)?;
-        let current = self.cursor();
-        ensure!(
-            !current.is_some_and(|index| moving.contains(&index)),
-            CommandError::argument("cannot move the current song relative to itself")
-        );
-        let current = current.map(|index| {
-            if index >= moving.end {
-                index - moving.len()
-            } else {
-                index
-            }
-        });
-        let position = if direction == "+" {
-            current.map_or(0, |index| index + 1).checked_add(offset)
-        } else {
-            current.unwrap_or(0).checked_sub(offset)
-        };
-        position.context(POSITION_OUT_OF_RANGE)
-    }
     pub fn add(&mut self, tracks: Vec<TrackInfo>, position: usize) -> Result<Vec<u32>> {
-        ensure!(position <= self.entries.len(), POSITION_OUT_OF_RANGE);
+        ensure!(position <= self.entries.len(), NO_SUCH_POSITION);
         ensure!(
             tracks.iter().all(|track| track.uri.is_some()),
             "track has no playable URI"
@@ -192,32 +163,30 @@ impl Queue {
         self.changed();
         Ok(ids)
     }
-    pub fn move_range(&mut self, start: usize, end: usize, destination: &str) -> Result<()> {
-        ensure!(
-            start < end && end <= self.entries.len(),
-            RANGE_OUT_OF_BOUNDS
-        );
-        let position = self.position_excluding(destination, start..end)?;
-        ensure!(
-            position <= self.entries.len() - (end - start),
-            POSITION_OUT_OF_RANGE
-        );
-        let moving: Vec<_> = self.entries.drain(start..end).collect();
-        self.entries.splice(position..position, moving);
+    pub fn move_range(&mut self, songs: Range<usize>, to: usize) -> Result<()> {
+        let songs = within(songs, self.entries.len())?;
+        ensure!(to <= self.entries.len() - songs.len(), NO_SUCH_POSITION);
+        let moving: Vec<_> = self.entries.drain(songs).collect();
+        self.entries.splice(to..to, moving);
         self.changed();
         Ok(())
     }
-    pub fn delete(&mut self, start: usize, end: usize) -> Result<()> {
-        ensure!(
-            start < end && end <= self.entries.len(),
-            RANGE_OUT_OF_BOUNDS
-        );
-        self.entries.drain(start..end);
+    pub fn delete(&mut self, songs: Range<usize>) -> Result<()> {
+        let songs = within(songs, self.entries.len())?;
+        self.entries.drain(songs.clone());
         self.changed();
         // The next row takes over. After the last row there is none, and falling
         // back to an earlier one would replay a track that already finished.
         if self.current.is_some_and(|id| self.index(id).is_err()) {
-            self.current = self.entries.get(start).map(|e| e.id);
+            self.current = self.entries.get(songs.start).map(|e| e.id);
+        }
+        Ok(())
+    }
+    pub fn shuffle(&mut self, songs: Range<usize>) -> Result<()> {
+        if !self.entries.is_empty() {
+            let songs = within(songs, self.entries.len())?;
+            self.entries[songs].shuffle(&mut rand::rng());
+            self.changed();
         }
         Ok(())
     }
@@ -248,9 +217,9 @@ mod tests {
         let mut q = Queue::default();
         let ids = q.add(vec![track(), track(), track()], 0).unwrap();
         q.current = Some(ids[1]);
-        q.move_range(1, 2, "0").unwrap();
+        q.move_range(1..2, 0).unwrap();
         assert_eq!(q.cursor(), Some(0));
-        q.delete(1, 2).unwrap();
+        q.delete(1..2).unwrap();
         assert_eq!(
             q.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![ids[1], ids[2]]
@@ -262,9 +231,9 @@ mod tests {
         let mut q = Queue::default();
         let ids = q.add(vec![track(), track(), track()], 0).unwrap();
         q.current = Some(ids[1]);
-        q.delete(1, 2).unwrap();
+        q.delete(1..2).unwrap();
         assert_eq!(q.current, Some(ids[2]));
-        q.delete(1, 2).unwrap();
+        q.delete(1..2).unwrap();
         assert_eq!(q.current, None);
         assert_eq!(q.entries.len(), 1);
     }

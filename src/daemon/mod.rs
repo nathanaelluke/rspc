@@ -1,5 +1,5 @@
+//! The background process: it plays music, and interfaces connect to its socket.
 mod catalog;
-mod command_error;
 mod engine;
 mod filter;
 mod gx;
@@ -8,7 +8,8 @@ mod local;
 mod options;
 mod protocol;
 mod queue;
-mod subsystem;
+#[cfg(test)]
+mod tests;
 
 use crate::spotify::Account;
 use anyhow::{Context, Result};
@@ -20,38 +21,37 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use subsystem::Subsystem;
-use tokio::{net::UnixListener, task::JoinSet};
+use tokio::{net::UnixListener, task::JoinSet, time::sleep};
+
+/// What a client can wait for changes of. These are MPD's names, except for GX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum Subsystem {
+    Database,
+    StoredPlaylist,
+    Playlist,
+    Player,
+    Mixer,
+    Options,
+    #[strum(serialize = "rspc_gx")]
+    Gx,
+}
+
 pub struct DaemonOptions {
-    /// An explicit config also supplies the fallback top-level MPD settings.
-    /// Otherwise use rspc's config and look for those settings in rmpc's.
     pub config: Option<PathBuf>,
     pub socket: PathBuf,
     pub queue: PathBuf,
     pub demo: bool,
 }
+/// Removes the socket at the end, unless another process has replaced it.
 struct SocketGuard {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
-}
-impl SocketGuard {
-    fn new(path: PathBuf) -> Result<Self> {
-        let metadata = std::fs::symlink_metadata(&path)?;
-        Ok(Self {
-            path,
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
-    }
+    inode: u64,
 }
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
-            && metadata.file_type().is_socket()
-            && metadata.dev() == self.dev
-            && metadata.ino() == self.ino
-        {
+        let file = std::fs::symlink_metadata(&self.path);
+        if file.is_ok_and(|file| file.ino() == self.inode) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -61,36 +61,21 @@ pub fn lock_path(socket: &Path) -> PathBuf {
     path.push(".lock");
     path.into()
 }
+/// Remove what a killed process left behind. The caller holds the lock.
 async fn remove_stale_socket(path: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+    let Ok(file) = std::fs::symlink_metadata(path) else {
+        return Ok(());
     };
-    anyhow::ensure!(
-        metadata.file_type().is_socket(),
-        "there is already a file in place of the socket"
-    );
-    match tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::net::UnixStream::connect(path),
-    )
-    .await
-    {
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
-        Ok(Ok(_)) => anyhow::bail!("another program already uses {}", path.display()),
-        Ok(Err(error)) => return Err(error).context("could not check who uses the socket"),
-        Err(_) => anyhow::bail!("the program that uses {} does not answer", path.display()),
+    let is_socket = file.file_type().is_socket();
+    anyhow::ensure!(is_socket, "there is already a file in place of the socket");
+    let connect = tokio::net::UnixStream::connect(path);
+    match tokio::time::timeout(Duration::from_secs(1), connect).await {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Ok(std::fs::remove_file(path)?)
+        }
+        Ok(Err(error)) => Err(error).context("could not check who uses the socket"),
+        _ => anyhow::bail!("another program already uses {}", path.display()),
     }
-    let current = std::fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        current.file_type().is_socket()
-            && current.dev() == metadata.dev()
-            && current.ino() == metadata.ino(),
-        "another rspc started at the same time"
-    );
-    std::fs::remove_file(path)?;
-    Ok(())
 }
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -106,24 +91,6 @@ fn format_log(
         record.level(),
         record.target(),
         record.args()
-    )
-}
-
-/// Errors that end one connection attempt or pass once resources are free.
-/// Anything else means the listener itself is broken.
-fn accept_can_recover(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(
-            libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOBUFS
-                | libc::ENOMEM
-                | libc::ECONNABORTED
-                | libc::EINTR
-                | libc::EAGAIN
-                | libc::EPERM
-        )
     )
 }
 
@@ -151,30 +118,35 @@ async fn open_socket(path: &Path) -> Result<(std::fs::File, UnixListener, Socket
     lock.try_lock().context("rspc is already running")?;
     remove_stale_socket(path).await?;
     let listener = UnixListener::bind(path)?;
-    let guard = SocketGuard::new(path.to_owned())?;
+    let guard = SocketGuard {
+        path: path.to_owned(),
+        inode: std::fs::symlink_metadata(path)?.ino(),
+    };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok((lock, listener, guard))
 }
 
-fn configure(engine: &Engine, explicit: Option<&Path>) {
-    let config = explicit.map_or_else(
-        || crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"),
-        Path::to_owned,
-    );
-    let mut settings = engine.catalog.settings.lock();
-    if let Err(error) = settings.configure(Some(config)) {
-        // The interface explains config errors. Music must still play, and the
-        // settings load as soon as the file is fixed.
-        log::warn!("the config is not used until it is fixed: {error:#}");
-    }
+async fn configure(engine: &Engine, config: Option<PathBuf>) {
+    let config = config
+        .unwrap_or_else(|| crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"));
+    let (mpd, cache_size, gx) = {
+        let mut settings = engine.catalog.settings.lock();
+        if let Err(error) = settings.configure(Some(config)) {
+            // The interface explains config errors. Music must still play, and the
+            // settings load as soon as the file is fixed.
+            log::warn!("the config is not used until it is fixed: {error:#}");
+        }
+        (
+            settings.mpd.clone(),
+            settings.player.cache_size_mb,
+            settings.gx,
+        )
+    };
     if !engine.catalog.account.is_demo() {
-        engine.catalog.local.configure(&settings.mpd, explicit);
-        engine
-            .catalog
-            .account
-            .set_audio_cache_mb(settings.player.cache_size_mb);
+        engine.catalog.local.configure(&mpd).await;
+        engine.catalog.account.set_audio_cache_mb(cache_size);
     }
-    engine.gx.configure(settings.gx);
+    engine.gx.configure(gx);
 }
 
 /// Do something now and then every `period`, but never twice at the same time.
@@ -197,51 +169,50 @@ fn repeat<F: Future<Output = ()> + Send + 'static>(
 
 /// The tasks that need Spotify, MPD or the user's files.
 fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
-    engine.watch_local();
-    tasks.spawn(warm_catalog(Arc::clone(engine)));
-    repeat(tasks, engine, Duration::from_secs(5 * 60), async |engine| {
-        engine.catalog.trim_memory().await;
+    let watching = Arc::clone(engine);
+    tasks.spawn(async move {
+        let changed = |files| {
+            watching.changed([Subsystem::StoredPlaylist]);
+            if files {
+                watching.changed([Subsystem::Database]);
+            }
+        };
+        watching.catalog.local.watch(changed).await;
     });
-    repeat(
-        tasks,
-        engine,
-        Duration::from_secs(60 * 60),
-        async |engine| {
-            engine.catalog.trim_cache().await;
-            let _ = tokio::task::spawn_blocking(trim_logs).await;
-        },
-    );
+    tasks.spawn(warm_catalog(Arc::clone(engine)));
+    let refreshed = Arc::clone(engine);
+    tasks.spawn(async move {
+        let mut changes = refreshed.catalog.changes.subscribe();
+        while changes.changed().await.is_ok() {
+            // More replies usually follow.
+            sleep(Duration::from_secs(2)).await;
+            changes.mark_unchanged();
+            refreshed.changed([Subsystem::Database]);
+        }
+    });
+    let hour = Duration::from_secs(60 * 60);
+    repeat(tasks, engine, hour, async |engine| {
+        let trim = move || {
+            engine.catalog.trim();
+            trim_logs();
+        };
+        let _ = tokio::task::spawn_blocking(trim).await;
+    });
 }
 
 /// Load the library ahead of time and keep it current while someone uses rspc.
 async fn warm_catalog(engine: Arc<Engine>) {
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut signed_out_delay = Duration::from_secs(1);
+    let mut clients = engine.clients.subscribe();
     loop {
-        let signed_in = tokio::task::spawn_blocking(crate::credentials_available)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
-        if !signed_in {
-            tokio::time::sleep(signed_out_delay).await;
-            signed_out_delay = (signed_out_delay * 2).min(Duration::from_secs(30));
+        let signed_in = tokio::task::spawn_blocking(crate::credentials_available).await;
+        if !matches!(signed_in, Ok(Ok(true))) {
+            sleep(Duration::from_secs(10)).await;
             continue;
         }
-        signed_out_delay = Duration::from_secs(1);
-        let progress = engine.catalog.warm().await;
-        if progress.changed {
-            engine.changed([Subsystem::Database]);
-        }
-        if progress.pending {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            continue;
-        }
-        engine.catalog.trim_memory().await;
-        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        engine.catalog.warm().await;
+        sleep(Duration::from_secs(15 * 60)).await;
         // Nothing displays new data without an interface, so wait for one
         // instead of polling Spotify.
-        let mut clients = engine.clients.subscribe();
         let _ = clients.wait_for(|count| *count > 0).await;
     }
 }
@@ -283,26 +254,14 @@ async fn serve_clients(
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let mut clients = JoinSet::new();
-    let mut accept_paused: Option<tokio::time::Instant> = None;
-    let mut accept_failing = false;
     let result = loop {
         tokio::select! {
-            connection = listener.accept(), if accept_paused.is_none() => {
-                let (connection, _) = match connection {
-                    Ok(connection) => connection,
-                    Err(error) if accept_can_recover(&error) => {
-                        // Playback must outlive a shortage of file descriptors.
-                        if !accept_failing {
-                            log::warn!("cannot accept frontends for now: {error}");
-                        }
-                        accept_failing = true;
-                        accept_paused =
-                            Some(tokio::time::Instant::now() + Duration::from_millis(250));
-                        continue;
-                    }
-                    Err(error) => break Err(error.into()),
+            connection = listener.accept() => {
+                let Ok((connection, _)) = connection else {
+                    // Playback must outlive a shortage of file descriptors.
+                    sleep(Duration::from_millis(250)).await;
+                    continue;
                 };
-                accept_failing = false;
                 let connected = Connected::new(Arc::clone(engine));
                 clients.spawn(async move {
                     let engine = Arc::clone(&connected.0);
@@ -311,12 +270,6 @@ async fn serve_clients(
                     }
                 });
             }
-            _ = async {
-                match accept_paused {
-                    Some(until) => tokio::time::sleep_until(until).await,
-                    None => std::future::pending().await,
-                }
-            } => accept_paused = None,
             Some(result) = clients.join_next() => {
                 // One frontend's failure must not take playback down with it.
                 if let Err(error) = result {
@@ -349,11 +302,11 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     } else {
         let recent = crate::paths::state().join("recent.json");
         let account = Account::spotify(Some(recent));
-        let catalog = Catalog::new(account, Some(catalog::directory()));
+        let catalog = Catalog::new(account, catalog::directory());
         let gx = gx::Files::next_to(&options.queue);
         Engine::new(catalog, Some(gx), options.queue, tx).await?
     };
-    configure(&engine, options.config.as_deref());
+    configure(&engine, options.config).await;
     let mut tasks = JoinSet::new();
     if !options.demo {
         start_background_work(&engine, &mut tasks);
@@ -395,118 +348,4 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     drop(socket);
     drop(lock);
     result.and(saved)
-}
-
-#[cfg(test)]
-mod startup_socket_tests {
-    use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    fn options(dir: &Path, socket: &str) -> DaemonOptions {
-        DaemonOptions {
-            config: Some(dir.join("config.ron")),
-            socket: dir.join(socket),
-            queue: dir.join(format!("{socket}.json")),
-            demo: true,
-        }
-    }
-
-    async fn wait_ready(path: &Path) {
-        for _ in 0..100 {
-            if tokio::net::UnixStream::connect(path).await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("daemon did not start: {}", path.display());
-    }
-
-    async fn shutdown(path: &Path) {
-        let stream = tokio::net::UnixStream::connect(path).await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        stream.read_line(&mut line).await.unwrap();
-        stream
-            .get_mut()
-            .write_all(b"rspc_shutdown\n")
-            .await
-            .unwrap();
-        line.clear();
-        stream.read_line(&mut line).await.unwrap();
-        assert_eq!(line, "OK\n");
-    }
-
-    #[tokio::test]
-    async fn socket_bind_reuses_stale_refuses_live() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mpd.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let inode = std::fs::symlink_metadata(&path).unwrap().ino();
-        let error = run_daemon(options(dir.path(), "mpd.sock"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("another program already uses"));
-        assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
-        assert!(tokio::net::UnixStream::connect(&path).await.is_ok());
-        drop(listener);
-        let daemon = tokio::spawn(run_daemon(options(dir.path(), "mpd.sock")));
-        wait_ready(&path).await;
-        shutdown(&path).await;
-        daemon.await.unwrap().unwrap();
-        assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn startup_socket_guard_preserves_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mpd.sock");
-        let daemon = tokio::spawn(run_daemon(options(dir.path(), "mpd.sock")));
-        wait_ready(&path).await;
-        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        stream.read_line(&mut line).await.unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let replacement = UnixListener::bind(&path).unwrap();
-        stream
-            .get_mut()
-            .write_all(b"rspc_shutdown\n")
-            .await
-            .unwrap();
-        daemon.await.unwrap().unwrap();
-        assert!(tokio::net::UnixStream::connect(&path).await.is_ok());
-        drop(replacement);
-    }
-
-    #[tokio::test]
-    async fn startup_socket_names_have_distinct_locks() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("player.sock");
-        let second = dir.path().join("player.socket");
-        assert_ne!(lock_path(&first), lock_path(&second));
-        let a = tokio::spawn(run_daemon(options(dir.path(), "player.sock")));
-        let b = tokio::spawn(run_daemon(options(dir.path(), "player.socket")));
-        wait_ready(&first).await;
-        wait_ready(&second).await;
-        shutdown(&first).await;
-        a.await.unwrap().unwrap();
-        assert!(tokio::net::UnixStream::connect(&second).await.is_ok());
-        shutdown(&second).await;
-        b.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn startup_socket_can_restart_after_shutdown() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("player.sock");
-        let a = tokio::spawn(run_daemon(options(dir.path(), "player.sock")));
-        wait_ready(&path).await;
-        shutdown(&path).await;
-        a.await.unwrap().unwrap();
-        let b = tokio::spawn(run_daemon(options(dir.path(), "player.sock")));
-        wait_ready(&path).await;
-        assert!(path.exists());
-        shutdown(&path).await;
-        b.await.unwrap().unwrap();
-    }
 }

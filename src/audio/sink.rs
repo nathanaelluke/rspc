@@ -22,7 +22,6 @@ use std::{
 
 #[cfg(test)]
 pub(in crate::audio) use output::ResamplerState;
-pub use output::{OutputDevice, enumerate_outputs};
 
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const CHANNELS: usize = 2;

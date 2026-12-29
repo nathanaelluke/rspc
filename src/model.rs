@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 pub struct ArtistAlbumPage {
     pub albums: Vec<ArtistAlbum>,
     pub next: Option<usize>,
-    #[serde(default)]
-    pub total: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArtistAlbum {

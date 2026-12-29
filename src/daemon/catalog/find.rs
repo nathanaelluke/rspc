@@ -1,9 +1,8 @@
 //! Finding songs and tags on Spotify and in MPD's library.
 use super::{Catalog, TrackInfo, filter};
-use crate::spotify::reads::{Search, SearchFor};
-use anyhow::Result;
+use crate::spotify::reads::{ArtistAlbums, Search, SearchFor};
+use anyhow::{Result, bail};
 use filter::Predicate;
-use futures::FutureExt;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -11,199 +10,176 @@ use std::{
 
 /// Spotify's reported and MPD's measured length of a song can differ this much.
 const SAME_LENGTH_MS: u64 = 2000;
-
-pub(super) fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
-}
-fn is_uri(filter: &Predicate) -> bool {
-    matches!(filter.tag.as_str(), "file" | "filename") && filter.is_exact()
-}
+const MAX_MATCHES: usize = 50;
 
 impl Catalog {
-    pub async fn find(self: &Arc<Self>, query: &str, search: bool) -> Result<Vec<TrackInfo>> {
-        self.find_filtered(&filter::parse(query)?, search).await
-    }
     /// The songs whose tag has exactly this value.
     pub(super) async fn find_tag(
         self: &Arc<Self>,
         tag: &str,
         value: &str,
     ) -> Result<Vec<TrackInfo>> {
-        self.find(&format!("({tag} == {})", quoted(value)), false)
-            .await
+        self.find(&[Predicate::exact(tag, value)], false).await
     }
-
-    pub async fn find_filtered(
+    pub async fn find(
         self: &Arc<Self>,
         filters: &[Predicate],
         search: bool,
     ) -> Result<Vec<TrackInfo>> {
-        let local_uri = |filter: &&Predicate| is_uri(filter) && filter.value.starts_with("mpd:");
-        if !search && let Some(uri) = filters.iter().find(local_uri) {
-            let cached = self.tracks.lock().await.get(&uri.value);
-            let mut tracks = match cached {
-                Some(track) => vec![track],
-                None => self.local.resolve(&uri.value).await?,
-            };
-            tracks.retain(|track| filter::matches(track, filters, search));
-            return Ok(tracks);
-        }
         let (spotify, local) = tokio::join!(self.spotify_find(filters, search), self.local.all());
         let spotify = match spotify {
             Err(error) if local.is_ok() => {
                 self.report_partial(&error);
                 Vec::new()
             }
-            spotify => spotify?,
+            songs => songs?,
         };
         let local = local.unwrap_or_default();
-        let matching = local
-            .iter()
-            .filter(|track| filter::matches(track, filters, search));
-        let tracks = prefer_local_tracks(spotify, matching.cloned().collect());
-        Ok(self.remember(tracks).await)
+        let matching = local.iter().filter(|song| filter::matches(song, filters));
+        Ok(self.remember(prefer_local(spotify, matching.cloned().collect())))
     }
-
     pub(super) async fn spotify_find(
         self: &Arc<Self>,
         filters: &[Predicate],
         search: bool,
     ) -> Result<Vec<TrackInfo>> {
-        let mut tracks = if search {
+        let mut songs = if search {
             self.search_songs(filters).await?
         } else {
             self.library_songs(filters).await?
         };
-        tracks.retain(|track| filter::matches(track, filters, search));
-        Ok(self.remember(tracks).await)
+        songs.retain(|song| filter::matches(song, filters));
+        Ok(self.remember(songs))
     }
     async fn search_songs(self: &Arc<Self>, filters: &[Predicate]) -> Result<Vec<TrackInfo>> {
-        let quote_field = |prefix: &str, value: &str| {
-            if value.chars().any(char::is_whitespace) {
-                format!("{prefix}:\"{}\"", value.replace('"', ""))
+        let word = |filter: &Predicate| {
+            let field = match filter.tag.as_str() {
+                "artist" | "albumartist" => "artist",
+                "album" => "album",
+                "title" => "track",
+                _ => return filter.value.clone(),
+            };
+            if filter.value.contains(char::is_whitespace) {
+                format!("{field}:\"{}\"", filter.value.replace('"', ""))
             } else {
-                format!("{prefix}:{value}")
+                format!("{field}:{}", filter.value)
             }
         };
-        let words = filters
-            .iter()
-            .filter(|filter| !filter.is_negated())
-            .map(|filter| match filter.tag.as_str() {
-                "artist" | "albumartist" => quote_field("artist", &filter.value),
-                "album" => quote_field("album", &filter.value),
-                "title" => quote_field("track", &filter.value),
-                _ => filter.value.clone(),
-            });
+        let words = filters.iter().filter(|filter| !filter.is_negated).map(word);
         let search = Search {
             text: words.collect::<Vec<_>>().join(" "),
             kind: SearchFor::Tracks,
-            limit: 50,
+            limit: MAX_MATCHES,
         };
-        match self.read(&search).await {
-            Ok(found) => Ok(found.tracks),
-            Err(error) => {
-                let tracks = self.cached_matches(filters).await?;
-                if tracks.is_empty() {
-                    return Err(error);
-                }
-                let notice = format!("{error}; only searching songs that are already loaded");
-                *self.notice.lock() = Some(notice);
-                Ok(tracks)
-            }
+        let error = match self.read(&search).await {
+            Ok(found) => return Ok(found.tracks),
+            Err(error) => error,
+        };
+        let mut known: Vec<_> = {
+            let known = self.tracks.lock();
+            let songs = known
+                .values()
+                .filter(|song| !song.is_local && song.is_playable);
+            songs
+                .filter(|song| filter::matches(song, filters))
+                .cloned()
+                .collect()
+        };
+        if known.is_empty() {
+            return Err(error);
         }
+        // Sorted, so that the results keep their order while the user types.
+        known.sort_by(|a, b| (&a.name, &a.uri).cmp(&(&b.name, &b.uri)));
+        known.truncate(MAX_MATCHES);
+        let notice = format!("{error}; only searching songs that are already loaded");
+        *self.notice.lock() = Some(notice);
+        Ok(known)
     }
     /// Songs that can match, from the smallest part of the library that has all
     /// of them.
     async fn library_songs(self: &Arc<Self>, filters: &[Predicate]) -> Result<Vec<TrackInfo>> {
         let exact = |tag: &str| {
-            let filter = filters.iter().find(|f| f.tag == tag && f.is_exact());
+            let filter = filters
+                .iter()
+                .find(|filter| filter.tag == tag && filter.is_exact);
             filter.map(|filter| filter.value.as_str())
         };
-        if let Some(uri) = filters.iter().find(|filter| is_uri(filter)) {
-            return self
-                .song(&uri.value)
-                .await
-                .map(|song| song.into_iter().collect());
-        }
-        let album = exact("album");
-        let mut albums = match (exact("artist"), exact("albumartist")) {
-            (Some(artist), None) => {
-                return match album {
-                    Some(album) => self.artist_release_tracks(artist, album).await,
-                    None => Ok(self.artist_tracks(artist).await?.as_ref().clone()),
-                };
-            }
-            (_, Some(artist)) => self.saved_albums_by(artist).await?,
-            (None, None) if album.is_some() => self.saved_albums().await?,
-            (None, None) => return self.liked().await,
+        let (artist, album) = (exact("artist"), exact("album"));
+        let mut albums = if let Some(artist) = artist {
+            let Some(id) = self.artist_id(artist).await? else {
+                return Ok(Vec::new());
+            };
+            self.all(ArtistAlbums(id)).await?
+        } else if album.is_some() || exact("albumartist").is_some() {
+            self.saved_albums().await?
+        } else {
+            return self.liked().await;
         };
         albums.retain(|found| album.is_none_or(|name| found.name == name));
+        if let Some(artist) = exact("albumartist") {
+            albums.retain(|album| album.artists.iter().any(|credit| credit.name == artist));
+        }
         self.songs_on(albums).await
     }
 
-    pub async fn tags(self: &Arc<Self>, tag: &str, query: &str) -> Result<Vec<String>> {
-        let filters = filter::parse(query)?;
-        let (spotify, local) =
-            tokio::join!(self.spotify_tags(tag, query, &filters), self.local.all());
+    /// The songs on every saved album.
+    pub(super) async fn saved_songs(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
+        self.songs_on(self.saved_albums().await?).await
+    }
+    /// Add all local songs.
+    pub(super) async fn with_local(
+        &self,
+        spotify: Result<Vec<TrackInfo>>,
+    ) -> Result<Vec<TrackInfo>> {
+        let local = self.local.all().await;
         let spotify = match spotify {
             Err(error) if local.is_ok() => {
                 self.report_partial(&error);
                 Vec::new()
             }
-            spotify => spotify?,
+            songs => songs?,
         };
-        let mut values: BTreeSet<_> = spotify.into_iter().collect();
-        for track in local.unwrap_or_default().iter() {
-            if filter::matches(track, &filters, false) {
-                values.extend(filter::values(track, tag));
+        Ok(prefer_local(
+            spotify,
+            local.unwrap_or_default().as_ref().clone(),
+        ))
+    }
+
+    /// The names of all artists or albums in the library.
+    pub async fn tags(self: &Arc<Self>, tag: &str) -> Result<Vec<String>> {
+        let spotify = async {
+            Ok(match tag {
+                "Artist" => self
+                    .artists()
+                    .await?
+                    .into_iter()
+                    .map(|artist| artist.name)
+                    .collect(),
+                "Album" => self
+                    .saved_albums()
+                    .await?
+                    .into_iter()
+                    .map(|album| album.name)
+                    .collect(),
+                _ => bail!("rspc only lists artists and albums"),
+            })
+        };
+        let (spotify, local) = tokio::join!(spotify, self.local.all());
+        let mut values: BTreeSet<String> = match spotify {
+            Err(error) if local.is_ok() => {
+                self.report_partial(&error);
+                BTreeSet::new()
+            }
+            values => values?,
+        };
+        for song in local.unwrap_or_default().iter() {
+            if tag == "Album" {
+                values.insert(song.album.clone());
+            } else {
+                values.extend(song.artists.iter().cloned());
             }
         }
         Ok(values.into_iter().collect())
-    }
-    pub(super) async fn spotify_tags(
-        self: &Arc<Self>,
-        tag: &str,
-        query: &str,
-        filters: &[Predicate],
-    ) -> Result<Vec<String>> {
-        let key = (tag.to_owned(), query.to_owned());
-        let values = async {
-            let values = self.collect_tags(tag, filters).await?;
-            Ok(values.into_iter().collect())
-        };
-        self.views.tags.get_or_prepare(&key, values.boxed()).await
-    }
-    async fn collect_tags(
-        self: &Arc<Self>,
-        tag: &str,
-        filters: &[Predicate],
-    ) -> Result<BTreeSet<String>> {
-        let tag = tag.to_lowercase();
-        // Only MPD has genres and others such as the composer.
-        if !filter::SPOTIFY_TAGS.contains(&tag.as_str()) {
-            return Ok(BTreeSet::new());
-        }
-        let albums = match (tag.as_str(), filters) {
-            ("artist", []) => {
-                let artists = self.artists().await?;
-                return Ok(artists.into_iter().map(|artist| artist.name).collect());
-            }
-            ("albumartist", []) => {
-                let artists = self.saved_albums().await?.into_iter();
-                let artists = artists.flat_map(|album| album.artists);
-                return Ok(artists.map(|artist| artist.name).collect());
-            }
-            ("album", []) => self.saved_albums().await?,
-            ("album", [by]) if by.tag == "albumartist" && by.is_exact() => {
-                self.saved_albums_by(&by.value).await?
-            }
-            _ => {
-                let tracks = self.spotify_find(filters, false).await?;
-                let values = tracks.iter().flat_map(|track| filter::values(track, &tag));
-                return Ok(values.collect());
-            }
-        };
-        Ok(albums.into_iter().map(|album| album.name).collect())
     }
 }
 
@@ -224,10 +200,7 @@ fn may_be_the_same(a: &TrackInfo, b: &TrackInfo) -> bool {
 
 /// Replace songs on Spotify by the user's own files of them. Different releases,
 /// recordings and files stay apart.
-pub(super) fn prefer_local_tracks(
-    spotify: Vec<TrackInfo>,
-    local: Vec<TrackInfo>,
-) -> Vec<TrackInfo> {
+pub(super) fn prefer_local(spotify: Vec<TrackInfo>, local: Vec<TrackInfo>) -> Vec<TrackInfo> {
     if local.is_empty() {
         return spotify;
     }
@@ -245,13 +218,8 @@ pub(super) fn prefer_local_tracks(
     }
     let mut copies = HashMap::<_, Vec<usize>>::new();
     for (index, track) in local.iter().enumerate() {
-        let file = track
-            .uri
-            .as_deref()
-            .is_some_and(|uri| uri.starts_with("mpd:"));
         if track.is_local
             && track.is_playable
-            && file
             && let Some(key) = key(track)
         {
             copies.entry(key).or_default().push(index);

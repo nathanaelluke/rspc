@@ -16,13 +16,6 @@ fn is_transition(event: &AudioEvent) -> bool {
 
 impl Engine {
     pub async fn audio_event(&self, backend: Backend, epoch: u64, event: AudioEvent) -> Result<()> {
-        if let AudioEvent::LibraryChanged { files } = event {
-            self.changed([Subsystem::StoredPlaylist]);
-            if files {
-                self.changed([Subsystem::Database, Subsystem::Update]);
-            }
-            return Ok(());
-        }
         let _control = if is_transition(&event) {
             Some(self.control.lock().await)
         } else {

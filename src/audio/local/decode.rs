@@ -4,7 +4,7 @@ use super::NO_SEEK;
 use crate::{
     audio::{
         resample::SincResampler,
-        sink::{DrainOutcome, PushOutcome, SAMPLE_RATE, SharedMixer},
+        sink::{DrainOutcome, PushOutcome, SharedMixer},
     },
     config::Normalization,
     playback::{AudioEvent, AudioUpdate, Backend},
@@ -99,7 +99,6 @@ pub(super) struct OpenedSource {
     pub(super) decoder: ActiveDecoder,
     pub(super) time_base: Option<symphonia::core::units::TimeBase>,
     pub(super) seekable: bool,
-    pub(super) format_line: Option<String>,
     pub(super) replay_gain_db: Option<f32>,
 }
 
@@ -184,9 +183,7 @@ pub(super) fn probe_source(
         .context("no audio track found in media")?;
     let track_id = track.id;
     let params = track.codec_params.clone();
-    let sample_rate = params.sample_rate.unwrap_or(SAMPLE_RATE);
     let channels = params.channels.map(|c| c.count()).unwrap_or(2).max(1);
-    let bits = params.bits_per_sample.unwrap_or(16);
     let time_base = params.time_base;
     let decoder = if params.codec == CODEC_TYPE_OPUS {
         let ch = channels.clamp(1, 2);
@@ -206,14 +203,12 @@ pub(super) fn probe_source(
             sample_buf: None,
         }
     };
-    let format_line = Some(format!("audio: {sample_rate}:{bits}:{channels}\n"));
     Ok(OpenedSource {
         format,
         track_id,
         decoder,
         time_base,
         seekable,
-        format_line,
         replay_gain_db,
     })
 }
@@ -442,7 +437,7 @@ mod tests {
     fn superseded_seek_preserves_new_track_and_emits_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("seek.wav");
-        crate::audio::tests::write_test_wav(&wav, SAMPLE_RATE as usize, 440.0);
+        crate::audio::tests::write_test_wav(&wav, crate::audio::sink::SAMPLE_RATE as usize, 440.0);
         for crossfade in [false, true] {
             let mixer = SharedMixer::new_manual();
             let generation = mixer.begin_hard_cut();

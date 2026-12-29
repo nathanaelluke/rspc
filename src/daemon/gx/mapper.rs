@@ -78,10 +78,6 @@ pub async fn keep_map_current(engine: Arc<Engine>) {
                 }
             }
         }
-        // Drawing a map needs several times what is kept of it.
-        if !matches!(updated, Ok(false)) {
-            mapper.catalog.trim_memory().await;
-        }
         if updated.is_ok() {
             retry = FIRST_RETRY_DELAY;
         } else if !missing {

@@ -508,8 +508,8 @@ impl App {
         }
     }
 
-    /// Do what is due now, and return when something is due again.
-    fn tick(&mut self) -> Option<Instant> {
+    /// Do what is due now.
+    fn tick(&mut self) {
         let now = Instant::now();
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if due(self.keys.deadline) {
@@ -522,10 +522,14 @@ impl App {
         if due(self.ctx.redraw) {
             self.ctx.redraw = None;
         }
-        let playing = self.ctx.status.state == State::Play;
-        if playing && self.next_status <= now {
+        if self.ctx.status.state == State::Play && self.next_status <= now {
             self.refresh_status();
         }
+    }
+
+    /// When something is due again.
+    fn deadline(&self) -> Option<Instant> {
+        let playing = self.ctx.status.state == State::Play;
         let message = self.ctx.message.as_ref().map(|message| message.until);
         let status = playing.then_some(self.next_status);
         [self.keys.deadline, message, self.ctx.redraw, status]
@@ -765,10 +769,12 @@ fn run_until_quit(
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<()> {
     while !app.quit {
-        let wait = app.tick().map_or(Duration::from_secs(3600), |at| {
+        app.tick();
+        draw(app, terminal)?;
+        // A frame can ask for the next one, so this comes after it.
+        let wait = app.deadline().map_or(Duration::from_secs(3600), |at| {
             at.saturating_duration_since(Instant::now())
         });
-        draw(app, terminal)?;
         match events.recv_timeout(wait) {
             Ok(event) => {
                 app.handle(event);

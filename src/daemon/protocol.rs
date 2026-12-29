@@ -1,359 +1,505 @@
-//! MPD protocol server for the shared queue.
-mod commands;
-mod connection;
-mod extensions;
-mod library;
-mod playback;
-mod playlists;
-mod queue;
-mod reply;
-mod server;
-
+//! The text protocol of the socket. It follows MPD's, so that simple MPD clients
+//! work as well.
 use super::{
-    command_error::CommandError,
+    Subsystem,
+    catalog::{Contents, Folder, PlaylistEdit},
     engine::{Change, Engine},
-    gx,
+    filter, gx,
+    options::Mode,
+    queue::Entry,
 };
-use crate::{playback::Direction, spotify::CollectionEdit};
-use anyhow::{Context, Result, ensure};
-use commands::Command;
-pub use connection::serve;
-use queue::By;
-use reply::fields;
-#[cfg(test)]
-pub use reply::song;
-use server::TagTypes;
+use crate::{
+    fields::{Fields, on_one_line},
+    model::TrackInfo,
+    playback::Direction,
+    spotify::{CollectionEdit, connection::is_signed_out},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{ops::Range, sync::Arc};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 
-const MIN_BINARY_LIMIT: usize = 64;
-const MAX_BINARY_LIMIT: usize = 8_400_896;
-
-struct ClientState {
-    binary_limit: usize,
-    ignore_diacritics: bool,
-    tags: TagTypes,
+/// Read one line. Returns nothing at the end of the stream, where an unfinished
+/// line must not run: `delete 1` may have been the start of `delete 12`. What was
+/// read stays in `line` if something else cancels this.
+async fn next_line(
+    read: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> Result<Option<String>> {
+    read.read_until(b'\n', line).await?;
+    if line.pop() != Some(b'\n') {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(line).trim().to_owned();
+    line.clear();
+    Ok(Some(text))
 }
 
-impl ClientState {
-    fn new() -> Self {
-        Self {
-            binary_limit: super::local::DEFAULT_BINARY_LIMIT,
-            ignore_diacritics: false,
-            tags: TagTypes::ALL,
-        }
-    }
-
-    async fn execute(&mut self, engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
-        let command = Command::parse(arg(args, 0)?)?;
-        if matches!(command, Command::AlbumArt | Command::ReadPicture) {
-            return library::artwork(engine, args, self.binary_limit).await;
-        }
-        self.execute_text(engine, command, args)
-            .await
-            .map(String::into_bytes)
-    }
-
-    async fn execute_text(
-        &mut self,
-        engine: &Engine,
-        command: Command,
-        args: &[String],
-    ) -> Result<String> {
-        match command {
-            Command::AlbumArt | Command::ReadPicture => unreachable!("they send binary data"),
-            Command::BinaryLimit => return self.set_binary_limit(args).map(|()| String::new()),
-            Command::StringNormalization => return self.string_normalization(&args[1..]),
-            Command::Find | Command::Search | Command::FindAdd | Command::SearchAdd => {
-                return library::find(engine, command, args, self.ignore_diacritics, self.tags)
-                    .await;
+pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let mut line = Vec::new();
+    let mut events = engine.events.subscribe();
+    let mut seen = events.borrow_and_update().clone();
+    write.write_all(b"OK MPD 0.24.0\n").await?;
+    while let Some(text) = next_line(&mut read, &mut line).await? {
+        let reply = match text.as_str() {
+            // `idle` can end before the `noidle` arrives that should have ended it.
+            "" | "noidle" => continue,
+            "close" => break,
+            "rspc_shutdown" => {
+                write.write_all(b"OK\n").await?;
+                engine.shutdown.send_replace(true);
+                break;
             }
-
-            Command::Ping | Command::Password | Command::NoIdle => {}
-            Command::NotCommands | Command::Channels | Command::UrlHandlers => {}
-            Command::Commands => return Ok(fields("command: ", Command::NAMES)),
-            Command::TagTypes => return self.tags.command(&args[1..]),
-            Command::Config => return Ok("music_directory: /rspc\n".into()),
-            Command::Outputs => return Ok(server::outputs(engine).await),
-            Command::EnableOutput | Command::DisableOutput | Command::ToggleOutput => {
-                server::set_output(engine, command, args).await?;
+            "command_list_begin" | "command_list_ok_begin" => {
+                let mut commands = Vec::new();
+                loop {
+                    match next_line(&mut read, &mut line).await? {
+                        Some(end) if end == "command_list_end" => break,
+                        Some(command) => commands.push(command),
+                        None => return Ok(()),
+                    }
+                }
+                run(&engine, &commands, text == "command_list_ok_begin").await
             }
-            Command::Decoders => return server::decoders(engine).await,
-            Command::ListPartitions | Command::GetPartitions => {
-                return Ok("partition: default\n".into());
+            _ if text.split_whitespace().next() == Some("idle") => {
+                let names: Vec<_> = text.split_whitespace().skip(1).collect();
+                loop {
+                    let mut reply = Fields::default();
+                    for (&subsystem, &count) in events.borrow_and_update().iter() {
+                        let name: &str = subsystem.into();
+                        // MPD's clients do not know about GX.
+                        let wanted = if names.is_empty() {
+                            subsystem != Subsystem::Gx
+                        } else {
+                            names.contains(&name)
+                        };
+                        if wanted && seen.insert(subsystem, count) != Some(count) {
+                            reply.add("changed", name);
+                        }
+                    }
+                    let reply = reply.into_text() + "OK\n";
+                    if reply != "OK\n" {
+                        break reply.into_bytes();
+                    }
+                    tokio::select! {
+                        change = events.changed() => change?,
+                        next = next_line(&mut read, &mut line) => match next? {
+                            Some(_) => break reply.into_bytes(),
+                            None => return Ok(()),
+                        }
+                    }
+                }
             }
-            Command::Partition => {
-                ensure!(arg(args, 1)? == "default", "rspc has only one partition");
-            }
-            Command::Shutdown | Command::Close | Command::Idle => {
-                unreachable!("connection-level command is handled before execute_text")
-            }
-
-            Command::Status => return Ok(playback::status(engine).await),
-            Command::CurrentSong => return Ok(playback::current_song(engine, self.tags).await),
-            Command::GetVol => {
-                return Ok(format!("volume: {}\n", engine.playback().await.volume));
-            }
-            Command::ClearError => engine.clear_error().await,
-            Command::Play if args.len() == 1 || args.get(1).map(String::as_str) == Some("-1") => {
-                engine.pause(Some(false)).await?
-            }
-            Command::Play => engine.play(arg(args, 1)?.parse()?).await?,
-            Command::PlayId if args.len() == 1 || args.get(1).map(String::as_str) == Some("-1") => {
-                engine.pause(Some(false)).await?
-            }
-            Command::PlayId => engine.play_id(arg(args, 1)?.parse()?).await?,
-            Command::Pause => playback::pause(engine, args).await?,
-            Command::Stop => engine.stop().await,
-            Command::Next => engine.skip(Direction::Next).await?,
-            Command::Previous => engine.skip(Direction::Previous).await?,
-            Command::Seek => {
-                let position = arg(args, 1)?.parse()?;
-                let seconds = parse_seconds(arg(args, 2)?)?;
-                engine.seek_position(position, seconds).await?;
-            }
-            Command::SeekId => {
-                let id = arg(args, 1)?.parse()?;
-                let seconds = parse_seconds(arg(args, 2)?)?;
-                engine.seek_id(id, seconds).await?;
-            }
-            Command::SeekCur => {
-                let time = arg(args, 1)?;
-                let seconds = parse_seconds(time)?;
-                let relative = time.starts_with(['+', '-']);
-                let to = if relative { Change::By } else { Change::To };
-                engine.seek(to(seconds)).await?;
-            }
-            Command::SetVol => {
-                let volume: i64 = arg(args, 1)?.parse()?;
-                ensure!(
-                    (0..=100).contains(&volume),
-                    CommandError::argument("volume out of range")
-                );
-                engine.volume(Change::To(volume)).await;
-            }
-            Command::Volume => engine.volume(Change::By(arg(args, 1)?.parse()?)).await,
-            Command::Repeat | Command::Random | Command::Single | Command::Consume => {
-                playback::set_mode(engine, command, arg(args, 1)?).await?;
-            }
-            Command::Crossfade => {
-                let seconds: u32 = arg(args, 1)?.parse()?;
-                engine.set_crossfade(u8::try_from(seconds).unwrap_or(u8::MAX));
-            }
-
-            Command::Stats => return Ok(queue::stats(engine).await),
-            Command::PlaylistInfo | Command::PlaylistId => {
-                return queue::songs(engine, command, args, self.tags).await;
-            }
-            Command::PlChanges | Command::PlChangesPosId => {
-                return queue::changes(engine, command, args, self.tags).await;
-            }
-            Command::Add => {
-                queue::add(engine, args).await?;
-            }
-            Command::AddId => return queue::add_id(engine, args).await,
-            Command::Clear => engine.clear_queue().await,
-            Command::Delete => queue::delete(engine, args, By::Position).await?,
-            Command::DeleteId => queue::delete(engine, args, By::Id).await?,
-            Command::Move => queue::move_songs(engine, args, By::Position).await?,
-            Command::MoveId => queue::move_songs(engine, args, By::Id).await?,
-            Command::Swap => queue::swap(engine, args, By::Position).await?,
-            Command::SwapId => queue::swap(engine, args, By::Id).await?,
-            Command::Shuffle => queue::shuffle(engine, args).await?,
-
-            Command::List => return library::tags(engine, args).await,
-            Command::LsInfo | Command::ListFiles | Command::ListAll | Command::ListAllInfo => {
-                return library::browse(engine, command, args, self.tags).await;
-            }
-            Command::Update | Command::Rescan => {
-                return library::update(engine, args).await;
-            }
-
-            Command::ListPlaylists => return playlists::names(engine).await,
-            Command::ListPlaylist => {
-                let tracks = engine.catalog.playlist_tracks(arg(args, 1)?).await?;
-                let uris = tracks.iter().filter_map(|track| track.uri.as_ref());
-                return Ok(fields("file: ", uris));
-            }
-            Command::ListPlaylistInfo => return playlists::songs(engine, args, self.tags).await,
-            Command::Load => playlists::load(engine, args).await?,
-            Command::PlaylistCreate => playlists::create(engine, args).await?,
-            Command::Save => playlists::save(engine, args).await?,
-            Command::PlaylistAdd
-            | Command::PlaylistDelete
-            | Command::PlaylistMove
-            | Command::PlaylistClear
-            | Command::Rename
-            | Command::Rm => playlists::edit(engine, command, args).await?,
-
-            Command::Identity => return Ok(extensions::identity(engine)),
-            Command::Diagnostics => return Ok(engine.diagnostics().await),
-            Command::AuthReload => engine.reload_auth().await,
-            Command::ArtistAlbums => return extensions::artist_albums(engine, args).await,
-            Command::SelectionInfo => return extensions::selection_info(engine, args).await,
-            Command::LibraryAdd => {
-                let (added, _) = extensions::edit_liked(engine, args, CollectionEdit::Add).await?;
-                return Ok(format!("library_added: {added}\n"));
-            }
-            Command::LibraryRemove => {
-                let edit = CollectionEdit::Remove;
-                let (_, removed) = extensions::edit_liked(engine, args, edit).await?;
-                return Ok(format!("library_removed: {removed}\n"));
-            }
-            Command::LibraryToggle => {
-                let edit = CollectionEdit::Toggle;
-                let (added, removed) = extensions::edit_liked(engine, args, edit).await?;
-                return Ok(format!(
-                    "library_added: {added}\nlibrary_removed: {removed}\n"
-                ));
-            }
-            Command::LibraryItems => return extensions::library_items(engine, args).await,
-            Command::LibraryUpdate => return extensions::update_saved(engine, args).await,
-            Command::Gx => {
-                engine.gx.request_map();
-                return Ok(format!("gx: {}\n", engine.gx.session_json()));
-            }
-            Command::GxStars => return Ok(format!("gx_stars: {}\n", engine.gx.stars())),
-            Command::GxSet => engine.gx.set(arg(args, 1)?, arg(args, 2)?)?,
-            Command::GxAdd => {
-                let count = args.get(1).map(|count| count.parse()).transpose()?;
-                gx::Session::new(engine).add(count).await?;
-            }
-            Command::GxEndless => {
-                let on = match arg(args, 1)? {
-                    "1" => true,
-                    "0" => false,
-                    _ => return Err(CommandError::argument("expected 0 or 1").into()),
-                };
-                gx::Session::new(engine).set_endless(on).await;
-            }
-            Command::GxPlay => {
-                let region = args.get(2).map_or("", String::as_str);
-                gx::Session::new(engine)
-                    .play_from(arg(args, 1)?, region)
-                    .await?;
-            }
-            Command::GxReload => engine.gx.reload(),
-        }
-        Ok(String::new())
-    }
-
-    fn set_binary_limit(&mut self, args: &[String]) -> Result<()> {
-        let [_, limit] = args else {
-            return Err(CommandError::argument("expected one binary limit").into());
+            _ => run(&engine, &[text], false).await,
         };
-        let limit = limit.parse::<usize>()?;
-        ensure!(
-            (MIN_BINARY_LIMIT..=MAX_BINARY_LIMIT).contains(&limit),
-            CommandError::argument("binary limit out of range")
-        );
-        self.binary_limit = limit;
-        Ok(())
+        write.write_all(&reply).await?;
     }
+    Ok(())
+}
 
-    /// Which differences between letters a search ignores.
-    fn string_normalization(&mut self, args: &[String]) -> Result<String> {
-        const NAME: &str = "strip_diacritics";
-        let Some((action, names)) = args.split_first() else {
-            let enabled = self.ignore_diacritics.then_some(NAME);
-            return Ok(fields("stringnormalization: ", enabled));
-        };
-        let enable = match action.as_str() {
-            "available" => return Ok(fields("stringnormalization: ", [NAME])),
-            "all" | "enable" => true,
-            "clear" | "disable" => false,
-            _ => return Err(CommandError::argument("unknown sub command").into()),
-        };
-        if matches!(action.as_str(), "enable" | "disable")
-            && (names.is_empty() || names.iter().any(|name| name != NAME))
-        {
-            return Err(CommandError::argument("unknown string normalization").into());
+/// Run commands until one fails.
+async fn run(engine: &Engine, commands: &[String], separate: bool) -> Vec<u8> {
+    let mut replies = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        match execute(engine, command).await {
+            Ok(reply) => replies.extend(reply),
+            Err(error) => {
+                let name = command.split_whitespace().next().unwrap_or_default();
+                let error = on_one_line(&format!("{error:#}"));
+                replies.extend(format!("ACK [5@{index}] {{{name}}} {error}\n").bytes());
+                return replies;
+            }
         }
-        self.ignore_diacritics = enable;
-        Ok(String::new())
+        if separate {
+            replies.extend(b"list_OK\n");
+        }
+    }
+    replies.extend(b"OK\n");
+    replies
+}
+
+pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
+    let words = words(command)?;
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    let catalog = &engine.catalog;
+    let mut reply = Fields::default();
+    match words.as_slice() {
+        ["ping"] => {}
+        ["status"] => status(engine, &mut reply).await,
+        ["currentsong"] => {
+            let queue = &engine.player.lock().await.queue;
+            if let Some(index) = queue.cursor() {
+                add_song(&mut reply, &queue.entries[index].track);
+                add_place(&mut reply, index, &queue.entries[index]);
+            }
+        }
+        ["getvol"] => reply.add("volume", engine.playback().await.volume),
+        ["play"] | ["pause", "0"] => engine.pause(Some(false)).await?,
+        ["play", index] => engine.play(index.parse()?).await?,
+        ["playid", id] => engine.play_id(id.parse()?).await?,
+        ["pause"] => engine.pause(None).await?,
+        ["pause", "1"] => engine.pause(Some(true)).await?,
+        ["stop"] => engine.stop().await,
+        ["next"] => engine.skip(Direction::Next).await?,
+        ["previous"] => engine.skip(Direction::Previous).await?,
+        ["seekcur", time] => {
+            let relative = time.starts_with(['+', '-']);
+            let to = if relative { Change::By } else { Change::To };
+            engine.seek(to(time.parse()?)).await?;
+        }
+        ["setvol", volume] => engine.volume(Change::To(volume.parse()?)).await,
+        ["volume", step] => engine.volume(Change::By(step.parse()?)).await,
+        [name @ ("repeat" | "random" | "single" | "consume"), mode] => {
+            let mode = match *mode {
+                "0" => Mode::Off,
+                "1" => Mode::On,
+                "oneshot" => Mode::Oneshot,
+                _ => bail!("expected 0, 1 or oneshot"),
+            };
+            engine.set_mode(name, mode).await;
+        }
+
+        ["playlistinfo"] => {
+            let queue = &engine.player.lock().await.queue;
+            for (index, entry) in queue.entries.iter().enumerate() {
+                add_song(&mut reply, &entry.track);
+                add_place(&mut reply, index, entry);
+            }
+        }
+        ["add", uri] => {
+            let tracks = catalog.resolve(uri).await?;
+            let add = |queue: &mut super::queue::Queue| queue.add(tracks, queue.entries.len());
+            engine.edit_queue(add).await?;
+        }
+        ["clear"] => engine.clear_queue().await,
+        ["delete", songs] => {
+            let songs = range(songs)?;
+            engine.edit_queue(|queue| queue.delete(songs)).await?;
+        }
+        ["deleteid", id] => {
+            let id = id.parse()?;
+            let delete = |queue: &mut super::queue::Queue| {
+                let index = queue.index(id)?;
+                queue.delete(index..index + 1)
+            };
+            engine.edit_queue(delete).await?;
+        }
+        ["move", songs, to] => {
+            let (songs, to) = (range(songs)?, to.parse()?);
+            engine
+                .edit_queue(|queue| queue.move_range(songs, to))
+                .await?;
+        }
+        ["moveid", id, to] => {
+            let (id, to) = (id.parse()?, to.parse()?);
+            let move_song = |queue: &mut super::queue::Queue| {
+                let index = queue.index(id)?;
+                queue.move_range(index..index + 1, to)
+            };
+            engine.edit_queue(move_song).await?;
+        }
+        ["shuffle", songs @ ..] => {
+            let songs = songs
+                .first()
+                .map_or(Ok(0..usize::MAX), |songs| range(songs))?;
+            engine.edit_queue(|queue| queue.shuffle(songs)).await?;
+        }
+
+        ["list", tag] => {
+            for value in catalog.tags(tag).await? {
+                reply.add(tag, value);
+            }
+        }
+        [name @ ("find" | "search"), query] => {
+            let search = *name == "search";
+            let found = catalog.find(&filter::parse(query, search)?, search).await?;
+            add_songs(&mut reply, &found);
+        }
+        ["lsinfo", path] => {
+            let contents = open(engine, path).await?;
+            for folder in contents.directories {
+                let is_playlist = folder.starts_with(super::local::PLAYLISTS);
+                let kind = if is_playlist { "playlist" } else { "directory" };
+                reply.add(kind, folder);
+            }
+            add_songs(&mut reply, &contents.songs);
+        }
+        ["listallinfo", path] => {
+            add_songs(&mut reply, &catalog.resolve_recursively(path).await?);
+        }
+        ["albumart", uri, offset] => {
+            let cover = catalog.cover(uri).await?;
+            let part = cover.get(offset.parse()?..);
+            let part = part.context("the cover is not that large")?;
+            let (size, length) = (cover.len(), part.len());
+            let mut reply = format!("size: {size}\nbinary: {length}\n").into_bytes();
+            reply.extend(part);
+            reply.push(b'\n');
+            return Ok(reply);
+        }
+        [name @ ("update" | "rescan")] => {
+            catalog.invalidate().await;
+            engine.changed([Subsystem::Database]);
+            catalog.local.update(name).await?;
+        }
+
+        ["listplaylists"] => {
+            for name in catalog.all_playlists().await? {
+                reply.add("playlist", name);
+            }
+        }
+        ["listplaylist", name] => {
+            for uri in catalog
+                .playlist_tracks(name)
+                .await?
+                .iter()
+                .flat_map(|song| &song.uri)
+            {
+                reply.add("file", uri);
+            }
+        }
+        ["listplaylistinfo", name] => {
+            add_songs(&mut reply, &catalog.playlist_tracks(name).await?);
+        }
+        ["playlistadd", name, uri] => {
+            edit_playlist(engine, name, PlaylistEdit::Add((*uri).to_owned())).await?;
+        }
+        ["playlistdelete", name, songs] => {
+            edit_playlist(engine, name, PlaylistEdit::Remove(range(songs)?)).await?;
+        }
+        ["playlistmove", name, songs, to] => {
+            let (songs, to) = (range(songs)?, to.parse()?);
+            edit_playlist(engine, name, PlaylistEdit::Move { songs, to }).await?;
+        }
+        ["rename", name, new] => {
+            edit_playlist(engine, name, PlaylistEdit::Rename((*new).to_owned())).await?;
+        }
+        ["rm", name] => edit_playlist(engine, name, PlaylistEdit::Delete).await?,
+        ["save", name] => {
+            let entries = engine.player.lock().await.queue.entries.clone();
+            let songs = entries.into_iter().map(|entry| entry.track).collect();
+            catalog.create_playlist(name, songs).await?;
+            engine.changed([Subsystem::StoredPlaylist]);
+        }
+        ["rspc_playlist_create", name, uris @ ..] => {
+            ensure!(!uris.is_empty(), "expected songs");
+            let mut songs = Vec::new();
+            for uri in uris {
+                songs.extend(catalog.resolve(uri).await?);
+            }
+            catalog.create_playlist(name, songs).await?;
+            engine.changed([Subsystem::StoredPlaylist]);
+        }
+
+        ["rspc_identity"] => {
+            reply.add("name", "rspc");
+            // A daemon keeps running during an upgrade.
+            reply.add("version", env!("CARGO_PKG_VERSION"));
+            reply.add("demo", u8::from(catalog.account.is_demo()));
+        }
+        ["rspc_diagnostics"] => return Ok(engine.diagnostics().await.into_bytes()),
+        ["rspc_auth_reload"] => engine.reload_auth().await,
+        ["rspc_artist_albums", name, offset] => {
+            let page = catalog.artist_album_page(name, offset.parse()?).await?;
+            reply.add_json("album_page", &page)?;
+        }
+        ["rspc_selection_info", path] => {
+            reply.add_json("selection_info", &catalog.selection_info(path).await?)?;
+        }
+        ["rspc_library_items", path] => {
+            reply.add_json("library_items", &catalog.library_items(path).await?)?;
+        }
+        [
+            name @ ("rspc_library_add" | "rspc_library_remove" | "rspc_library_toggle"),
+            uris @ ..,
+        ] => {
+            let edit = match *name {
+                "rspc_library_add" => CollectionEdit::Add,
+                "rspc_library_remove" => CollectionEdit::Remove,
+                _ => CollectionEdit::Toggle,
+            };
+            let uris: Vec<_> = uris.iter().map(|uri| (*uri).to_owned()).collect();
+            let (added, removed) = catalog.edit_liked(&uris, edit).await?;
+            if (added, removed) != (0, 0) {
+                engine.changed([Subsystem::Database]);
+            }
+            reply.add("library_added", added);
+            reply.add("library_removed", removed);
+        }
+        ["rspc_library_update", uri, edit @ ("save" | "remove")] => {
+            let save = *edit == "save";
+            let edit = if save {
+                CollectionEdit::Add
+            } else {
+                CollectionEdit::Remove
+            };
+            let count = catalog.update_saved_item(uri, edit).await?;
+            if count > 0 {
+                engine.changed([Subsystem::Database]);
+            }
+            reply.add("library_updated", count);
+        }
+
+        ["rspc_gx"] => {
+            engine.gx.request_map();
+            reply.add("gx", engine.gx.session_json());
+        }
+        ["rspc_gx_stars"] => reply.add("gx_stars", engine.gx.stars()),
+        ["rspc_gx_set", name, value] => engine.gx.set(name, value)?,
+        ["rspc_gx_add", count @ ..] => {
+            let count = count.first().map(|count| count.parse()).transpose()?;
+            gx::Session::new(engine).add(count).await?;
+        }
+        ["rspc_gx_endless", on] => gx::Session::new(engine).set_endless(*on == "1").await,
+        ["rspc_gx_play", song, region @ ..] => {
+            let region = region.first().copied().unwrap_or_default();
+            gx::Session::new(engine).play_from(song, region).await?;
+        }
+        ["rspc_gx_reload"] => engine.gx.reload(),
+        _ => bail!("rspc does not understand this command"),
+    }
+    Ok(reply.into_text().into_bytes())
+}
+
+async fn open(engine: &Engine, path: &str) -> Result<Contents> {
+    let catalog = &engine.catalog;
+    let Some(folder) = Folder::parse(path)? else {
+        let songs = catalog.resolve(path).await?;
+        return Ok(Contents {
+            songs,
+            ..Contents::default()
+        });
+    };
+    match Box::pin(catalog.open(&folder)).await {
+        // The interface loads this folder on launch. Without a login it is empty,
+        // which is no error for people who use local music.
+        Err(error) if folder == Folder::Liked && is_signed_out(&error) => Ok(Contents::default()),
+        contents => contents,
     }
 }
 
-#[cfg(test)]
-pub async fn execute(engine: &Engine, args: &[String]) -> Result<Vec<u8>> {
-    ClientState::new().execute(engine, args).await
+async fn edit_playlist(engine: &Engine, name: &str, edit: PlaylistEdit) -> Result<()> {
+    engine.catalog.edit_playlist(name, edit).await?;
+    engine.changed([Subsystem::StoredPlaylist]);
+    Ok(())
+}
+
+async fn status(engine: &Engine, reply: &mut Fields) {
+    let player = engine.player.lock().await;
+    let playback = player.playback();
+    let seconds = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
+    let duration = playback
+        .entry
+        .as_ref()
+        .map_or(0, |entry| entry.track.duration_ms);
+    let state = match (playback.stopped, playback.playing) {
+        (true, _) => "stop",
+        (false, true) => "play",
+        (false, false) => "pause",
+    };
+    reply.add("volume", playback.volume);
+    reply.add("repeat", u8::from(player.repeat));
+    reply.add("random", u8::from(player.random));
+    reply.add("single", player.single);
+    reply.add("consume", player.queue.consume);
+    reply.add("playlist", player.queue.version);
+    reply.add("playlistlength", player.queue.entries.len());
+    reply.add("state", state);
+    reply.add("elapsed", seconds(playback.position_ms));
+    reply.add("duration", seconds(duration));
+    if let Some(index) = player.queue.cursor() {
+        reply.add("song", index);
+        reply.add("songid", player.queue.entries[index].id);
+    }
+    let error = Some(playback.error).filter(|error| !error.is_empty());
+    if let Some(error) = error.or_else(|| engine.catalog.notice()) {
+        reply.add("error", error);
+    }
+}
+
+fn add_songs(reply: &mut Fields, songs: &[TrackInfo]) {
+    songs.iter().for_each(|song| add_song(reply, song));
+}
+
+fn add_place(reply: &mut Fields, index: usize, entry: &Entry) {
+    reply.add("Pos", index);
+    reply.add("Id", entry.id);
+}
+
+pub fn add_song(reply: &mut Fields, song: &TrackInfo) {
+    reply.add("file", song.uri.as_deref().unwrap_or_default());
+    let date = song.release_date.as_deref().unwrap_or_default();
+    // The interface shows something else in place of a missing tag.
+    for (name, value) in [
+        ("Title", &*song.name),
+        ("Album", &song.album),
+        ("Date", date),
+    ] {
+        if !value.is_empty() {
+            reply.add(name, value);
+        }
+    }
+    for (name, number) in [("Track", song.track_number), ("Disc", song.disc_number)] {
+        if number > 0 {
+            reply.add(name, number);
+        }
+    }
+    reply.add(
+        "duration",
+        format!("{:.3}", song.duration_ms as f64 / 1000.0),
+    );
+    if let Some(added) = song.added_at {
+        reply.add("Added", added.to_rfc3339());
+    }
+    let lists = [
+        ("Artist", song.artists.as_slice()),
+        ("Genre", &song.genres),
+        ("AlbumArtist", song.album_artists()),
+    ];
+    for (name, values) in lists {
+        values.iter().for_each(|value| reply.add(name, value));
+    }
+    song.tags
+        .iter()
+        .for_each(|(name, value)| reply.add(name, value));
 }
 
 /// Split a command into its arguments, which can be quoted.
-pub fn words(line: &str) -> Result<Vec<String>> {
-    let mut result = Vec::new();
+pub(super) fn words(line: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
     let mut chars = line.trim().chars().peekable();
     while chars.peek().is_some() {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        if chars.peek().is_none() {
-            break;
-        }
-        let mut token = String::new();
-        let quote = if matches!(chars.peek(), Some('"') | Some('\'')) {
-            chars.next()
-        } else {
-            None
-        };
-        let mut closed = quote.is_none();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                token.push(chars.next().context("truncated escape")?);
-            } else if Some(ch) == quote {
-                closed = true;
-                break;
-            } else if quote.is_none() && ch.is_whitespace() {
-                break;
-            } else {
-                token.push(ch);
+        let quoted = chars.next_if_eq(&'"').is_some();
+        let mut word = String::new();
+        loop {
+            match chars.next() {
+                Some('\\') => word.push(chars.next().context("truncated escape")?),
+                Some('"') if quoted => break,
+                Some(ch) if !quoted && ch.is_whitespace() => break,
+                Some(ch) => word.push(ch),
+                None if quoted => bail!("unterminated quoted argument"),
+                None => break,
             }
         }
-        ensure!(closed, "unterminated quoted argument");
-        result.push(token);
+        words.push(word);
+        while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
     }
-    Ok(result)
+    Ok(words)
 }
-fn parse_seconds(text: &str) -> Result<f64> {
-    let seconds: f64 = text.parse()?;
-    ensure!(
-        seconds.is_finite(),
-        CommandError::argument("invalid seek time")
-    );
-    Ok(seconds)
-}
-fn arg(args: &[String], n: usize) -> Result<&str> {
-    args.get(n)
-        .map(String::as_str)
-        .context(CommandError::argument("missing command argument"))
-}
-fn open_range(text: &str) -> Result<crate::daemon::catalog::PlaylistRange> {
-    let parse_digits = |s: &str| -> Result<usize> {
-        ensure!(
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
-            CommandError::argument("invalid range")
-        );
-        Ok(s.parse()?)
+
+/// `2` is one song, `2:5` are three, and `2:` are all songs from there.
+fn range(text: &str) -> Result<Range<usize>> {
+    let (start, end) = match text.split_once(':') {
+        Some((start, "")) => (start.parse()?, usize::MAX),
+        Some((start, end)) => (start.parse()?, end.parse()?),
+        None => (text.parse()?, text.parse::<usize>()?.saturating_add(1)),
     };
-    if let Some((start, end)) = text.split_once(':') {
-        Ok(crate::daemon::catalog::PlaylistRange {
-            start: parse_digits(start)?,
-            end: (!end.is_empty()).then(|| parse_digits(end)).transpose()?,
-        })
-    } else {
-        let start = parse_digits(text)?;
-        let end = start
-            .checked_add(1)
-            .context(CommandError::argument("queue position is too large"))?;
-        Ok(crate::daemon::catalog::PlaylistRange {
-            start,
-            end: Some(end),
-        })
-    }
-}
-fn range(text: &str, len: usize) -> Result<(usize, usize)> {
-    let range = open_range(text)?;
-    let end = range.end.unwrap_or(len);
-    ensure!(range.start <= end, CommandError::argument("invalid range"));
-    Ok((range.start, end))
+    ensure!(start <= end, "invalid range");
+    Ok(start..end)
 }
 
 #[cfg(test)]

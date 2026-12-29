@@ -5,27 +5,25 @@ use symphonia::core::{
     codecs::CODEC_TYPE_NULL,
     formats::FormatOptions,
     io::MediaSourceStream,
-    meta::{MetadataOptions, StandardTagKey},
-    probe::Hint,
+    meta::{MetadataOptions, MetadataRevision, StandardTagKey},
+    probe::{Hint, ProbeResult},
 };
 
-/// Probe duration and standard tags directly from a local audio file via Symphonia.
-pub fn probe_metadata(path: &Path) -> Option<TrackInfo> {
+fn probe(path: &Path) -> Option<ProbeResult> {
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
+    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+        hint.with_extension(extension);
     }
-    let file = File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?;
+    let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    let (format, metadata) = (FormatOptions::default(), MetadataOptions::default());
+    symphonia::default::get_probe()
+        .format(&hint, stream, &format, &metadata)
+        .ok()
+}
 
+/// The length and the tags of an audio file.
+pub fn probe_metadata(path: &Path) -> Option<TrackInfo> {
+    let mut probed = probe(path)?;
     let track = probed
         .format
         .tracks()
@@ -111,44 +109,16 @@ pub fn probe_metadata(path: &Path) -> Option<TrackInfo> {
     Some(info)
 }
 
-/// Extract embedded cover art (`(mime_type, bytes)`) from a local audio file.
-pub fn read_embedded_artwork(path: &Path) -> Option<(String, Vec<u8>)> {
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let file = File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?;
-    let find_visual = |visuals: &[symphonia::core::meta::Visual]| -> Option<(String, Vec<u8>)> {
-        let visual = visuals.first()?;
-        if visual.data.is_empty() {
-            return None;
-        }
-        let mime = if visual.media_type.is_empty() {
-            "image/jpeg".to_owned()
-        } else {
-            visual.media_type.clone()
-        };
-        Some((mime, visual.data.to_vec()))
+/// The cover inside an audio file.
+pub fn read_embedded_artwork(path: &Path) -> Option<Vec<u8>> {
+    let mut probed = probe(path)?;
+    let cover = |revision: Option<&MetadataRevision>| {
+        let data = &revision?.visuals().first()?.data;
+        (!data.is_empty()).then(|| data.to_vec())
     };
-    if let Some(meta) = probed.metadata.get()
-        && let Some(rev) = meta.current()
-        && let Some(found) = find_visual(rev.visuals())
-    {
-        return Some(found);
-    }
-    if let Some(rev) = probed.format.metadata().current()
-        && let Some(found) = find_visual(rev.visuals())
-    {
-        return Some(found);
-    }
-    None
+    let outside = probed
+        .metadata
+        .get()
+        .and_then(|metadata| cover(metadata.current()));
+    outside.or_else(|| cover(probed.format.metadata().current()))
 }

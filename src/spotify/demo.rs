@@ -115,6 +115,24 @@ fn added_now(known: &HashMap<String, TrackInfo>, uris: &[String]) -> Result<Vec<
     uris.iter().map(add).collect()
 }
 
+/// Remove these songs from a playlist.
+fn take(songs: &mut Vec<TrackInfo>, mut entries: Vec<(usize, String)>) -> Result<Vec<TrackInfo>> {
+    let is_there = |(at, uri): &(usize, String)| {
+        songs
+            .get(*at)
+            .is_some_and(|song| song.uri.as_ref() == Some(uri))
+    };
+    ensure!(entries.iter().all(is_there), "someone changed the playlist");
+    entries.sort_unstable();
+    let mut taken: Vec<_> = entries
+        .iter()
+        .rev()
+        .map(|(at, _)| songs.remove(*at))
+        .collect();
+    taken.reverse();
+    Ok(taken)
+}
+
 impl Demo {
     pub(super) fn introduce(&self, tracks: &[TrackInfo]) {
         let known = &mut self.state.lock().known;
@@ -256,54 +274,14 @@ impl Demo {
             .find(|(playlist, _)| playlist.id == id)
             .context("playlist not found")?;
         match change {
-            PlaylistChange::Add { uris, position } => {
-                let at = position.unwrap_or(songs.len());
-                ensure!(at <= songs.len(), "playlist position out of range");
-                songs.splice(at..at, added_now(known, &uris)?);
-            }
-            PlaylistChange::Replace { uris } => *songs = added_now(known, &uris)?,
-            PlaylistChange::Remove { entries } => {
-                let mut seen = std::collections::HashSet::new();
-                let mut positions = Vec::with_capacity(entries.len());
-                for (pos, uri) in entries {
-                    ensure!(pos < songs.len(), "playlist position out of range");
-                    ensure!(seen.insert(pos), "duplicate playlist position");
-                    ensure!(
-                        songs[pos].uri.as_deref() == Some(uri.as_str()),
-                        "playlist changed before edit"
-                    );
-                    positions.push(pos);
-                }
-                positions.sort_unstable();
-                for position in positions.into_iter().rev() {
-                    songs.remove(position);
-                }
+            PlaylistChange::Add(uris) => songs.extend(added_now(known, &uris)?),
+            PlaylistChange::Remove(entries) => {
+                take(songs, entries)?;
             }
             PlaylistChange::Move { entries, to } => {
-                let mut seen = std::collections::HashSet::new();
-                let mut positions = Vec::with_capacity(entries.len());
-                for (pos, uri) in entries {
-                    ensure!(pos < songs.len(), "playlist position out of range");
-                    ensure!(seen.insert(pos), "duplicate playlist position");
-                    ensure!(
-                        songs[pos].uri.as_deref() == Some(uri.as_str()),
-                        "playlist changed before edit"
-                    );
-                    positions.push(pos);
-                }
-                ensure!(
-                    to <= songs.len().saturating_sub(positions.len()),
-                    "playlist destination out of range"
-                );
-                positions.sort_unstable();
-                let mut moved = Vec::with_capacity(positions.len());
-                for position in positions.into_iter().rev() {
-                    moved.push(songs.remove(position));
-                }
-                moved.reverse();
+                let moved = take(songs, entries)?;
                 songs.splice(to..to, moved);
             }
-            PlaylistChange::Clear => songs.clear(),
             PlaylistChange::Rename(name) => playlist.name = name,
         }
         Ok(())

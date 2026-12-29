@@ -1,23 +1,19 @@
-//! Cached, rate-limited Spotify catalog fetcher.
+//! Requests to Spotify, which are cached and spread out.
 use super::{
-    Catalog, background, cache,
-    replies::{Change, Key, Reply, is_outdated},
+    Catalog,
+    store::{Change, Key},
 };
 use crate::spotify::{
     ApiError,
-    reads::{List, PAGE_SIZE, PageOf, Read, Resource, SongList},
-    records::Page,
+    reads::{List, PAGE_SIZE, PageOf, Read, Resource},
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// How long to send nothing after Spotify refused a request as one too many.
@@ -26,75 +22,83 @@ const PAUSE: Duration = Duration::from_secs(30);
 const BACKGROUND_INTERVAL: Duration = Duration::from_millis(500);
 /// More items than this are a broken reply, not a library.
 const MAX_ITEMS: usize = 100_000;
+/// Age in seconds at which a reply is refreshed.
+const FRESH_FOR: u64 = 300;
+pub(super) const DAY: u64 = 24 * 60 * 60;
+
+tokio::task_local! {
+    /// Set for work that nobody waits for: how old its replies may be.
+    static BACKGROUND: u64;
+}
+pub(super) fn is_background() -> bool {
+    BACKGROUND.try_with(|_| ()).is_ok()
+}
+/// Do something that lets the user's requests go first.
+pub(crate) async fn in_background<T>(work: impl Future<Output = T>) -> T {
+    BACKGROUND.scope(FRESH_FOR, work).await
+}
+/// Prepare what the user may need. The first visit refreshes it anyway.
+pub(super) async fn in_advance<T>(work: impl Future<Output = T>) -> T {
+    BACKGROUND.scope(DAY, work).await
+}
+fn max_age(resource: &Resource) -> u64 {
+    // The lists of the library show what is new, and they are only a few pages.
+    if resource.is_library() {
+        return FRESH_FOR;
+    }
+    BACKGROUND.try_with(|age| *age).unwrap_or(FRESH_FOR)
+}
 
 /// Spreads requests out and lets those go first that the user waits for.
 pub(super) struct Pace {
-    pub(super) slots: Semaphore,
-    slots_freed: Notify,
+    slots: Semaphore,
+    /// Fewer, so that one slot is left for the user.
+    background: Semaphore,
     /// For GX, which makes many small requests in the background.
     discovery: Semaphore,
-    /// Requests that the user waits for.
-    pub(super) foreground: AtomicUsize,
-    foreground_done: Notify,
-    pub(super) next_background: tokio::sync::Mutex<Instant>,
-    paused_until: parking_lot::Mutex<Option<Instant>>,
+    /// How many requests the user waits for.
+    foreground: watch::Sender<usize>,
+    pub(super) next_background: Mutex<Instant>,
+    paused_until: parking_lot::Mutex<Instant>,
 }
 impl Default for Pace {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(4),
-            slots_freed: Notify::new(),
+            background: Semaphore::new(3),
             discovery: Semaphore::new(8),
-            foreground: AtomicUsize::new(0),
-            foreground_done: Notify::new(),
-            next_background: tokio::sync::Mutex::new(Instant::now()),
-            paused_until: parking_lot::Mutex::new(None),
+            foreground: Default::default(),
+            next_background: Mutex::new(Instant::now()),
+            paused_until: parking_lot::Mutex::new(Instant::now()),
         }
     }
 }
 
-/// Holds one request slot and wakes waiting background work when released.
+/// While this exists, requests in the background wait.
+struct Foreground<'a>(&'a Pace);
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        self.0.foreground.send_modify(|count| *count -= 1);
+    }
+}
 pub(super) struct Permit<'a> {
-    _slot: Option<SemaphorePermit<'a>>,
-    _foreground: Option<ForegroundRequest<'a>>,
-    freed: &'a Notify,
-}
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self._slot.take();
-        self.freed.notify_waiters();
-    }
-}
-
-/// While this exists, background requests wait.
-pub(super) struct ForegroundRequest<'a>(&'a Pace);
-impl Drop for ForegroundRequest<'_> {
-    fn drop(&mut self) {
-        if self.0.foreground.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.foreground_done.notify_waiters();
-        }
-    }
+    _slot: SemaphorePermit<'a>,
+    _background: Option<SemaphorePermit<'a>>,
+    _foreground: Option<Foreground<'a>>,
 }
 
 impl Pace {
-    pub(super) fn foreground(&self) -> ForegroundRequest<'_> {
-        self.foreground.fetch_add(1, Ordering::AcqRel);
-        ForegroundRequest(self)
-    }
-    pub(super) fn is_paused(&self) -> bool {
+    /// How long Spotify wants no requests.
+    pub(super) fn pause_left(&self) -> Duration {
         self.paused_until
             .lock()
-            .is_some_and(|until| until > Instant::now())
+            .saturating_duration_since(Instant::now())
     }
     pub(super) fn pause(&self, time: Duration) {
-        *self.paused_until.lock() = Some(Instant::now() + time);
+        *self.paused_until.lock() = Instant::now() + time;
     }
     fn check(&self) -> Result<()> {
-        let left = self
-            .paused_until
-            .lock()
-            .map(|until| until.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
+        let left = self.pause_left();
         ensure!(
             left.is_zero(),
             "Spotify is limiting requests; try again in {} seconds",
@@ -102,218 +106,137 @@ impl Pace {
         );
         Ok(())
     }
-    fn note<T>(&self, result: &Result<T>) {
-        if let Err(error) = result
+    async fn wait_for_foreground(&self) {
+        let _ = self
+            .foreground
+            .subscribe()
+            .wait_for(|count| *count == 0)
+            .await;
+    }
+
+    pub(super) async fn permit(&self) -> Result<Permit<'_>> {
+        if !is_background() {
+            self.foreground.send_modify(|count| *count += 1);
+            let foreground = Foreground(self);
+            return Ok(Permit {
+                _slot: self.slots.acquire().await?,
+                _background: None,
+                _foreground: Some(foreground),
+            });
+        }
+        // Whoever comes first keeps this lock until it is their turn.
+        let mut next = self.next_background.lock().await;
+        tokio::time::sleep_until((*next).into()).await;
+        self.wait_for_foreground().await;
+        let background = self.background.acquire().await?;
+        let slot = self.slots.acquire().await?;
+        *next = Instant::now() + BACKGROUND_INTERVAL;
+        Ok(Permit {
+            _slot: slot,
+            _background: Some(background),
+            _foreground: None,
+        })
+    }
+
+    async fn send<T>(
+        &self,
+        timeout: Duration,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.check()?;
+        let result = tokio::time::timeout(timeout, request).await;
+        let result = result.context("Spotify did not answer in time")?;
+        if let Err(error) = &result
             && let Some(ApiError::Limited) = error.downcast_ref()
         {
             self.pause(PAUSE);
         }
-    }
-
-    async fn wait_for_foreground(&self) {
-        while self.foreground.load(Ordering::Acquire) > 0 {
-            let notified = self.foreground_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.foreground.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    pub(super) async fn permit(&self) -> Result<Permit<'_>> {
-        if background::is_background() {
-            // Dropping the pacing future also releases its place in the FIFO.
-            tokio::select! {
-                biased;
-                () = cache::promoted() => {}
-                permit = self.background_permit() => return permit,
-            }
-        }
-        let foreground = self.foreground();
-        Ok(Permit {
-            _slot: Some(self.slots.acquire().await?),
-            _foreground: Some(foreground),
-            freed: &self.slots_freed,
-        })
-    }
-
-    async fn background_permit(&self) -> Result<Permit<'_>> {
-        // Tokio's mutex queues waiters FIFO. Keep our place until the next
-        // interval instead of making GX and the warmer race every 500 ms.
-        // Foreground callers bypass this queue, and no slot is held asleep.
-        let mut next = self.next_background.lock().await;
-        loop {
-            ensure!(
-                background::has_budget(),
-                "nothing more is loaded in advance for now"
-            );
-            if let Some(delay) = next.checked_duration_since(Instant::now()) {
-                tokio::time::sleep(delay).await;
-            }
-            self.wait_for_foreground().await;
-            let freed = self.slots_freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if self.foreground.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            // Acquire 2 permits and release 1 immediately so 1 slot always stays
-            // free for the user without queueing foreground work behind us.
-            let Ok(mut pair) = self.slots.try_acquire_many(2) else {
-                freed.await;
-                continue;
-            };
-            let slot = pair.split(1).expect("acquired two permits");
-            drop(pair);
-            *next = Instant::now() + BACKGROUND_INTERVAL;
-            background::spend_request();
-            return Ok(Permit {
-                _slot: Some(slot),
-                _foreground: None,
-                freed: &self.slots_freed,
-            });
-        }
-    }
-
-    /// Make a request for GX when nobody waits for another one.
-    pub(super) async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        self.check()?;
-        let _permit = self.discovery.acquire().await?;
-        loop {
-            self.wait_for_foreground().await;
-            let freed = self.slots_freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if self.foreground.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            if self.slots.available_permits() >= 2 {
-                break;
-            }
-            freed.await;
-        }
-        self.check()?;
-        let result = tokio::time::timeout(Duration::from_secs(20), request)
-            .await
-            .context("Spotify did not answer in time")?;
-        self.note(&result);
         result
     }
 }
 
 impl Catalog {
+    /// Make a request for GX when nobody waits for another one.
+    pub async fn discover<T, F>(
+        &self,
+        request: impl FnOnce(Arc<crate::spotify::Client>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.pace.check()?;
+        let _permit = self.pace.discovery.acquire().await?;
+        self.pace.wait_for_foreground().await;
+        let request = async { request(self.account.client().await?).await };
+        self.pace.send(Duration::from_secs(20), request).await
+    }
+
     /// The reply to a request. An old one is returned at once and refreshed in
     /// the background.
     pub async fn read<R: Read>(self: &Arc<Self>, read: &R) -> Result<R::Reply> {
-        let key = self.key(read);
-        if let Some(reply) = self.replies.get(&key).await
-            && let Ok(value) = reply.value()
-        {
-            background::used_reply(reply.age());
-            if !is_outdated(&reply, &read.resource()) {
-                return Ok(value);
-            }
-            if background::is_background() {
-                // Refreshing in tasks of their own would send a whole library's
-                // requests at once.
-                return Ok(self.refresh(read, &key).await.unwrap_or(value));
-            }
-            let catalog = Arc::clone(self);
-            let read = read.clone();
-            tokio::spawn(background::run_unbounded(async move {
-                catalog.refresh(&read, &key).await;
+        let key = Key::new(read, &self.settings.lock().rules);
+        let Some((reply, age)) = self.store.get::<R>(&key) else {
+            return Box::pin(self.fetch(read, &key)).await;
+        };
+        if age <= max_age(&read.resource()) {
+            return Ok(reply);
+        }
+        if is_background() {
+            let refreshed = Box::pin(self.fetch(read, &key)).await;
+            return refreshed.or_else(|error| {
+                log::debug!("refreshing the catalog: {error:#}");
+                Ok(reply)
+            });
+        }
+        if self.refreshing.lock().insert(key.text.clone()) {
+            let (catalog, read) = (Arc::clone(self), read.clone());
+            tokio::spawn(in_background(async move {
+                if let Err(error) = catalog.fetch(&read, &key).await {
+                    log::debug!("refreshing the catalog: {error:#}");
+                }
+                catalog.refreshing.lock().remove(&key.text);
             }));
-            return Ok(value);
         }
-        let gate = self.requests.get(&key).await;
-        gate.run(async {
-            let _guard = gate.access.lock().await;
-            if let Some(reply) = self.replies.in_memory(&key).await {
-                return reply.value();
-            }
-            // Keep the network future off the stack of nested catalog views.
-            Box::pin(self.fetch(read, &key)).await
-        })
-        .await
+        Ok(reply)
     }
-    fn key(&self, read: &impl Read) -> Key {
-        self.replies.key(read, &self.settings.lock().rules)
-    }
-    /// Request an outdated reply again, unless that already happens.
-    async fn refresh<R: Read>(self: &Arc<Self>, read: &R, key: &Key) -> Option<R::Reply> {
-        let gate = self.requests.get(key).await;
-        let _guard = gate.access.try_lock().ok()?;
-        if let Some(reply) = self.replies.in_memory(key).await
-            && !is_outdated(&reply, &read.resource())
-        {
-            return reply.value().ok();
-        }
-        match gate.run(Box::pin(self.fetch(read, key))).await {
-            Ok(value) => Some(value),
-            Err(error) => {
-                log::debug!("refreshing the catalog: {error}");
-                None
-            }
-        }
-    }
-    async fn fetch<R: Read>(self: &Arc<Self>, read: &R, key: &Key) -> Result<R::Reply> {
-        let generation = self.replies.generation();
+
+    async fn fetch<R: Read>(&self, read: &R, key: &Key) -> Result<R::Reply> {
         self.pace.check()?;
+        // Whoever waits at the gate already has a slot, so that nobody waits for
+        // someone who is still held back.
         let _permit = self.pace.permit().await?;
-        // Another request may have reached the limit in the meantime.
-        self.pace.check()?;
-        let rules = self.settings.lock().rules.clone();
-        let result = tokio::time::timeout(TIMEOUT, self.account.read(read, &rules))
-            .await
-            .context("Spotify did not answer in time")?;
-        self.pace.note(&result);
-        let value = result?;
-        if !background::is_background() {
-            self.clear_notice();
-        }
-        self.keep_reply(generation, key, read, &value).await;
-        Ok(value)
-    }
-    pub(super) async fn keep_reply<R: Read>(
-        &self,
-        generation: u64,
-        key: &Key,
-        read: &R,
-        value: &R::Reply,
-    ) {
-        let reply = match Reply::new(value) {
-            Ok(reply) => Arc::new(reply),
-            Err(error) => {
-                log::debug!("could not cache a Spotify reply: {error}");
-                return;
-            }
-        };
-        let Some(change) = self.replies.insert(generation, key, reply).await else {
-            return;
-        };
+        let gate = self.gate(&key.text);
+        let _guard = gate.lock().await;
         let resource = read.resource();
-        let shown = matches!(
-            resource,
-            Resource::Songs(SongList::Liked)
-                | Resource::SavedAlbums
-                | Resource::FollowedArtists
-                | Resource::Playlists
-        );
-        if change == Change::Different || change == Change::New && shown {
-            self.content_changed();
+        if let Some((reply, age)) = self.store.get::<R>(key)
+            && age <= max_age(&resource)
+        {
+            return Ok(reply);
         }
-        if resource.is_library() {
-            self.views.tags.clear().await;
+        let generation = self.store.generation();
+        let rules = self.settings.lock().rules.clone();
+        let request = self.account.read(read, &rules);
+        let reply = self.pace.send(TIMEOUT, request).await?;
+        let change = self.store.insert(generation, key, &reply);
+        let background = is_background();
+        if !background {
+            *self.notice.lock() = None;
         }
-        // Whoever waits for a first reply builds its view next.
-        if change != Change::New {
-            self.views.forget(&resource).await;
+        let new = background && change == Change::New && resource.is_library();
+        if new || change == Change::Different {
+            self.changes.send_modify(|count| *count += 1);
         }
+        Ok(reply)
     }
-    pub(super) fn content_changed(&self) {
-        self.content_revision.fetch_add(1, Ordering::Relaxed);
+    fn gate(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.gates.lock();
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(key).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::default();
+        gates.insert(key.to_owned(), Arc::downgrade(&gate));
+        gate
     }
 
     /// All items of a list.
@@ -322,14 +245,18 @@ impl Catalog {
             let list = list.clone();
             async move { self.read(&PageOf { list, offset }).await }
         };
-        let Page { items, total } = page(0).await?;
-        ensure!(total <= MAX_ITEMS, "Spotify's list is too long for rspc");
-        let rest: Vec<Page<_>> = stream::iter((PAGE_SIZE..total).step_by(PAGE_SIZE))
+        let first = page(0).await?;
+        ensure!(
+            first.total <= MAX_ITEMS,
+            "Spotify's list is too long for rspc"
+        );
+        let rest: Vec<_> = stream::iter((PAGE_SIZE..first.total).step_by(PAGE_SIZE))
             .map(page)
             .buffered(4)
             .try_collect()
             .await?;
-        let rest = rest.into_iter().flat_map(|page| page.items);
-        Ok(items.into_iter().chain(rest).collect())
+        let mut items = first.items;
+        items.extend(rest.into_iter().flat_map(|page| page.items));
+        Ok(items)
     }
 }

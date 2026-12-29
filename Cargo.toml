@@ -41,7 +41,6 @@ opus-decoder = "0.1"
 cpal = "0.15"
 parking_lot = "0.12.5"
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
-sha2 = "0.10"
 base64 = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 bytes = "1"
@@ -64,6 +63,7 @@ shell-words = "1.1"
 protobuf-codegen = "3.7"
 
 [dev-dependencies]
+tokio = { version = "1.52", features = ["test-util"] }
 tempfile = "3"
 vt100 = "0.16.2"
 

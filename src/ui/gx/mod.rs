@@ -297,8 +297,10 @@ impl View for Gx {
     }
 
     fn poll(&mut self, ctx: &mut Ctx) {
-        if let Some(Ok(map)) = Pending::take(&mut self.new_map) {
-            self.map.load(map);
+        match Pending::take(&mut self.new_map) {
+            Some(Ok(map)) => self.map.load(map),
+            Some(Err(error)) => ctx.warn(format!("{error:#}")),
+            None => {}
         }
         match Pending::take(&mut self.new_session) {
             Some(Ok(session)) => self.receive(session, ctx),

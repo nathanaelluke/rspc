@@ -49,7 +49,6 @@ pub struct LocalPlayback {
     http: reqwest::Client,
     active: parking_lot::Mutex<Option<ActiveStream>>,
     fading: parking_lot::Mutex<Option<ActiveStream>>,
-    format: Arc<parking_lot::Mutex<String>>,
 }
 
 impl LocalPlayback {
@@ -60,12 +59,7 @@ impl LocalPlayback {
             http: stream::build_http_client(),
             active: parking_lot::Mutex::new(None),
             fading: parking_lot::Mutex::new(None),
-            format: Arc::new(parking_lot::Mutex::default()),
         }
-    }
-
-    pub fn format(&self) -> String {
-        self.format.lock().clone()
     }
 
     /// Stop active and fading local decoders immediately.
@@ -76,7 +70,6 @@ impl LocalPlayback {
         if let Some(fading) = self.fading.lock().take() {
             fading.stop();
         }
-        self.format.lock().clear();
         self.mixer.wake_writers();
     }
 
@@ -127,16 +120,6 @@ impl LocalPlayback {
         } else {
             self.stop();
         }
-        match &prepared.input {
-            DecodeInput::Opened(opened) => {
-                if let Some(ref line) = opened.format_line {
-                    *self.format.lock() = line.clone();
-                } else {
-                    self.format.lock().clear();
-                }
-            }
-            DecodeInput::Url(_) => self.format.lock().clear(),
-        }
         let initial = prepared.input;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -145,7 +128,6 @@ impl LocalPlayback {
         let network_abort = Arc::new(parking_lot::Mutex::new(None));
         let mixer = Arc::clone(&self.mixer);
         let tx = self.tx.clone();
-        let format_slot = Arc::clone(&self.format);
         let runtime = tokio::runtime::Handle::current();
         let abort_slot = Arc::clone(&network_abort);
         let http = self.http.clone();
@@ -170,11 +152,6 @@ impl LocalPlayback {
                                     return;
                                 }
                                 *abort_slot.lock() = Some(abort);
-                                if !fading_flag.load(Ordering::Acquire)
-                                    && let Some(ref line) = opened.format_line
-                                {
-                                    *format_slot.lock() = line.clone();
-                                }
                                 opened
                             }
                             Err(error) => {

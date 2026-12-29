@@ -1,5 +1,4 @@
-//! Audio output drivers (`cpal` with native sample rate & auto-recovery, headless `null`)
-//! and output device enumeration.
+//! Playing through `cpal`, or into nothing for tests and the demo.
 use super::{CHANNELS, SharedMixer};
 use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -10,62 +9,6 @@ use std::{
     },
     time::Duration,
 };
-
-/// Descriptor for an available audio output exposed via MPD's `outputs` command.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutputDevice {
-    pub id: u32,
-    pub name: String,
-    pub enabled: bool,
-    pub plugin: &'static str,
-}
-
-/// Enumerate audio output devices for `outputs` / `enableoutput` / `toggleoutput`.
-/// In null/test mode, exposes a single virtual output without probing host audio.
-pub fn enumerate_outputs(active_device: Option<&str>, force_null: bool) -> Vec<OutputDevice> {
-    let use_null = force_null
-        || cfg!(test)
-        || std::env::var("RSPC_AUDIO_BACKEND")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("null") || v.eq_ignore_ascii_case("none"));
-    if use_null {
-        return vec![OutputDevice {
-            id: 0,
-            name: "rspc audio".into(),
-            enabled: true,
-            plugin: "in-process",
-        }];
-    }
-    let mut names = Vec::new();
-    if let Ok(devices) = cpal::default_host().output_devices() {
-        for dev in devices {
-            if let Ok(name) = dev.name()
-                && !name.is_empty()
-                && !names.contains(&name)
-            {
-                names.push(name);
-            }
-        }
-    }
-    names.sort();
-    let mut out = Vec::with_capacity(names.len() + 1);
-    let matched_named = active_device.is_some_and(|want| names.iter().any(|n| n == want));
-    out.push(OutputDevice {
-        id: 0,
-        name: "System Default".into(),
-        enabled: !matched_named,
-        plugin: "cpal",
-    });
-    for (idx, name) in names.into_iter().enumerate() {
-        let enabled = active_device.is_some_and(|want| want == name);
-        out.push(OutputDevice {
-            id: (idx + 1) as u32,
-            name,
-            enabled,
-            plugin: "cpal",
-        });
-    }
-    out
-}
 
 /// Real-time headless drain loop for tests and `RSPC_AUDIO_BACKEND=null`.
 pub(super) fn null_driver(mixer: Arc<SharedMixer>) {

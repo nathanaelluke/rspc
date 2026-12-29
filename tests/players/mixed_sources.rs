@@ -64,7 +64,7 @@ fn files_added_by_path_play_in_process() -> Result<()> {
         .collect();
     assert_eq!(files, ["mpd:long.wav", uri.as_str(), uri.as_str()]);
     for (index, song) in queue.iter().enumerate() {
-        assert_eq!(song["Time"], 30, "{song}");
+        assert_eq!(song["duration"], 30.0, "{song}");
         h.raw(&format!("play {index}"))?;
         wait(|| {
             let state = h.status()?;
@@ -80,11 +80,6 @@ fn config_chooses_mpd_server_and_music_directory() -> Result<()> {
     let mut h = Harness::mixed()?;
     h.stop()?;
     h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
-    fs::create_dir_all(h.path("config/rmpc"))?;
-    fs::write(
-        h.path("config/rmpc/config.ron"),
-        r#"(address: "/other.sock", password: Some("fixture"))"#,
-    )?;
     let config = h.path("config/rspc/config.ron");
     let socket = h.path("mpd.sock");
     let music = h.path("music");
@@ -100,23 +95,7 @@ fn config_chooses_mpd_server_and_music_directory() -> Result<()> {
 }
 
 #[test]
-fn the_mpd_address_of_rmpc_is_the_default() -> Result<()> {
-    let mut h = Harness::mixed()?;
-    h.stop()?;
-    h.env.remove(std::ffi::OsStr::new("RSPC_MPD_ADDRESS"));
-    fs::create_dir_all(h.path("config/rmpc"))?;
-    let socket = h.path("mpd.sock");
-    fs::write(
-        h.path("config/rmpc/config.ron"),
-        format!("(address: {socket:?})"),
-    )?;
-    h.start()?;
-    assert!(h.raw("lsinfo \"Local Files\"")?.contains("mpd:long.wav"));
-    Ok(())
-}
-
-#[test]
-fn playback_and_selection_info_never_mutate_default_mpd_partition() -> Result<()> {
+fn playback_and_browsing_never_touch_default_mpd_partition() -> Result<()> {
     let h = Harness::mixed()?;
     let before_queue = h.mpd("playlistinfo", "default")?;
     let before_outputs = h.mpd("outputs", "default")?;
@@ -125,13 +104,16 @@ fn playback_and_selection_info_never_mutate_default_mpd_partition() -> Result<()
 
     h.raw("playid 4")?;
     wait(|| Ok(state_is(&h.status()?, "play")))?;
-    let info = h.selection_info("path", "Local Files")?;
-    assert!(!info.is_empty());
+    assert_eq!(
+        h.raw("listallinfo \"Local Files\"")?
+            .matches("file: ")
+            .count(),
+        3
+    );
 
     assert_eq!(h.mpd("playlistinfo", "default")?, before_queue);
     assert_eq!(h.mpd("outputs", "default")?, before_outputs);
     assert_eq!(h.mpd("listpartitions", "default")?, before_partitions);
-    assert!(!h.path("state/rspc/mpd-output-lease.json").exists());
     let doctor = h.doctor()?;
     assert!(doctor.contains("audio_backend: null\n"), "{doctor}");
     assert!(doctor.contains("mpd_connected: 1\n"), "{doctor}");
@@ -139,16 +121,20 @@ fn playback_and_selection_info_never_mutate_default_mpd_partition() -> Result<()
 }
 
 #[test]
-fn seeking_a_local_track_selects_it_and_restarts_it_after_stop() -> Result<()> {
+fn a_local_track_can_seek_and_restart_after_a_stop() -> Result<()> {
     let h = Harness::mixed()?;
-    h.raw("seekid 4 5")?;
+    h.raw("playid 4")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    h.raw("seekcur 5")?;
     wait(|| {
         let state = h.status()?;
         Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 4.5)
     })?;
     h.raw("stop")?;
     wait(|| Ok(state_is(&h.status()?, "stop")))?;
-    h.raw("seekid 4 8")?;
+    h.raw("play")?;
+    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    h.raw("seekcur 8")?;
     wait(|| {
         let state = h.status()?;
         Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 7.5)
@@ -178,7 +164,7 @@ fn local_browsing_search_and_queue_edits_need_no_spotify_login() -> Result<()> {
     let ls = h.raw("lsinfo \"Local Files\"")?;
     assert!(ls.contains("mpd:long.wav"));
     assert!(ls.contains("mpd:short.wav"));
-    let found = h.raw("search any \"long\"")?;
+    let found = h.raw("search \"(any contains 'long')\"")?;
     assert!(found.contains("mpd:long.wav"));
     h.raw("clear")?;
     h.raw("add \"mpd:short.wav\"")?;
@@ -313,7 +299,7 @@ fn audio_url_streams_in_process_in_the_same_queue() -> Result<()> {
 fn mpd_database_changes_notify_unified_browser() -> Result<()> {
     let h = Harness::mixed()?;
     let mut watcher = Protocol::connect(&h.socket)?;
-    watcher.send("idle database update")?;
+    watcher.send("idle database")?;
     support::wav(&h.path("music/added.wav"), 0.5)?;
     h.mpd("update", "default")?;
     let reply = watcher.response()?;

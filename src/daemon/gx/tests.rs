@@ -25,9 +25,11 @@ impl Fixture {
         }
     }
     async fn send(&self, args: &[&str]) -> String {
-        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        let reply = protocol::execute(&self.engine, &args).await.unwrap();
-        String::from_utf8(reply).unwrap()
+        String::from_utf8(self.try_send(args).await.unwrap()).unwrap()
+    }
+    async fn try_send(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let words = args.iter().map(|arg| format!("\"{arg}\""));
+        protocol::execute(&self.engine, &words.collect::<Vec<_>>().join(" ")).await
     }
     async fn until(&self, what: &str, check: impl AsyncFn(&Self) -> bool) {
         // Machines that build releases can be slow.
@@ -223,8 +225,7 @@ async fn add_queues_the_requested_number_of_songs() {
     let songs: HashSet<_> = f.planned().into_iter().map(|song| song.pick.uri).collect();
     assert_eq!(songs.len(), 15);
     for count in ["0", "501", "many"] {
-        let args = ["rspc_gx_add".to_owned(), count.into()];
-        assert!(protocol::execute(&f.engine, &args).await.is_err());
+        assert!(f.try_send(&["rspc_gx_add", count]).await.is_err());
     }
 }
 
@@ -338,8 +339,7 @@ async fn playing_a_region_replaces_the_current_song() {
     );
     // Nothing happens if there is no such place.
     for (view, region) in [("genre", "no such region"), ("no such view", "")] {
-        let args = ["rspc_gx_play".to_owned(), view.into(), region.into()];
-        assert!(protocol::execute(&f.engine, &args).await.is_err());
+        assert!(f.try_send(&["rspc_gx_play", view, region]).await.is_err());
     }
     assert_eq!(f.current().await, Some(last));
     // Other views have other regions.
@@ -470,8 +470,8 @@ async fn endless_mode_continues_after_the_queued_songs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_songs_play_before_endless_ones() {
     let f = Fixture::started().await;
-    let own = f.send(&["addid", "spotify:track:demo2"]).await;
-    let own: u32 = own.trim().strip_prefix("Id: ").unwrap().parse().unwrap();
+    f.send(&["add", "spotify:track:demo2"]).await;
+    let own = f.queue().await.iter().map(|(id, _)| *id).max().unwrap();
     f.until("own song moves up", async |f: &Fixture| {
         let queue = f.queue().await;
         let current = f.current().await;
@@ -541,8 +541,7 @@ async fn new_filters_replace_upcoming_endless_songs() {
             .contains("90s")
     );
     assert_eq!(snapshot["inputs"]["sound"], "jazz");
-    let wrong = ["rspc_gx_set".to_owned(), "volume".into(), "1".into()];
-    assert!(protocol::execute(&f.engine, &wrong).await.is_err());
+    assert!(f.try_send(&["rspc_gx_set", "volume", "1"]).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

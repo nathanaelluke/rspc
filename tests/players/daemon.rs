@@ -179,11 +179,7 @@ fn queue_controls_browsers_and_command_lists() -> Result<()> {
             .contains("Morning Light")
     );
     assert!(h.raw("listplaylists")?.contains("Demo Mix"));
-    assert!(
-        h.raw("listplaylistinfo \"Demo Mix\" 0:1")?
-            .contains("Morning Light")
-    );
-    assert!(h.raw("lsinfo")?.contains("directory: Liked Songs"));
+    assert!(h.raw("lsinfo \"\"")?.contains("directory: Liked Songs"));
     h.raw("command_list_ok_begin\nrepeat 1\nrandom 1\ncommand_list_end")?;
     let status = h.status()?;
     assert_eq!(status["repeat"], 1);
@@ -194,7 +190,6 @@ fn queue_controls_browsers_and_command_lists() -> Result<()> {
 #[test]
 fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
     let h = Harness::demo()?;
-    assert!(h.raw("commands")?.contains("command: rspc_artist_albums"));
     let reply = h.raw("rspc_artist_albums \"The Example Ensemble\" 0")?;
     let page: Value = serde_json::from_str(reply.trim().strip_prefix("album_page: ").unwrap())?;
     assert!(page["next"].is_null());
@@ -610,18 +605,17 @@ fn selection_info_on_every_library_page() -> Result<()> {
         assert!(contains(&output, title));
         assert!(!contains(&output, b"timed out"));
     }
-    for (kind, value, field) in [
-        ("path", "Playlists", "Playlists"),
-        ("path", "Albums", "Albums"),
-        ("path", "People", "People"),
+    for (path, field) in [
+        ("Playlists", "Playlists"),
+        ("Albums", "Albums"),
+        ("People", "People"),
         (
-            "path",
             "People/profile/demo-user/Example Curator",
             "Public playlists",
         ),
-        ("artist", "The Example Ensemble", "Releases"),
+        ("Artists/The Example Ensemble", "Releases"),
     ] {
-        let info = h.selection_info(kind, value)?;
+        let info = h.selection_info(path)?;
         assert!(info.iter().any(|(key, value)| key == field && value == "1"));
     }
     for path in ["Liked Songs", "Albums", "Playlists", "People"] {
@@ -720,58 +714,21 @@ fn saved_playlist_edits_preserve_queue() -> Result<()> {
     let queue = h.queue()?;
     h.cli(&["save", "Editable Copy"])?;
     for command in [
-        "playlistadd \"Editable Copy\" \"spotify:track:demo1\" 1",
+        "playlistadd \"Editable Copy\" \"spotify:track:demo1\"",
         "playlistdelete \"Editable Copy\" 0",
         "playlistmove \"Editable Copy\" 0 2",
     ] {
         h.raw(command)?;
     }
     let songs = h.raw("listplaylistinfo \"Editable Copy\"")?;
-    assert!(songs.find("Title: Second Window") < songs.find("Title: Morning Light"));
-    h.raw("playlistmove \"Editable Copy\" 0:2 1")?;
-    let songs = h.raw("listplaylistinfo \"Editable Copy\"")?;
+    assert!(songs.find("Title: After Hours") < songs.find("Title: Morning Light"));
     assert!(songs.find("Title: Morning Light") < songs.find("Title: Second Window"));
     h.raw("rename \"Editable Copy\" \"Renamed Copy\"")?;
-    h.raw("playlistclear \"Renamed Copy\"")?;
+    h.raw("playlistdelete \"Renamed Copy\" 0:")?;
     assert!(h.raw("listplaylistinfo \"Renamed Copy\"")?.is_empty());
     h.raw("rm \"Renamed Copy\"")?;
     assert!(!h.raw("listplaylists")?.contains("Renamed Copy"));
     assert_eq!(h.queue()?, queue);
-    Ok(())
-}
-
-#[test]
-fn reloading_crossfade_replaces_a_command_and_notifies_clients() -> Result<()> {
-    let mut h = Harness::isolated(true)?;
-    let config = h.path("crossfade.ron");
-    h.extra
-        .extend(["--config".into(), config.clone().into_os_string()]);
-    let write = |revision, text: &str| -> Result<()> {
-        let temp = config.with_extension("new");
-        fs::write(&temp, text)?;
-        fs::File::open(&temp)?
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(revision))?;
-        fs::rename(temp, &config)?;
-        Ok(())
-    };
-    write(1, "(spotify:(crossfade:6))")?;
-    h.start()?;
-    let has =
-        |seconds| -> Result<bool> { Ok(h.raw("status")?.contains(&format!("xfade: {seconds}\n"))) };
-    assert!(has(6)?);
-    h.raw("crossfade 3")?;
-    assert!(has(3)?);
-    write(2, "(spotify:(")?;
-    thread::sleep(Duration::from_millis(250));
-    assert!(has(3)?);
-    let mut client = Protocol::connect(&h.socket)?;
-    client.send("idle options")?;
-    write(3, "(spotify:(crossfade:8))")?;
-    assert_eq!(client.response()?, "changed: options\n");
-    assert!(has(8)?);
-    // Going back to 6 must not revive the previous command.
-    write(4, "(spotify:(crossfade:6))")?;
-    wait(|| has(6))?;
     Ok(())
 }
 

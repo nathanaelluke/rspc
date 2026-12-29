@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result};
 use librespot_core::session::Session;
 use local::LocalPlayback;
-use sink::{OutputDevice, SharedMixer};
+use sink::SharedMixer;
 use soloist::SoloistPlayback;
 use spotify::SpotifyPlayback;
 use std::{
@@ -31,7 +31,7 @@ pub fn probe_local_track(path: &Path) -> Option<TrackInfo> {
     local::probe_metadata(path)
 }
 
-pub fn read_local_artwork(path: &Path) -> Option<(String, Vec<u8>)> {
+pub fn read_local_artwork(path: &Path) -> Option<Vec<u8>> {
     local::read_embedded_artwork(path)
 }
 
@@ -198,18 +198,6 @@ impl AudioEngine {
         false
     }
 
-    pub fn format(&self) -> String {
-        match *self.active_backend.lock() {
-            Some(Backend::Mpd) => self
-                .output
-                .get()
-                .map(|o| o.local.format())
-                .unwrap_or_default(),
-            Some(Backend::Spotify) => "audio: 44100:f:2\n".into(),
-            None => String::new(),
-        }
-    }
-
     // Take the handles out of their slots before joining the player threads.
     fn stop_fading_spotify(&self) {
         let old = self.fading_spotify.lock().take();
@@ -259,51 +247,6 @@ impl AudioEngine {
             }
             *self.active_backend.lock() = None;
         }
-    }
-
-    pub async fn outputs(&self) -> Vec<OutputDevice> {
-        let active = self.audio_device.lock().clone();
-        let force_null = self.force_null;
-        if force_null {
-            return sink::enumerate_outputs(active.as_deref(), true);
-        }
-        tokio::task::spawn_blocking(move || sink::enumerate_outputs(active.as_deref(), false))
-            .await
-            .unwrap_or_else(|_| sink::enumerate_outputs(None, true))
-    }
-
-    /// Switch the active audio output by MPD output ID.
-    /// Returns `None` if `id` does not match any enumerated output.
-    pub async fn select_output(&self, id: u32, enable: Option<bool>) -> Option<Option<String>> {
-        let outputs = self.outputs().await;
-        let target = outputs.into_iter().find(|o| o.id == id)?;
-        let next_device = match enable {
-            Some(false) => {
-                if target.enabled && target.id != 0 {
-                    None
-                } else {
-                    self.audio_device.lock().clone()
-                }
-            }
-            Some(true) => (target.id != 0).then_some(target.name),
-            None => {
-                if target.enabled && target.id != 0 {
-                    None
-                } else {
-                    (target.id != 0).then_some(target.name)
-                }
-            }
-        };
-        {
-            let mut dev = self.audio_device.lock();
-            if *dev != next_device {
-                *dev = next_device.clone();
-                if let Some(output) = self.output.get() {
-                    output.mixer.set_output_device(next_device.clone());
-                }
-            }
-        }
-        Some(next_device)
     }
 
     pub async fn play_local(

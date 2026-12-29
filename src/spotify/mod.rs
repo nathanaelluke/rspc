@@ -26,21 +26,13 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
 pub enum PlaylistChange {
-    Add {
-        uris: Vec<String>,
-        position: Option<usize>,
-    },
-    Replace {
-        uris: Vec<String>,
-    },
-    Remove {
-        entries: Vec<(usize, String)>,
-    },
+    Add(Vec<String>),
+    /// By position, with the URI that is expected there.
+    Remove(Vec<(usize, String)>),
     Move {
         entries: Vec<(usize, String)>,
         to: usize,
     },
-    Clear,
     Rename(String),
 }
 pub fn http() -> &'static reqwest::Client {

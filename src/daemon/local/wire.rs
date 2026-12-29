@@ -1,337 +1,171 @@
-//! Async MPD client transport and response parser.
-use super::{DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, MAX_RESPONSE_BYTES, Settings, quote};
-use crate::model::TrackInfo;
+//! A connection to MPD.
+use super::quote;
+use crate::{config::MpdSettings, fields, model::TrackInfo};
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
+    net::{TcpStream, UnixStream},
+};
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-pub(super) struct Wire {
-    pub(super) stream: BufStream<Box<dyn Io>>,
-    pub(super) synchronized: bool,
-    pub(super) binary_limit: Option<usize>,
-}
-#[derive(Debug)]
-pub(super) struct CommandFailure {
-    pub(super) raw: String,
-}
-impl CommandFailure {
-    /// A single config request can also fail while opening the connection
-    /// (for example, an ACK for the password command).
-    pub(super) fn config_unavailable(&self) -> bool {
-        let mut fields = self.raw.split_whitespace();
-        matches!(
-            (fields.next(), fields.next(), fields.next()),
-            (
-                Some("ACK"),
-                Some("[4@0]" | "[5@0]"),
-                Some("{config}" | "{}")
-            )
-        )
-    }
 
-    pub(super) fn parse(line: &str) -> Self {
-        Self {
-            raw: line.trim().to_owned(),
-        }
+pub(super) struct Wire(BufStream<Box<dyn Io>>);
+
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    pub binary: Vec<u8>,
+}
+impl Reply {
+    pub fn field(&self, name: &str) -> Option<&str> {
+        fields::parse(&self.text).find_map(|(key, value)| (key == name).then_some(value))
     }
 }
-impl std::fmt::Display for CommandFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "MPD: {}", self.raw)
+
+/// MPD's answer to a command that it cannot run. The connection still works.
+#[derive(Debug)]
+pub(super) struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "MPD: {}", self.0)
     }
 }
-impl std::error::Error for CommandFailure {}
-pub(super) fn disconnected(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<tokio::time::error::Elapsed>()
-            || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::HostUnreachable
-                        | std::io::ErrorKind::NetworkUnreachable
-                        | std::io::ErrorKind::TimedOut
-                )
-            })
-    })
-}
+impl std::error::Error for Refused {}
+
 impl Wire {
-    pub(super) fn new(stream: Box<dyn Io>) -> Self {
-        Self {
-            stream: BufStream::new(stream),
-            synchronized: true,
-            binary_limit: Some(DEFAULT_BINARY_LIMIT),
-        }
-    }
-    pub(super) async fn open(settings: &Settings) -> Result<Self> {
-        let address = &settings.address;
-        ensure!(!address.is_empty(), "no MPD server is configured");
+    pub(super) async fn open(settings: &MpdSettings) -> Result<Self> {
+        let address = settings
+            .address
+            .as_deref()
+            .context("no MPD server is configured")?;
         let connect = async {
             let stream: Box<dyn Io> = if address.starts_with('/') {
                 Box::new(UnixStream::connect(address).await?)
             } else {
                 Box::new(TcpStream::connect(address).await?)
             };
-            Ok::<_, std::io::Error>(stream)
+            let mut wire = Self(BufStream::new(stream));
+            let mut hello = String::new();
+            (&mut wire.0).take(1024).read_line(&mut hello).await?;
+            ensure!(
+                hello.starts_with("OK MPD "),
+                "the server at mpd.address is not MPD"
+            );
+            Ok(wire)
         };
-        let stream = tokio::time::timeout(Duration::from_secs(2), connect)
-            .await
-            .context("MPD does not answer")??;
-        let mut wire = Self::new(stream);
-        let mut hello = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            (&mut wire.stream).take(1024).read_line(&mut hello),
-        )
-        .await??;
-        ensure!(
-            hello.starts_with("OK MPD ") && hello.ends_with('\n'),
-            "the server at mpd.address is not MPD"
-        );
+        let wire = tokio::time::timeout(Duration::from_secs(2), connect).await;
+        let mut wire = wire.context("MPD does not answer")??;
         if let Some(password) = &settings.password {
-            wire.command(&format!("password {}", quote(password)?))
+            let command = format!("password {}", quote(password)?);
+            wire.run(&[&command])
                 .await
                 .context("MPD refused the password")?;
         }
         Ok(wire)
     }
-    pub(super) async fn command(&mut self, command: &str) -> Result<Vec<u8>> {
-        self.send_lines(std::slice::from_ref(&command)).await
+
+    pub(super) async fn run(&mut self, lines: &[&str]) -> Result<Reply> {
+        let run = async {
+            self.send(lines).await?;
+            self.receive().await
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(12), run).await;
+        reply.context("MPD does not answer")?
     }
-    pub(super) async fn command_list(&mut self, commands: &[String]) -> Result<Vec<u8>> {
-        let mut lines = Vec::with_capacity(commands.len() + 2);
-        lines.push("command_list_begin");
-        lines.extend(commands.iter().map(String::as_str));
-        lines.push("command_list_end");
-        self.send_lines(&lines).await
-    }
-    async fn send_lines(&mut self, lines: &[&str]) -> Result<Vec<u8>> {
+    pub(super) async fn send(&mut self, lines: &[&str]) -> Result<()> {
         for line in lines {
-            ensure!(!line.contains(['\n', '\r', '\0']), "invalid MPD command");
+            self.0.write_all(line.as_bytes()).await?;
+            self.0.write_all(b"\n").await?;
         }
-        if !self.synchronized {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "the connection to MPD is broken",
-            )
-            .into());
-        }
-        self.synchronized = false;
-        let result = tokio::time::timeout(Duration::from_secs(12), async {
-            for line in lines {
-                self.stream.write_all(line.as_bytes()).await?;
-                self.stream.write_all(b"\n").await?;
-            }
-            self.stream.flush().await?;
-            self.response().await
-        })
-        .await
-        .context("MPD does not answer")
-        .and_then(|result| result);
-        self.synchronized = result.is_ok()
-            || result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.is::<CommandFailure>());
-        result
+        Ok(self.0.flush().await?)
     }
-    pub(super) async fn set_binary_limit(&mut self, limit: usize) -> Result<()> {
-        if self.binary_limit.is_some_and(|current| current != limit) {
-            self.binary_limit = match self.command(&format!("binarylimit {limit}")).await {
-                Ok(_) => Some(limit),
-                Err(error) if error.is::<CommandFailure>() => None,
-                Err(error) => return Err(error),
-            };
-        }
-        Ok(())
-    }
-
-    pub(super) async fn response(&mut self) -> Result<Vec<u8>> {
-        self.read_response(MAX_RESPONSE_BYTES).await
-    }
-
-    pub(super) async fn read_response(&mut self, limit: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut line = Vec::new();
+    pub(super) async fn receive(&mut self) -> Result<Reply> {
+        let mut reply = Reply::default();
         loop {
-            line.clear();
-            // Bound the read itself, including when the peer never sends a newline.
-            let remaining = limit - out.len();
-            (&mut self.stream)
-                .take(remaining.max(3) as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await?;
-            if line == b"OK\n" {
-                return Ok(out);
+            let mut line = Vec::new();
+            self.0.read_until(b'\n', &mut line).await?;
+            let line = String::from_utf8_lossy(&line);
+            let line = line
+                .strip_suffix('\n')
+                .context("MPD closed the connection")?;
+            if line == "OK" {
+                return Ok(reply);
             }
-            ensure!(line.len() <= remaining, "MPD response is too large");
-            if line.last() != Some(&b'\n') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "MPD closed the connection",
-                )
-                .into());
+            if line.starts_with("ACK ") {
+                return Err(Refused(line.to_owned()).into());
             }
-            if line.starts_with(b"ACK ") {
-                return Err(CommandFailure::parse(&String::from_utf8_lossy(&line)).into());
-            }
-            let binary = line
-                .strip_prefix(b"binary: ")
-                .map(|n| {
-                    std::str::from_utf8(n)?
-                        .trim()
-                        .parse::<usize>()
-                        .map_err(anyhow::Error::from)
-                })
-                .transpose()?;
-            out.extend_from_slice(&line);
-            if let Some(n) = binary {
-                ensure!(n <= MAX_ARTWORK_CHUNK, "MPD binary chunk is too large");
-                let start = out.len();
-                ensure!(n < limit - start, "MPD response is too large");
-                out.resize(start + n + 1, 0);
-                self.stream.read_exact(&mut out[start..]).await?;
-                ensure!(out.last() == Some(&b'\n'), "invalid MPD binary terminator");
+            if let Some(length) = line.strip_prefix("binary: ") {
+                let length: u32 = length.parse()?;
+                (&mut self.0)
+                    .take(length.into())
+                    .read_to_end(&mut reply.binary)
+                    .await?;
+                ensure!(
+                    self.0.read_u8().await? == b'\n',
+                    "MPD sent an incomplete picture"
+                );
+            } else {
+                reply.text += line;
+                reply.text.push('\n');
             }
         }
     }
 }
-pub(super) fn fields(bytes: &[u8]) -> HashMap<String, String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|l| l.split_once(": ").map(|(k, v)| (k.into(), v.into())))
-        .collect()
-}
-/// The fields that have a place of their own in [`TrackInfo`], or belong to
-/// MPD's queue.
-pub(super) const KNOWN_FIELDS: [&str; 16] = [
-    "file",
-    "Title",
-    "Artist",
-    "AlbumArtist",
-    "Album",
-    "Genre",
-    "duration",
-    "Time",
-    "Track",
-    "Disc",
-    "Date",
-    "Added",
-    "Pos",
-    "Id",
-    "Prio",
-    "Range",
-];
 
-pub fn tracks(bytes: &[u8]) -> Vec<TrackInfo> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = Vec::new();
-    let mut current: Option<TrackInfo> = None;
-    let mut has_title = false;
-    let mut has_duration = false;
-    let flush = |out: &mut Vec<TrackInfo>, current: &mut Option<TrackInfo>| {
-        if let Some(mut track) = current.take() {
-            if track.artists.is_empty()
-                && let Some(artist) = track.album_artists.first()
-            {
-                track.artists.push(artist.clone());
-            }
-            out.push(track);
-        }
+/// The songs in a reply.
+pub fn songs(text: &str) -> Vec<TrackInfo> {
+    let mut songs: Vec<TrackInfo> = Vec::new();
+    // Folders and playlists can be between songs.
+    let mut in_song = false;
+    let number = |value: &str| {
+        value
+            .split('/')
+            .next()
+            .and_then(|number| number.parse().ok())
     };
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once(": ") else {
-            continue;
-        };
-        if matches!(k, "directory" | "playlist") {
-            flush(&mut out, &mut current);
-            continue;
-        }
-        if k == "file" {
-            flush(&mut out, &mut current);
-            has_title = false;
-            has_duration = false;
-            current = Some(TrackInfo {
-                uri: Some(format!("mpd:{v}")),
-                name: v.rsplit('/').next().unwrap_or(v).into(),
-                is_playable: true,
-                is_local: v.starts_with("file://") || !v.contains("://"),
-                ..TrackInfo::default()
-            });
-            continue;
-        }
-        let Some(track) = current.as_mut() else {
-            continue;
-        };
-        if k.eq_ignore_ascii_case("Title") {
-            if !has_title {
-                track.name = v.into();
-                has_title = true;
+    for (name, value) in fields::parse(text) {
+        match name {
+            "directory" | "playlist" => in_song = false,
+            "file" => {
+                in_song = true;
+                songs.push(TrackInfo {
+                    uri: Some(format!("mpd:{value}")),
+                    is_local: value.starts_with("file://") || !value.contains("://"),
+                    ..TrackInfo::default()
+                });
             }
-        } else if k.eq_ignore_ascii_case("Artist") {
-            track.artists.push(v.into());
-        } else if k.eq_ignore_ascii_case("AlbumArtist") {
-            track.album_artists.push(v.into());
-        } else if k.eq_ignore_ascii_case("Album") {
-            if track.album.is_empty() {
-                track.album = v.into();
+            _ if !in_song => {}
+            _ => {
+                let song = songs.last_mut().expect("this belongs to one");
+                match name {
+                    "Title" if song.name.is_empty() => song.name = value.into(),
+                    "Album" if song.album.is_empty() => song.album = value.into(),
+                    "Artist" => song.artists.push(value.into()),
+                    "AlbumArtist" => song.album_artists.push(value.into()),
+                    "Genre" => song.genres.push(value.into()),
+                    "duration" => {
+                        song.duration_ms = (value.parse().unwrap_or(0.0) * 1000.0) as u64;
+                    }
+                    "Track" => song.track_number = number(value).unwrap_or(0),
+                    "Disc" => song.disc_number = number(value).unwrap_or(0),
+                    "Date" if song.release_date.is_none() => song.release_date = Some(value.into()),
+                    "Added" => song.added_at = value.parse().ok(),
+                    "Title" | "Album" | "Date" | "Time" => {}
+                    _ => song.tags.push((name.into(), value.into())),
+                }
             }
-        } else if k.eq_ignore_ascii_case("Genre") {
-            track.genres.push(v.into());
-        } else if k.eq_ignore_ascii_case("duration") {
-            if !has_duration
-                && let Ok(secs) = v.parse::<f64>()
-                && secs.is_finite()
-                && secs >= 0.0
-            {
-                track.duration_ms = (secs * 1000.0) as u64;
-                has_duration = true;
-            }
-        } else if k.eq_ignore_ascii_case("Time") {
-            if !has_duration
-                && track.duration_ms == 0
-                && let Ok(secs) = v.parse::<f64>()
-                && secs.is_finite()
-                && secs >= 0.0
-            {
-                track.duration_ms = (secs * 1000.0) as u64;
-            }
-        } else if k.eq_ignore_ascii_case("Track") {
-            if track.track_number == 0
-                && let Some(number) = v.split('/').next().and_then(|s| s.parse().ok())
-            {
-                track.track_number = number;
-            }
-        } else if k.eq_ignore_ascii_case("Disc") {
-            if track.disc_number == 0
-                && let Some(number) = v.split('/').next().and_then(|s| s.parse().ok())
-            {
-                track.disc_number = number;
-            }
-        } else if k.eq_ignore_ascii_case("Date") {
-            if track.release_date.is_none() {
-                track.release_date = Some(v.into());
-            }
-        } else if k.eq_ignore_ascii_case("Added") {
-            if track.added_at.is_none() {
-                track.added_at = v.parse().ok();
-            }
-        } else if !KNOWN_FIELDS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(k))
-        {
-            track.tags.push((k.into(), v.into()));
         }
     }
-    flush(&mut out, &mut current);
-    out
+    for song in &mut songs {
+        if song.artists.is_empty() {
+            song.artists.extend(song.album_artists.first().cloned());
+        }
+        if song.name.is_empty() {
+            let file = song.uri.as_deref().unwrap_or_default();
+            song.name = file.rsplit(['/', ':']).next().unwrap_or(file).into();
+        }
+    }
+    songs
 }

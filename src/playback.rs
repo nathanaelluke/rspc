@@ -46,8 +46,4 @@ pub enum AudioEvent {
         request: u64,
     },
     Error(String),
-    /// `files` is false if only playlists changed.
-    LibraryChanged {
-        files: bool,
-    },
 }

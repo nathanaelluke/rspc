@@ -3,10 +3,7 @@ use super::{
     Engine, PlayTarget,
     player::{Phase, Source},
 };
-use crate::{
-    daemon::{Subsystem, queue::POSITION_OUT_OF_RANGE},
-    playback::Backend,
-};
+use crate::{daemon::Subsystem, playback::Backend};
 use anyhow::{Context, Result};
 use std::sync::atomic::Ordering;
 
@@ -39,7 +36,7 @@ impl Engine {
         let entry = {
             let queue = &self.player.lock().await.queue;
             let entry = queue.entries.get(target.index(queue)?);
-            entry.context(POSITION_OUT_OF_RANGE)?.clone()
+            entry.context("the queue has no such position")?.clone()
         };
         let uri = entry
             .track

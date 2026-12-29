@@ -1,190 +1,316 @@
-//! Read-only MPD library browser and playlist adapter for the shared queue.
-mod library;
+//! The user's own music, from an MPD server. Its player is not used.
 mod playlists;
+#[cfg(test)]
+mod tests;
 mod wire;
 
-use crate::config::MpdSettings;
-use anyhow::{Result, ensure};
-use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use super::{catalog::Contents, protocol::words};
+use crate::{config::MpdSettings, model::TrackInfo};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use parking_lot::Mutex;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+use wire::{Refused, Reply, Wire, songs};
 
-pub use library::Library;
-#[cfg(test)]
-pub use wire::tracks;
-
-const ROOT: &str = "Local Files";
 pub const PLAYLISTS: &str = "Local Playlists/";
-/// Large enough to list several hundred thousand songs.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const DEFAULT_BINARY_LIMIT: usize = 8192;
-pub(super) const MAX_ARTWORK_CHUNK: usize = 1024 * 1024;
 
-#[derive(Clone, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub address: String,
-    password: Option<String>,
-    #[serde(skip)]
-    pub music_directory: Option<PathBuf>,
+type Songs = Arc<Vec<TrackInfo>>;
+
+/// Without an address there is no MPD.
+#[derive(Default)]
+pub struct Library {
+    settings: Mutex<MpdSettings>,
+    wire: tokio::sync::Mutex<Option<Wire>>,
+    /// All songs and when they were loaded. There are none if that failed.
+    songs: tokio::sync::Mutex<Option<(Instant, Option<Songs>)>>,
+    music_directory: Mutex<Option<PathBuf>>,
+    reload: watch::Sender<()>,
 }
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            address: "127.0.0.1:6600".into(),
-            password: None,
-            music_directory: None,
-        }
-    }
-}
-impl Settings {
-    fn none() -> Self {
-        Self {
-            address: String::new(),
-            ..Self::default()
-        }
-    }
-    /// Precedence: environment variables, rspc config, fallback rmpc config.
-    fn discover(config: &MpdSettings, config_file: Option<&Path>) -> Self {
-        let file = config_file
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("RSPC_MPD_CONFIG").map(PathBuf::from))
-            .unwrap_or_else(|| {
-                crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rmpc/config.ron")
-            });
-        let mut value = match std::fs::read_to_string(file) {
-            Ok(text) => crate::config::parse_settings(&text).unwrap_or_else(|_| {
-                log::warn!("could not read the fallback MPD settings");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
-        value.apply(config);
-        value.apply(&MpdSettings {
-            address: std::env::var("RSPC_MPD_ADDRESS").ok(),
-            password: std::env::var("RSPC_MPD_PASSWORD").ok(),
-            music_directory: std::env::var("RSPC_MPD_MUSIC_DIR").ok(),
-        });
-        if let Some(path) = value.address.strip_prefix("~/")
-            && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
-        {
-            value.address = PathBuf::from(home)
-                .join(path)
-                .to_string_lossy()
-                .into_owned();
-        }
-        value
-    }
-    fn apply(&mut self, chosen: &MpdSettings) {
-        if let Some(address) = &chosen.address
-            && *address != self.address
-        {
-            self.password = None;
-            self.address.clone_from(address);
-        }
-        if chosen.password.is_some() {
-            self.password.clone_from(&chosen.password);
-        }
-        if let Some(dir) = &chosen.music_directory {
-            self.music_directory = Some(expand_tilde(dir));
-        }
+
+fn with_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_owned(),
     }
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
+/// Whether the server is on this computer, so that its files are as well.
+fn is_here(address: &str) -> bool {
+    let host = address.rsplit_once(':').map_or("", |(host, _)| host);
+    address.starts_with('/') || ["localhost", "127.0.0.1", "[::1]"].contains(&host)
 }
 
-fn local_mpd(address: &str) -> bool {
-    address.starts_with('/')
-        || address
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|a| a.ip().is_loopback())
-        || address.rsplit_once(':').is_some_and(|(host, port)| {
-            host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+/// MPD only tells its folder through a Unix socket.
+fn configured_music_directory() -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config = crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("mpd/mpd.conf");
+    let others = [
+        format!("{home}/.mpdconf"),
+        format!("{home}/.mpd/mpd.conf"),
+        "/etc/mpd.conf".into(),
+    ];
+    let mut files = [config].into_iter().chain(others.map(PathBuf::from));
+    let text = files.find_map(|file| std::fs::read_to_string(file).ok())?;
+    music_directory_in(&text)
+}
+fn music_directory_in(config: &str) -> Option<String> {
+    config
+        .lines()
+        .find_map(|line| match words(line).ok()?.as_slice() {
+            [key, path, ..] if key == "music_directory" => Some(path.clone()),
+            _ => None,
         })
-}
-
-/// MPD can refuse the config command over TCP. Only inspect this machine's
-/// configuration for a local server, and only accept filesystem roots.
-async fn discover_mpd_conf_music_dir() -> Option<PathBuf> {
-    let mut candidates = vec![crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("mpd/mpd.conf")];
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home = PathBuf::from(home);
-        candidates.push(home.join(".mpdconf"));
-        candidates.push(home.join(".mpd/mpd.conf"));
-    }
-    candidates.push(PathBuf::from("/etc/mpd.conf"));
-    for path in candidates {
-        if let Ok(text) = tokio::fs::read_to_string(path).await {
-            return parse_mpd_conf_music_dir(&text);
-        }
-    }
-    None
-}
-
-fn local_music_dir(path: &str) -> Option<PathBuf> {
-    let dir = expand_tilde(path);
-    dir.is_absolute().then_some(dir)
-}
-
-fn mpd_conf_quoted(quoted: &str) -> Option<(String, &str)> {
-    let mut path = String::new();
-    let mut chars = quoted.chars();
-    loop {
-        match chars.next()? {
-            '"' => return Some((path, chars.as_str())),
-            '\\' => match chars.next()? {
-                escaped @ ('"' | '\\') => path.push(escaped),
-                _ => return None,
-            },
-            ch => path.push(ch),
-        }
-    }
-}
-
-fn parse_mpd_conf_music_dir(text: &str) -> Option<PathBuf> {
-    text.lines().find_map(|line| {
-        let (key, rest) = line.trim().split_once(char::is_whitespace)?;
-        if key != "music_directory" {
-            return None;
-        }
-        let value = rest.trim_start();
-        let (path, tail) = if let Some(quoted) = value.strip_prefix('"') {
-            mpd_conf_quoted(quoted)?
-        } else {
-            let (path, tail) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
-            if path.contains('"') {
-                return None;
-            }
-            (path.to_owned(), tail)
-        };
-        let tail = tail.trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            return None;
-        }
-        local_music_dir(&path)
-    })
 }
 
 pub fn quote(text: &str) -> Result<String> {
     ensure!(!text.contains(['\n', '\r', '\0']), "invalid MPD argument");
-    Ok(format!(
-        "\"{}\"",
-        text.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+    let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{text}\""))
 }
-fn playlist_uri(uri: &str) -> String {
-    let file = uri.strip_prefix("mpd:").unwrap_or(uri);
-    if file.starts_with('/') {
-        format!("file://{file}")
-    } else {
-        file.to_owned()
+
+impl Library {
+    /// Use the MPD server from the config.
+    pub async fn configure(&self, config: &MpdSettings) {
+        let variable = |name| std::env::var(name).ok();
+        let address = variable("RSPC_MPD_ADDRESS").or_else(|| config.address.clone());
+        *self.settings.lock() = MpdSettings {
+            address: Some(with_home(address.as_deref().unwrap_or("127.0.0.1:6600"))),
+            password: variable("RSPC_MPD_PASSWORD").or_else(|| config.password.clone()),
+            music_directory: config.music_directory.clone(),
+        };
+        self.wire.lock().await.take();
+        self.invalidate().await;
+        self.reload.send_replace(());
+    }
+    pub fn is_configured(&self) -> bool {
+        self.settings.lock().address.is_some()
+    }
+    pub async fn is_connected(&self) -> bool {
+        let ping = tokio::time::timeout(Duration::from_millis(500), self.read("ping"));
+        ping.await.is_ok_and(|reply| reply.is_ok())
+    }
+
+    /// Where the files of MPD's library are on this computer.
+    pub async fn music_directory(&self) -> Option<PathBuf> {
+        let settings = self.settings.lock().clone();
+        if let Some(directory) = &settings.music_directory {
+            return Some(with_home(directory).into());
+        }
+        if !is_here(&settings.address?) {
+            return None;
+        }
+        if let Some(directory) = &*self.music_directory.lock() {
+            return Some(directory.clone());
+        }
+        let told = self.read("config").await;
+        let told = told
+            .ok()
+            .and_then(|reply| reply.field("music_directory").map(PathBuf::from));
+        if told.is_some() {
+            self.music_directory.lock().clone_from(&told);
+        }
+        let directory = told.or_else(|| Some(with_home(&configured_music_directory()?).into()));
+        // It can also be the address of another computer.
+        directory.filter(|directory| directory.is_absolute())
+    }
+
+    /// Call `changed` when files or playlists change. The former is true if files
+    /// did.
+    pub async fn watch(&self, changed: impl Fn(bool)) {
+        let mut reload = self.reload.subscribe();
+        loop {
+            let watch = async {
+                if let Err(error) = self.watch_connection(&changed).await {
+                    log::debug!("MPD: {error:#}");
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            };
+            tokio::select! {
+                () = watch => {}
+                _ = reload.changed() => {}
+            }
+        }
+    }
+    async fn watch_connection(&self, changed: &impl Fn(bool)) -> Result<()> {
+        let settings = self.settings.lock().clone();
+        let mut wire = Wire::open(&settings).await?;
+        loop {
+            wire.send(&["idle database stored_playlist"]).await?;
+            let reply = wire.receive().await?;
+            // Saving a playlist does not change the files, and loading them again
+            // would reset what is on screen.
+            let files = reply.text.contains("changed: database");
+            if files {
+                self.invalidate().await;
+            }
+            changed(files);
+        }
+    }
+
+    pub(super) async fn read(&self, command: &str) -> Result<Reply> {
+        self.run(&[command], true).await
+    }
+    /// Run commands that change something, all of them or none.
+    async fn write(&self, commands: &[String]) -> Result<()> {
+        let mut lines: Vec<_> = commands.iter().map(String::as_str).collect();
+        if lines.len() > 1 {
+            lines.insert(0, "command_list_begin");
+            lines.push("command_list_end");
+        }
+        self.run(&lines, false).await.map(|_| ())
+    }
+    async fn run(&self, lines: &[&str], again: bool) -> Result<Reply> {
+        let mut slot = self.wire.lock().await;
+        // Nothing is in the slot meanwhile, so that a cancelled command leaves no
+        // connection with a late reply.
+        let mut old = slot.take();
+        // MPD closes unused connections. Check that before a change, because it
+        // must not be sent twice.
+        if !again
+            && let Some(wire) = &mut old
+            && wire.run(&["ping"]).await.is_err()
+        {
+            old = None;
+        }
+        loop {
+            let reused = old.is_some();
+            let mut wire = match old.take() {
+                Some(wire) => wire,
+                None => {
+                    let settings = self.settings.lock().clone();
+                    let wire = Wire::open(&settings).await;
+                    wire.context("MPD does not answer. Check mpd.address in rspc's config")?
+                }
+            };
+            let reply = wire.run(lines).await;
+            match &reply {
+                Err(error) if !error.is::<Refused>() => {
+                    if again && reused {
+                        continue;
+                    }
+                    ensure!(
+                        again,
+                        "the connection to MPD broke during the change. Check whether it was made before you try again: {error:#}"
+                    );
+                }
+                _ => *slot = Some(wire),
+            }
+            return reply;
+        }
+    }
+
+    /// Let MPD look for changed files, if there is an MPD.
+    pub async fn update(&self, command: &str) -> Result<()> {
+        match self.write(&[command.to_owned()]).await {
+            Err(error) if !error.is::<Refused>() => {
+                log::debug!("MPD could not update: {error:#}");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+    pub async fn invalidate(&self) {
+        self.songs.lock().await.take();
+        self.music_directory.lock().take();
+    }
+
+    pub async fn all(&self) -> Result<Songs> {
+        let mut cached = self.songs.lock().await;
+        match &*cached {
+            Some((at, Some(songs))) if at.elapsed().as_secs() < 30 => return Ok(Arc::clone(songs)),
+            Some((at, None)) if at.elapsed().as_secs() < 5 => bail!("MPD does not answer"),
+            _ => {}
+        }
+        let reply = self.read("listallinfo").await;
+        let songs = reply.map(|reply| Arc::new(songs(&reply.text)));
+        *cached = Some((Instant::now(), songs.as_ref().ok().cloned()));
+        songs
+    }
+    pub async fn browse(&self, path: &str) -> Result<Contents> {
+        let reply = self.read(&format!("lsinfo {}", quote(path)?)).await?.text;
+        let folders = reply
+            .lines()
+            .filter_map(|line| line.strip_prefix("directory: "));
+        Ok(Contents {
+            directories: folders.map(|path| format!("Local Files/{path}")).collect(),
+            songs: songs(&reply),
+        })
+    }
+    /// All songs below a path, which can also be a file.
+    pub async fn files_in(&self, path: &str) -> Result<Vec<TrackInfo>> {
+        let reply = self.read(&format!("listallinfo {}", quote(path)?)).await?;
+        Ok(songs(&reply.text))
+    }
+
+    pub async fn resolve(&self, uri: &str) -> Result<Vec<TrackInfo>> {
+        let file = uri.strip_prefix("mpd:").unwrap_or(uri);
+        // This becomes a line of its own, even if a URL hides a line break.
+        let bare = |file: &str| quote(file).map(|_| songs(&format!("file: {file}\n")));
+        if file.starts_with("http://") || file.starts_with("https://") {
+            return bare(file);
+        }
+        let path = if file.starts_with("file://") {
+            let path = url::Url::parse(file)?.to_file_path();
+            path.map_err(|()| anyhow!("this is not the address of a file"))?
+        } else {
+            PathBuf::from(file)
+        };
+        if !path.is_absolute() {
+            let found = self.files_in(file).await?;
+            ensure!(
+                !found.is_empty(),
+                "MPD has no songs there. Its library may need an update"
+            );
+            return Ok(found);
+        }
+        ensure!(path.is_file(), "this is not a local audio file");
+        // A file from the library gets the name it has there.
+        let root = self.music_directory().await;
+        let known = root
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root).ok()?.to_str());
+        if let Some(known) = known
+            && let Ok(found) = self.files_in(known).await
+            && !found.is_empty()
+        {
+            return Ok(found);
+        }
+        let name = path.to_string_lossy().into_owned();
+        let probe = move || crate::audio::probe_local_track(&path);
+        match tokio::task::spawn_blocking(probe).await? {
+            Some(song) => quote(&name).map(|_| vec![song]),
+            None => bare(&name),
+        }
+    }
+
+    pub async fn cover(&self, file: &str) -> Result<Vec<u8>> {
+        for command in ["albumart", "readpicture"] {
+            match self.read_cover(command, file).await {
+                Ok(cover) if !cover.is_empty() => return Ok(cover),
+                _ => {}
+            }
+        }
+        let root = self.music_directory().await.unwrap_or_default();
+        let path = root.join(Path::new(file));
+        let cover = move || crate::audio::read_local_artwork(&path);
+        let cover = tokio::task::spawn_blocking(cover).await?;
+        cover.context("this song has no cover")
+    }
+    async fn read_cover(&self, command: &str, file: &str) -> Result<Vec<u8>> {
+        let mut cover = Vec::new();
+        loop {
+            let command = format!("{command} {} {}", quote(file)?, cover.len());
+            let reply = self.read(&command).await?;
+            let size: usize = reply.field("size").unwrap_or("0").parse()?;
+            let end = reply.binary.is_empty() || cover.len() + reply.binary.len() >= size;
+            cover.extend(reply.binary);
+            if end {
+                return Ok(cover);
+            }
+        }
     }
 }
-#[cfg(test)]
-pub(super) mod tests;

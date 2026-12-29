@@ -13,9 +13,9 @@ impl Fields {
         let value = on_one_line(&value.to_string());
         writeln!(self.0, "{name}: {value}").expect("a string takes any text");
     }
-    /// Add lines that are already in this form.
-    pub fn extend(&mut self, lines: &str) {
-        self.0.push_str(lines);
+    pub fn add_json(&mut self, name: &str, value: &impl serde::Serialize) -> anyhow::Result<()> {
+        self.add(name, serde_json::to_string(value)?);
+        Ok(())
     }
     pub fn into_text(self) -> String {
         self.0

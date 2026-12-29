@@ -456,17 +456,14 @@ async fn adding_to_a_large_playlist_reads_only_its_header() {
     playlists::edit(
         &client,
         &id,
-        crate::spotify::PlaylistChange::Add {
-            uris: vec![uri("track", 1)],
-            position: Some(5000),
-        },
+        crate::spotify::PlaylistChange::Add(vec![uri("track", 1)]),
     )
     .await
     .unwrap();
     let requests = task.await.unwrap();
     assert!(requests[0].path.contains("length=1 "));
     let change = ListChanges::parse_from_bytes(&requests[1].body).unwrap();
-    assert_eq!(change.deltas[0].ops[0].add.from_index(), 5000);
+    assert!(change.deltas[0].ops[0].add.add_last());
     assert_eq!(change.deltas[0].ops[0].add.items.len(), 1);
 }
 
@@ -481,7 +478,7 @@ async fn a_revision_change_between_pages_prevents_an_edit() {
     .await;
     let id = id(8);
     assert!(
-        playlists::edit(&client, &id, crate::spotify::PlaylistChange::Clear)
+        playlists::edit(&client, &id, crate::spotify::PlaylistChange::Remove(vec![]))
             .await
             .is_err()
     );
