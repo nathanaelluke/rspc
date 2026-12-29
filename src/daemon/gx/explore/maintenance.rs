@@ -131,10 +131,10 @@ pub fn trim(galaxy: &mut Galaxy, criteria: &Criteria, store: &mut Store) {
         by_size(fit.into_iter().map(|(_, size, uri)| (size, uri)), MAX_FOUND)
             .into_iter()
             .collect();
-    store.found.retain(|uri, _| kept.contains(uri));
+    store.found.retain(|uri| kept.contains(uri));
     galaxy.retain(|star| {
         let uri = star.track.uri.as_ref();
-        star.heard.is_some() || uri.is_some_and(|uri| store.found.contains_key(uri))
+        star.heard.is_some() || uri.is_some_and(|uri| store.found.contains(uri))
     });
     let left = galaxy.stars.iter().map(|star| star.key.as_str()).collect();
     allow_new_search(&left, criteria, store);
@@ -172,7 +172,7 @@ pub fn drop_unused_metadata(store: &mut Store, collection: &Collection) {
     let found = &store.found;
     store
         .songs
-        .retain(|uri, _| found.contains_key(uri) || library.contains(uri));
+        .retain(|uri, _| found.contains(uri) || library.contains(uri));
     let artists: HashSet<String> = store
         .songs
         .values()

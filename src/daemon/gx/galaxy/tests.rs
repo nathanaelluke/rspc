@@ -17,10 +17,10 @@ pub fn track(id: &str, title: &str, artist: &str) -> TrackInfo {
         ..Default::default()
     }
 }
-pub fn remember(store: &mut Store, track: TrackInfo, genre: &str, origin: Option<Origin>) {
+pub fn remember(store: &mut Store, track: TrackInfo, genre: &str, new: bool) {
     let uri = track.uri.clone().unwrap();
-    if let Some(origin) = origin {
-        store.found.insert(uri.clone(), origin);
+    if new {
+        store.found.insert(uri.clone());
     }
     let known = Metadata {
         track: Arc::new(track),
@@ -45,12 +45,7 @@ fn known_songs_are_never_offered_as_new() {
         ("g", "Unheard (Live)", "Two"),
         ("h", "Unwanted", "Three"),
     ] {
-        remember(
-            &mut store,
-            track(id, title, artist),
-            "folk",
-            Some(Origin::Artist),
-        );
+        remember(&mut store, track(id, title, artist), "folk", true);
     }
     store.banned.insert("spotify:artist:three".into());
     let library = GxLibrary {
@@ -118,7 +113,7 @@ fn all_artists_of_a_song_are_known_artists() {
         together("guest", &["small", "star"]),
         together("stranger", &["small", "nobody"]),
     ] {
-        remember(&mut store, song, "folk", Some(Origin::Artist));
+        remember(&mut store, song, "folk", true);
     }
     for (artist, listeners) in [("small", Some(900)), ("star", Some(9_000_000))] {
         let uri = format!("spotify:artist:{artist}");
@@ -157,12 +152,7 @@ fn all_artists_of_a_song_are_known_artists() {
 fn songs_from_yearly_playlists_are_known() {
     let mut store = Store::default();
     for id in ["a", "b", "c"] {
-        remember(
-            &mut store,
-            track(id, id, "One"),
-            "folk",
-            Some(Origin::Artist),
-        );
+        remember(&mut store, track(id, id, "One"), "folk", true);
     }
     let library = GxLibrary {
         played: vec![
@@ -222,7 +212,7 @@ fn genreless_songs_placed_by_playlists() {
             &format!("{i}"),
             &format!("{genre} {}", i / 8),
         );
-        remember(&mut store, track.clone(), genre, None);
+        remember(&mut store, track.clone(), genre, false);
         tracks.push(track);
     }
     for uri in ["spotify:track:0", "spotify:track:1", "spotify:track:2"] {
@@ -253,8 +243,7 @@ fn genreless_songs_placed_by_playlists() {
 #[test]
 fn audiobooks_excluded_genreless_music_kept() {
     let mut store = Store::default();
-    let origin = || Some(Origin::Artist);
-    remember(&mut store, track("0", "Tune", "Known"), "folk", origin());
+    remember(&mut store, track("0", "Tune", "Known"), "folk", true);
     for (id, artist, related) in [
         ("1", "Reader", vec!["other reader"]),
         ("2", "Obscure", vec!["other reader", "known"]),
@@ -262,7 +251,7 @@ fn audiobooks_excluded_genreless_music_kept() {
         ("4", "Unknown", vec!["known"]),
         ("5", "Pending", vec![]),
     ] {
-        remember(&mut store, track(id, artist, artist), "", origin());
+        remember(&mut store, track(id, artist, artist), "", true);
         let song = format!("spotify:track:{id}");
         let known = store.songs.get_mut(&song).unwrap();
         known.tags = Tags::default();
@@ -324,13 +313,8 @@ fn stores_of_older_versions_are_discarded() {
 fn initial_map_only_shows_familiar_songs_and_leaves_positions_for_the_full_map() {
     let mut store = Store::default();
     let liked = track("a", "Liked", "One");
-    remember(&mut store, liked.clone(), "folk", None);
-    remember(
-        &mut store,
-        track("b", "Suggestion", "Two"),
-        "rock",
-        Some(Origin::Artist),
-    );
+    remember(&mut store, liked.clone(), "folk", false);
+    remember(&mut store, track("b", "Suggestion", "Two"), "rock", true);
     let library = GxLibrary {
         liked: vec![liked],
         ..Default::default()
@@ -347,4 +331,16 @@ fn initial_map_only_shows_familiar_songs_and_leaves_positions_for_the_full_map()
     assert_eq!(full.stars.len(), 2);
     assert_eq!(full.unheard(), 1);
     assert!(store.songs.values().all(|song| song.at.is_some()));
+}
+
+#[test]
+fn songs_that_older_versions_found_are_kept() {
+    let old = r#"{"found": {"a": "Artist", "b": {"Near": {"title": "A", "steps": 1}}}}"#;
+    let store: Store = serde_json::from_str(old).unwrap();
+    assert_eq!(store.found, HashSet::from(["a".into(), "b".into()]));
+    let saved = serde_json::to_string(&store).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Store>(&saved).unwrap().found.len(),
+        2
+    );
 }

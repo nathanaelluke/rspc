@@ -82,14 +82,6 @@ impl Pulse {
     }
 }
 
-/// Reusable scratch buffers for painting frames without per-frame allocations.
-#[derive(Debug, Default)]
-pub struct PaintBuffers {
-    density: Density,
-    background: Vec<Color>,
-    pub dots: Dots,
-}
-
 pub struct StarPainter<'a> {
     pub stars: &'a [Star],
     /// Where the stars are on the screen.
@@ -102,30 +94,26 @@ pub struct StarPainter<'a> {
 }
 
 impl StarPainter<'_> {
-    pub fn paint(&self, area: Rect, buf: &mut Buffer, buffers: &mut PaintBuffers) {
+    /// Returns the visible stars.
+    pub fn paint(&self, area: Rect, buf: &mut Buffer) -> Vec<usize> {
         let size = (usize::from(area.width), usize::from(area.height));
         let matching = (self.stars.iter().zip(self.projected))
             .filter(|(star, _)| star.matches)
             .map(|(_, projected)| projected.at);
-        buffers.density.compute(matching, size, (3.0, 1.5));
-        buffers.background.clear();
-        self.fill_background(area, &buffers.density, &mut buffers.background);
-        for (at, color) in area.positions().zip(&buffers.background) {
+        let density = Density::new(matching, size, (3.0, 1.5));
+        let background = self.background(area, &density);
+        for (at, color) in area.positions().zip(&background) {
             if *color != BACKGROUND {
                 buf[at].set_bg(*color);
             }
         }
-        self.fill_dots(
-            area,
-            &buffers.background,
-            &buffers.density,
-            &mut buffers.dots,
-        );
-        buffers.dots.render(buf);
+        let dots = self.dots(area, &background, &density);
+        dots.render(buf);
+        dots.visible_stars().collect()
     }
 
-    fn fill_background(&self, area: Rect, density: &Density, out: &mut Vec<Color>) {
-        out.extend(area.positions().map(|at| {
+    fn background(&self, area: Rect, density: &Density) -> Vec<Color> {
+        let light = area.positions().map(|at| {
             let density = density.at_cell((at.x - area.x).into(), (at.y - area.y).into());
             let glow = if density == 0.0 {
                 0.0
@@ -140,7 +128,8 @@ impl StarPainter<'_> {
             } else {
                 mix(BACKGROUND, WHITE, light)
             }
-        }));
+        });
+        light.collect()
     }
 
     /// The light around the current song.
@@ -156,7 +145,7 @@ impl StarPainter<'_> {
         HALO_STRENGTH * quantize(light, BACKGROUND_SHADES)
     }
 
-    fn fill_dots(&self, area: Rect, background: &[Color], density: &Density, dots: &mut Dots) {
+    fn dots(&self, area: Rect, background: &[Color], density: &Density) -> Dots {
         let matching = self.stars.iter().filter(|star| star.matches).count();
         // The fewer songs match, the brighter each one is.
         let boost = SPARSE_BOOST * (1.0 - matching as f64 / self.stars.len().max(1) as f64);
@@ -165,7 +154,7 @@ impl StarPainter<'_> {
         let matching_share = share(matching);
         let other_share = share(self.stars.len() - matching);
 
-        dots.reset(area);
+        let mut dots = Dots::new(area);
         for (index, (star, projected)) in self.stars.iter().zip(self.projected).enumerate() {
             let share = if star.matches {
                 matching_share
@@ -196,6 +185,7 @@ impl StarPainter<'_> {
                 priority + pulse + nearness * DEPTH_TIEBREAKER,
             );
         }
+        dots
     }
 
     fn star_color(&self, star: &Star, light: f64, boost: f64, pulse: f64) -> Color {

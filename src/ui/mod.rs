@@ -40,7 +40,8 @@ use std::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::UiSettings;
-use client::{Client, Entry, Pending, Song, State, Status, Switch, Worker, command};
+use crate::daemon::options::Mode;
+use client::{Client, Entry, Pending, Song, State, Status, Worker, command};
 use input::{TextInput, Typed};
 use keys::{Action, Keys, Scope};
 use widgets::{BACKGROUND, BAR, DIM, LINE, SELECTED, SOFT, STRONG, TEXT, WHITE};
@@ -188,6 +189,11 @@ impl Ctx {
     pub fn send(&mut self, command: impl Into<String>) {
         let command = command.into();
         self.change(move |client| client.run(&command).map(|_| String::new()));
+    }
+
+    pub fn send_all(&mut self, commands: impl IntoIterator<Item = String>) {
+        let commands: Vec<_> = commands.into_iter().collect();
+        self.change(move |client| client.run_list(commands).map(|()| String::new()));
     }
 
     pub fn open(&mut self, view: impl View + 'static) {
@@ -444,10 +450,7 @@ impl App {
                 };
                 let paused = ctx.status.state == State::Pause;
                 let commands = [step, "pause 1"].map(str::to_owned);
-                ctx.change(move |client| {
-                    client.run_list(commands.into_iter().take(1 + usize::from(paused)))?;
-                    Ok(String::new())
-                });
+                ctx.send_all(commands.into_iter().take(1 + usize::from(paused)));
             }
             Action::Stop if playing => ctx.send("stop"),
             Action::TogglePause => ctx.send(if playing { "pause" } else { "play" }),
@@ -671,9 +674,9 @@ impl App {
             ("v", status.single),
         ] {
             let style = match switch {
-                Switch::On => STRONG,
-                Switch::Oneshot => TEXT.into(),
-                Switch::Off => DIM.into(),
+                Mode::On => STRONG,
+                Mode::Oneshot => TEXT.into(),
+                Mode::Off => DIM.into(),
             };
             line.push_span(Span::styled(name, style));
         }
@@ -714,8 +717,8 @@ impl App {
     }
 }
 
-fn toggle(name: &str, switch: Switch) -> String {
-    format!("{name} {}", u8::from(switch == Switch::Off))
+fn toggle(name: &str, switch: Mode) -> String {
+    format!("{name} {}", u8::from(switch == Mode::Off))
 }
 
 fn read_queue(client: &mut Client) -> Result<Vec<Song>> {

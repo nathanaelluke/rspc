@@ -48,7 +48,6 @@ pub struct TrackInfo {
     pub track_number: u32,
     pub disc_number: u32,
     pub image_url: Option<String>,
-    pub explicit: bool,
     pub is_local: bool,
     pub is_playable: bool,
     /// Everything else that MPD knows about a file, by MPD's names.
@@ -88,7 +87,6 @@ impl Default for TrackInfo {
             track_number: 0,
             disc_number: 0,
             image_url: None,
-            explicit: false,
             is_local: false,
             is_playable: true,
             tags: Vec::new(),

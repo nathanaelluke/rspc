@@ -10,24 +10,11 @@ use crate::{
     daemon::catalog::{GxLibrary, Played},
     model::TrackInfo,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, OnceLock},
 };
-
-/// How a new song was found.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Origin {
-    /// By an artist the user listens to.
-    Artist,
-    /// Recommended for a known song, directly or over several steps.
-    Near { title: String, steps: u8 },
-    /// By a related artist, directly or over several steps.
-    Related { artist: String, steps: u8 },
-    /// Found by searching for a Vibe text.
-    Search { term: String },
-}
 
 /// Genres and moods with weights.
 pub type Tags = Arc<Vec<(String, f32)>>;
@@ -85,7 +72,9 @@ pub struct Store {
     pub related: HashMap<String, Vec<String>>,
     /// Song groups from recommendation responses, newest last.
     pub lists: VecDeque<Vec<String>>,
-    pub found: HashMap<String, Origin>,
+    /// New songs from searches.
+    #[serde(deserialize_with = "found")]
+    pub found: HashSet<String>,
     /// Songs and artists that the user hid on Spotify.
     pub banned: HashSet<String>,
     /// When the last search for new songs ran, in Unix time.
@@ -94,6 +83,20 @@ pub struct Store {
     pub searched: HashMap<String, i64>,
     /// The result of each Vibe text.
     pub about: HashMap<String, VibeResult>,
+}
+
+/// Older files also say how each song was found.
+fn found<'a, D: Deserializer<'a>>(from: D) -> Result<HashSet<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Found {
+        Songs(HashSet<String>),
+        Explained(HashMap<String, IgnoredAny>),
+    }
+    Ok(match Found::deserialize(from)? {
+        Found::Songs(songs) => songs,
+        Found::Explained(songs) => songs.into_keys().collect(),
+    })
 }
 
 impl Store {
@@ -198,7 +201,6 @@ pub struct Star {
     pub heard: Option<KnownSong>,
     /// The user has heard something by one of its artists.
     pub known_artist: bool,
-    pub origin: Option<Origin>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -343,7 +345,7 @@ impl Galaxy {
             .copied()
     }
 
-    pub fn division(&self, view: super::regions::View) -> &super::regions::Division {
+    pub fn division(&self, view: crate::gx::View) -> &super::regions::Division {
         self.divisions[view as usize].get_or_init(|| super::regions::divide(self, view))
     }
 
@@ -380,7 +382,7 @@ impl Galaxy {
     }
     /// Update play and listener counts.
     pub fn recount(&mut self, store: &Store) {
-        use super::regions::View;
+        use crate::gx::View;
         for view in [View::Plays, View::Listeners] {
             self.divisions[view as usize].take();
         }

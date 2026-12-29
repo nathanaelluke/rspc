@@ -1,4 +1,5 @@
 //! The connection to the daemon, which speaks MPD's protocol with extra commands.
+use crate::daemon::options::Mode;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -275,39 +276,14 @@ pub enum State {
     Pause,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Switch {
-    #[default]
-    Off,
-    On,
-    Oneshot,
-}
-impl Switch {
-    fn parse(text: &str) -> Self {
-        match text {
-            "1" => Self::On,
-            "oneshot" => Self::Oneshot,
-            _ => Self::Off,
-        }
-    }
-    /// What pressing the key changes it to.
-    pub fn next(self) -> &'static str {
-        match self {
-            Self::Off => "oneshot",
-            Self::Oneshot => "1",
-            Self::On => "0",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub state: State,
     pub volume: u8,
-    pub repeat: Switch,
-    pub random: Switch,
-    pub single: Switch,
-    pub consume: Switch,
+    pub repeat: Mode,
+    pub random: Mode,
+    pub single: Mode,
+    pub consume: Mode,
     pub song: Option<u32>,
     pub elapsed: Duration,
     pub duration: Duration,
@@ -326,10 +302,10 @@ impl Status {
                     }
                 }
                 "volume" => status.volume = value.parse().unwrap_or_default(),
-                "repeat" => status.repeat = Switch::parse(&value),
-                "random" => status.random = Switch::parse(&value),
-                "single" => status.single = Switch::parse(&value),
-                "consume" => status.consume = Switch::parse(&value),
+                "repeat" => status.repeat = value.parse()?,
+                "random" => status.random = value.parse()?,
+                "single" => status.single = value.parse()?,
+                "consume" => status.consume = value.parse()?,
                 "songid" => status.song = value.parse().ok(),
                 "elapsed" => status.elapsed = seconds(&value).unwrap_or_default(),
                 "duration" => status.duration = seconds(&value).unwrap_or_default(),

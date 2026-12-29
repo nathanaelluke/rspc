@@ -173,7 +173,6 @@ impl From<&Track> for TrackInfo {
             track_number: track.number.max(0) as u32,
             disc_number: track.disc_number.max(0) as u32,
             image_url: largest_cover(&track.album),
-            explicit: track.is_explicit,
             ..Self::default()
         }
     }

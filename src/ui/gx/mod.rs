@@ -6,10 +6,9 @@ use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
 };
-use serde::Deserialize;
 use std::{collections::HashMap, time::Instant};
 
-use self::map::{GxMap, Map, Scene, View as MapView};
+use self::map::{Map, Scene};
 use super::{
     Change, Click, Ctx, View,
     client::{Client, Pending, State, command},
@@ -18,57 +17,14 @@ use super::{
     keys::Action,
     widgets::draw_column_line,
 };
+use crate::gx::{self, MAX_SONGS, Region, Session, View as MapView};
 
 /// Columns of the form next to the map.
 const FORM_WIDTH: u16 = 36;
 /// The tab only shows the form if it is narrower than this.
 const MIN_WIDTH_WITH_MAP: u16 = 78;
-/// The player shortens the text of a box to this many characters.
-const MAX_TEXT: usize = 200;
-/// The player adds at most this many songs at once.
-const MAX_SONGS: usize = 500;
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct GxSession {
-    /// Songs are added whenever the queue is about to end.
-    endless: bool,
-    /// There is a map to load.
-    ready: bool,
-    /// The map or new songs are being prepared.
-    busy: bool,
-    problem: Option<String>,
-    /// The text boxes by name.
-    inputs: HashMap<String, String>,
-    /// Why the text in a box cannot be used.
-    problems: HashMap<String, String>,
-    /// Changes whenever the map has to be loaded again.
-    version: u64,
-    picks: Vec<GxPick>,
-}
-
-/// A song that GX put into the queue.
-#[derive(Debug, Deserialize)]
-struct GxPick {
-    /// The queue ID.
-    id: u32,
-    batch: u32,
-    /// Index into the stars of the same map version.
-    star: Option<usize>,
-}
-
-/// Songs that belong together.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct GxRegion {
-    name: String,
-    /// The box that selects these songs, and the text to type into it.
-    input: String,
-    text: String,
-}
-
 pub struct Gx {
-    session: GxSession,
+    session: Session,
     map: Map,
     view: MapView,
     form: Form,
@@ -76,8 +32,8 @@ pub struct Gx {
     unconfirmed: HashMap<&'static str, String>,
     form_area: Rect,
     visible: bool,
-    new_session: Option<Pending<GxSession>>,
-    new_map: Option<Pending<GxMap>>,
+    new_session: Option<Pending<Session>>,
+    new_map: Option<Pending<gx::Map>>,
 }
 
 /// The names between commas. Quoted names can contain commas.
@@ -116,7 +72,7 @@ impl Gx {
         ]);
         form.focused = 2;
         Self {
-            session: GxSession::default(),
+            session: Session::default(),
             map: Map::new(view),
             view,
             form,
@@ -143,7 +99,7 @@ impl Gx {
     /// Show the texts of the session, except in the box that is being edited.
     fn update_form(&mut self) {
         for (name, input) in self.form.fields().filter(|(_, input)| !input.typing) {
-            let value = self.session.inputs.get(name).map_or("", String::as_str);
+            let value = self.session.inputs.get(name);
             if input.text() != value {
                 input.set(value);
             }
@@ -158,10 +114,10 @@ impl Gx {
 
     /// Send the text of a box to the player if it has changed.
     fn set(&mut self, name: &'static str, value: &str, ctx: &mut Ctx) {
-        let value = value.trim();
-        let known = self.session.inputs.entry(name.to_owned()).or_default();
-        if known != value {
-            value.clone_into(known);
+        let before = self.session.inputs.get(name).to_owned();
+        self.session.inputs.set(name, value);
+        let value = self.session.inputs.get(name);
+        if value != before {
             self.unconfirmed.insert(name, value.to_owned());
             ctx.send(command("rspc_gx_set", [name, value]));
         }
@@ -210,7 +166,7 @@ impl Gx {
     }
 
     /// Select a region with the text boxes, or deselect it.
-    fn toggle(&mut self, region: &GxRegion, ctx: &mut Ctx) {
+    fn toggle(&mut self, region: &Region, ctx: &mut Ctx) {
         let name = self
             .form
             .fields()
@@ -218,7 +174,7 @@ impl Gx {
             .find(|name| *name == region.input);
         let Some(name) = name else { return };
         let text = if name == "sound" {
-            let text = self.session.inputs.get(name).map_or("", String::as_str);
+            let text = self.session.inputs.get(name);
             let mut genres: Vec<_> = vibe_terms(text).collect();
             let count = genres.len();
             genres.retain(|genre| !genre.eq_ignore_ascii_case(&region.text));
@@ -235,15 +191,15 @@ impl Gx {
         self.update_form();
     }
 
-    fn receive(&mut self, mut session: GxSession, ctx: &mut Ctx) {
+    fn receive(&mut self, mut session: Session, ctx: &mut Ctx) {
         let mut confirmed = Vec::new();
         self.unconfirmed.retain(|&name, expected| {
-            let received = session.inputs.get(name).map_or("", String::as_str);
-            if expected.chars().take(MAX_TEXT).eq(received.chars()) {
+            let received = session.inputs.get(name);
+            if expected == received {
                 confirmed.push(name);
                 false
             } else {
-                session.inputs.insert(name.to_owned(), expected.clone());
+                session.inputs.set(name, expected);
                 true
             }
         });
@@ -373,7 +329,8 @@ impl View for Gx {
                 } else if let Some(region) = self.map.label_at(at).cloned() {
                     self.toggle(&region, ctx);
                 } else if let Some(region) = self.map.region_at(at) {
-                    ctx.send(command("rspc_gx_play", [self.map.view().id(), region]));
+                    let view = (self.map.view() as usize).to_string();
+                    ctx.send(command("rspc_gx_play", [view.as_str(), region]));
                 }
             }
             Click::ScrollDown | Click::ScrollUp if self.form_area.contains(at) => {

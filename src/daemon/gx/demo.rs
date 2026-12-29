@@ -1,6 +1,6 @@
 //! A generated library for demo mode and tests.
 use super::{
-    galaxy::{Collection, Galaxy, Metadata, Origin, Store},
+    galaxy::{Collection, Galaxy, Metadata, Store},
     history::{History, Play},
     now,
 };
@@ -149,18 +149,7 @@ fn generate() -> (Galaxy, History) {
                 },
             );
             if new {
-                let origin = if rng.random_range(0..2) == 0 {
-                    Origin::Related {
-                        artist: artists[rng.random_range(0..4)].1.clone(),
-                        steps: rng.random_range(1..3),
-                    }
-                } else {
-                    Origin::Near {
-                        steps: rng.random_range(1..3),
-                        title: format!("{} Song {}", title_case(genre), rng.random_range(1..70)),
-                    }
-                };
-                store.found.insert(uri, origin);
+                store.found.insert(uri);
                 continue;
             }
             let added = track.added_at.map_or(end, |at| at.timestamp());

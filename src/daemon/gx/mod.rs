@@ -18,15 +18,15 @@ mod vibe;
 mod vibe_text;
 
 use super::Subsystem;
-use crate::{config::GxSettings, model::TrackInfo, paths::load_json};
+use crate::{config::GxSettings, gx::Inputs, model::TrackInfo, paths::load_json};
 use anyhow::{Context, Result, ensure};
-use criteria::{Criteria, Inputs};
+use criteria::Criteria;
 use galaxy::Galaxy;
 pub(super) use history::key as song_key;
 use history::{History, Play};
 pub use mapper::keep_map_current;
 use parking_lot::{Mutex, MutexGuard, RwLock};
-use picker::{Pick, PickHistory};
+use picker::PickHistory;
 use serde::{Deserialize, Serialize};
 pub use session::{Session, keep_queue_filled};
 use std::{
@@ -56,11 +56,7 @@ struct Planned {
     /// Automatically queued by endless mode.
     #[serde(default)]
     endless: bool,
-    name: String,
-    title: String,
-    artist: String,
-    #[serde(flatten)]
-    pick: Pick,
+    uri: String,
 }
 
 /// The part of the state that survives a restart.
@@ -182,6 +178,18 @@ impl State {
     }
     fn has_planned(&self, id: u32) -> bool {
         self.saved.planned.iter().any(|song| song.id == id)
+    }
+    /// Remember songs that were added to the queue together.
+    fn plan(&mut self, ids: &[u32], tracks: &[TrackInfo], endless: bool) {
+        self.saved.batch = self.saved.batch.wrapping_add(1);
+        let batch = self.saved.batch;
+        let songs = ids.iter().zip(tracks).map(|(id, track)| Planned {
+            id: *id,
+            batch,
+            endless,
+            uri: track.uri.clone().unwrap_or_default(),
+        });
+        self.saved.planned.extend(songs);
     }
     /// Forget planned songs that are not in this queue.
     fn keep_planned(&mut self, queue: &[u32]) {

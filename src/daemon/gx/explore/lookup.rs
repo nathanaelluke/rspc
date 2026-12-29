@@ -1,16 +1,13 @@
 //! Resolves a Vibe text to a genre, mood, artist, song, album or playlist
 //! title.
-use super::{
-    Found, Recommendations, SEEDS_PER_REQUEST, ask, load_artists, load_metadata, songs_by,
-    store_found,
-};
+use super::{Found, SEEDS_PER_REQUEST, ask, load_artists, load_metadata, songs_by, store_found};
 use crate::{
     daemon::{
         catalog::Catalog,
         gx::{
             DAY,
             criteria::Criteria,
-            galaxy::{Origin, Store, artist_uri},
+            galaxy::{Store, artist_uri},
             history::key,
             vibe::{VibeResult, contains_words, is_misspelling, plain, words},
             vibe_text::{overlap, without_fillers},
@@ -63,7 +60,7 @@ pub async fn look_up(
     criteria: &Criteria,
     store: &mut Store,
     now: i64,
-) -> (Vec<Recommendations>, Option<anyhow::Error>) {
+) -> (Vec<Vec<String>>, Option<anyhow::Error>) {
     let mut unanswered = None;
     let mut finds = Found::default();
     let mut playlists = Vec::new();
@@ -77,7 +74,7 @@ pub async fn look_up(
                 finds
                     .tracks
                     .extend(std::mem::take(&mut meaning.finds.tracks));
-                finds.merge(meaning.finds.songs.clone());
+                finds.songs.extend(meaning.finds.songs.iter().cloned());
                 playlists.extend(meaning.playlists.iter().cloned());
                 meanings.insert(term, meaning);
             }
@@ -89,7 +86,7 @@ pub async fn look_up(
     }
     for (term, meaning) in meanings {
         let expected = !meaning.finds.songs.is_empty();
-        let songs = meaning.finds.songs.keys();
+        let songs = meaning.finds.songs.iter();
         let songs = songs
             .filter_map(|uri| {
                 let track = &store.songs.get(uri)?.track;
@@ -125,7 +122,7 @@ struct Meaning {
     /// Shortened query used when the original sentence had no matches.
     means: Option<String>,
     finds: Found,
-    playlists: Vec<Recommendations>,
+    playlists: Vec<Vec<String>>,
     /// Track URIs used to disambiguate playlist titles.
     core: HashSet<String>,
 }
@@ -225,21 +222,14 @@ async fn search_for(
     }
     // Fall back to playlists with only partly matching titles.
     if exact || meaning.finds.songs.is_empty() {
-        let origin = Origin::Search {
-            term: term.to_owned(),
-        };
         let core = &meaning.core;
         // A name such as "Queen" can also be an ordinary word.
         let about =
             |songs: &Vec<String>| core.is_empty() || songs.iter().any(|uri| core.contains(uri));
         for songs in lists.into_iter().filter(about) {
-            meaning.finds.add(songs.iter().cloned(), &origin);
+            meaning.finds.songs.extend(songs.iter().cloned());
             store.add_list(songs.clone());
-            meaning.playlists.push(Recommendations {
-                title: None,
-                steps: 0,
-                songs,
-            });
+            meaning.playlists.push(songs);
         }
     }
     if meaning.finds.songs.is_empty()
@@ -247,7 +237,7 @@ async fn search_for(
     {
         return Err(error);
     }
-    tracks.retain(|uri, _| meaning.finds.songs.contains_key(uri));
+    tracks.retain(|uri, _| meaning.finds.songs.contains(uri));
     meaning.finds.tracks = tracks;
     Ok(meaning)
 }
@@ -278,14 +268,10 @@ fn artists_of(album: &Album) -> Vec<String> {
         .collect()
 }
 
-async fn similar_songs(catalog: &Catalog, artists: &[String], origin: &Origin) -> Result<Found> {
+async fn similar_songs(catalog: &Catalog, artists: &[String]) -> Result<Found> {
     let mut finds = Found::default();
     let replies = ask(catalog, artists, discover::neighbors).await;
-    let others = replies
-        .found
-        .into_values()
-        .map(|artist| (artist, origin.clone()));
-    songs_by(catalog, others, 6, 2, &mut finds).await;
+    songs_by(catalog, replies.found.into_values(), 6, 2, &mut finds).await;
     match replies.problem {
         Some(error) if finds.songs.is_empty() => Err(error),
         _ => Ok(finds),
@@ -318,10 +304,6 @@ async fn add_artist(
     {
         return Ok(false);
     }
-    let origin = Origin::Related {
-        artist: artist.name.clone(),
-        steps: 1,
-    };
     meaning.artist = Some(artist.name.clone());
     let related = artist.related.clone();
     let best: Vec<String> = artist
@@ -331,14 +313,8 @@ async fn add_artist(
         .cloned()
         .collect();
     let finds = &mut meaning.finds;
-    let own = songs_by(
-        catalog,
-        [(artist, origin.clone())].into_iter(),
-        10,
-        20,
-        finds,
-    );
-    let others = similar_songs(catalog, &related, &origin);
+    let own = songs_by(catalog, [artist].into_iter(), 10, 20, finds);
+    let others = similar_songs(catalog, &related);
     let alike = async {
         if best.is_empty() {
             return Ok(Vec::new());
@@ -348,11 +324,11 @@ async fn add_artist(
             .await
     };
     let ((), others, alike) = tokio::join!(own, others, alike);
-    meaning.core = finds.songs.keys().cloned().collect();
+    meaning.core = finds.songs.clone();
     let others = finds.optional(others);
-    finds.merge(others.songs);
+    finds.songs.extend(others.songs);
     let alike = finds.optional(alike);
-    finds.add(alike.iter().cloned(), &origin);
+    finds.songs.extend(alike.iter().cloned());
     if !alike.is_empty() {
         store.add_list(best.into_iter().chain(alike).collect());
     }
@@ -361,7 +337,6 @@ async fn add_artist(
 
 /// A matching song or album.
 struct Title {
-    name: String,
     /// The song itself, or songs from the album.
     songs: Vec<String>,
     plays: u64,
@@ -382,7 +357,7 @@ async fn title_called(
     // Each with whether the text names its artist, too.
     let songs = found.tracks.iter().filter_map(|track| {
         let certain = names_title(term, &track.name, &track.artists)?;
-        Some((certain, track, track.uri.as_ref()?))
+        Some((certain, track.uri.as_ref()?))
     });
     let songs: Vec<_> = songs.collect();
     let albums = found.albums.iter().filter_map(|album| {
@@ -392,7 +367,7 @@ async fn title_called(
         Some((certain, album, artist))
     });
     let albums: Vec<_> = albums.collect();
-    load_metadata(catalog, store, songs.iter().map(|song| song.2.clone())).await?;
+    load_metadata(catalog, store, songs.iter().map(|song| song.1.clone())).await?;
     let artists = albums.iter().map(|album| album.2.clone());
     load_artists(catalog, store, artists.filter(|uri| !uri.is_empty())).await?;
     // Titles are not unique, so take the best-known song and album.
@@ -404,19 +379,18 @@ async fn title_called(
             .unwrap_or(0)
     };
     let listeners = |uri: &String| store.listeners.get(uri).copied().flatten().unwrap_or(0);
-    let song = songs.into_iter().rev().max_by_key(|song| plays(song.2));
+    let song = songs.into_iter().rev().max_by_key(|song| plays(song.1));
     let album = albums
         .into_iter()
         .rev()
         .max_by_key(|album| listeners(&album.2));
 
     let fame = album.as_ref().map_or(0, |album| listeners(&album.2));
-    if let Some((certain, track, uri)) = song
+    if let Some((certain, uri)) = song
         && plays(uri) >= fame.saturating_mul(PLAYS_PER_LISTENER)
         && (certain || sure || !kind && plays(uri) >= MIN_PLAYS || listed(uri))
     {
         return Ok(Some(Title {
-            name: track.name.clone(),
             songs: vec![uri.clone()],
             plays: plays(uri),
         }));
@@ -434,11 +408,7 @@ async fn title_called(
     if songs.is_empty() || kind && !certain && !songs.iter().any(listed) {
         return Ok(None);
     }
-    Ok(Some(Title {
-        name: album.name.clone(),
-        songs,
-        plays: 0,
-    }))
+    Ok(Some(Title { songs, plays: 0 }))
 }
 
 async fn add_title(
@@ -447,10 +417,6 @@ async fn add_title(
     store: &mut Store,
     meaning: &mut Meaning,
 ) -> Result<()> {
-    let origin = Origin::Near {
-        title: title.name,
-        steps: 1,
-    };
     let best: Vec<String> = title
         .songs
         .iter()
@@ -468,20 +434,16 @@ async fn add_title(
     let related = related.unwrap_or_default();
     let (alike, others) = tokio::join!(
         catalog.discover(|client| discover::more_like(client, &best)),
-        similar_songs(catalog, &related, &origin),
+        similar_songs(catalog, &related),
     );
     let others = meaning.finds.optional(others);
-    meaning.finds.merge(others.songs);
+    meaning.finds.songs.extend(others.songs);
     let alike = meaning.finds.optional(alike);
     meaning.core = title.songs.iter().cloned().collect();
     let all: Vec<String> = title.songs.into_iter().chain(alike).collect();
     store.add_list(all.clone());
-    meaning.finds.add(all.iter().cloned(), &origin);
-    meaning.playlists.push(Recommendations {
-        title: None,
-        steps: 1,
-        songs: all,
-    });
+    meaning.finds.songs.extend(all.iter().cloned());
+    meaning.playlists.push(all);
     Ok(())
 }
 

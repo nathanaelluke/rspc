@@ -1,11 +1,11 @@
 use super::super::{
-    criteria::{Inputs, read},
-    galaxy::{Collection, KnownSong, Origin, Store, tests as fixtures},
+    criteria::read,
+    galaxy::{Collection, KnownSong, Store, tests as fixtures},
     history::Play,
     vibe::VibeResult,
 };
 use super::*;
-use crate::model::TrackInfo;
+use crate::gx::Inputs;
 use rand::{SeedableRng, rngs::SmallRng};
 use std::sync::Arc;
 
@@ -30,12 +30,7 @@ fn galaxy() -> Galaxy {
         let title = format!("Song {i}");
         let mut track = fixtures::track(&i.to_string(), &title, &artist);
         track.release_date = Some((1980 + i % 40).to_string());
-        fixtures::remember(
-            &mut store,
-            track.clone(),
-            genre,
-            (!known).then_some(Origin::Artist),
-        );
+        fixtures::remember(&mut store, track.clone(), genre, !known);
         let entry = store.songs.get_mut(track.uri.as_ref().unwrap()).unwrap();
         entry.plays = Some((i as u64 + 1) * 10_000);
         if known {
@@ -59,11 +54,11 @@ fn galaxy() -> Galaxy {
     };
     Galaxy::assemble(&collection, &mut store, NOW)
 }
-fn star<'a>(galaxy: &'a Galaxy, pick: &Pick) -> &'a Star {
+fn star<'a>(galaxy: &'a Galaxy, pick: &TrackInfo) -> &'a Star {
     galaxy
         .stars
         .iter()
-        .find(|star| star.track.uri.as_ref() == Some(&pick.uri))
+        .find(|star| star.track.uri.as_ref() == pick.uri.as_ref())
         .unwrap()
 }
 fn criteria(set: &[(&str, &str)]) -> Criteria {
@@ -106,8 +101,11 @@ fn five(
     };
     next_batch(galaxy, &ask, history, memory, NOW, rng)
 }
-fn share(batches: &[Batch], what: impl Fn(&Pick) -> bool) -> f32 {
-    let picks: Vec<_> = batches.iter().flat_map(|batch| &batch.picks).collect();
+fn genre<'a>(galaxy: &'a Galaxy, batch: &Batch) -> &'a str {
+    &star(galaxy, &batch.tracks[0]).tags[0].0
+}
+fn share(batches: &[Batch], what: impl Fn(&TrackInfo) -> bool) -> f32 {
+    let picks: Vec<_> = batches.iter().flat_map(|batch| &batch.tracks).collect();
     picks.iter().filter(|pick| what(pick)).count() as f32 / picks.len() as f32
 }
 
@@ -120,14 +118,20 @@ fn default_batches_mix_known_and_new_similar_songs() {
     let mut familiar = 0;
     let mut seen = HashSet::new();
     for batch in &batches {
-        assert_eq!(batch.picks.len(), 5);
-        let stars: Vec<_> = batch.picks.iter().map(|pick| star(&galaxy, pick)).collect();
+        assert_eq!(batch.tracks.len(), 5);
+        let stars: Vec<_> = batch
+            .tracks
+            .iter()
+            .map(|pick| star(&galaxy, pick))
+            .collect();
         assert!(
-            stars.iter().all(|star| star.tags[0].0 == batch.name),
+            stars
+                .iter()
+                .all(|star| star.tags[0].0 == genre(&galaxy, batch)),
             "{batch:?}"
         );
-        genres.insert(batch.name.clone());
-        familiar += usize::from(batch.picks[0].heard);
+        genres.insert(genre(&galaxy, batch));
+        familiar += usize::from(star(&galaxy, &batch.tracks[0]).heard.is_some());
         let artists: HashSet<_> = stars.iter().map(|star| &star.artist).collect();
         assert_eq!(artists.len(), 5);
         for star in stars {
@@ -138,7 +142,7 @@ fn default_batches_mix_known_and_new_similar_songs() {
     // Once the familiar songs of a genre are used up, a new one may begin.
     // Rounding differs between systems, and so does whether that happens.
     assert!(familiar >= 19, "{familiar}");
-    assert!((share(&batches, |pick| pick.heard) - 0.5).abs() < 0.03);
+    assert!((share(&batches, |pick| star(&galaxy, pick).heard.is_some()) - 0.5).abs() < 0.03);
 }
 
 #[test]
@@ -164,13 +168,12 @@ fn long_lists_stay_similar_and_can_be_continued() {
             let history = History::default();
             let batch = next_batch(&galaxy, &ask, &history, &mut memory, NOW, &mut rng);
             let batch = batch.unwrap();
-            assert_eq!(batch.picks.len(), count);
-            let genre = batch.center.clone();
-            assert_eq!(center.get_or_insert(genre), &batch.center);
-            for pick in &batch.picks {
+            assert_eq!(batch.tracks.len(), count);
+            assert_eq!(center.get_or_insert(batch.center.clone()), &batch.center);
+            for pick in &batch.tracks {
                 let star = star(&galaxy, pick);
-                assert_eq!(star.tags[0].0, batch.name);
-                assert!(without.insert(pick.uri.clone()));
+                assert_eq!(star.tags[0].0, genre(&galaxy, &batch));
+                assert!(without.insert(pick.uri.clone().unwrap()));
                 artists.push(star.artist.clone());
             }
         }
@@ -198,7 +201,7 @@ fn excluded_words_are_never_picked() {
     ] {
         let batches = batches(&galaxy, &criteria(&[("sound", text)]), 12);
         assert_eq!(batches.len(), 12, "{text}");
-        for pick in batches.iter().flat_map(|batch| &batch.picks) {
+        for pick in batches.iter().flat_map(|batch| &batch.tracks) {
             let star = star(&galaxy, pick);
             assert!(
                 !wrong.contains(&star.tags[0].0.as_str()),
@@ -215,7 +218,7 @@ fn excluded_words_are_never_picked() {
         &criteria(&[("sound", "something jazzy and sad")]),
         4,
     ) {
-        for pick in &batch.picks {
+        for pick in &batch.tracks {
             let star = star(&galaxy, pick);
             assert_eq!(
                 (star.tags[0].0.as_str(), star.tags[1].0.as_str()),
@@ -255,7 +258,7 @@ fn consecutive_batches_rarely_share_a_genre() {
         .map(|seed| {
             seeded(&galaxy, &Criteria::default(), 20, seed)
                 .windows(2)
-                .filter(|pair| pair[0].name == pair[1].name)
+                .filter(|pair| genre(&galaxy, &pair[0]) == genre(&galaxy, &pair[1]))
                 .count()
         })
         .sum();
@@ -272,13 +275,18 @@ fn shares_of_zero_and_all_are_strict() {
         let most = galaxy.stars.iter().filter(fitting).count();
         assert!((1..5).contains(&most), "{most}");
         for batch in batches(&galaxy, &criteria, 4) {
-            assert_eq!(batch.picks.len(), most);
-            assert!(batch.picks.iter().all(|pick| pick.heard == heard));
+            assert_eq!(batch.tracks.len(), most);
+            assert!(
+                batch
+                    .tracks
+                    .iter()
+                    .all(|pick| star(&galaxy, pick).heard.is_some() == heard)
+            );
         }
     }
     let criteria = criteria(&[("sound", "jazz"), ("heard", "none"), ("known", "none")]);
     for batch in batches(&galaxy, &criteria, 8) {
-        for pick in &batch.picks {
+        for pick in &batch.tracks {
             assert!(star(&galaxy, pick).artist.starts_with("other"));
         }
     }
@@ -289,11 +297,11 @@ fn shares_are_kept_exactly() {
     let galaxy = galaxy();
     for (text, expected) in [("none", 0.0), ("20", 0.2), ("70%", 0.7), ("all", 1.0)] {
         let batches = batches(&galaxy, &criteria(&[("heard", text)]), 12);
-        let heard = share(&batches, |pick| pick.heard);
+        let heard = share(&batches, |pick| star(&galaxy, pick).heard.is_some());
         assert!((heard - expected).abs() < 0.02, "{text}: {heard}");
     }
     // The same for artists, with songs that the user knows and without.
-    let known = |pick: &Pick| star(&galaxy, pick).known_artist;
+    let known = |pick: &TrackInfo| star(&galaxy, pick).known_artist;
     for (artists, songs, by_known, heard) in [
         ("none", "none", 0.0, 0.0),
         ("all", "none", 1.0, 0.0),
@@ -310,7 +318,10 @@ fn shares_are_kept_exactly() {
             &criteria(&[("known", artists), ("heard", songs)]),
             12,
         );
-        let shares = [share(&batches, known), share(&batches, |pick| pick.heard)];
+        let shares = [
+            share(&batches, known),
+            share(&batches, |pick| star(&galaxy, pick).heard.is_some()),
+        ];
         for (share, expected) in shares.into_iter().zip([by_known, heard]) {
             assert!(
                 (share - expected).abs() < 0.04,
@@ -339,7 +350,7 @@ fn typed_limits_hold_for_every_pick() {
     for (name, text, check) in checks {
         let batches = batches(&galaxy, &criteria(&[(name, text)]), 6);
         assert_eq!(batches.len(), 6, "{name}");
-        for pick in batches.iter().flat_map(|batch| &batch.picks) {
+        for pick in batches.iter().flat_map(|batch| &batch.tracks) {
             assert!(check(star(&galaxy, pick)), "{name} {text}: {pick:?}");
         }
     }
@@ -348,11 +359,11 @@ fn typed_limits_hold_for_every_pick() {
 #[test]
 fn vibe_can_name_an_artist() {
     let galaxy = galaxy();
-    let by = |pick: &Pick| star(&galaxy, pick).artist == "opera4";
+    let by = |pick: &TrackInfo| star(&galaxy, pick).artist == "opera4";
     for text in ["Opera 4", "the OPERA-4"] {
         let opera = batches(&galaxy, &criteria(&[("sound", text)]), 3);
         assert_eq!(opera.len(), 3);
-        assert!(opera.iter().all(|batch| batch.name == "opera"));
+        assert!(opera.iter().all(|batch| genre(&galaxy, batch) == "opera"));
         assert!(share(&opera, by) > 0.1, "{text}");
     }
     assert_eq!(
@@ -361,7 +372,7 @@ fn vibe_can_name_an_artist() {
     );
     // Next to a genre, both have their turn.
     let both = batches(&galaxy, &criteria(&[("sound", "Opera 4, folk")]), 12);
-    let names: HashSet<_> = both.iter().map(|batch| batch.name.as_str()).collect();
+    let names: HashSet<_> = both.iter().map(|batch| genre(&galaxy, batch)).collect();
     assert_eq!(names, HashSet::from(["opera", "folk"]));
 }
 
@@ -377,7 +388,7 @@ fn vibe_can_match_search_results() {
     let some = about.songs.clone();
     galaxy.about.insert("night drive".into(), about);
     let found = batches(&galaxy, &criteria(&[("sound", "Night  Drive")]), 4);
-    let picks: Vec<_> = found.iter().flat_map(|batch| &batch.picks).collect();
+    let picks: Vec<_> = found.iter().flat_map(|batch| &batch.tracks).collect();
     assert_eq!(picks.len(), 20);
     assert!(
         picks
@@ -407,7 +418,7 @@ fn picker_handles_small_and_empty_pools() {
     let fits = |star: &&Star| star.heard.is_some() && filter.allows(star);
     let songs = galaxy.stars.iter().filter(fits).count();
     assert!((11..25).contains(&songs), "{songs}");
-    let picks: Vec<_> = repeated.iter().flat_map(|b| &b.picks).collect();
+    let picks: Vec<_> = repeated.iter().flat_map(|b| &b.tracks).collect();
     for (at, pick) in picks.iter().enumerate() {
         let recent = &picks[at.saturating_sub(songs / 3)..at];
         assert!(!recent.iter().any(|p| p.uri == pick.uri), "{at}");
@@ -460,7 +471,7 @@ fn recently_played_songs_are_not_picked() {
     for _ in 0..20 {
         let anything = Criteria::default();
         let batch = five(&galaxy, &anything, &history, &mut memory, &mut rng).unwrap();
-        assert_ne!(batch.name, "folk");
+        assert_ne!(genre(&galaxy, &batch), "folk");
     }
     let folk = criteria(&[("sound", "folk"), ("heard", "none")]);
     let batch = five(&galaxy, &folk, &history, &mut memory, &mut rng);
@@ -487,7 +498,13 @@ fn skipped_songs_may_come_back_later() {
     let mut rng = SmallRng::seed_from_u64(1);
     let mut memory = PickHistory::default();
     let batch = five(&galaxy, &criteria, &history, &mut memory, &mut rng);
-    assert!(batch.unwrap().picks.iter().all(|pick| !pick.heard));
+    assert!(
+        batch
+            .unwrap()
+            .tracks
+            .iter()
+            .all(|pick| !star(&galaxy, pick).heard.is_some())
+    );
 }
 
 #[test]
@@ -499,8 +516,8 @@ fn new_songs_cover_all_artist_sizes() {
     }
     let sizes = |batches: &[Batch]| {
         let mut count = [0.0; 3];
-        for pick in batches.iter().flat_map(|batch| &batch.picks) {
-            if !pick.heard {
+        for pick in batches.iter().flat_map(|batch| &batch.tracks) {
+            if !star(&galaxy, pick).heard.is_some() {
                 count[artist_size(star(&galaxy, pick).listeners.unwrap())] += 1.0;
             }
         }
@@ -528,9 +545,12 @@ fn known_artists_do_not_dominate_small_selections() {
     let mut jazz = false;
     for seed in 0..5 {
         for batch in seeded(&galaxy, &criteria(&small), 2, seed) {
-            let mut picks = batch.picks.iter().map(|pick| star(&galaxy, pick));
-            jazz |= batch.name == "jazz";
-            assert!(picks.all(|star| star.tags[0].0 == batch.name), "{batch:?}");
+            let mut picks = batch.tracks.iter().map(|pick| star(&galaxy, pick));
+            jazz |= genre(&galaxy, &batch) == "jazz";
+            assert!(
+                picks.all(|star| star.tags[0].0 == genre(&galaxy, &batch)),
+                "{batch:?}"
+            );
         }
         // A share that was typed holds all the same.
         let typed = criteria(&[small[0], small[1], ("heard", "all")]);
@@ -538,8 +558,8 @@ fn known_artists_do_not_dominate_small_selections() {
         assert!(
             batches
                 .iter()
-                .flat_map(|batch| &batch.picks)
-                .all(|pick| pick.heard)
+                .flat_map(|batch| &batch.tracks)
+                .all(|pick| star(&galaxy, pick).heard.is_some())
         );
     }
     assert!(jazz);

@@ -8,31 +8,14 @@ use crate::daemon::gx::{
 use rand::{Rng, seq::SliceRandom};
 use std::collections::HashSet;
 
-/// Songs to send to Spotify in one recommendation request.
-pub(super) struct SeedRequest {
-    /// The known song that this started from, shown as the reason for a pick.
-    pub(super) title: String,
-    /// Number of steps from the known song.
-    pub(super) steps: u8,
-    pub(super) songs: Vec<String>,
-}
-
-/// Recommended songs, best first.
-#[derive(Clone)]
-pub struct Recommendations {
-    pub(super) title: Option<String>,
-    pub(super) steps: u8,
-    pub(super) songs: Vec<String>,
-}
-
 pub(super) fn streamed(star: &Star) -> Option<&String> {
     let uri = star.track.uri.as_ref()?;
     uri.starts_with("spotify:track:").then_some(uri)
 }
 
-/// Pick seeds from different parts of the library, preferring songs the user
+/// Each result is one group of songs to ask Spotify about. Pick seeds from different parts of the library, preferring songs the user
 /// currently likes. Each seed comes with similar songs.
-fn library_seeds(galaxy: &Galaxy, filter: &Filter, now: i64) -> Vec<SeedRequest> {
+fn library_seeds(galaxy: &Galaxy, filter: &Filter, now: i64) -> Vec<Vec<String>> {
     let mut rng = rand::rng();
     let mut stars: Vec<(f32, &Star)> = galaxy
         .stars
@@ -67,14 +50,8 @@ fn library_seeds(galaxy: &Galaxy, filter: &Filter, now: i64) -> Vec<SeedRequest>
             let company = galaxy.similar_known_songs(lead, SEEDS_PER_REQUEST - 1, |star| {
                 streamed(star).is_some() && filter.allows(star)
             });
-            SeedRequest {
-                title: lead.track.name.clone(),
-                steps: 1,
-                songs: std::iter::once(lead)
-                    .chain(company)
-                    .filter_map(|star| streamed(star).cloned())
-                    .collect(),
-            }
+            let songs = std::iter::once(lead).chain(company);
+            songs.filter_map(|star| streamed(star).cloned()).collect()
         })
         .collect()
 }
@@ -87,13 +64,13 @@ pub(super) fn matching_seeds(
     criteria: &Criteria,
     filter: &Filter,
     now: i64,
-) -> Vec<SeedRequest> {
+) -> Vec<Vec<String>> {
     let mut questions = library_seeds(galaxy, filter, now);
     questions.extend(found_seeds(galaxy, filter, SEEDS - questions.len()));
     let mut wider = criteria.clone();
     let mut used: HashSet<_> = questions
         .iter()
-        .filter_map(|q| q.songs.first().cloned())
+        .filter_map(|q| q.first().cloned())
         .collect();
     let relax: [fn(&mut Criteria) -> bool; 3] = [
         |criteria| criteria.plays.take().is_some(),
@@ -112,7 +89,7 @@ pub(super) fn matching_seeds(
         more.extend(found_seeds(galaxy, &nearby, SEEDS - more.len()));
         questions.extend(
             more.into_iter()
-                .filter(|q| q.songs.first().is_some_and(|uri| used.insert(uri.clone())))
+                .filter(|q| q.first().is_some_and(|uri| used.insert(uri.clone())))
                 .take(SEEDS - questions.len()),
         );
     }
@@ -120,7 +97,7 @@ pub(super) fn matching_seeds(
 }
 
 /// New songs that match, used as seeds beyond the library.
-fn found_seeds(galaxy: &Galaxy, filter: &Filter, count: usize) -> Vec<SeedRequest> {
+fn found_seeds(galaxy: &Galaxy, filter: &Filter, count: usize) -> Vec<Vec<String>> {
     if count == 0 {
         return Vec::new();
     }
@@ -141,33 +118,21 @@ fn found_seeds(galaxy: &Galaxy, filter: &Filter, count: usize) -> Vec<SeedReques
         }
         near.sort_unstable_by_key(|(score, _)| *score);
         let mut artists = HashSet::new();
-        SeedRequest {
-            title: lead.track.name.clone(),
-            steps: 2,
-            songs: near
-                .into_iter()
-                .filter(|(_, star)| artists.insert(&star.artist))
-                .take(SEEDS_PER_REQUEST)
-                .filter_map(|(_, star)| streamed(star).cloned())
-                .collect(),
-        }
+        near.into_iter()
+            .filter(|(_, star)| artists.insert(&star.artist))
+            .take(SEEDS_PER_REQUEST)
+            .filter_map(|(_, star)| streamed(star).cloned())
+            .collect()
     };
     let questions = stars.iter().take(count).map(around);
     // One or two songs are too few to describe a style.
-    questions
-        .filter(|question| question.songs.len() > 2)
-        .collect()
+    questions.filter(|songs: &Vec<_>| songs.len() > 2).collect()
 }
 
 /// Use the best recommendations with the right popularity as new seeds.
-pub(super) fn follow_up(
-    answer: &Recommendations,
-    store: &Store,
-    filter: &Filter,
-) -> Option<SeedRequest> {
+pub(super) fn follow_up(answer: &[String], store: &Store, filter: &Filter) -> Option<Vec<String>> {
     let mut artists = HashSet::new();
-    let songs: Vec<&String> = answer
-        .songs
+    let songs: Vec<String> = answer
         .iter()
         .filter(|uri| {
             let Some(known) = store.songs.get(*uri) else {
@@ -177,17 +142,10 @@ pub(super) fn follow_up(
                 && artists.insert(known.track.artists.first())
         })
         .take(SEEDS_PER_REQUEST)
+        .cloned()
         .collect();
-    let first = songs.first()?;
     // One or two songs are too few to describe a style.
-    (songs.len() > 2).then(|| SeedRequest {
-        title: answer
-            .title
-            .clone()
-            .unwrap_or_else(|| store.songs[*first].track.name.clone()),
-        steps: answer.steps + 1,
-        songs: songs.into_iter().cloned().collect(),
-    })
+    (songs.len() > 2).then_some(songs)
 }
 
 /// Artists whose size matches the criteria, or all sizes if none is set.

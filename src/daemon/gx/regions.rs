@@ -1,46 +1,19 @@
 //! Divides the map into named regions. Each region also stores the filter value
 //! that selects its songs.
 use super::galaxy::{Galaxy, Star};
-use serde::Serialize;
+use crate::gx::{Region, View};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum View {
-    Genre,
-    Released,
-    Plays,
-    Listeners,
-}
-impl View {
-    /// In protocol order.
-    pub const ALL: [Self; 4] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
-    /// The name used in the protocol.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Genre => "genre",
-            Self::Released => "released",
-            Self::Plays => "plays",
-            Self::Listeners => "listeners",
-        }
-    }
-}
 /// Earlier decades are merged into one region.
 const FIRST_DECADE: i32 = 1950;
 /// Powers of ten above these are merged into one region.
 const MOST_PLAYS: i32 = 9;
 const MOST_LISTENERS: i32 = 7;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Region {
-    pub name: String,
-    /// The input box and its value for this region.
-    pub input: &'static str,
-    pub text: String,
-}
-fn region(name: impl Into<String>, input: &'static str, text: impl Into<String>) -> Region {
+fn region(name: impl Into<String>, input: &str, text: impl Into<String>) -> Region {
     Region {
         name: name.into(),
-        input,
+        input: input.into(),
         text: text.into(),
     }
 }
@@ -129,7 +102,7 @@ fn released(decade: i32) -> Region {
 fn digits(count: u64, most: i32) -> i32 {
     (count.max(1).ilog10() as i32).clamp(3, most)
 }
-fn counted(input: &'static str, digits: i32, most: i32) -> Region {
+fn counted(input: &str, digits: i32, most: i32) -> Region {
     const LABELS: [&str; 7] = ["1k", "10k", "100k", "1m", "10m", "100m", "1b"];
     let short = |digits: i32| LABELS[(digits.clamp(3, 9) - 3) as usize];
     let (low, high) = (short(digits), short(digits + 1));
@@ -156,8 +129,8 @@ mod tests {
             assert!((3..=20).contains(&regions.len()), "{view:?}: {regions:?}");
             assert_eq!(of.len(), galaxy.stars.len());
             for (index, region) in regions.iter().enumerate() {
-                let mut inputs = criteria::Inputs::default();
-                assert!(inputs.set(region.input, &region.text));
+                let mut inputs = crate::gx::Inputs::default();
+                assert!(inputs.set(&region.input, &region.text));
                 let (criteria, problems) = criteria::read(&inputs, now);
                 assert!(problems.is_empty(), "{problems:?}");
                 assert_ne!(criteria, criteria::Criteria::default());

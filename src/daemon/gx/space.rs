@@ -182,10 +182,7 @@ impl Vocabulary {
         )
     }
     /// The most specific genre, or else the strongest mood.
-    pub fn name(&self, sound: &TagVector) -> Option<&str> {
-        self.name_except(sound, &[])
-    }
-    fn name_except(&self, sound: &TagVector, used: &[&str]) -> Option<&str> {
+    fn name(&self, sound: &TagVector, used: &[&str]) -> Option<&str> {
         let strongest = |moods: bool| {
             sound
                 .0
@@ -431,7 +428,7 @@ pub fn labels(words: &Vocabulary, songs: &[(&TagVector, Point)]) -> Vec<Label> {
         }
         let here = TagVector::mean(around(at).map(|(sound, _)| *sound));
         let used: Vec<_> = chosen.iter().map(|label| label.name.as_str()).collect();
-        if let Some(name) = words.name_except(&here, &used) {
+        if let Some(name) = words.name(&here, &used) {
             let name = name.to_owned();
             chosen.push(Label { name, at });
         }
@@ -514,15 +511,15 @@ mod tests {
         assert!((spots[0].similarity(&spots[0]) - 1.0).abs() < 1e-5);
         assert!(spots[0].similarity(&spots[1]) > spots[0].similarity(&spots[2]));
         assert_eq!(spots[0].similarity(&spots[3]), 0.0);
-        assert_eq!(words.name(&spots[0].sound), Some("folk"));
+        assert_eq!(words.name(&spots[0].sound, &[]), Some("folk"));
         assert_eq!(
-            words.name(&words.sound(&tags(&[("calm", 0.5)]))),
+            words.name(&words.sound(&tags(&[("calm", 0.5)])), &[]),
             Some("calm")
         );
-        assert_eq!(words.name(&spots[3].sound), None);
+        assert_eq!(words.name(&spots[3].sound, &[]), None);
         let mean = Position::mean(&spots[..2]);
         assert!(mean.similarity(&spots[0]) > 0.7 && mean.similarity(&spots[1]) > 0.7);
-        assert_eq!(words.name(&mean.sound), Some("folk"));
+        assert_eq!(words.name(&mean.sound, &[]), Some("folk"));
     }
 
     #[test]

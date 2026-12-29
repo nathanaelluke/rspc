@@ -68,9 +68,7 @@ impl Queue {
     /// Run a command for each group of marked songs, from last to first.
     fn change_ranges(&self, name: &str, ctx: &mut Ctx) {
         let ranges = self.list.ranges().into_iter().rev();
-        let commands = ranges.map(|range| format!("{name} {}:{}", range.start(), range.end() + 1));
-        let commands: Vec<_> = commands.collect();
-        ctx.change(move |client| client.run_list(commands).map(|()| String::new()));
+        ctx.send_all(ranges.map(|range| format!("{name} {}:{}", range.start(), range.end() + 1)));
     }
 
     fn show_current(&mut self, ctx: &Ctx) -> bool {
@@ -97,9 +95,7 @@ impl Queue {
         let sorted = songs.is_sorted_by(|a, b| a.0 <= b.0);
         songs.sort_by(|a, b| if sorted { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
         let songs = songs.into_iter().enumerate();
-        let moves = songs.map(|(place, (_, id))| format!("moveid {id} {place}"));
-        let moves: Vec<_> = moves.collect();
-        ctx.change(move |client| client.run_list(moves).map(|()| String::new()));
+        ctx.send_all(songs.map(|(place, (_, id))| format!("moveid {id} {place}")));
     }
 
     fn open_menu(&self, ctx: &mut Ctx) {
@@ -128,7 +124,7 @@ impl Queue {
         ];
         let edit = vec![
             Item::new("Remove", |ctx| {
-                ctx.change(move |client| client.run_list(remove).map(|()| String::new()));
+                ctx.send_all(remove);
             }),
             Item::new("Clear queue", |ctx| ctx.send("clear")),
         ];
@@ -262,10 +258,11 @@ impl View for Queue {
                     .list
                     .move_chosen(action == Action::MoveDown)
                     .into_iter();
-                let moves = moves
-                    .map(|(range, to)| format!("move {}:{} {to}", range.start(), range.end() + 1));
-                let moves: Vec<_> = moves.collect();
-                ctx.change(move |client| client.run_list(moves).map(|()| String::new()));
+                ctx.send_all(
+                    moves.map(|(range, to)| {
+                        format!("move {}:{} {to}", range.start(), range.end() + 1)
+                    }),
+                );
             }
             Action::ContextMenu => self.open_menu(ctx),
             _ => {

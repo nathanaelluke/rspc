@@ -1,3 +1,4 @@
+use crate::gx::View;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io::ErrorKind, path::PathBuf};
@@ -124,7 +125,7 @@ pub struct GxSettings {
     pub songs: usize,
     /// Whether to store listening history, which separates new songs from known ones.
     pub listening_history: bool,
-    pub view: GxView,
+    pub view: View,
     /// 0 keeps the galaxy still.
     pub rotation_speed: f64,
 }
@@ -133,20 +134,10 @@ impl Default for GxSettings {
         Self {
             songs: 5,
             listening_history: true,
-            view: GxView::default(),
+            view: View::default(),
             rotation_speed: 1.0,
         }
     }
-}
-
-/// How the galaxy of GX is divided.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-pub enum GxView {
-    #[default]
-    Genre,
-    Released,
-    Plays,
-    Listeners,
 }
 
 /// The options of the interface in the same file.

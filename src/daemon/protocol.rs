@@ -5,9 +5,9 @@ use super::{
     catalog::{Contents, Folder, PlaylistEdit},
     engine::{Change, Engine, Phase},
     filter, gx,
-    options::Mode,
     queue::Entry,
 };
+use crate::gx::View;
 use crate::{
     fields::{Fields, on_one_line},
     model::TrackInfo,
@@ -154,13 +154,7 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
         ["setvol", volume] => engine.set_volume(Change::To(volume.parse()?)).await,
         ["volume", step] => engine.set_volume(Change::By(step.parse()?)).await,
         [name @ ("repeat" | "random" | "single" | "consume"), mode] => {
-            let mode = match *mode {
-                "0" => Mode::Off,
-                "1" => Mode::On,
-                "oneshot" => Mode::Oneshot,
-                _ => bail!("expected 0, 1 or oneshot"),
-            };
-            engine.set_mode(name, mode).await;
+            engine.set_mode(name, mode.parse()?).await;
         }
 
         ["playlistinfo"] => {
@@ -346,18 +340,19 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
 
         ["rspc_gx"] => {
             engine.gx.request_map();
-            reply.add("gx", engine.gx.session_json());
+            reply.add("gx", serde_json::to_string(&engine.gx.session())?);
         }
-        ["rspc_gx_stars"] => reply.add("gx_stars", engine.gx.stars()),
+        ["rspc_gx_stars"] => reply.add("gx_stars", serde_json::to_string(&engine.gx.map())?),
         ["rspc_gx_set", name, value] => engine.gx.set(name, value)?,
         ["rspc_gx_add", count @ ..] => {
             let count = count.first().map(|count| count.parse()).transpose()?;
             gx::Session::new(engine).add(count).await?;
         }
         ["rspc_gx_endless", on] => gx::Session::new(engine).set_endless(*on == "1").await,
-        ["rspc_gx_play", song, region @ ..] => {
-            let region = region.first().copied().unwrap_or_default();
-            gx::Session::new(engine).play_from(song, region).await?;
+        ["rspc_gx_play", view, region] => {
+            let view = View::ALL.get(view.parse::<usize>()?);
+            let view = *view.context("there is no such view")?;
+            gx::Session::new(engine).play_from(view, region).await?;
         }
         ["rspc_gx_reload"] => engine.gx.reload(),
         _ => bail!("rspc does not understand this command"),

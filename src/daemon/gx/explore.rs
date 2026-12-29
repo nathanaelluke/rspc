@@ -6,7 +6,7 @@ mod seeds;
 
 use super::{
     criteria::Criteria,
-    galaxy::{Galaxy, Metadata, Origin, Store, artist_uri, artist_uris},
+    galaxy::{Galaxy, Metadata, Store, artist_uri, artist_uris},
     picker::Filter,
 };
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
 use anyhow::Result;
 use futures::{StreamExt, stream};
 use rand::{Rng, seq::SliceRandom};
-use seeds::{SeedRequest, choose_artists, follow_up, matching_seeds};
+use seeds::{choose_artists, follow_up, matching_seeds};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -24,7 +24,6 @@ use std::{
 
 pub use lookup::{WEEK, is_known, look_up};
 pub use maintenance::{drop_unused_metadata, refresh, trim};
-pub use seeds::Recommendations;
 
 const MAX_REQUESTS: usize = 8;
 /// Seeds per search step.
@@ -160,7 +159,7 @@ async fn load_artists(
 
 #[derive(Default)]
 struct Found {
-    songs: HashMap<String, Origin>,
+    songs: HashSet<String>,
     /// Build facts from playlist and search responses when the full metadata request
     /// failed.
     tracks: HashMap<String, crate::model::TrackInfo>,
@@ -169,16 +168,6 @@ struct Found {
     problem: Option<anyhow::Error>,
 }
 impl Found {
-    fn add(&mut self, uris: impl IntoIterator<Item = String>, origin: &Origin) {
-        for uri in uris {
-            self.songs.entry(uri).or_insert_with(|| origin.clone());
-        }
-    }
-    fn merge(&mut self, songs: HashMap<String, Origin>) {
-        for (uri, origin) in songs {
-            self.songs.entry(uri).or_insert(origin);
-        }
-    }
     fn optional<T: Default>(&mut self, result: Result<T>) -> T {
         result.unwrap_or_else(|error| {
             self.problem = Some(error);
@@ -195,13 +184,13 @@ fn sample(mut items: Vec<String>, count: usize) -> Vec<String> {
 
 async fn recommend(
     catalog: &Catalog,
-    questions: Vec<SeedRequest>,
+    questions: Vec<Vec<String>>,
     finds: &mut Found,
-) -> Vec<Recommendations> {
+) -> Vec<Vec<String>> {
     let mut replies = stream::iter(questions)
         .map(|question| async move {
             let songs = catalog
-                .discover(|client| discover::more_like(client, &question.songs))
+                .discover(|client| discover::more_like(client, &question))
                 .await;
             (question, songs)
         })
@@ -211,19 +200,9 @@ async fn recommend(
         let Some(songs) = finds.optional(songs.map(Some)) else {
             continue;
         };
-        let origin = Origin::Near {
-            title: question.title.clone(),
-            steps: question.steps,
-        };
-        finds.add(songs.iter().cloned(), &origin);
-        finds
-            .lists
-            .push(question.songs.into_iter().chain(songs.clone()).collect());
-        answers.push(Recommendations {
-            title: Some(question.title),
-            steps: question.steps,
-            songs,
-        });
+        finds.songs.extend(songs.iter().cloned());
+        finds.lists.push([question, songs.clone()].concat());
+        answers.push(songs);
     }
     answers
 }
@@ -239,12 +218,11 @@ async fn store_found(catalog: &Catalog, store: &mut Store, mut finds: Found) -> 
     if let Some(error) = finds.problem {
         log::debug!("GX: some searches failed: {error:#}");
     }
-    let uris = finds.songs.keys().cloned().collect();
-    let songs = load_songs(catalog, store, &uris).await;
+    let songs = load_songs(catalog, store, &finds.songs).await;
     let mut kept = false;
-    for (uri, origin) in finds.songs {
-        if !store.songs.contains_key(&uri)
-            && let Some(track) = finds.tracks.remove(&uri)
+    for uri in &finds.songs {
+        if !store.songs.contains_key(uri)
+            && let Some(track) = finds.tracks.remove(uri)
             && track.is_playable
             && !track.artists.is_empty()
         {
@@ -256,12 +234,12 @@ async fn store_found(catalog: &Catalog, store: &mut Store, mut finds: Found) -> 
             };
             store.songs.insert(uri.clone(), known);
         }
-        if store.songs.contains_key(&uri) {
+        if store.songs.contains_key(uri) {
             kept = true;
-            store.found.entry(uri).or_insert(origin);
+            store.found.insert(uri.clone());
         }
     }
-    let artists = load_artists_of(catalog, store, &uris).await;
+    let artists = load_artists_of(catalog, store, &finds.songs).await;
     match songs.and(artists) {
         Err(error) if kept => {
             log::debug!("GX: some songs are missing details: {error:#}");
@@ -276,7 +254,7 @@ pub struct Search<'a> {
     catalog: &'a Catalog,
     galaxy: &'a Galaxy,
     filter: Filter<'a>,
-    questions: Vec<SeedRequest>,
+    questions: Vec<Vec<String>>,
     step: usize,
     steps: usize,
 }
@@ -285,13 +263,13 @@ impl<'a> Search<'a> {
         catalog: &'a Catalog,
         galaxy: &'a Galaxy,
         criteria: &'a Criteria,
-        playlists: &[Recommendations],
+        playlists: &[Vec<String>],
         store: &Store,
         now: i64,
     ) -> Self {
         let filter = Filter::new(galaxy, criteria);
         let mut questions = matching_seeds(galaxy, criteria, &filter, now);
-        let next = |answer: &Recommendations| follow_up(answer, store, &filter);
+        let next = |answer: &Vec<String>| follow_up(answer, store, &filter);
         questions.extend(playlists.iter().filter_map(next));
         Self {
             catalog,
@@ -318,7 +296,7 @@ impl<'a> Search<'a> {
                 self.search_artists(store, &mut others, now)
             );
             finds.problem = others.problem.or(searched.err()).or(finds.problem);
-            finds.merge(others.songs);
+            finds.songs.extend(others.songs);
             answers
         } else {
             recommend(self.catalog, questions, &mut finds).await
@@ -330,7 +308,7 @@ impl<'a> Search<'a> {
         Ok(!last)
     }
 
-    fn plan_follow_ups(&mut self, mut answers: Vec<Recommendations>, store: &Store) {
+    fn plan_follow_ups(&mut self, mut answers: Vec<Vec<String>>, store: &Store) {
         let sized = self.filter.sized();
         if !sized {
             answers.shuffle(&mut rand::rng());
@@ -363,50 +341,30 @@ impl<'a> Search<'a> {
         favorites.truncate(ARTISTS_PER_STEP);
         let favorites: Vec<_> = favorites.into_iter().map(|(_, uri)| uri).collect();
         let replies = ask(self.catalog, &favorites, discover::neighbors).await;
-        let artists = replies.found;
-        // The known artist that led to each related artist.
-        let mut trail: HashMap<String, String> = HashMap::new();
-        for artist in artists.values() {
-            for uri in artist.related.iter().filter(|uri| !known.contains(*uri)) {
-                trail.insert(uri.clone(), artist.name.clone());
-            }
-        }
-        let by_favorites = artists.into_values().map(|artist| (artist, Origin::Artist));
-        songs_by(self.catalog, by_favorites, 10, 4, finds).await;
+        let related = replies.found.values().flat_map(|artist| &artist.related);
+        let mut related: HashSet<String> = related.cloned().collect();
+        related.retain(|uri| !known.contains(uri));
+        songs_by(self.catalog, replies.found.into_values(), 10, 4, finds).await;
         if let Some(error) = replies.problem {
             return Err(error);
         }
-        for (steps, count) in (1..).zip(RELATED_PER_STEP) {
-            let strangers = sample(trail.keys().cloned().collect(), ARTIST_CANDIDATES);
+        for (step, count) in RELATED_PER_STEP.into_iter().enumerate() {
+            let strangers = sample(related.iter().cloned().collect(), ARTIST_CANDIDATES);
             load_artists(self.catalog, store, strangers.iter().cloned()).await?;
             // The second step fills the sizes that the first one rarely reaches.
-            let chosen = choose_artists(strangers, store, &self.filter, count, steps > 1);
+            let chosen = choose_artists(strangers, store, &self.filter, count, step > 0);
             let replies = ask(self.catalog, &chosen, discover::neighbors).await;
-            let others = replies.found.into_iter().filter_map(|(uri, artist)| {
-                let origin = Origin::Related {
-                    artist: trail.get(&uri)?.clone(),
-                    steps,
-                };
-                Some((artist, origin))
-            });
-            songs_by(self.catalog, others, 4, 1, finds).await;
+            songs_by(self.catalog, replies.found.into_values(), 4, 1, finds).await;
             if let Some(error) = replies.problem {
                 return Err(error);
             }
-            known.extend(trail.keys().cloned());
-            let mut next: HashMap<String, String> = HashMap::new();
-            for uri in &chosen {
-                let listeners = store.listeners.get(uri).copied().flatten();
-                if !self.filter.artist_can_seed(listeners) {
-                    continue;
-                }
-                for other in store.related.get(uri).into_iter().flatten() {
-                    if !known.contains(other) {
-                        next.insert(other.clone(), trail[uri].clone());
-                    }
-                }
-            }
-            trail = next;
+            known.extend(related);
+            let seeds = chosen.iter().filter(|uri| {
+                let listeners = store.listeners.get(*uri).copied().flatten();
+                self.filter.artist_can_seed(listeners)
+            });
+            let next = seeds.filter_map(|uri| store.related.get(uri)).flatten();
+            related = next.filter(|uri| !known.contains(*uri)).cloned().collect();
         }
         Ok(())
     }
@@ -415,21 +373,20 @@ impl<'a> Search<'a> {
 /// Take top songs and some album tracks, so that the results are not only hits.
 async fn songs_by(
     catalog: &Catalog,
-    artists: impl Iterator<Item = (discover::Neighbors, Origin)>,
+    artists: impl Iterator<Item = discover::Neighbors>,
     top: usize,
     albums: usize,
     finds: &mut Found,
 ) {
-    let mut wanted: HashMap<String, Origin> = HashMap::new();
-    for (artist, origin) in artists {
-        finds.add(artist.top_tracks.into_iter().take(top), &origin);
-        let albums = sample(artist.albums, albums);
-        wanted.extend(albums.into_iter().map(|album| (album, origin.clone())));
+    let mut wanted: HashSet<String> = HashSet::new();
+    for artist in artists {
+        finds.songs.extend(artist.top_tracks.into_iter().take(top));
+        wanted.extend(sample(artist.albums, albums));
     }
-    let albums: Vec<_> = wanted.keys().cloned().collect();
+    let albums: Vec<_> = wanted.into_iter().collect();
     let replies = ask(catalog, &albums, discover::album_songs).await;
-    for (album, songs) in replies.found {
-        finds.add(sample(songs, 3), &wanted[&album]);
+    for songs in replies.found.into_values() {
+        finds.songs.extend(sample(songs, 3));
     }
     finds.problem = replies.problem.or(finds.problem.take());
 }
@@ -449,16 +406,16 @@ mod tests {
         let catalog = Catalog::new(Account::demo(), None);
         let mut store = Store::default();
         let known = fixtures::track("known", "Known", "One");
-        fixtures::remember(&mut store, known, "folk", None);
+        fixtures::remember(&mut store, known, "folk", false);
         let finds = |songs: &[&str]| {
             let mut finds = Found::default();
             let uris = songs.iter().map(|id| format!("spotify:track:{id}"));
-            finds.add(uris, &Origin::Artist);
+            finds.songs.extend(uris);
             finds
         };
         let some = finds(&["known", "unknown"]);
         store_found(&catalog, &mut store, some).await.unwrap();
-        let found: Vec<_> = store.found.keys().collect();
+        let found: Vec<_> = store.found.iter().collect();
         assert_eq!(found, ["spotify:track:known"]);
         let none = finds(&["unknown"]);
         assert!(store_found(&catalog, &mut store, none).await.is_err());
@@ -473,7 +430,7 @@ mod tests {
             let mut track = fixtures::track(id, "Song", "Artist");
             track.is_playable = id == "playable";
             let uri = track.uri.clone().unwrap();
-            finds.add([uri.clone()], &Origin::Artist);
+            finds.songs.insert(uri.clone());
             finds.tracks.insert(uri, track);
         }
         store_found(&catalog, &mut store, finds).await.unwrap();
@@ -488,13 +445,15 @@ mod tests {
     fn narrow_search_starts_with_matching_finds() {
         use crate::daemon::gx::{criteria, demo};
         let (mut galaxy, _) = demo::galaxy();
-        let inputs = criteria::Inputs {
-            sound: "hip hop".into(),
-            released: "1990-2000".into(),
-            plays: "20k-100k".into(),
-            listeners: "200k".into(),
-            ..Default::default()
-        };
+        let mut inputs = crate::gx::Inputs::default();
+        for (name, text) in [
+            ("sound", "hip hop"),
+            ("released", "1990-2000"),
+            ("plays", "20k-100k"),
+            ("listeners", "200k"),
+        ] {
+            assert!(inputs.set(name, text));
+        }
         let (criteria, errors) = criteria::read(&inputs, chrono::Utc::now());
         assert!(errors.is_empty());
         let mut exact = HashSet::new();
@@ -515,12 +474,7 @@ mod tests {
         let filter = Filter::new(&galaxy, &criteria);
         let questions = matching_seeds(&galaxy, &criteria, &filter, super::super::now());
         assert_eq!(questions.len(), MIN_SEEDS);
-        assert!(
-            questions
-                .iter()
-                .flat_map(|q| &q.songs)
-                .all(|uri| exact.contains(uri))
-        );
+        assert!(questions.iter().flatten().all(|uri| exact.contains(uri)));
         let ask = crate::daemon::gx::picker::BatchRequest {
             criteria: &criteria,
             count: 5,
@@ -539,8 +493,13 @@ mod tests {
             &mut rand::rng(),
         )
         .unwrap();
-        assert_eq!(batch.picks.len(), 5);
-        assert!(batch.picks.iter().all(|pick| exact.contains(&pick.uri)));
+        assert_eq!(batch.tracks.len(), 5);
+        assert!(
+            batch
+                .tracks
+                .iter()
+                .all(|track| exact.contains(track.uri.as_ref().unwrap()))
+        );
     }
 
     #[test]

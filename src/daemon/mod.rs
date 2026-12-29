@@ -5,7 +5,7 @@ mod filter;
 mod gx;
 pub use gx::import_history;
 mod local;
-mod options;
+pub mod options;
 mod protocol;
 mod queue;
 #[cfg(test)]

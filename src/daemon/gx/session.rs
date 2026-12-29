@@ -3,12 +3,11 @@
 mod orders;
 
 use super::{
-    Gx, Order, Planned, busy,
+    Gx, Order, busy,
     criteria::{self, Criteria},
     galaxy::{Galaxy, Star},
     now,
-    picker::{self, Batch, BatchRequest, Pick},
-    regions::View,
+    picker::{self, Batch, BatchRequest},
     vibe,
 };
 use crate::{
@@ -16,7 +15,7 @@ use crate::{
         Subsystem,
         engine::{Engine, Phase, PlayTarget},
     },
-    model::TrackInfo,
+    gx::{MAX_SONGS, View},
 };
 use anyhow::{Context, Result, ensure};
 use rand::seq::IteratorRandom;
@@ -36,12 +35,6 @@ const UPCOMING_SONGS: usize = 5;
 const MAX_BATCHES: usize = 4;
 const NO_MATCHES: &str = "GX found no more matching songs in this search.";
 const NO_ANSWER: &str = "Spotify did not answer. Please try again in a moment.";
-
-/// A batch with the metadata of its songs, in the same order.
-struct ChosenBatch {
-    batch: Batch,
-    tracks: Vec<TrackInfo>,
-}
 
 /// Keeps the queue filled. Runs for the life of the daemon.
 pub async fn keep_queue_filled(engine: Arc<Engine>) {
@@ -92,7 +85,7 @@ impl<'a> Session<'a> {
 
     /// Queue a batch using the current filters. Start playback if stopped.
     pub async fn add(&self, count: Option<usize>) -> Result<()> {
-        let most = criteria::MAX_SONGS;
+        let most = MAX_SONGS;
         ensure!(
             count.is_none_or(|count| (1..=most).contains(&count)),
             "GX adds 1 to {most} songs at once"
@@ -127,10 +120,7 @@ impl<'a> Session<'a> {
 
     /// Replace the current song with a random pick from the selected region.
     /// Only the heard filter applies. An empty region includes the whole map.
-    pub async fn play_from(&self, view: &str, region: &str) -> Result<()> {
-        let view = (View::ALL.into_iter())
-            .find(|other| other.name() == view)
-            .with_context(|| format!("unknown GX view: {view}"))?;
+    pub async fn play_from(&self, view: View, region: &str) -> Result<()> {
         let (galaxy, heard) = {
             let state = self.gx.state();
             let heard = Gx::criteria(&state.saved.inputs).heard;
@@ -161,15 +151,7 @@ impl<'a> Session<'a> {
             let id = player.queue.add(vec![track.clone()], place)?[0];
             let mut state = self.gx.state();
             state.problem = None;
-            state.saved.batch = state.saved.batch.wrapping_add(1);
-            let pick = Pick {
-                uri: track.uri.clone().unwrap_or_default(),
-                reason: String::new(),
-                heard: star.heard.is_some(),
-                at: star.at,
-            };
-            let song = Planned::new(id, state.saved.batch, region, &track, pick);
-            state.saved.planned.push(song);
+            state.plan(&[id], &[track], false);
             (id, prev_current, old)
         };
         let result = self.engine.start(PlayTarget::Id(id), 0, 0).await;
@@ -360,7 +342,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn choose(&self, galaxy: &Galaxy, request: &BatchRequest) -> Option<ChosenBatch> {
+    fn choose(&self, galaxy: &Galaxy, request: &BatchRequest) -> Option<Batch> {
         // Only this task changes the memory. Release the lock while picking.
         let mut memory = self.gx.state().saved.memory.clone();
         let history = self.gx.history.read();
@@ -370,23 +352,12 @@ impl<'a> Session<'a> {
         });
         drop(history);
         self.gx.state().saved.memory = memory;
-        let batch = batch?;
-        let track = |pick: &Pick| {
-            let star = galaxy.stars.get(galaxy.location(&pick.uri)?)?;
-            Some(star.track.as_ref().clone())
-        };
-        let (picks, tracks) = batch
-            .picks
-            .into_iter()
-            .filter_map(|pick| track(&pick).map(|track| (pick, track)))
-            .unzip();
-        let batch = Batch { picks, ..batch };
-        Some(ChosenBatch { batch, tracks })
+        batch
     }
 
     /// Add a batch at the end of the queue.
-    async fn append(&self, next: ChosenBatch, endless: bool) -> Result<Vec<u32>> {
-        let tracks = self.engine.catalog.remember(next.tracks);
+    async fn append(&self, batch: Batch, endless: bool) -> Result<Vec<u32>> {
+        let tracks = self.engine.catalog.remember(batch.tracks);
         let ids = {
             let mut player = self.engine.player.lock().await;
             let end = player.queue.entries.len();
@@ -394,14 +365,7 @@ impl<'a> Session<'a> {
         };
         let mut state = self.gx.state();
         state.problem = None;
-        state.saved.batch = state.saved.batch.wrapping_add(1);
-        let batch = state.saved.batch;
-        for ((pick, id), track) in next.batch.picks.into_iter().zip(&ids).zip(&tracks) {
-            state.saved.planned.push(Planned {
-                endless,
-                ..Planned::new(*id, batch, &next.batch.name, track, pick)
-            });
-        }
+        state.plan(&ids, &tracks, endless);
         Ok(ids)
     }
 
@@ -478,20 +442,6 @@ impl<'a> Session<'a> {
                 self.gx.queue_ended();
                 Ok(())
             }
-        }
-    }
-}
-
-impl Planned {
-    fn new(id: u32, batch: u32, name: &str, track: &TrackInfo, pick: Pick) -> Self {
-        Self {
-            id,
-            batch,
-            endless: false,
-            name: name.to_owned(),
-            title: track.name.clone(),
-            artist: track.artists.first().cloned().unwrap_or_default(),
-            pick,
         }
     }
 }

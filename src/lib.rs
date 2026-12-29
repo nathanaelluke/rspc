@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod daemon;
 pub mod fields;
+mod gx;
 mod model;
 pub mod paths;
 mod playback;

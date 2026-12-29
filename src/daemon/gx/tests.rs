@@ -1,5 +1,5 @@
+use super::galaxy::{Galaxy, Star};
 use super::*;
-use super::{galaxy::Galaxy, regions::View};
 use crate::daemon::{Engine, protocol};
 use std::collections::HashSet;
 
@@ -81,6 +81,14 @@ impl Fixture {
     fn planned(&self) -> Vec<Planned> {
         self.engine.gx.state().saved.planned.clone()
     }
+    /// The star of a planned song.
+    fn star(&self, song: &Planned) -> Star {
+        let galaxy = self.engine.gx.state().map.galaxy.clone().unwrap();
+        galaxy.stars[galaxy.location(&song.uri).unwrap()].clone()
+    }
+    fn heard(&self, song: &Planned) -> bool {
+        self.star(song).heard.is_some()
+    }
     /// Give the two tasks time to do something they should not do.
     async fn settle(&self) {
         self.engine.gx.queue_wake.notify_one();
@@ -144,7 +152,7 @@ async fn initial_map_only_fills_heard_only_batches() {
             session.fill_queue().await.unwrap();
             if heard_only {
                 assert_eq!(f.planned().len(), 5);
-                assert!(f.planned().iter().all(|song| song.pick.heard));
+                assert!(f.planned().iter().all(|song| f.heard(song)));
             } else {
                 assert!(f.queue().await.is_empty());
                 assert_eq!(gx.state().waiting_count(), if endless { 0 } else { 5 });
@@ -177,8 +185,8 @@ async fn add_queues_the_requested_number_of_songs() {
     }
     // All of them are similar.
     assert_eq!(sizes, [12]);
-    assert!(planned.iter().any(|song| song.pick.heard));
-    assert!(planned.iter().any(|song| !song.pick.heard));
+    assert!(planned.iter().any(|song| f.heard(song)));
+    assert!(planned.iter().any(|song| !f.heard(song)));
 
     // The box says how many when the command does not.
     f.send(&["rspc_gx_set", "songs", "3"]).await;
@@ -187,7 +195,7 @@ async fn add_queues_the_requested_number_of_songs() {
         .await;
     f.settle().await;
     assert_eq!(f.queue().await.len(), before.len() + 15);
-    let songs: HashSet<_> = f.planned().into_iter().map(|song| song.pick.uri).collect();
+    let songs: HashSet<_> = f.planned().into_iter().map(|song| song.uri).collect();
     assert_eq!(songs.len(), 15);
     for count in ["0", "501", "many"] {
         assert!(f.try_send(&["rspc_gx_add", count]).await.is_err());
@@ -196,7 +204,7 @@ async fn add_queues_the_requested_number_of_songs() {
 
 /// Play a song from the galaxy. Returns its ID.
 async fn click(f: &Fixture, region: &str) -> u32 {
-    f.send(&["rspc_gx_play", "genre", region]).await;
+    f.send(&["rspc_gx_play", "0", region]).await;
     let id = f.current().await.unwrap();
     assert!(f.engine.playback().await.playing);
     assert!(f.planned().iter().any(|song| song.id == id));
@@ -270,7 +278,7 @@ async fn orders_are_partly_filled_during_a_search() {
     f.until("all songs", async |f: &Fixture| f.queue().await.len() == 30)
         .await;
     let planned = f.planned();
-    let songs: HashSet<_> = planned.iter().map(|song| &song.pick.uri).collect();
+    let songs: HashSet<_> = planned.iter().map(|song| &song.uri).collect();
     assert_eq!(songs.len(), 30);
 }
 
@@ -292,7 +300,7 @@ async fn playing_a_region_replaces_the_current_song() {
         f.send(&[option, "1"]).await;
         last = click(&f, "jazz").await;
         assert_eq!(f.queue().await, [own[0], (last, true), own[2]]);
-        songs.insert(f.planned().pop().unwrap().pick.uri);
+        songs.insert(f.planned().pop().unwrap().uri);
         f.send(&[option, "0"]).await;
     }
     assert!(songs.len() > 3);
@@ -305,7 +313,7 @@ async fn playing_a_region_replaces_the_current_song() {
     }
     assert_eq!(f.current().await, Some(last));
     // Other views have other regions.
-    f.send(&["rspc_gx_play", "released", "80s"]).await;
+    f.send(&["rspc_gx_play", "1", "80s"]).await;
     last = f.current().await.unwrap();
     let track = f.engine.playback().await.entry.unwrap().track;
     assert!(track.release_date.unwrap().starts_with("198"));
@@ -313,14 +321,13 @@ async fn playing_a_region_replaces_the_current_song() {
     for (share, heard) in [("none", false), ("all", true)] {
         f.send(&["rspc_gx_set", "heard", share]).await;
         for _ in 0..5 {
-            f.send(&["rspc_gx_play", "genre", ""]).await;
+            f.send(&["rspc_gx_play", "0", ""]).await;
             last = f.current().await.unwrap();
-            let right = |song: &Planned| song.id == last && song.pick.heard == heard;
+            let right = |song: &Planned| song.id == last && f.heard(song) == heard;
             assert!(f.planned().iter().any(right));
         }
-        let map: serde_json::Value = serde_json::from_str(&f.engine.gx.stars()).unwrap();
-        for star in map["stars"].as_array().unwrap() {
-            assert_eq!(star["matches"] == true, (star["heard"] == true) == heard);
+        for star in f.engine.gx.map().stars {
+            assert_eq!(star.matches, star.heard == heard);
         }
     }
     f.send(&["rspc_gx_set", "heard", ""]).await;
@@ -387,7 +394,7 @@ async fn no_song_is_added_twice_when_only_a_few_fit() {
     })
     .await;
     let planned = f.planned();
-    let songs: HashSet<_> = planned.iter().map(|song| &song.pick.uri).collect();
+    let songs: HashSet<_> = planned.iter().map(|song| &song.uri).collect();
     assert_eq!(songs.len(), planned.len());
     assert!(planned.len() < 100);
 }
@@ -472,17 +479,17 @@ async fn new_filters_replace_upcoming_endless_songs() {
             && songs
                 .iter()
                 .filter(|song| Some(song.id) != playing)
-                .all(|song| !plan.contains(&song.id) && !song.pick.heard)
+                .all(|song| !plan.contains(&song.id) && !f.heard(song))
     })
     .await;
     assert_eq!(f.current().await, playing);
-    let galaxy = f.engine.gx.state().map.galaxy.clone().unwrap();
     for song in &f.planned()[1..] {
-        let mut stars = galaxy.stars.iter();
-        let star = stars
-            .find(|star| star.track.uri.as_ref() == Some(&song.pick.uri))
-            .unwrap();
-        assert!(star.tags.iter().any(|(tag, _)| tag.contains("jazz")));
+        assert!(
+            f.star(song)
+                .tags
+                .iter()
+                .any(|(tag, _)| tag.contains("jazz"))
+        );
     }
 
     f.send(&["rspc_gx_set", "released", "1900"]).await;
@@ -637,45 +644,32 @@ async fn endless_mode_checks_an_existing_map() {
 async fn plays_are_remembered_and_the_map_is_described() {
     let f = Fixture::started().await;
     let songs = f.planned();
-    let song = songs.iter().find(|song| !song.pick.heard).unwrap();
+    let song = songs.iter().find(|song| !f.heard(song)).unwrap();
     f.send(&["playid", &song.id.to_string()]).await;
     f.send(&["seekcur", "140"]).await;
     f.send(&["next"]).await;
-    let key = history::key(&song.title, &song.artist);
+    let key = f.star(song).key;
     let plays = f.engine.gx.history.read().songs()[&key].plays;
     assert_eq!(plays, 1);
 
-    let reply = f.send(&["rspc_gx_stars"]).await;
-    let map: serde_json::Value =
-        serde_json::from_str(reply.strip_prefix("gx_stars: ").unwrap()).unwrap();
-    let stars = map["stars"].as_array().unwrap();
+    let gx = &f.engine.gx;
+    let map = gx.map();
+    let stars = map.stars;
     assert!(stars.len() > 800);
-    let regions = View::ALL.map(|view| map["regions"][view.name()].as_array().unwrap().len());
+    let regions = map.regions.map(|regions| regions.len());
     assert!(regions[0] > 8 && regions.iter().all(|count| *count > 2));
-    for star in stars {
-        for axis in ["x", "y"] {
-            assert!((-1000..=1000).contains(&star[axis].as_i64().unwrap()));
-        }
-        for (region, count) in star["regions"].as_array().unwrap().iter().zip(regions) {
-            assert!(region.is_null() || region.as_u64().unwrap() < count as u64);
+    for star in &stars {
+        assert!([star.x, star.y].iter().all(|at| at.abs() <= 1000));
+        for (region, count) in star.regions.iter().zip(regions) {
+            assert!(region.is_none_or(|region| region < count));
         }
     }
-    let gx: serde_json::Value =
-        serde_json::from_str(f.send(&["rspc_gx"]).await.strip_prefix("gx: ").unwrap()).unwrap();
-    assert_eq!(gx["endless"], true);
     // Picks point at their stars.
-    for pick in gx["picks"].as_array().unwrap() {
-        let star = &stars[pick["star"].as_u64().unwrap() as usize];
-        assert_eq!(star["heard"], pick["heard"]);
-        assert_eq!(
-            star["x"],
-            (pick["at"][0].as_f64().unwrap() * 1000.0).round() as i64
-        );
+    for (pick, song) in gx.session().picks.iter().zip(f.planned()) {
+        let (shown, star) = (&stars[pick.star.unwrap()], f.star(&song));
+        assert_eq!(shown.heard, star.heard.is_some());
+        assert_eq!(shown.x, (star.at[0] * 1000.0).round() as i32);
     }
-    assert_eq!(
-        gx["heard"].as_u64().unwrap() + gx["new"].as_u64().unwrap(),
-        stars.len() as u64
-    );
 
     // A report must not say who or what someone listens to.
     f.send(&["rspc_gx_set", "sound", "somebody's name"]).await;
@@ -814,7 +808,7 @@ fn measure_picking() {
             )
             .unwrap();
             times.push(start.elapsed().as_micros());
-            assert_eq!(batch.picks.len(), count);
+            assert_eq!(batch.tracks.len(), count);
         }
         times.sort_unstable();
         eprintln!("10k stars {count} picks median={}us", times[5]);

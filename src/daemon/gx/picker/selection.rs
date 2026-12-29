@@ -1,15 +1,10 @@
-//! Ranks candidate tracks one by one for a GX batch and formats pick reasons.
+//! Ranks candidate tracks one by one for a GX batch.
 use super::{
     ARTIST_GAP, BatchRequest, MIN_BATCH, PREVIOUS_WEIGHT, PickHistory, REST_DAYS, SHARE_PENALTY,
     SIZE_PENALTY, filter::shares, wanted,
 };
 use crate::daemon::gx::{
-    DAY,
-    criteria::Criteria,
-    galaxy::{Galaxy, Origin, Star},
-    history::History,
-    links::Direction,
-    space::Position,
+    DAY, criteria::Criteria, galaxy::Star, history::History, links::Direction, space::Position,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -294,47 +289,4 @@ pub(super) fn density(star: &Star, free: &[&Star], size: usize) -> f32 {
         near.select_nth_unstable_by(count, |a, b| b.total_cmp(a));
     }
     near.iter().take(count).sum::<f32>() / count as f32
-}
-
-fn date(at: i64) -> String {
-    chrono::DateTime::from_timestamp(at, 0)
-        .unwrap_or_default()
-        .format("%B %Y")
-        .to_string()
-}
-
-/// A short explanation for the pick.
-pub(super) fn reason(star: &Star, galaxy: &Galaxy, now: i64) -> String {
-    if let Some(heard) = &star.heard {
-        let plays = heard.listening.plays;
-        return match (heard.listening.last, heard.added) {
-            (Some(last), _) if plays >= 3 && now - last > 180 * DAY => {
-                format!("{plays} plays, none since {}", date(last))
-            }
-            _ if plays >= 5 => format!("played {plays} times"),
-            _ if !heard.best.is_empty() => {
-                let years: Vec<String> = heard.best.iter().map(i32::to_string).collect();
-                format!("one of your top songs of {}", years.join(" and "))
-            }
-            (_, Some(added)) if heard.liked => format!("liked in {}", date(added)),
-            (_, Some(added)) => format!("saved in {}", date(added)),
-            _ if heard.liked => "from your liked songs".into(),
-            _ => "from your library".into(),
-        };
-    }
-    if galaxy
-        .artist_taste
-        .get(&star.artist)
-        .is_some_and(|f| *f > 0.0)
-    {
-        return "new, by an artist you know".into();
-    }
-    match &star.origin {
-        Some(Origin::Near { title, steps: 1 }) => format!("new, like {title}"),
-        Some(Origin::Near { title, steps }) => format!("new, {steps} steps from {title}"),
-        Some(Origin::Related { artist, steps: 1 }) => format!("new, for fans of {artist}"),
-        Some(Origin::Related { artist, steps }) => format!("new, {steps} steps from {artist}"),
-        Some(Origin::Search { term }) => format!("new, found for {term}"),
-        _ => "new to you".into(),
-    }
 }

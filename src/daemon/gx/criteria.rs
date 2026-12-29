@@ -1,42 +1,10 @@
 //! Parses the GX input boxes into criteria for the picker. Every box is
 //! optional.
 use super::vibe_text::VibeText;
+use crate::gx::{Inputs, MAX_SONGS};
 use chrono::{DateTime, Datelike, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
-
-/// Maximum number of songs per request.
-pub const MAX_SONGS: usize = 500;
-const MAX_TEXT: usize = 200;
-
-/// The text of the input boxes. Field names are part of the protocol.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Inputs {
-    pub sound: String,
-    pub released: String,
-    pub plays: String,
-    pub listeners: String,
-    pub heard: String,
-    pub known: String,
-    pub songs: String,
-}
-impl Inputs {
-    pub fn set(&mut self, name: &str, value: &str) -> bool {
-        let slot = match name {
-            "sound" => &mut self.sound,
-            "released" => &mut self.released,
-            "plays" => &mut self.plays,
-            "listeners" => &mut self.listeners,
-            "heard" => &mut self.heard,
-            "known" => &mut self.known,
-            "songs" => &mut self.songs,
-            _ => return false,
-        };
-        *slot = value.trim().chars().take(MAX_TEXT).collect();
-        true
-    }
-}
 
 /// Inclusive minimum and maximum.
 pub type Range = (u64, u64);
@@ -99,47 +67,39 @@ impl Criteria {
 }
 
 /// Parse the boxes. The map explains the boxes that could not be read.
-pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static str, String>) {
+pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<String, String>) {
     let mut problems = BTreeMap::new();
-    let mut explain = |name, text: &str, help: &str| {
-        let text = text.trim();
-        if !text.is_empty() {
-            problems.insert(name, format!("\"{text}\" is not understood. Try {help}"));
-        }
-    };
-    let vibe = VibeText::read(&inputs.sound);
+    let text = |name| normalized(inputs.get(name));
+    let vibe = VibeText::read(inputs.get("sound"));
     let mut criteria = Criteria {
         vibes: vibe.vibes,
         without: vibe.without,
-        released: years(&normalized(&inputs.released), now.year()),
-        plays: counts(&normalized(&inputs.plays), SONG_SIZES),
-        listeners: counts(&normalized(&inputs.listeners), ARTIST_SIZES),
-        heard: share(&normalized(&inputs.heard)),
-        known: share(&normalized(&inputs.known)),
+        released: years(&text("released"), now.year()),
+        plays: counts(&text("plays"), SONG_SIZES),
+        listeners: counts(&text("listeners"), ARTIST_SIZES),
+        heard: share(&text("heard")),
+        known: share(&text("known")),
     };
-    if criteria.released.is_none() {
-        let help = "90s, 2015-2020 or before 2000";
-        explain("released", &inputs.released, help);
-    }
-    for (name, text, range) in [
-        ("plays", &inputs.plays, criteria.plays),
-        ("listeners", &inputs.listeners, criteria.listeners),
+    let years = "90s, 2015-2020 or before 2000";
+    let counts = "niche, hits, under 1m or 10k-200k";
+    let shares = "a percentage, all or none";
+    for (name, understood, help) in [
+        ("released", criteria.released.is_some(), years),
+        ("plays", criteria.plays.is_some(), counts),
+        ("listeners", criteria.listeners.is_some(), counts),
+        ("heard", criteria.heard.is_some(), shares),
+        ("known", criteria.known.is_some(), shares),
     ] {
-        if range.is_none() {
-            explain(name, text, "niche, hits, under 1m or 10k-200k");
-        }
-    }
-    for (name, text, share) in [
-        ("heard", &inputs.heard, criteria.heard),
-        ("known", &inputs.known, criteria.known),
-    ] {
-        if share.is_none() {
-            explain(name, text, "a percentage, all or none");
+        let text = inputs.get(name);
+        if !understood && !text.is_empty() {
+            let problem = format!("\"{text}\" is not understood. Try {help}");
+            problems.insert(name.to_owned(), problem);
         }
     }
     if (criteria.plays).is_some_and(|(_, most)| most < MIN_REPORTED_PLAYS - 1) {
         criteria.plays = None;
-        problems.insert("plays", "Spotify only counts from 1,000 plays".to_owned());
+        let problem = "Spotify only counts from 1,000 plays";
+        problems.insert("plays".into(), problem.into());
     }
     (criteria, problems)
 }
@@ -148,7 +108,7 @@ pub fn read(inputs: &Inputs, now: DateTime<Utc>) -> (Criteria, BTreeMap<&'static
 /// the default.
 pub fn songs(inputs: &Inputs, usual: usize) -> (usize, Option<String>) {
     let usual = usual.clamp(1, MAX_SONGS);
-    let text = inputs.songs.trim();
+    let text = inputs.get("songs");
     match text.parse() {
         Ok(count @ 1..=MAX_SONGS) => (count, None),
         _ if text.is_empty() => (usual, None),

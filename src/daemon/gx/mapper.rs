@@ -1,7 +1,7 @@
 //! Builds the map, searches for new songs and keeps both current.
 use super::{
     DAY, Gx, MAX_RETRY_DELAY, MIN_UNPLAYED, busy,
-    criteria::{self, Criteria, Inputs},
+    criteria::{self, Criteria},
     demo, explore,
     galaxy::{Collection, Galaxy, Store},
     now, picker,
@@ -113,7 +113,7 @@ impl<'a> Mapper<'a> {
 
     /// Prepare the map for these filters and record the outcome. Returns whether
     /// there was anything to do.
-    async fn update(&self, search: u64, inputs: Inputs) -> Result<bool> {
+    async fn update(&self, search: u64, inputs: crate::gx::Inputs) -> Result<bool> {
         let criteria = Gx::criteria(&inputs);
         let result = Box::pin(self.prepare(&criteria, search)).await;
         let galaxy = self.gx.state().map.galaxy.clone();

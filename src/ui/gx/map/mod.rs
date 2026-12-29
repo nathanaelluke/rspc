@@ -4,11 +4,7 @@ mod dots;
 mod light;
 mod spiral;
 
-use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use ratatui::{
     buffer::Buffer,
@@ -19,14 +15,11 @@ use unicode_width::UnicodeWidthStr;
 
 use self::{
     dots::{cell, distance_in_rows, nearest_cell},
-    light::{PaintBuffers, Pulse, StarPainter},
+    light::{Pulse, StarPainter},
     spiral::{Camera, GalaxyPosition, Projection, Section, Star, to_polar},
 };
-use super::{
-    super::widgets::{DIM, STRONG, TEXT, draw_text, fit_width},
-    GxPick, GxRegion, GxSession,
-};
-pub use crate::config::GxView as View;
+use super::super::widgets::{DIM, STRONG, TEXT, draw_text, fit_width};
+use crate::gx::{self, Pick, Region, Session, View};
 
 /// Time between two frames while the galaxy rotates, and while more moves.
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
@@ -49,41 +42,14 @@ const LOADING_TIME: f64 = 2.2;
 /// How far from a star a click still counts, in rows.
 const CLICK_RADIUS: f64 = 3.0;
 
-/// The number of views, which each divide the map into regions.
-const VIEWS: usize = 4;
-
-/// The map with all songs, as the player sends it.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GxMap {
-    version: u64,
-    /// The regions by view.
-    regions: HashMap<String, Vec<GxRegion>>,
-    stars: Vec<GxStar>,
-}
-
-/// One song. Similar songs are close to each other.
-#[derive(Debug, Deserialize)]
-struct GxStar {
-    /// Coordinates between -1000 and 1000.
-    x: i32,
-    y: i32,
-    /// The user knows the song.
-    heard: bool,
-    /// The song matches the text boxes.
-    matches: bool,
-    /// Index of the region in every view, if known.
-    regions: [Option<usize>; VIEWS],
-}
-
 #[derive(Debug)]
 pub struct Map {
     pub version: Option<u64>,
-    data: GxMap,
+    data: gx::Map,
     view: View,
     stars: Vec<Star>,
     /// The regions of this view with the positions of their names.
-    regions: Vec<(GxRegion, GalaxyPosition)>,
+    regions: Vec<(Region, GalaxyPosition)>,
     /// The stars on the screen, in the same order.
     projected: Vec<Projection>,
     polar: Vec<(f64, f64)>,
@@ -96,7 +62,6 @@ pub struct Map {
     /// Names on the screen, with the indices of their regions.
     labels: Vec<(Rect, usize)>,
     area: Rect,
-    paint_buffers: PaintBuffers,
 }
 
 /// Moves the stars from their last places on the screen to new ones.
@@ -172,44 +137,12 @@ impl Motion {
     }
 }
 
-impl View {
-    const ALL: [Self; VIEWS] = [Self::Genre, Self::Released, Self::Plays, Self::Listeners];
-
-    /// The same names as next to the boxes.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Genre => "Genre",
-            Self::Released => "Released",
-            Self::Plays => "Song plays",
-            Self::Listeners => "Artist listeners",
-        }
-    }
-
-    /// The name in the protocol.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Genre => "genre",
-            Self::Released => "released",
-            Self::Plays => "plays",
-            Self::Listeners => "listeners",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        Self::ALL[(self as usize + 1) % VIEWS]
-    }
-
-    pub fn previous(self) -> Self {
-        Self::ALL[(self as usize + VIEWS - 1) % VIEWS]
-    }
-}
-
 /// Everything that a frame depends on.
 #[derive(Clone, Copy)]
 pub struct Scene<'a> {
-    pub session: &'a GxSession,
+    pub session: &'a Session,
     /// The batch of the current song.
-    pub batch: &'a [&'a GxPick],
+    pub batch: &'a [&'a Pick],
     /// The queue ID of the current song.
     pub playing: Option<u32>,
     /// Music is playing and rotation is not turned off.
@@ -230,7 +163,7 @@ impl Map {
     pub fn new(view: View) -> Self {
         Self {
             version: None,
-            data: GxMap::default(),
+            data: gx::Map::default(),
             view,
             stars: Vec::new(),
             regions: Vec::new(),
@@ -247,11 +180,10 @@ impl Map {
             loading_since: None,
             labels: Vec::new(),
             area: Rect::default(),
-            paint_buffers: PaintBuffers::default(),
         }
     }
 
-    pub fn load(&mut self, map: GxMap) {
+    pub fn load(&mut self, map: gx::Map) {
         self.version = Some(map.version);
         self.polar = to_polar(map.stars.iter().map(|star| (star.x, star.y)));
         self.data = map;
@@ -293,8 +225,7 @@ impl Map {
     fn place_stars(&mut self) {
         self.labels.clear();
         let view = self.view as usize;
-        let regions = self.data.regions.get(self.view.id());
-        let regions = regions.map_or(&[][..], Vec::as_slice);
+        let regions = &self.data.regions[view];
         // Genres are wherever their songs are. Other regions are equal sections.
         let has_sections = self.view != View::Genre;
         let stars = &self.data.stars;
@@ -328,7 +259,7 @@ impl Map {
     }
 
     /// The region whose name is at this position.
-    pub fn label_at(&self, at: Position) -> Option<&GxRegion> {
+    pub fn label_at(&self, at: Position) -> Option<&Region> {
         let (_, index) = self.labels.iter().find(|(area, _)| area.contains(at))?;
         Some(&self.regions[*index].0)
     }
@@ -403,17 +334,16 @@ impl Map {
         self.project_stars(scene.now);
 
         let markers = self.markers(scene);
-        StarPainter {
+        let visible = StarPainter {
             stars: &self.stars,
             projected: &self.projected,
             playing: markers.playing.map(|(_, at)| at),
             pulse: self.motion.pulse(scene.now),
             brightness: 1.0 - self.loading_remaining(scene.now),
         }
-        .paint(area, buf, &mut self.paint_buffers);
+        .paint(area, buf);
         if self.loading_since.is_none() {
-            self.clickable
-                .extend(self.paint_buffers.dots.visible_stars());
+            self.clickable = visible;
         }
         self.draw_markers(buf, &markers);
 
@@ -544,8 +474,8 @@ fn scatter(index: usize, ratio: f64) -> f64 {
 }
 
 /// Whether the text boxes select this region.
-pub fn is_selected(session: &GxSession, region: &GxRegion) -> bool {
-    let text = session.inputs.get(&region.input).map_or("", String::as_str);
+pub fn is_selected(session: &Session, region: &Region) -> bool {
+    let text = session.inputs.get(&region.input);
     if region.input == "sound" {
         super::vibe_terms(text).any(|term| term.eq_ignore_ascii_case(&region.text))
     } else {

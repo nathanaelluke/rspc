@@ -137,7 +137,7 @@ impl<'a> StarBuilder<'a> {
             ..
         } = self.collection;
         let mut taken: HashSet<String> = known.iter().map(|star| star.key.clone()).collect();
-        let mut found: Vec<_> = self.store.found.keys().collect();
+        let mut found: Vec<_> = self.store.found.iter().collect();
         found.sort_unstable();
         found
             .into_iter()
@@ -211,7 +211,6 @@ impl<'a> StarBuilder<'a> {
             listeners: self.store.listeners(metadata_track),
             known_artist: names.any(|name| self.known_artists.contains(&folded(name))),
             heard,
-            origin: self.store.found.get(uri).cloned(),
             track,
         })
     }

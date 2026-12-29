@@ -1,11 +1,11 @@
 //! Fulfils explicit GX Add orders, retrying searches when matches run short.
-use super::{ChosenBatch, MAX_EXTRA_SEARCHES, NO_ANSWER, NO_MATCHES, Session};
+use super::{MAX_EXTRA_SEARCHES, NO_ANSWER, NO_MATCHES, Session};
 use crate::daemon::gx::{
     Gx, Order,
     criteria::{self, Criteria},
     galaxy::Galaxy,
     history::folded,
-    picker::BatchRequest,
+    picker::{Batch, BatchRequest},
 };
 use std::collections::HashSet;
 
@@ -56,7 +56,7 @@ impl Session<'_> {
             return ids;
         }
         for batch in batches {
-            let uris = batch.batch.picks.iter().map(|pick| pick.uri.clone());
+            let uris = batch.tracks.iter().filter_map(|track| track.uri.clone());
             order.added.extend(uris);
             match self.append(batch, false).await {
                 Ok(more) => ids.extend(more),
@@ -98,7 +98,7 @@ impl Session<'_> {
         criteria: &Criteria,
         order: &mut Order,
         available: usize,
-    ) -> (Vec<ChosenBatch>, bool) {
+    ) -> (Vec<Batch>, bool) {
         let mut present: HashSet<String> = {
             let player = self.engine.player.lock().await;
             let entries = player
@@ -111,7 +111,7 @@ impl Session<'_> {
         let wants_new = criteria::wants(criteria.heard, false);
         // Repeat earlier songs only after a search found no new ones.
         let mut repeat = !(more_to_come || wants_new && order.extra_searches < MAX_EXTRA_SEARCHES);
-        let mut batches: Vec<ChosenBatch> = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
         let mut left = available;
         while left > 0 {
             let request = BatchRequest {
@@ -138,12 +138,10 @@ impl Session<'_> {
                 continue;
             };
             left -= next.tracks.len();
-            present.extend(next.batch.picks.iter().map(|pick| pick.uri.clone()));
+            present.extend(next.tracks.iter().filter_map(|track| track.uri.clone()));
             let artists = next.tracks.iter().filter_map(|track| track.artists.first());
             order.artists.extend(artists.map(|name| folded(name)));
-            order
-                .center
-                .get_or_insert_with(|| next.batch.center.clone());
+            order.center.get_or_insert_with(|| next.center.clone());
             batches.push(next);
             // Choosing many songs is slow, so let other tasks run in between.
             tokio::task::yield_now().await;

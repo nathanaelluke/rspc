@@ -1,6 +1,6 @@
 //! What can be done with songs and folders everywhere.
+use crate::model::LibraryItem;
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::HashSet;
 
 use super::{
@@ -262,17 +262,10 @@ fn add_to_playlist(ctx: &mut Ctx, playlist: String, songs: &[Entry]) {
     });
 }
 
-#[derive(Deserialize)]
-struct Saved {
-    uri: String,
-    name: String,
-    saved: bool,
-}
-
 struct State {
     like: Vec<Entry>,
     unlike: Vec<Entry>,
-    saved: Vec<Saved>,
+    saved: Vec<LibraryItem>,
     problem: Option<String>,
 }
 
@@ -361,7 +354,7 @@ fn read_state(client: &mut Client, entries: &[Entry]) -> Result<State> {
     let mut found = HashSet::new();
     for entry in entries {
         for path in entry.paths().iter().filter(|path| asked.insert(*path)) {
-            match client.json::<Vec<Saved>>(&command("rspc_library_items", [path])) {
+            match client.json::<Vec<LibraryItem>>(&command("rspc_library_items", [path])) {
                 Ok(items) => {
                     let new = items
                         .into_iter()
@@ -375,14 +368,14 @@ fn read_state(client: &mut Client, entries: &[Entry]) -> Result<State> {
     Ok(state)
 }
 
-fn saved_item(item: Saved) -> Item {
+fn saved_item(item: LibraryItem) -> Item {
     let (label, done) = match (item.uri.starts_with("spotify:album:"), item.saved) {
         (true, false) => ("Save album", "Saved album"),
         (true, true) => ("Remove album", "Removed album"),
         (false, false) => ("Follow artist", "Following artist"),
         (false, true) => ("Unfollow artist", "Unfollowed artist"),
     };
-    let Saved { uri, name, saved } = item;
+    let LibraryItem { uri, name, saved } = item;
     let question = format!("{label} \"{name}\"?");
     Item::new(format!("{label}: {name}"), move |ctx| {
         let update = move |ctx: &mut Ctx| {

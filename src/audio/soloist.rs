@@ -33,33 +33,17 @@ pub fn binary() -> Option<PathBuf> {
         let path = PathBuf::from(explicit);
         return is_executable(&path).then_some(path);
     }
-    if let Some(path_var) = std::env::var_os("PATH")
-        && let Some(found) = std::env::split_paths(&path_var)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join("soloist"))
-            .find(|p| is_executable(p))
-    {
-        return Some(found);
-    }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let brew_prefix = exe_dir.as_deref().and_then(|dir| {
-        dir.ancestors()
-            .find(|a| a.ends_with("Caskroom"))
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-    });
-    let state = crate::paths::state();
-    [
-        exe_dir.map(|d| d.join("soloist")),
-        brew_prefix.map(|p| p.join("bin/soloist")),
-        Some(state.join("soloist-bin/soloist")),
-        Some(state.join("soloist-package/bin/soloist")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| is_executable(p))
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut places: Vec<_> = std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    let own = std::env::current_exe().unwrap_or_default();
+    // Next to rspc, or in Homebrew's `bin`.
+    places.extend(own.parent().map(Path::to_path_buf));
+    let caskroom = own.ancestors().find(|dir| dir.ends_with("Caskroom"));
+    places.extend(caskroom.map(|dir| dir.with_file_name("bin")));
+    let mut found = places.into_iter().map(|dir| dir.join("soloist"));
+    found.find(|path| is_executable(path))
 }
 
 fn is_executable(path: &Path) -> bool {

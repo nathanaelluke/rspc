@@ -10,8 +10,9 @@ use super::{
     space::Position,
     vibe::VibeMatcher,
 };
+use crate::model::TrackInfo;
 use rand::{Rng, seq::IteratorRandom};
-use selection::{Candidate, Quotas, Selection, density, free_songs, reason};
+use selection::{Candidate, Quotas, Selection, density, free_songs};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -93,17 +94,9 @@ const BATCH_SIMILARITY_RANGE: f32 = 0.3;
 /// Largest random bonus for a seed. Varies the start of similar requests.
 const SEED_CHANCE: f32 = 0.5;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Pick {
-    pub uri: String,
-    pub reason: String,
-    pub heard: bool,
-    pub at: [f32; 2],
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
-    pub name: String,
-    pub picks: Vec<Pick>,
+    pub tracks: Vec<TrackInfo>,
     /// Key of the song that the batch was built around.
     pub center: String,
 }
@@ -221,21 +214,10 @@ pub fn next_batch(
         memory.heard_due = 0.0;
     }
     let center = Position::mean(chosen.iter().map(|star| &star.spot));
-    let name = galaxy.words.name(&center.sound).unwrap_or("mixed");
-    memory.finish_batch(seed, center.clone(), &chosen);
-    let picks = (chosen.into_iter())
-        .filter_map(|star| {
-            Some(Pick {
-                uri: star.track.uri.clone()?,
-                reason: reason(star, galaxy, now),
-                heard: star.heard.is_some(),
-                at: star.at,
-            })
-        })
-        .collect();
+    memory.finish_batch(seed, center, &chosen);
+    let tracks = chosen.into_iter().map(|star| star.track.as_ref().clone());
     Some(Batch {
-        name: name.to_owned(),
-        picks,
+        tracks: tracks.collect(),
         center: seed.key.clone(),
     })
 }

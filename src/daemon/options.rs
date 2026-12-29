@@ -1,6 +1,9 @@
 //! Persisted playback options (volume, repeat, random, single, consume).
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 /// Whether playback stops after a song, or removes it from the queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,9 +29,30 @@ impl From<Mode> for u8 {
         mode as Self
     }
 }
+impl FromStr for Mode {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        Ok(match text {
+            "0" => Self::Off,
+            "1" => Self::On,
+            "oneshot" => Self::Oneshot,
+            _ => anyhow::bail!("expected 0, 1 or oneshot"),
+        })
+    }
+}
 impl From<bool> for Mode {
     fn from(on: bool) -> Self {
         if on { Self::On } else { Self::Off }
+    }
+}
+impl Mode {
+    /// What pressing the key changes it to.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Oneshot,
+            Self::Oneshot => Self::On,
+            Self::On => Self::Off,
+        }
     }
 }
 /// As in MPD's protocol.

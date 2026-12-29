@@ -147,11 +147,8 @@ fn unusable_text_is_explained_and_ignored() {
     assert_eq!(criteria.released, None);
     assert_eq!(criteria.plays, None);
     assert_eq!(criteria.vibes, ["indie folk", "chill", "r&b"]);
-    assert_eq!(
-        problems.keys().copied().collect::<Vec<_>>(),
-        ["plays", "released"]
-    );
+    assert_eq!(problems.keys().collect::<Vec<_>>(), ["plays", "released"]);
     assert!(problems["released"].contains("someday"));
     assert!(inputs.set("sound", &"é".repeat(5000)));
-    assert_eq!(inputs.sound.chars().count(), MAX_TEXT);
+    assert_eq!(inputs.get("sound").chars().count(), 200);
 }
