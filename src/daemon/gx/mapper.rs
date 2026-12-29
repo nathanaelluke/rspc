@@ -33,7 +33,6 @@ const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 /// Keeps the map current. Runs for the life of the daemon.
 pub async fn keep_map_current(engine: Arc<Engine>) {
     let gx = &engine.gx;
-    let mapper = Mapper::new(&engine);
     if gx.state().saved.endless {
         gx.map_wake.notify_one();
     }
@@ -55,6 +54,7 @@ pub async fn keep_map_current(engine: Arc<Engine>) {
             }
         }
         tokio::time::sleep(DEBOUNCE).await;
+        let mapper = Mapper::new(&engine);
         let (search, inputs) = gx.state().next_search();
         let updated = Box::pin(mapper.update(search, inputs)).await;
         if updated.is_ok() && refreshed.is_none_or(|at| at.elapsed() > REFRESH_AFTER) {
@@ -98,6 +98,8 @@ enum UpdateOutcome {
 
 pub(super) struct Mapper<'a> {
     gx: &'a Gx,
+    /// History generation captured once per map pass.
+    imports: u64,
     catalog: &'a Arc<Catalog>,
 }
 
@@ -105,6 +107,7 @@ impl<'a> Mapper<'a> {
     pub fn new(engine: &'a Engine) -> Self {
         Self {
             gx: &engine.gx,
+            imports: engine.gx.state().map.imports,
             catalog: &engine.catalog,
         }
     }
@@ -112,7 +115,6 @@ impl<'a> Mapper<'a> {
     /// Prepare the map for these filters and record the outcome. Returns whether
     /// there was anything to do.
     async fn update(&self, search: u64, inputs: Inputs) -> Result<bool> {
-        let imports = self.gx.state().map.imports;
         let criteria = Gx::criteria(&inputs);
         let result = Box::pin(self.prepare(&criteria, search)).await;
         let galaxy = self.gx.state().map.galaxy.clone();
@@ -128,6 +130,10 @@ impl<'a> Mapper<'a> {
             let mut state = self.gx.state();
             state.working = false;
             state.search.running = false;
+            if state.map.imports != self.imports {
+                // The reload already invalidated the map and requested another pass.
+                return Ok(false);
+            }
             if !matches!(result, Ok(UpdateOutcome::Replaced)) {
                 for order in &mut state.orders {
                     if order.search == search {
@@ -148,14 +154,11 @@ impl<'a> Mapper<'a> {
                 self.gx.map_wake.notify_one();
             }
             state.search.failed_at = result.is_err().then(Instant::now);
-            if state.map.imports != imports {
-                // This map does not know about the new history.
-                state.history = None;
-                state.map.galaxy = None;
-                self.gx.map_wake.notify_one();
-            }
             if let Err(error) = &result {
                 log::warn!("GX: {error:#}");
+                if state.map.galaxy.as_ref().is_some_and(|map| map.partial) {
+                    state.map.invalidate();
+                }
                 if state.map.galaxy.is_none() {
                     // Songs must not arrive when nobody expects them.
                     state.orders.clear();
@@ -210,11 +213,12 @@ impl<'a> Mapper<'a> {
             let galaxy = Arc::new(galaxy);
             // The songs that are known already can be seen until then.
             if current.is_none() || plays >= PLAYS_PER_REDRAW {
-                self.gx.publish(Arc::clone(&galaxy));
+                self.gx
+                    .publish_if_current(Arc::clone(&galaxy), self.imports);
             }
             Box::pin(self.search(&collection, &mut store, galaxy, criteria, search)).await
         } else {
-            self.gx.publish(galaxy);
+            self.gx.publish_if_current(galaxy, self.imports);
             Ok(UpdateOutcome::Built)
         };
         // What was found before an error is worth saving.
@@ -226,8 +230,13 @@ impl<'a> Mapper<'a> {
         if self.gx.state().map.galaxy.is_none() {
             self.gx.set_working();
             let (galaxy, history) = tokio::task::spawn_blocking(demo::galaxy).await?;
-            self.gx.state().history = Some(Arc::new(parking_lot::RwLock::new(history)));
-            self.gx.publish(galaxy);
+            let mut state = self.gx.state();
+            if state.map.imports != self.imports {
+                return Ok(());
+            }
+            state.history = Some(Arc::new(parking_lot::RwLock::new(history)));
+            drop(state);
+            self.gx.publish_if_current(galaxy, self.imports);
         }
         Ok(())
     }
@@ -266,7 +275,7 @@ impl<'a> Mapper<'a> {
                     let history = history.read().clone();
                     let initial = busy(|| Galaxy::initial(library, &history, &store, now()));
                     if !initial.stars.is_empty() {
-                        self.gx.publish(initial);
+                        self.gx.publish_if_current(initial, self.imports);
                     }
                 }
             })
@@ -328,7 +337,7 @@ impl<'a> Mapper<'a> {
             store.about.retain(|term, _| searched.contains_key(term));
         }
         busy(|| explore::trim(&mut galaxy, criteria, store));
-        self.gx.publish(galaxy);
+        self.gx.publish_if_current(galaxy, self.imports);
         match outcome {
             Outcome::Failed(error) => Err(error),
             Outcome::Finished => Ok(UpdateOutcome::Built),
@@ -357,7 +366,8 @@ impl<'a> Mapper<'a> {
             match draw(collection, store).await {
                 Ok(drawn) => {
                     galaxy = Arc::new(drawn);
-                    self.gx.publish(Arc::clone(&galaxy));
+                    self.gx
+                        .publish_if_current(Arc::clone(&galaxy), self.imports);
                 }
                 Err(error) => return Outcome::Failed(error),
             }
@@ -372,7 +382,7 @@ impl<'a> Mapper<'a> {
             };
             match step {
                 Ok(true) => match draw(collection, store).await {
-                    Ok(drawn) => self.gx.publish(drawn),
+                    Ok(drawn) => self.gx.publish_if_current(drawn, self.imports),
                     Err(error) => return Outcome::Failed(error),
                 },
                 // Without an answer to the lookup, the text is still unknown.
@@ -388,8 +398,11 @@ impl<'a> Mapper<'a> {
             let changed = self.gx.search_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.gx.state().next_search().0 != search {
-                return;
+            {
+                let state = self.gx.state();
+                if state.map.imports != self.imports || state.next_search().0 != search {
+                    return;
+                }
             }
             changed.await;
         }
@@ -426,7 +439,7 @@ impl<'a> Mapper<'a> {
                 {
                     let map = &mut self.gx.state().map;
                     // An import in the meantime needs a new map, not this one.
-                    if map.galaxy.is_some() {
+                    if map.imports == self.imports && map.galaxy.is_some() {
                         map.galaxy = Some(galaxy);
                         map.version += 1;
                     }
@@ -455,7 +468,9 @@ impl<'a> Mapper<'a> {
             // A song that ended just now may be missing.
             if state.map.plays == before {
                 let history = Arc::new(parking_lot::RwLock::new(history));
-                state.history = Some(Arc::clone(&history));
+                if state.map.imports == self.imports {
+                    state.history = Some(Arc::clone(&history));
+                }
                 return Ok(history);
             }
         }

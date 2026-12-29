@@ -115,6 +115,13 @@ struct MapState {
     imports: u64,
 }
 
+impl MapState {
+    fn invalidate(&mut self) {
+        self.galaxy = None;
+        self.version += 1;
+    }
+}
+
 #[derive(Default)]
 struct SearchState {
     /// Number of the latest search that was requested, and of the last one that
@@ -362,6 +369,13 @@ impl Gx {
     }
     /// How many of the wanted songs can be picked before the search completes.
     fn available_early(&self, galaxy: &Galaxy, criteria: &Criteria, count: usize) -> usize {
+        if galaxy.partial {
+            return if criteria::wants(criteria.heard, false) {
+                0
+            } else {
+                count
+            };
+        }
         let searched = |term: &String| galaxy.about.contains_key(term);
         // Unless the text is a genre, its meaning is still unknown.
         let genre = |term: &String| galaxy.words.names().contains(term);
@@ -442,10 +456,11 @@ impl Gx {
     pub fn reload(&self) {
         let mut state = self.state();
         state.history = None;
-        state.map.galaxy = None;
-        state.map.version += 1;
+        state.map.invalidate();
         state.map.imports += 1;
         drop(state);
+        self.notify();
+        self.search_changed.notify_waiters();
         self.map_wake.notify_one();
     }
     /// Change the text of an input box.
@@ -477,9 +492,12 @@ impl Gx {
         Ok(())
     }
 
-    /// Show a new map.
-    fn publish(&self, galaxy: impl Into<Arc<Galaxy>>) {
+    /// Only publish maps drawn from the current listening history.
+    fn publish_if_current(&self, galaxy: impl Into<Arc<Galaxy>>, imports: u64) {
         let mut state = self.state();
+        if state.map.imports != imports {
+            return;
+        }
         state.map.galaxy = Some(galaxy.into());
         state.map.version += 1;
         state.map.built += 1;

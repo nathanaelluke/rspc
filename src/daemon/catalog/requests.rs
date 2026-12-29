@@ -1,6 +1,6 @@
 //! Cached, rate-limited Spotify catalog fetcher.
 use super::{
-    Catalog, background,
+    Catalog, background, cache,
     replies::{Change, Key, Reply, is_outdated},
 };
 use crate::spotify::{
@@ -56,6 +56,7 @@ impl Default for Pace {
 /// Holds one request slot and wakes waiting background work when released.
 pub(super) struct Permit<'a> {
     _slot: Option<SemaphorePermit<'a>>,
+    _foreground: Option<ForegroundRequest<'a>>,
     freed: &'a Notify,
 }
 impl Drop for Permit<'_> {
@@ -66,24 +67,19 @@ impl Drop for Permit<'_> {
 }
 
 /// While this exists, background requests wait.
-pub(super) struct ForegroundRequest<'a>(Option<&'a Pace>);
+pub(super) struct ForegroundRequest<'a>(&'a Pace);
 impl Drop for ForegroundRequest<'_> {
     fn drop(&mut self) {
-        if let Some(pace) = self.0
-            && pace.foreground.fetch_sub(1, Ordering::AcqRel) == 1
-        {
-            pace.foreground_done.notify_waiters();
+        if self.0.foreground.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.foreground_done.notify_waiters();
         }
     }
 }
 
 impl Pace {
     pub(super) fn foreground(&self) -> ForegroundRequest<'_> {
-        if background::is_background() {
-            return ForegroundRequest(None);
-        }
         self.foreground.fetch_add(1, Ordering::AcqRel);
-        ForegroundRequest(Some(self))
+        ForegroundRequest(self)
     }
     pub(super) fn is_paused(&self) -> bool {
         self.paused_until
@@ -127,12 +123,23 @@ impl Pace {
     }
 
     pub(super) async fn permit(&self) -> Result<Permit<'_>> {
-        if !background::is_background() {
-            return Ok(Permit {
-                _slot: Some(self.slots.acquire().await?),
-                freed: &self.slots_freed,
-            });
+        if background::is_background() {
+            // Dropping the pacing future also releases its place in the FIFO.
+            tokio::select! {
+                biased;
+                () = cache::promoted() => {}
+                permit = self.background_permit() => return permit,
+            }
         }
+        let foreground = self.foreground();
+        Ok(Permit {
+            _slot: Some(self.slots.acquire().await?),
+            _foreground: Some(foreground),
+            freed: &self.slots_freed,
+        })
+    }
+
+    async fn background_permit(&self) -> Result<Permit<'_>> {
         // Tokio's mutex queues waiters FIFO. Keep our place until the next
         // interval instead of making GX and the warmer race every 500 ms.
         // Foreground callers bypass this queue, and no slot is held asleep.
@@ -164,6 +171,7 @@ impl Pace {
             background::spend_request();
             return Ok(Permit {
                 _slot: Some(slot),
+                _foreground: None,
                 freed: &self.slots_freed,
             });
         }
@@ -220,11 +228,15 @@ impl Catalog {
             return Ok(value);
         }
         let gate = self.requests.get(&key).await;
-        let _guard = gate.lock().await;
-        if let Some(reply) = self.replies.in_memory(&key).await {
-            return reply.value();
-        }
-        self.fetch(read, &key).await
+        gate.run(async {
+            let _guard = gate.access.lock().await;
+            if let Some(reply) = self.replies.in_memory(&key).await {
+                return reply.value();
+            }
+            // Keep the network future off the stack of nested catalog views.
+            Box::pin(self.fetch(read, &key)).await
+        })
+        .await
     }
     fn key(&self, read: &impl Read) -> Key {
         self.replies.key(read, &self.settings.lock().rules)
@@ -232,13 +244,13 @@ impl Catalog {
     /// Request an outdated reply again, unless that already happens.
     async fn refresh<R: Read>(self: &Arc<Self>, read: &R, key: &Key) -> Option<R::Reply> {
         let gate = self.requests.get(key).await;
-        let _guard = gate.try_lock().ok()?;
+        let _guard = gate.access.try_lock().ok()?;
         if let Some(reply) = self.replies.in_memory(key).await
             && !is_outdated(&reply, &read.resource())
         {
             return reply.value().ok();
         }
-        match self.fetch(read, key).await {
+        match gate.run(Box::pin(self.fetch(read, key))).await {
             Ok(value) => Some(value),
             Err(error) => {
                 log::debug!("refreshing the catalog: {error}");
@@ -248,7 +260,6 @@ impl Catalog {
     }
     async fn fetch<R: Read>(self: &Arc<Self>, read: &R, key: &Key) -> Result<R::Reply> {
         let generation = self.replies.generation();
-        let _foreground = self.pace.foreground();
         self.pace.check()?;
         let _permit = self.pace.permit().await?;
         // Another request may have reached the limit in the meantime.

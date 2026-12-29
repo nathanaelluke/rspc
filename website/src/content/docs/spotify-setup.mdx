@@ -22,7 +22,9 @@ The interface opens once you have approved it.
 
 ## Optional Soloist backend (newer Spotify accounts)
 
-Spotify enforces newer DRM rules on accounts created more recently that prevent open-source `librespot` playback from decrypting audio tracks. If Spotify catalog browsing works but playback reports an unavailable track, install `spotify-soloist` (Homebrew) or `spotify-soloist-bin` (AUR) and run `rspc login` again — `rspc` detects Soloist automatically and uses it for Spotify playback while keeping in-process playback for local files and streams.
+Some newer Spotify accounts can browse the catalog but cannot play tracks through the built-in librespot player. If playback reports unavailable tracks, install `spotify-soloist` (Homebrew) or `spotify-soloist-bin` (AUR). Run `rspc login` again in a terminal, enter your Soloist API key when prompted and follow the pairing instructions.
+
+Once configured, Soloist handles Spotify playback by default. Local files and streams still play through rspc's mixer.
 
 ## Managing your login
 
@@ -32,5 +34,5 @@ rspc login --logout  # remove the saved Spotify login
 ```
 
 <Aside type="caution">
-    Your saved login lives in `~/.cache/rspc/streaming_cache/`. Do not attach files from that directory to bug reports.
+    Keep your Spotify login, Soloist API key and pairing data private. Never attach `~/.config/rspc/soloist-api-key` or files from `~/.cache/rspc/streaming_cache/` or `~/.local/state/rspc/soloist/` to bug reports.
 </Aside>

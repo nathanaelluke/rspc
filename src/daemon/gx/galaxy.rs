@@ -196,6 +196,8 @@ pub struct Star {
 
 #[derive(Clone, Debug, Default)]
 pub struct Galaxy {
+    /// Only familiar songs have loaded. Keep this flag with the queue's snapshot.
+    pub partial: bool,
     pub stars: Vec<Star>,
     pub labels: Vec<Label>,
     pub words: Vocabulary,

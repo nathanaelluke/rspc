@@ -132,6 +132,21 @@ fn local_music_dir(path: &str) -> Option<PathBuf> {
     dir.is_absolute().then_some(dir)
 }
 
+fn mpd_conf_quoted(quoted: &str) -> Option<(String, &str)> {
+    let mut path = String::new();
+    let mut chars = quoted.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some((path, chars.as_str())),
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\') => path.push(escaped),
+                _ => return None,
+            },
+            ch => path.push(ch),
+        }
+    }
+}
+
 fn parse_mpd_conf_music_dir(text: &str) -> Option<PathBuf> {
     text.lines().find_map(|line| {
         let (key, rest) = line.trim().split_once(char::is_whitespace)?;
@@ -140,15 +155,19 @@ fn parse_mpd_conf_music_dir(text: &str) -> Option<PathBuf> {
         }
         let value = rest.trim_start();
         let (path, tail) = if let Some(quoted) = value.strip_prefix('"') {
-            quoted.split_once('"')?
+            mpd_conf_quoted(quoted)?
         } else {
-            value.split_once(char::is_whitespace).unwrap_or((value, ""))
+            let (path, tail) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+            if path.contains('"') {
+                return None;
+            }
+            (path.to_owned(), tail)
         };
         let tail = tail.trim_start();
         if !tail.is_empty() && !tail.starts_with('#') {
             return None;
         }
-        local_music_dir(path)
+        local_music_dir(&path)
     })
 }
 

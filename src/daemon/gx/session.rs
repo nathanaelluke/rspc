@@ -255,10 +255,10 @@ impl<'a> Session<'a> {
         }
         let _control = self.engine.control.lock().await;
         let mut changed = !added.is_empty();
-        if self.endless_can_continue(&galaxy) {
+        if let Some((criteria, count)) = self.endless_batch(&galaxy) {
             let replan = std::mem::take(&mut self.gx.state().replan);
             changed |= self.prune_queue(replan).await;
-            let endless = self.add_endless_songs(&galaxy).await;
+            let endless = self.add_endless_songs(&galaxy, &criteria, count).await;
             changed |= !endless.is_empty();
             added.extend(endless);
         }
@@ -298,29 +298,37 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Whether endless mode is on and the map has songs for it.
-    fn endless_can_continue(&self, galaxy: &Galaxy) -> bool {
-        let criteria = {
+    /// Check the same filters we will use after pruning the queue.
+    fn endless_batch(&self, galaxy: &Galaxy) -> Option<(Criteria, usize)> {
+        let (criteria, count, pending) = {
             let state = self.gx.state();
-            if !state.saved.endless || !state.search.pending() {
-                return state.saved.endless;
+            if !state.saved.endless {
+                return None;
             }
-            Gx::criteria(&state.saved.inputs)
+            let inputs = &state.saved.inputs;
+            (
+                Gx::criteria(inputs),
+                state.songs(inputs),
+                state.search.pending(),
+            )
         };
-        self.gx.available_early(galaxy, &criteria, UPCOMING_SONGS) == UPCOMING_SONGS
+        if (galaxy.partial || pending)
+            && self.gx.available_early(galaxy, &criteria, UPCOMING_SONGS) < UPCOMING_SONGS
+        {
+            return None;
+        }
+        Some((criteria, count))
     }
 
     /// Add batches until enough songs are upcoming.
-    async fn add_endless_songs(&self, galaxy: &Galaxy) -> Vec<u32> {
-        let (inputs, count) = {
-            let state = self.gx.state();
-            let inputs = state.saved.inputs.clone();
-            let count = state.songs(&inputs);
-            (inputs, count)
-        };
-        let criteria = Gx::criteria(&inputs);
+    async fn add_endless_songs(
+        &self,
+        galaxy: &Galaxy,
+        criteria: &Criteria,
+        count: usize,
+    ) -> Vec<u32> {
         let request = BatchRequest {
-            criteria: &criteria,
+            criteria,
             count,
             repeat: true,
             without: &HashSet::new(),
@@ -345,7 +353,7 @@ impl<'a> Session<'a> {
                     break;
                 }
             }
-            self.search_if_few_left(galaxy, &criteria);
+            self.search_if_few_left(galaxy, criteria);
         }
         added
     }

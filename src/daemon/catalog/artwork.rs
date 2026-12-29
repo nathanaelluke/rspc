@@ -61,7 +61,6 @@ impl Catalog {
             .await
     }
     async fn download(&self, url: url::Url) -> Result<Vec<u8>> {
-        let _foreground = self.pace.foreground();
         let _permit = self.pace.permit().await?;
         let response = crate::spotify::http().get(url).send().await?;
         artwork_bytes(response.error_for_status()?).await

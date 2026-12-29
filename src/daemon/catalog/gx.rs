@@ -142,7 +142,7 @@ impl Catalog {
         let albums = async { self.songs_on(self.saved_albums().await?).await };
         let (albums, playlists, played) = tokio::join!(albums, self.all(Playlists), self.played());
         library.played = played;
-        library.saved.extend(unwrap_or_log("saved albums", albums));
+        library.add_saved_albums(unwrap_or_log("saved albums", albums));
         let user = crate::spotify::discover::username().await.map(Some);
         let user = unwrap_or_log("user name", user);
         use futures::StreamExt as _;
@@ -183,6 +183,13 @@ impl Catalog {
 }
 
 impl GxLibrary {
+    fn add_saved_albums(&mut self, mut albums: Vec<TrackInfo>) {
+        // URI deduplication keeps the first copy. Recent plays may have no
+        // date or a playlist date instead of the album's saved date.
+        albums.append(&mut self.saved);
+        self.saved = albums;
+    }
+
     fn retain_playable(&mut self) {
         for tracks in [&mut self.liked, &mut self.saved, &mut self.followed] {
             let mut seen = HashSet::new();
@@ -200,7 +207,30 @@ impl GxLibrary {
 
 #[cfg(test)]
 mod tests {
-    use super::Played;
+    use super::{GxLibrary, Played};
+    use crate::daemon::catalog::tests::song;
+
+    #[test]
+    fn saved_album_dates_take_precedence_over_recent_plays() {
+        let mut recent = song(1);
+        recent.added_at = chrono::DateTime::from_timestamp(100, 0);
+        let mut library = GxLibrary {
+            saved: vec![song(0), recent, song(2)],
+            ..Default::default()
+        };
+        library.retain_playable();
+        let mut albums = vec![song(0), song(1)];
+        let saved = chrono::DateTime::from_timestamp(200, 0);
+        for track in &mut albums {
+            track.added_at = saved;
+        }
+        library.add_saved_albums(albums);
+        library.retain_playable();
+        assert_eq!(library.saved.len(), 3);
+        assert_eq!(library.saved[0].added_at, saved);
+        assert_eq!(library.saved[1].added_at, saved);
+        assert_eq!(library.saved[2].uri, song(2).uri);
+    }
 
     #[test]
     fn personal_playlists_say_when_songs_were_played() {

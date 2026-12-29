@@ -577,3 +577,98 @@ async fn remote_mpd_requires_an_explicit_local_mount() {
     library.settings.lock().music_directory = Some("/mnt/music".into());
     assert_eq!(library.music_directory().await, Some("/mnt/music".into()));
 }
+
+#[test]
+fn mpd_conf_quoted_paths_must_be_complete() {
+    for (value, expected) in [
+        (
+            r#""/Music/\"Live\" Shows" # archive"#,
+            r#"/Music/"Live" Shows"#,
+        ),
+        (r#""/mnt/a\\b/音楽"  "#, r"/mnt/a\b/音楽"),
+        (r##""/srv/ending\\"#note"##, "/srv/ending\\"),
+        (r#""/a # b" # "more""#, "/a # b"),
+        ("/srv/music\t# library", "/srv/music"),
+    ] {
+        let line = format!("music_directory {value}");
+        assert_eq!(
+            parse_mpd_conf_music_dir(&line),
+            Some(expected.into()),
+            "{line}"
+        );
+    }
+    for value in [
+        r#""/Music/\"Live\""#,
+        r#""/escape\"#,
+        r#""/music" "/other""#,
+        r#""/music"trailing"#,
+        r#""/music" trailing # still invalid"#,
+        r#"/music""#,
+        "/music library # missing quotes",
+    ] {
+        let line = format!("music_directory {value}");
+        assert_eq!(parse_mpd_conf_music_dir(&line), None, "{line}");
+    }
+}
+
+#[tokio::test]
+async fn mpd_config_recovers_after_a_temporary_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = dir.path().join("mpd.sock");
+    let library = Library::with_settings(Settings {
+        address: address.to_string_lossy().into_owned(),
+        ..Settings::default()
+    });
+    let fallback = async { parse_mpd_conf_music_dir("music_directory /guessed") };
+    assert_eq!(
+        library.music_directory_with(fallback).await,
+        Some("/guessed".into())
+    );
+    assert!(library.discovered_music_dir.lock().is_none());
+
+    let listener = tokio::net::UnixListener::bind(address).unwrap();
+    let server = scripted_peer(listener, vec![("config", "music_directory: /actual\nOK\n")]);
+    assert_eq!(library.music_directory().await, Some("/actual".into()));
+    server.await.unwrap();
+    assert_eq!(library.music_directory().await, Some("/actual".into()));
+}
+
+#[tokio::test]
+async fn only_config_permission_and_unknown_command_acks_cache_the_fallback() {
+    for (reply, durable) in [
+        ("ACK [4@0] {config} permission denied\n", true),
+        ("ACK [5@0] {} unknown command \"config\"\n", true),
+        ("ACK [52@0] {config} server error\n", false),
+    ] {
+        let mut mpd = FakeMpd::new();
+        let library = mpd.library();
+        let server = mpd.serve(vec![("config", reply)]);
+        let fallback = async { Some("/from-conf".into()) };
+        assert_eq!(
+            library.music_directory_with(fallback).await,
+            Some("/from-conf".into())
+        );
+        assert_eq!(
+            library.discovered_music_dir.lock().is_some(),
+            durable,
+            "{reply}"
+        );
+        server.await.unwrap();
+    }
+    let mut mpd = FakeMpd::new();
+    let library = Library::with_settings(Settings {
+        password: Some("test".into()),
+        ..mpd.settings()
+    });
+    let server = mpd.serve(vec![(
+        r#"password "test""#,
+        "ACK [5@0] {} unknown command\n",
+    )]);
+    let fallback = async { Some("/from-conf".into()) };
+    assert_eq!(
+        library.music_directory_with(fallback).await,
+        Some("/from-conf".into())
+    );
+    assert!(library.discovered_music_dir.lock().is_none());
+    server.await.unwrap();
+}

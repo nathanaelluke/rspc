@@ -1,5 +1,5 @@
 //! Single-flight async value cache.
-use super::{background::prepared_at, bounded::Bounded};
+use super::{background, bounded::Bounded};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use std::{
@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 const MAX_GATES: usize = 2048;
 
@@ -57,12 +57,12 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         let (value, fresh) = self.get(key).await?;
         fresh.then_some(value)
     }
-    /// The fresh value. If there is none, one caller prepares it for everyone.
-    /// `prepare` is boxed, because these are nested and would make each other
-    /// large.
     pub(super) async fn is_preparing(&self, key: &K) -> bool {
         self.gates.is_active(key).await
     }
+    /// The fresh value. If there is none, one caller prepares it for everyone.
+    /// `prepare` is boxed, because these are nested and would make each other
+    /// large.
     pub(super) async fn get_or_prepare(
         &self,
         key: &K,
@@ -72,11 +72,14 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
             return Ok(value);
         }
         let gate = self.gates.get(key).await;
-        let _guard = gate.lock().await;
-        if let Some(value) = self.fresh(key).await {
-            return Ok(value);
-        }
-        self.prepare(key, prepare).await
+        gate.run(async {
+            let _guard = gate.access.lock().await;
+            if let Some(value) = self.fresh(key).await {
+                return Ok(value);
+            }
+            self.prepare(key, prepare).await
+        })
+        .await
     }
     pub(super) async fn prepare(&self, key: &K, prepare: BoxFuture<'_, Result<V>>) -> Result<V> {
         let removals = self.removals();
@@ -85,7 +88,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         if removals == self.removals() {
             let entry = Prepared {
                 value: value.clone(),
-                at: prepared_at(),
+                at: background::prepared_at(),
             };
             entries.insert(key.clone(), entry, (self.size_of)(&value));
         }
@@ -120,19 +123,64 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
     }
 }
 
-#[cfg(test)]
-impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
-    pub(super) async fn len(&self) -> usize {
-        self.entries.lock().await.len()
+tokio::task_local! {
+    /// The innermost preparation or request that this task is working on.
+    static PRIORITY: watch::Receiver<usize>;
+}
+
+/// Wait for an interactive reader to join this work, including through a parent view.
+pub(super) async fn promoted() {
+    let Ok(mut priority) = PRIORITY.try_with(Clone::clone) else {
+        return std::future::pending().await;
+    };
+    let _ = priority.wait_for(|readers| *readers > 0).await;
+}
+
+pub(super) struct Gate {
+    pub(super) access: Mutex<()>,
+    readers: watch::Sender<usize>,
+}
+
+/// A cancelled reader must not promote the remaining pages of a long list.
+struct Interest<'a>(&'a Gate);
+impl Drop for Interest<'_> {
+    fn drop(&mut self) {
+        self.0.readers.send_modify(|count| *count -= 1);
     }
-    pub(super) async fn outdate(&self, key: &K) {
-        let old = Instant::now().checked_sub(self.fresh_for).unwrap();
-        self.entries.lock().await.get(key).unwrap().at = old;
+}
+
+impl Gate {
+    fn interest(&self) -> Interest<'_> {
+        self.readers.send_modify(|count| *count += 1);
+        Interest(self)
+    }
+
+    /// Propagate priority before waiting for the lock. A view can depend on
+    /// several nested requests, each possibly already in the background FIFO.
+    pub(super) async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        if !background::is_background() {
+            let _interest = self.interest();
+            return work.await;
+        }
+        let scoped = PRIORITY.scope(self.readers.subscribe(), work);
+        let Ok(mut parent) = PRIORITY.try_with(Clone::clone) else {
+            return scoped.await;
+        };
+        tokio::pin!(scoped);
+        loop {
+            let urgent = *parent.borrow_and_update() > 0;
+            let _interest = urgent.then(|| self.interest());
+            tokio::select! {
+                biased;
+                Ok(()) = parent.changed() => {}
+                result = &mut scoped => return result,
+            }
+        }
     }
 }
 
 /// Locks for work that must not be done twice at the same time.
-pub(super) struct Gates<K>(Mutex<HashMap<K, Weak<Mutex<()>>>>);
+pub(super) struct Gates<K>(Mutex<HashMap<K, Weak<Gate>>>);
 impl<K> Default for Gates<K> {
     fn default() -> Self {
         Self(Default::default())
@@ -146,7 +194,7 @@ impl<K: Clone + Eq + Hash> Gates<K> {
             .get(key)
             .is_some_and(|lock| lock.strong_count() > 0)
     }
-    pub(super) async fn get(&self, key: &K) -> Arc<Mutex<()>> {
+    pub(super) async fn get(&self, key: &K) -> Arc<Gate> {
         let mut gates = self.0.lock().await;
         if gates.len() >= MAX_GATES {
             gates.retain(|_, lock| lock.strong_count() > 0);
@@ -154,9 +202,23 @@ impl<K: Clone + Eq + Hash> Gates<K> {
         if let Some(lock) = gates.get(key).and_then(Weak::upgrade) {
             return lock;
         }
-        let lock = Arc::new(Mutex::new(()));
+        let lock = Arc::new(Gate {
+            access: Mutex::new(()),
+            readers: watch::Sender::new(0),
+        });
         gates.insert(key.clone(), Arc::downgrade(&lock));
         lock
+    }
+}
+
+#[cfg(test)]
+impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
+    pub(super) async fn len(&self) -> usize {
+        self.entries.lock().await.len()
+    }
+    pub(super) async fn outdate(&self, key: &K) {
+        let old = Instant::now().checked_sub(self.fresh_for).unwrap();
+        self.entries.lock().await.get(key).unwrap().at = old;
     }
 }
 

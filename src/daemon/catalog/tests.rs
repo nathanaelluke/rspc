@@ -735,7 +735,7 @@ async fn read_during_an_edit<L: List, T: Send + 'static>(
     let read = PageOf { list, offset: 0 };
     let key = catalog.replies.key(&read, &Default::default());
     let gate = catalog.requests.get(&key).await;
-    let request = gate.lock().await;
+    let request = gate.access.lock().await;
     let reader = tokio::spawn(task);
     while Arc::strong_count(&gate) < 2 {
         tokio::task::yield_now().await;

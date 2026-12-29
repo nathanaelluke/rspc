@@ -340,7 +340,7 @@ mod tests {
             worker.artist_album_page("Artist 00", 0).await
         }));
         tokio::time::timeout(Duration::from_secs(1), async {
-            while gate.try_lock().is_ok() {
+            while gate.access.try_lock().is_ok() {
                 tokio::task::yield_now().await;
             }
         })
@@ -354,6 +354,45 @@ mod tests {
         assert_eq!(page.albums.len(), 1);
         refresh.abort();
         drop(slots);
+    }
+
+    #[tokio::test]
+    async fn foreground_promotes_a_paced_read_of_the_same_key() {
+        for through_view in [true, false] {
+            let catalog = Arc::new(Catalog::new(crate::spotify::Account::demo(), None));
+            let page = first_page(SongList::Liked);
+            // Hold the FIFO closed until both readers have finished.
+            let fifo = catalog.pace.next_background.lock().await;
+            let warm = run_unbounded(catalog.liked());
+            tokio::pin!(warm);
+            assert!(futures::poll!(&mut warm).is_pending());
+            assert!(catalog.views.songs.is_preparing(&SongList::Liked).await);
+            let key = catalog.replies.key(&page, &Default::default());
+            assert!(catalog.requests.is_active(&key).await);
+            // A reader that leaves before the worker resumes loses its priority.
+            {
+                let cancelled = catalog.liked();
+                tokio::pin!(cancelled);
+                assert!(futures::poll!(&mut cancelled).is_pending());
+            }
+            assert!(futures::poll!(&mut warm).is_pending());
+            let interactive = async {
+                if through_view {
+                    catalog.liked().await.unwrap();
+                } else {
+                    catalog.read(&page).await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (result, ()) = tokio::join!(warm, interactive);
+                result.unwrap();
+            })
+            .await
+            .expect("the shared read waited for background pacing");
+            drop(fifo);
+            assert_eq!(catalog.pace.foreground.load(Ordering::Relaxed), 0);
+            assert_eq!(catalog.pace.slots.available_permits(), 4);
+        }
     }
 
     #[tokio::test]

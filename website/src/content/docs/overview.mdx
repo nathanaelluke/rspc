@@ -33,9 +33,11 @@ If you do not want Spotify at all, [`rspc --local`](/rspc/guides/local-music/#wi
 
 ## How playback, librespot, and MPD fit together
 
-Spotify library browsing, playlists, search and GX use [librespot](https://github.com/librespot-org/librespot). You need Spotify Premium and sign in once in your browser. By default, rspc plays Spotify tracks through Soloist when installed and configured, or through the built-in librespot player otherwise. Because Spotify's internal client API is undocumented, upstream changes can occasionally affect Spotify features until rspc is updated. Local music is unaffected.
+Spotify library browsing, playlists, search and GX use [librespot](https://github.com/librespot-org/librespot). You need Spotify Premium and sign in through your browser. Spotify's internal client API is undocumented, so upstream changes can occasionally affect Spotify features until rspc is updated. Local music is unaffected.
 
-rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams using Symphonia. They share a mixer with librespot. Soloist has its own output, so transitions involving Soloist play through to the end of the current track without crossfade.
+For Spotify playback, rspc uses Soloist by default when it is installed and configured. Otherwise it uses the built-in librespot player. Some newer Spotify accounts require [Soloist setup](/rspc/spotify-setup/#optional-soloist-backend-newer-spotify-accounts), including a separate executable and a Soloist API key.
+
+rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams using Symphonia. They share a mixer with librespot. Soloist uses its own output. If either track uses Soloist, the current track finishes before the next one starts, without crossfade.
 
 [MPD](https://www.musicpd.org/) `0.24` or newer is optional and used read-only to index your local music directory and manage `Local Playlists/`. rspc never modifies your MPD playback queue or leases MPD audio outputs.
 

@@ -100,6 +100,82 @@ impl Fixture {
     }
 }
 
+fn initial_map() -> Galaxy {
+    let library = crate::daemon::catalog::GxLibrary {
+        liked: (0..20)
+            .map(|i| TrackInfo {
+                name: format!("Song {i}"),
+                artists: vec![format!("Artist {i}")],
+                uri: Some(format!("spotify:track:demo{i}")),
+                is_playable: true,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Galaxy::initial(
+        &library,
+        &History::default(),
+        &galaxy::Store::default(),
+        now(),
+    )
+}
+
+#[tokio::test]
+async fn initial_map_only_fills_heard_only_batches() {
+    for endless in [false, true] {
+        for heard_only in [false, true] {
+            let mut f = Fixture::new().await;
+            f.tasks.shutdown().await;
+            f.send(&["clear"]).await;
+            let gx = &f.engine.gx;
+            let session = Session::new(&f.engine);
+            if heard_only {
+                gx.set("heard", "all").unwrap();
+            }
+            gx.publish_if_current(initial_map(), 0);
+            if endless {
+                session.set_endless(true).await;
+            } else {
+                session.add(None).await.unwrap();
+            }
+            session.fill_queue().await.unwrap();
+            if heard_only {
+                assert_eq!(f.planned().len(), 5);
+                assert!(f.planned().iter().all(|song| song.pick.heard));
+            } else {
+                assert!(f.queue().await.is_empty());
+                assert_eq!(gx.state().waiting_count(), if endless { 0 } else { 5 });
+                gx.publish_if_current(demo::galaxy().0, 0);
+                session.fill_queue().await.unwrap();
+                assert_eq!(f.planned().len(), 5);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reload_invalidates_cached_stars_and_rejects_obsolete_publications() {
+    use futures::FutureExt;
+    let gx = Gx::new(None, watch::channel(HashMap::new()).0);
+    let imports = gx.state().map.imports;
+    gx.publish_if_current(initial_map(), imports);
+    gx.queue_wake.notified().await;
+    let before: serde_json::Value = serde_json::from_str(&gx.stars()).unwrap();
+    assert!(!before["stars"].as_array().unwrap().is_empty());
+    gx.reload();
+    let empty: serde_json::Value = serde_json::from_str(&gx.stars()).unwrap();
+    assert_ne!(before["version"], empty["version"]);
+    assert_eq!(empty["stars"], serde_json::json!([]));
+    gx.publish_if_current(initial_map(), imports);
+    gx.publish_if_current(Galaxy::default(), imports);
+    assert_eq!(gx.snapshot()["version"], empty["version"]);
+    assert!(gx.state().map.galaxy.is_none());
+    assert!(gx.queue_wake.notified().now_or_never().is_none());
+    gx.publish_if_current(initial_map(), imports + 1);
+    assert!(gx.state().map.galaxy.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn add_queues_the_requested_number_of_songs() {
     let f = Fixture::new().await;
@@ -205,7 +281,7 @@ async fn orders_are_partly_filled_during_a_search() {
     assert_eq!(f.queue().await.len(), first);
     // The next one does.
     let galaxy = f.engine.gx.state().map.galaxy.clone().unwrap();
-    f.engine.gx.publish(galaxy);
+    f.engine.gx.publish_if_current(galaxy, 0);
     f.until("more songs", async |f: &Fixture| {
         (first + 1..30).contains(&f.queue().await.len())
     })

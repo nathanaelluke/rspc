@@ -1,7 +1,7 @@
 //! Reading and searching MPD's library and playlists.
 use super::{
     DEFAULT_BINARY_LIMIT, MAX_ARTWORK_CHUNK, ROOT, Settings, quote,
-    wire::{Wire, disconnected, fields, tracks},
+    wire::{CommandFailure, Wire, disconnected, fields, tracks},
 };
 use crate::config::MpdSettings;
 use crate::daemon::catalog::Contents;
@@ -90,6 +90,13 @@ impl Library {
     /// Resolve MPD's music directory: explicit config, MPD `config` command
     /// (Unix sockets), or local `mpd.conf` (`music_directory "..."`).
     pub async fn music_directory(&self) -> Option<PathBuf> {
+        self.music_directory_with(super::discover_mpd_conf_music_dir())
+            .await
+    }
+    pub(super) async fn music_directory_with(
+        &self,
+        fallback: impl Future<Output = Option<PathBuf>>,
+    ) -> Option<PathBuf> {
         let settings = self.settings();
         if let Some(dir) = settings.music_directory {
             return Some(dir);
@@ -100,18 +107,31 @@ impl Library {
         if let Some(dir) = self.discovered_music_dir.lock().clone() {
             return Some(dir);
         }
-        let dir = if let Ok(reply) = self.request("config").await
-            && let Some(dir) = fields(&reply).remove("music_directory")
-        {
-            super::local_music_dir(&dir)?
-        } else {
-            super::discover_mpd_conf_music_dir().await?
+        let (dir, cache) = match self.request("config").await {
+            Ok(reply) => match fields(&reply).remove("music_directory") {
+                Some(path) => (super::local_music_dir(&path)?, true),
+                None => (fallback.await?, false),
+            },
+            Err(error) => {
+                // A guessed root is temporary unless MPD explicitly refuses config.
+                // Inspect only the command's own ACK. Connection setup wraps
+                // authentication errors, including ACKs with no command name.
+                let refused = (*error)
+                    .downcast_ref::<CommandFailure>()
+                    .is_some_and(CommandFailure::config_unavailable);
+                (fallback.await?, refused)
+            }
         };
         let current = self.settings.lock();
-        if current.address != settings.address || current.music_directory.is_some() {
+        if current.address != settings.address
+            || current.password != settings.password
+            || current.music_directory.is_some()
+        {
             return current.music_directory.clone();
         }
-        *self.discovered_music_dir.lock() = Some(dir.clone());
+        if cache {
+            *self.discovered_music_dir.lock() = Some(dir.clone());
+        }
         Some(dir)
     }
     /// Drop the cached MPD socket and library cache after MPD settings change.

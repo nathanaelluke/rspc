@@ -82,6 +82,7 @@ impl Galaxy {
             }
         }
         Self {
+            partial: !include_new,
             stars,
             labels,
             words,

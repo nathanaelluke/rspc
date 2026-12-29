@@ -19,6 +19,20 @@ pub(super) struct CommandFailure {
     pub(super) raw: String,
 }
 impl CommandFailure {
+    /// A single config request can also fail while opening the connection
+    /// (for example, an ACK for the password command).
+    pub(super) fn config_unavailable(&self) -> bool {
+        let mut fields = self.raw.split_whitespace();
+        matches!(
+            (fields.next(), fields.next(), fields.next()),
+            (
+                Some("ACK"),
+                Some("[4@0]" | "[5@0]"),
+                Some("{config}" | "{}")
+            )
+        )
+    }
+
     pub(super) fn parse(line: &str) -> Self {
         Self {
             raw: line.trim().to_owned(),

@@ -24,7 +24,7 @@ impl Session<'_> {
         let (count, search, early) = {
             let state = self.gx.state();
             let order = state.orders.first()?;
-            let early = !order.searched || state.search.running;
+            let early = galaxy.partial || !order.searched || state.search.running;
             if early && order.picked_from == Some(state.map.built) {
                 return None;
             }
