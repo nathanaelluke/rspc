@@ -1,10 +1,16 @@
 //! The keyboard shortcuts.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::time::{Duration, Instant};
+use ron::value::RawValue;
+use serde::{Deserialize, Deserializer, de::Error};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use super::sort::SortKey;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// These names are also used in the config.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Action {
     Quit,
     ShowHelp,
@@ -26,6 +32,7 @@ pub enum Action {
     CommandMode,
     NextTab,
     PreviousTab,
+    #[serde(rename = "SwitchToTab", deserialize_with = "tab_with_name")]
     Tab(usize),
     LikeCurrentSong,
 
@@ -74,6 +81,12 @@ pub enum Action {
     GxReset,
 }
 
+fn tab_with_name<'de, D: Deserializer<'de>>(from: D) -> Result<usize, D::Error> {
+    let name = String::deserialize(from)?;
+    let tab = super::TABS.iter().position(|tab| *tab == name);
+    tab.ok_or_else(|| D::Error::custom(format!("there is no tab {name:?}")))
+}
+
 /// Keys with a meaning of their own in one tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -85,7 +98,17 @@ pub enum Scope {
 pub struct Section {
     pub name: &'static str,
     scope: Scope,
-    pub keys: &'static [(&'static str, Action, &'static str)],
+    keys: &'static [(&'static str, Action, &'static str)],
+}
+
+#[derive(Clone)]
+pub struct Shortcut {
+    /// The place of its section.
+    pub section: usize,
+    pub text: String,
+    keys: Vec<Key>,
+    action: Action,
+    pub description: &'static str,
 }
 
 use Action::*;
@@ -291,7 +314,8 @@ pub const SECTIONS: &[Section] = &[
 
 type Key = (KeyCode, KeyModifiers);
 
-fn parse(text: &str) -> Vec<Key> {
+/// Returns nothing if there is no such key.
+fn parse(text: &str) -> Option<Vec<Key>> {
     let mut keys = Vec::new();
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
@@ -302,7 +326,11 @@ fn parse(text: &str) -> Vec<Key> {
             continue;
         };
         let mut modifiers = KeyModifiers::NONE;
-        for (prefix, modifier) in [("C-", KeyModifiers::CONTROL), ("S-", KeyModifiers::SHIFT)] {
+        for (prefix, modifier) in [
+            ("C-", KeyModifiers::CONTROL),
+            ("A-", KeyModifiers::ALT),
+            ("S-", KeyModifiers::SHIFT),
+        ] {
             if let Some(rest) = name.strip_prefix(prefix) {
                 name = rest;
                 modifiers |= modifier;
@@ -312,20 +340,32 @@ fn parse(text: &str) -> Vec<Key> {
             "Tab" if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
             "Tab" => KeyCode::Tab,
             "Esc" => KeyCode::Esc,
-            "CR" => KeyCode::Enter,
+            "CR" | "Enter" => KeyCode::Enter,
             "Space" => KeyCode::Char(' '),
+            "BS" => KeyCode::Backspace,
+            "Del" => KeyCode::Delete,
+            "Insert" => KeyCode::Insert,
+            "Home" => KeyCode::Home,
+            "End" => KeyCode::End,
             "Up" => KeyCode::Up,
             "Down" => KeyCode::Down,
             "Left" => KeyCode::Left,
             "Right" => KeyCode::Right,
             "PageUp" => KeyCode::PageUp,
             "PageDown" => KeyCode::PageDown,
-            _ => KeyCode::Char(name.chars().next().unwrap_or_default()),
+            _ => {
+                let mut letters = name.chars();
+                match (letters.next()?, letters.as_str()) {
+                    (letter, "") => KeyCode::Char(letter),
+                    ('F', number) => KeyCode::F(number.parse().ok()?),
+                    _ => return None,
+                }
+            }
         };
         keys.push((code, modifiers - KeyModifiers::SHIFT));
         rest = after;
     }
-    keys
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// Terminals differ in whether they report Shift next to an uppercase letter.
@@ -347,7 +387,8 @@ fn normalize(event: KeyEvent) -> Key {
 
 /// Collects keys until they form a shortcut.
 pub struct Keys {
-    bindings: Vec<(Vec<Key>, Scope, Action)>,
+    /// In the order of the sections.
+    pub shortcuts: Vec<Shortcut>,
     pending: Vec<Key>,
     /// When to stop waiting for another key.
     pub deadline: Option<Instant>,
@@ -355,25 +396,65 @@ pub struct Keys {
 
 impl Keys {
     pub fn new() -> Self {
-        let bindings = SECTIONS.iter().rev().flat_map(|section| {
-            let keys = section.keys.iter();
-            keys.map(|(keys, action, _)| (parse(keys), section.scope, *action))
-        });
+        let mut shortcuts = Vec::new();
+        for (section, of) in SECTIONS.iter().enumerate() {
+            shortcuts.extend(of.keys.iter().map(|&(text, action, description)| Shortcut {
+                section,
+                text: text.into(),
+                keys: parse(text).expect("these keys exist"),
+                action,
+                description,
+            }));
+        }
         Self {
-            bindings: bindings.collect(),
+            shortcuts,
             pending: Vec::new(),
             deadline: None,
         }
     }
 
+    /// Change what keys do. Each of the user's keys has an action or a list of them.
+    /// The rest still applies if one is wrong.
+    pub fn customize(&mut self, config: &RawValue) -> Result<(), String> {
+        let config: BTreeMap<String, Box<RawValue>> = config
+            .into_rust()
+            .map_err(|error| format!("`keybinds` in the config is wrong: {error}"))?;
+        let mut result = Ok(());
+        for (text, value) in config {
+            let actions = value.into_rust::<Vec<Action>>();
+            let actions = actions.or_else(|_| value.into_rust().map(|action| vec![action]));
+            let (Some(keys), Ok(actions)) = (parse(&text), actions) else {
+                let value = value.get_ron().trim();
+                result = Err(format!("Unknown keybind in the config: {text:?}: {value}"));
+                continue;
+            };
+            self.shortcuts.retain(|shortcut| shortcut.keys != keys);
+            for action in actions {
+                let usual = SECTIONS.iter().enumerate().find_map(|(section, of)| {
+                    let found = of.keys.iter().find(|(_, other, _)| *other == action)?;
+                    Some((section, found.2))
+                });
+                let (section, description) = usual.expect("every action has a key");
+                self.shortcuts.push(Shortcut {
+                    section,
+                    text: text.clone(),
+                    keys: keys.clone(),
+                    action,
+                    description,
+                });
+            }
+        }
+        self.shortcuts.sort_by_key(|shortcut| shortcut.section);
+        result
+    }
+
     fn matches(&self, scope: Scope) -> Vec<Action> {
-        let bindings = self.bindings.iter();
-        bindings
-            .filter(|(keys, of, _)| {
-                *keys == self.pending && (*of == Scope::Everywhere || *of == scope)
-            })
-            .map(|(_, _, action)| *action)
-            .collect()
+        let shortcuts = self.shortcuts.iter().rev();
+        let found = shortcuts.filter(|shortcut| {
+            let of = SECTIONS[shortcut.section].scope;
+            shortcut.keys == self.pending && (of == Scope::Everywhere || of == scope)
+        });
+        found.map(|shortcut| shortcut.action).collect()
     }
 
     /// What this key means, most specific meaning first.
@@ -381,9 +462,10 @@ impl Keys {
         self.deadline = None;
         self.pending.push(normalize(event));
         let longer = self
-            .bindings
+            .shortcuts
             .iter()
-            .any(|(keys, _, _)| keys.len() > self.pending.len() && keys.starts_with(&self.pending));
+            .map(|shortcut| &shortcut.keys)
+            .any(|keys| keys.len() > self.pending.len() && keys.starts_with(&self.pending));
         if longer {
             self.deadline = Some(Instant::now() + Duration::from_secs(1));
             return Vec::new();
@@ -422,7 +504,7 @@ mod tests {
         for section in SECTIONS {
             for (text, action, _) in section.keys {
                 let mut found = Vec::new();
-                for (code, modifiers) in parse(text) {
+                for (code, modifiers) in parse(text).unwrap() {
                     found = keys.press(KeyEvent::new(code, modifiers), section.scope);
                 }
                 assert!(found.contains(action), "{text}: {found:?}");
@@ -437,5 +519,55 @@ mod tests {
         assert_eq!(press('g', Scope::Everywhere), []);
         assert_eq!(press('x', Scope::Everywhere), []);
         assert_eq!(press('x', Scope::Everywhere), [ToggleRandom]);
+    }
+
+    #[test]
+    fn the_config_changes_keys() {
+        let customized = |config: &str| {
+            let mut keys = Keys::new();
+            let result = keys.customize(RawValue::from_ron(config).unwrap());
+            (keys, result)
+        };
+        let press = |keys: &mut Keys, code, modifiers, scope| {
+            keys.press(KeyEvent::new(code, modifiers), scope)
+        };
+        let none = KeyModifiers::NONE;
+        let (mut keys, result) = customized(
+            r#"{"<Space>": TogglePause, "D": QueueShuffle, "<Del>": [QueueDelete, Delete],
+                "q": [], "<A-l>": SwitchToTab("Liked Songs"), "<F5>": Sort(Title)}"#,
+        );
+        assert_eq!(result, Ok(()));
+        let space = KeyCode::Char(' ');
+        assert_eq!(press(&mut keys, space, none, Scope::Gx), [TogglePause]);
+        let (shuffle, quit) = (KeyCode::Char('D'), KeyCode::Char('q'));
+        assert_eq!(
+            press(&mut keys, shuffle, none, Scope::Queue),
+            [QueueShuffle]
+        );
+        assert_eq!(press(&mut keys, shuffle, none, Scope::Gx), []);
+        assert_eq!(press(&mut keys, quit, none, Scope::Queue), []);
+        let delete = press(&mut keys, KeyCode::Delete, none, Scope::Queue);
+        assert_eq!(delete, [QueueDelete, Delete]);
+        let letter = KeyCode::Char('l');
+        let liked = press(&mut keys, letter, KeyModifiers::ALT, Scope::Queue);
+        assert_eq!(liked, [Tab(3)]);
+        let sort = press(&mut keys, KeyCode::F(5), none, Scope::Queue);
+        assert_eq!(sort, [Sort(SortKey::Title)]);
+        assert_eq!(
+            press(&mut keys, KeyCode::Char('p'), none, Scope::Gx),
+            [TogglePause]
+        );
+
+        // One mistake leaves the other keys alone.
+        for wrong in ["\"<Foo>\": Quit", "\"y\": Fly", "\"\": Quit"] {
+            let (mut keys, result) = customized(&format!("{{{wrong}, \"w\": Quit}}"));
+            assert!(result.is_err(), "{wrong}");
+            assert_eq!(
+                press(&mut keys, KeyCode::Char('w'), none, Scope::Gx),
+                [Quit]
+            );
+        }
+        // This is how versions before 0.3.0 had it.
+        assert!(customized("(global: {\"q\": Quit})").1.is_err());
     }
 }

@@ -15,7 +15,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<Engine>) {
         .unwrap();
     (dir, engine)
 }
-async fn run(engine: &Engine, command: &str) -> String {
+async fn run(engine: &Arc<Engine>, command: &str) -> String {
     let reply = execute(engine, command).await;
     String::from_utf8(reply.unwrap_or_else(|error| panic!("{command}: {error:#}"))).unwrap()
 }

@@ -9,6 +9,7 @@ mod protocol;
 mod queue;
 #[cfg(test)]
 mod tests;
+mod ytdlp;
 
 use crate::spotify::Account;
 use anyhow::{Context, Result};

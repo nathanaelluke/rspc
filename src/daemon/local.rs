@@ -296,7 +296,12 @@ impl Library {
         }
         let root = self.music_directory().await.unwrap_or_default();
         let path = root.join(Path::new(file));
-        let cover = move || crate::audio::cover(&path);
+        let cover = move || {
+            // yt-dlp puts the picture next to the song.
+            let pictures = ["webp", "jpg", "png"].map(|kind| path.with_extension(kind));
+            let picture = || pictures.iter().find_map(|file| std::fs::read(file).ok());
+            crate::audio::cover(&path).or_else(picture)
+        };
         let cover = tokio::task::spawn_blocking(cover).await?;
         cover.context("this song has no cover")
     }

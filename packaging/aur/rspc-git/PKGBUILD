@@ -9,6 +9,7 @@ license=('MIT' 'BSD-3-Clause')
 depends=('alsa-lib' 'openssl' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'pkgconf' 'git')
 optdepends=('spotify-soloist-bin: play Spotify songs'
+            'yt-dlp: songs from YouTube and other websites'
             'mpd: local files and internet radio')
 provides=('rspc')
 conflicts=('rspc')

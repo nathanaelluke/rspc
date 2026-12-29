@@ -433,7 +433,7 @@ impl App {
         let playing = ctx.status.state != State::Stop;
         match action {
             Action::Quit => self.quit = true,
-            Action::ShowHelp => ctx.open(modal::Help::new()),
+            Action::ShowHelp => ctx.open(modal::Help::new(self.keys.shortcuts.clone())),
             Action::CommandMode => actions::open_command_prompt(ctx),
             Action::ShowCurrentSongInfo => match ctx.song() {
                 Some((_, song)) => ctx.open(modal::Info::song(song)),
@@ -796,6 +796,11 @@ pub fn run(socket: &Path, config: &Path) -> Result<()> {
     let settings = UiSettings::read(config)?;
     let (sender, events) = channel();
     let mut app = App::new(socket, settings, &sender);
+    if let Some(keybinds) = app.ctx.settings.keybinds.take()
+        && let Err(problem) = app.keys.customize(&keybinds)
+    {
+        app.ctx.warn(problem);
+    }
     client::watch(socket.to_owned(), sender.clone());
     let mut terminal = ratatui::try_init()?;
     let enhanced = supports_keyboard_enhancement().unwrap_or(false);

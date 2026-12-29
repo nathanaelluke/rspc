@@ -131,12 +131,15 @@ impl Default for GxSettings {
 #[serde(default)]
 pub struct UiSettings {
     pub volume_step: u8,
+    /// Read separately, so that a mistake in it does not matter to the rest.
+    pub keybinds: Option<Box<ron::value::RawValue>>,
     pub gx: GxSettings,
 }
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             volume_step: 5,
+            keybinds: None,
             gx: GxSettings::default(),
         }
     }

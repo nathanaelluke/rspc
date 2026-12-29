@@ -113,7 +113,7 @@ async fn failed_queue_save_retries_automatically() {
     assert!(blocker.is_file());
 }
 
-async fn set(engine: &Engine, name: &str, value: &str) {
+async fn set(engine: &Arc<Engine>, name: &str, value: &str) {
     let command = format!("{name} {value}");
     super::super::protocol::execute(engine, &command)
         .await
@@ -402,6 +402,18 @@ async fn deleting_the_last_row_continues_the_shuffle() {
     assert_eq!(engine.current().await, 2);
     engine.delete(1..2).await;
     assert!(engine.playback().await.stopped);
+}
+
+#[tokio::test]
+async fn previous_starts_a_song_again_that_has_played_for_a_while() {
+    let (_dir, engine) = fixture().await;
+    engine.play_id(2).await.unwrap();
+    engine.seek(Change::To(6.0)).await.unwrap();
+    engine.skip(Direction::Previous).await.unwrap();
+    assert_eq!(engine.current().await, 2);
+    assert!(engine.playback().await.position_ms < 1000);
+    engine.skip(Direction::Previous).await.unwrap();
+    assert_eq!(engine.current().await, 1);
 }
 
 #[tokio::test]

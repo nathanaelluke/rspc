@@ -6,6 +6,7 @@ use super::{
     engine::{Change, Engine, Phase},
     filter, gx,
     queue::Entry,
+    ytdlp,
 };
 use crate::gx::View;
 use crate::{
@@ -102,7 +103,7 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
 }
 
 /// Run commands until one fails.
-async fn run(engine: &Engine, commands: &[String], separate: bool) -> Vec<u8> {
+async fn run(engine: &Arc<Engine>, commands: &[String], separate: bool) -> Vec<u8> {
     let mut replies = Vec::new();
     for (index, command) in commands.iter().enumerate() {
         match execute(engine, command).await {
@@ -122,7 +123,7 @@ async fn run(engine: &Engine, commands: &[String], separate: bool) -> Vec<u8> {
     replies
 }
 
-pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
+pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
     let words = words(command)?;
     let words: Vec<_> = words.iter().map(String::as_str).collect();
     let catalog = &engine.catalog;
@@ -168,6 +169,11 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
             let tracks = catalog.resolve(uri).await?;
             let add = |queue: &mut super::queue::Queue| queue.add(tracks, queue.entries.len());
             engine.edit_queue(add).await?;
+        }
+        ["addyt", query @ ..] => {
+            let query = query.join(" ");
+            ytdlp::add(engine, &query)?;
+            reply.add("Downloading", query);
         }
         ["clear"] => engine.clear_queue().await,
         ["delete", songs] => {

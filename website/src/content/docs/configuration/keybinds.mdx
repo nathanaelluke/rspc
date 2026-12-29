@@ -1,96 +1,118 @@
 ---
 title: Keybinds and mouse
-description: Every key in rspc and what the mouse does
+description: Every key in rspc, how to change them and what the mouse does
 sidebar:
     order: 3
 ---
 
 The keys are vim-like. Press `?` in rspc to see all of them, and `/` there to filter the list.
 
+## Changing keys
+
+Write your own keys under `keybinds` in `~/.config/rspc/config.ron`, each with one of the actions from the tables below:
+
+```ron
+keybinds: {
+    "<Space>": TogglePause,
+    "<A-l>": SwitchToTab("Liked Songs"),
+    "<Del>": [QueueDelete, Delete],
+    "q": [],
+},
+```
+
+Your keys replace whatever was on the same key. The usual keys of an action stay, so turn them off with `[]` if you do not want them. A list does the first thing that makes sense where you are. Open rspc again after a change. If rspc does not understand a key, it tells you and the others still work.
+
+| Key | Written as |
+| --- | --- |
+| Letters, numbers and symbols | `a`, `A`, `5`, `?` |
+| With Ctrl or Alt | `<C-a>`, `<A-a>` |
+| Special keys | `<CR>` or `<Enter>`, `<Esc>`, `<Space>`, `<Tab>`, `<S-Tab>`, `<BS>`, `<Del>`, `<Insert>`, `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Up>`, `<Down>`, `<Left>`, `<Right>`, `<F1>` to `<F12>` |
+| Several keys one after another | `gg`, `<C-w>j` |
+
 ## Global
 
-| Key | Info |
-| --- | --- |
-| `q` | Close the interface, the music keeps playing |
-| `?` | Show the keybinds |
-| `:` | Enter a command, see [command mode](/rspc/reference/cli/#command-mode) |
-| `p` | Pause or continue playback |
-| `S` | Stop playback |
-| `>` / `<` | Next or previous song in the queue |
-| `f` / `b` | Seek 5 seconds |
-| `.` / `,` | Change the volume by [`volume_step`](/rspc/configuration/#volume_step) |
-| `z` | Repeat: start again after the last song |
-| `x` | Random: play in random order |
-| `c` | Consume: remove songs from the queue after they have played. Goes through oneshot, on and off. |
-| `v` | Single: stop after the current song, or repeat it if repeat is on. Goes through oneshot, on and off. |
-| `<Tab>` / `gt` | Next tab |
-| `<S-Tab>` / `gT` | Previous tab |
-| `1` to `8` | Go to a tab by its position |
-| `oI` | Show info about the current song |
-| `<C-u>` / `<C-U>` | Look for new music, or let MPD read all files again. In a list `<C-u>` jumps half a screen up instead, use `:update` there. |
+| Key | Action | Info |
+| --- | --- | --- |
+| `q` | `Quit` | Close the interface, the music keeps playing |
+| `?` | `ShowHelp` | Show the keybinds |
+| `:` | `CommandMode` | Enter a command, see [command mode](/rspc/reference/cli/#command-mode) |
+| `p` | `TogglePause` | Pause or continue playback |
+| `S` | `Stop` | Stop playback |
+| `>` / `<` | `NextTrack` / `PreviousTrack` | Next or previous song in the queue. `<` goes to the start of the song first if more than 5 seconds have played. |
+| `f` / `b` | `SeekForward` / `SeekBack` | Seek 5 seconds |
+| `.` / `,` | `VolumeUp` / `VolumeDown` | Change the volume by [`volume_step`](/rspc/configuration/#volume_step) |
+| `z` | `ToggleRepeat` | Repeat: start again after the last song |
+| `x` | `ToggleRandom` | Random: play in random order |
+| `c` | `ToggleConsume` | Consume: remove songs from the queue after they have played. Goes through oneshot, on and off. |
+| `v` | `ToggleSingle` | Single: stop after the current song, or repeat it if repeat is on. Goes through oneshot, on and off. |
+| `<Tab>` / `gt` | `NextTab` | Next tab |
+| `<S-Tab>` / `gT` | `PreviousTab` | Previous tab |
+| `1` to `8` | `SwitchToTab("Queue")` | Go to a tab |
+| `oI` | `ShowCurrentSongInfo` | Show info about the current song |
+| `<C-u>` / `<C-U>` | `Update` / `Rescan` | Look for new music, or let MPD read all files again. In a list `<C-u>` jumps half a screen up instead, use `:update` there. |
 
 ## Navigation
 
-| Key | Info |
-| --- | --- |
-| `j` / `k` / `h` / `l` and the arrow keys | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
-| `gg` / `G` | Jump to the top or bottom |
-| `<C-u>` / `<C-d>` | Jump half a screen |
-| `<C-b>` / `<C-f>`, `<PageUp>` / `<PageDown>` | Jump one screen |
-| `/` | Filter the list, `n` and `N` go to the next and previous match |
-| `<CR>` | Open a folder, or replace the queue with the songs in the list and play from this one |
-| `<Esc>` / `<C-c>` | Close a popup, or clear the selection |
-| `i` | Type into the text box under the cursor |
+| Key | Action | Info |
+| --- | --- | --- |
+| `j` / `k` / `h` / `l` and the arrow keys | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
+| `gg` / `G` | `Top` / `Bottom` | Jump to the top or bottom |
+| `<C-u>` / `<C-d>` | `UpHalf` / `DownHalf` | Jump half a screen |
+| `<C-b>` / `<C-f>`, `<PageUp>` / `<PageDown>` | `PageUp` / `PageDown` | Jump one screen |
+| `/` | `Search` / `NextResult` / `PreviousResult` | Filter the list, `n` and `N` go to the next and previous match |
+| `<CR>` | `Confirm` | Open a folder, or replace the queue with the songs in the list and play from this one |
+| `<Esc>` / `<C-c>` | `Close` | Close a popup, or clear the selection |
+| `i` | `FocusInput` | Type into the text box under the cursor |
 
 ## Selection
 
-| Key | Info |
-| --- | --- |
-| `a` / `A` | Add the item, or all items, to the end of the queue |
-| `J` / `K` | Move the item in the queue or a playlist |
-| `m` | Mark the item |
-| `V` | Start or finish marking a range |
-| `<C-Space>` | Mark what is not marked, and the other way around |
-| `D` | Delete the item or playlist, or remove it from Liked Songs |
-| `<C-r>` | Rename a playlist |
-| `oi` | Show info about the item |
-| `<C-z>` | Open the menu, which can also save albums, follow artists and create playlists |
+| Key | Action | Info |
+| --- | --- | --- |
+| `a` / `A` | `Add` / `AddAll` | Add the item, or all items, to the end of the queue |
+| `J` / `K` | `MoveDown` / `MoveUp` | Move the item in the queue or a playlist |
+| `m` | `Select` | Mark the item |
+| `V` | `SelectRange` | Start or finish marking a range |
+| `<C-Space>` | `InvertSelection` | Mark what is not marked, and the other way around |
+| `D` | `Delete` | Delete the item or playlist, or remove it from Liked Songs |
+| `<C-r>` | `Rename` | Rename a playlist |
+| `oi` | `ShowInfo` | Show info about the item |
+| `<C-z>` | `ContextMenu` | Open the menu, which can also save albums, follow artists and create playlists |
 
 ## Sorting
 
-| Key | Info |
-| --- | --- |
-| `sr` | By when you added them, newest first |
-| `st` / `sa` / `sA` / `sd` | By title, artist, album or duration |
-| `so` | Back to the original order |
-| `ss` | Reverse the order |
+| Key | Action | Info |
+| --- | --- | --- |
+| `sr` | `Sort(Recent)` | By when you added them, newest first |
+| `st` / `sa` / `sA` / `sd` | `Sort(Title)` / `Sort(Artist)` / `Sort(Album)` / `Sort(Duration)` | By title, artist, album or duration |
+| `so` | `Sort(Original)` | Back to the original order |
+| `ss` | `ReverseSort` | Reverse the order |
 
 Sorting works in playlists, albums and Liked Songs. It only changes what you see and is remembered for each of them.
 
 ## Library
 
-| Key | Info |
-| --- | --- |
-| `<C-s>l` | Add songs to your Liked Songs, or remove them |
-| `<C-s>L` | Add the current song to your Liked Songs |
-| `<C-s>s` / `<C-s>a` | Add the marked songs, or all of them, to a playlist |
+| Key | Action | Info |
+| --- | --- | --- |
+| `<C-s>l` | `ToggleLiked` | Add songs to your Liked Songs, or remove them |
+| `<C-s>L` | `LikeCurrentSong` | Add the current song to your Liked Songs |
+| `<C-s>s` / `<C-s>a` | `Save` / `SaveAll` | Add the marked songs, or all of them, to a playlist |
 
 ## Queue
 
-| Key | Info |
-| --- | --- |
-| `<CR>` | Play the song under the cursor |
-| `d` / `D` | Remove the song, or clear the queue |
-| `C` | Jump to the current song |
-| `X` | Shuffle the queue, or only the marked songs |
+| Key | Action | Info |
+| --- | --- | --- |
+| `<CR>` | `QueuePlay` | Play the song under the cursor |
+| `d` / `D` | `QueueDelete` / `QueueClear` | Remove the song, or clear the queue |
+| `C` | `QueueJumpToCurrent` | Jump to the current song |
+| `X` | `QueueShuffle` | Shuffle the queue, or only the marked songs |
 
 ## GX
 
-| Key | Info |
-| --- | --- |
-| `m` / `d` | Arrange the galaxy by the next thing: `Genre`, `Released`, `Song plays` or `Artist listeners` |
-| `M` | Arrange it by the previous one |
-| `D` | Clear all text boxes |
+| Key | Action | Info |
+| --- | --- | --- |
+| `m` / `d` | `GxNextView` | Arrange the galaxy by the next thing: `Genre`, `Released`, `Song plays` or `Artist listeners` |
+| `M` | `GxPreviousView` | Arrange it by the previous one |
+| `D` | `GxReset` | Clear all text boxes |
 
 ## Mouse
 

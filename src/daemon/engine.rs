@@ -29,6 +29,8 @@ use player::Player;
 pub use player::{Phase, PlayTarget};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// In milliseconds.
+const RESTART_AFTER: u64 = 5000;
 
 /// What the files contain. The queue is represented by what changes with it.
 #[derive(PartialEq)]
@@ -122,7 +124,7 @@ impl Engine {
     }
 
     /// Show a problem without stopping.
-    async fn show_error<T>(&self, result: Result<T>) -> Result<T> {
+    pub(super) async fn show_error<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(error) = &result {
             self.player.lock().await.error = format!("{error:#}");
             self.changed([Subsystem::Player]);
@@ -178,8 +180,17 @@ impl Engine {
         self.gx.playback_taken_over();
     }
 
+    /// Go to another song, or back to the start of one that has played for a while.
     pub async fn skip(&self, direction: Direction) -> Result<()> {
         let _control = self.control.lock().await;
+        let restart = {
+            let player = self.player.lock().await;
+            player.duration() > 0 && player.position() > RESTART_AFTER
+        };
+        if direction == Direction::Previous && restart {
+            let result = self.seek_now(Change::To(0.0)).await;
+            return self.show_error(result).await;
+        }
         self.player.lock().await.skipping = direction == Direction::Next;
         let result = self.change_song(direction, 0).await;
         self.player.lock().await.skipping = false;
@@ -189,6 +200,10 @@ impl Engine {
     /// Go to a time in seconds.
     pub async fn seek(&self, to: Change<f64>) -> Result<()> {
         let _control = self.control.lock().await;
+        self.seek_now(to).await
+    }
+
+    async fn seek_now(&self, to: Change<f64>) -> Result<()> {
         let (source, position, duration) = {
             let player = self.player.lock().await;
             (player.source, player.position(), player.duration())

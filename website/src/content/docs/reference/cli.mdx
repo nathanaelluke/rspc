@@ -50,7 +50,7 @@ rspc -- volume +5
 | `play [POSITION]` | Continue, or play the song at this position in the queue. The first one is `0`. |
 | `pause`, `unpause`, `togglepause` | Pause and continue |
 | `stop` | Stop |
-| `next`, `prev` | Next or previous song |
+| `next`, `prev` | Next or previous song. `prev` goes to the start of the song first if more than 5 seconds have played. |
 | `seek <SECONDS>` | Go to this second, or `+10` and `-10` from where you are |
 | `volume [VALUE]` | Set the volume, or change it with `+5` and `-5`. Prints it if you leave out the value. |
 | `repeat`, `random` | `on` or `off` |
@@ -63,6 +63,7 @@ rspc -- volume +5
 | --- | --- |
 | `playlistinfo` | Print the queue |
 | `add <URI>` | Add a file, a stream, a `spotify:` URI, or a folder such as `"Playlists/Chill Mix"` |
+| `addyt <URL or search>` | Download a song from [YouTube](/rspc/guides/youtube/) or another website and add it |
 | `delete <RANGE>` | Remove songs. `2` is one song, `2:5` are three, and `2:` are all songs from there. |
 | `move <RANGE> <POSITION>` | Move songs |
 | `shuffle [RANGE]` | Shuffle the queue or a part of it |

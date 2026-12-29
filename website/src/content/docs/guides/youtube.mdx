@@ -1,0 +1,27 @@
+---
+title: YouTube and other websites
+description: Playing songs from YouTube, SoundCloud and other websites with yt-dlp
+sidebar:
+    order: 3
+---
+
+rspc can add songs from YouTube, SoundCloud and every other website that [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows. Install `yt-dlp` and have it available in your `PATH`. You do not need MPD for it.
+
+```sh
+# add a song or a playlist by its address
+rspc -- addyt "https://www.youtube.com/watch?v=..."
+
+# search YouTube and add the first result
+rspc -- addyt slowdive alison
+
+# search SoundCloud
+rspc -- addyt "scsearch:slowdive alison"
+```
+
+In the interface, press `:` and type the same thing without `rspc --`.
+
+The download runs in the background and the song goes to the end of the queue when it is there. The songs of a playlist arrive one after another. If you copy the address of a video while it plays in a playlist, only that video is added. Live streams are left out.
+
+The songs stay in `~/.cache/rspc/yt-dlp`, so they are only downloaded once. rspc does not clean up this folder. You can delete files from there when they are not in your queue any more.
+
+If a download fails, rspc shows what `yt-dlp` said. Updating `yt-dlp` helps most of the time.

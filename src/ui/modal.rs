@@ -15,7 +15,7 @@ use super::{
     browser::Browser,
     client::{Pending, Song},
     input::{TextInput, Typed},
-    keys::{Action, SECTIONS},
+    keys::{Action, SECTIONS, Shortcut},
     list::{List, Row},
     widgets::{DIM, HIGHLIGHTED, LINE, SELECTED, TEXT, clock, draw_rule, draw_text, popup},
 };
@@ -784,11 +784,11 @@ impl View for Info {
 }
 
 /// All keyboard shortcuts.
-pub struct Help(Table);
+pub struct Help(Table, Vec<Shortcut>);
 
 impl Help {
-    pub fn new() -> Self {
-        Self(Table::new(Vec::new(), [20, 80]))
+    pub fn new(shortcuts: Vec<Shortcut>) -> Self {
+        Self(Table::new(Vec::new(), [20, 80]), shortcuts)
     }
 }
 
@@ -808,8 +808,9 @@ impl View for Help {
             None => "Keybinds".into(),
         };
         self.0.entries.clear();
-        for section in SECTIONS {
-            let keys = section.keys.iter().map(|(keys, _, text)| [*keys, *text]);
+        for (index, section) in SECTIONS.iter().enumerate() {
+            let keys = self.1.iter().filter(|shortcut| shortcut.section == index);
+            let keys = keys.map(|shortcut| [&*shortcut.text, shortcut.description]);
             let keys = keys.filter(|row| {
                 let filter = filter.as_deref().unwrap_or_default();
                 row.iter().any(|text| text.to_lowercase().contains(filter))
