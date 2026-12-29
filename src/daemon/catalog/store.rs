@@ -1,10 +1,6 @@
 //! Spotify's replies, kept in SQLite between sessions.
 use super::now;
-use crate::{
-    config::PlaylistExclusions,
-    paths::create_folder,
-    spotify::reads::{Read, Resource},
-};
+use crate::{config::PlaylistExclusions, paths::create_folder, spotify::reads::Resource};
 use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,11 +16,10 @@ pub(super) struct Key {
     resource: String,
 }
 impl Key {
-    pub(super) fn new(read: &impl Read, rules: &PlaylistExclusions) -> Self {
-        let resource = read.resource();
-        let rules = (resource == Resource::Playlists).then_some(rules);
-        let text = json(&(&resource, read.offset(), rules));
-        let resource = json(&resource);
+    pub(super) fn new(resource: &Resource, offset: usize, rules: &PlaylistExclusions) -> Self {
+        let rules = (*resource == Resource::Playlists).then_some(rules);
+        let text = json(&(resource, offset, rules));
+        let resource = json(resource);
         Self { text, resource }
     }
 }
@@ -106,36 +101,31 @@ impl Store {
     }
 
     /// The reply and its age in seconds.
-    pub(super) fn get<R: Read>(&self, key: &Key) -> Option<(R::Reply, u64)> {
-        let (reply, fetched) = {
-            let db = &self.0.lock().db;
-            let mut found = db
-                .prepare_cached("SELECT reply, fetched, used FROM replies WHERE key = ?1")
-                .ok()?;
-            let row = found.query_row([&key.text], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            });
-            let (reply, fetched, used): (String, u64, u64) = row.optional().ok()??;
-            if now().saturating_sub(used) > 3600 {
-                let update = "UPDATE replies SET used = ?1 WHERE key = ?2";
-                let _ = db.execute(update, params![now(), key.text]);
-            }
-            (reply, fetched)
-        };
-        let reply = serde_json::from_str(&reply).ok()?;
+    pub(super) fn get(&self, key: &Key) -> Option<(String, u64)> {
+        let db = &self.0.lock().db;
+        let mut found = db
+            .prepare_cached("SELECT reply, fetched, used FROM replies WHERE key = ?1")
+            .ok()?;
+        let row = found.query_row([&key.text], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        });
+        let (reply, fetched, used): (String, u64, u64) = row.optional().ok()??;
+        if now().saturating_sub(used) > 3600 {
+            let update = "UPDATE replies SET used = ?1 WHERE key = ?2";
+            let _ = db.execute(update, params![now(), key.text]);
+        }
         Some((reply, now().saturating_sub(fetched)))
     }
-    pub(super) fn insert(&self, generation: u64, key: &Key, value: &impl Serialize) -> Change {
-        self.insert_at(now(), generation, key, value)
+    pub(super) fn insert(&self, generation: u64, key: &Key, reply: &str) -> Change {
+        self.insert_at(now(), generation, key, reply)
     }
     pub(super) fn insert_at(
         &self,
         fetched: u64,
         generation: u64,
         key: &Key,
-        value: &impl Serialize,
+        reply: &str,
     ) -> Change {
-        let reply = json(value);
         let state = self.0.lock();
         if generation != state.generation {
             return Change::Same;
@@ -221,10 +211,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spotify::reads::AlbumById;
 
     fn key(id: &str) -> Key {
-        Key::new(&AlbumById(id.into()), &PlaylistExclusions::default())
+        Key::new(
+            &Resource::Album(id.into()),
+            0,
+            &PlaylistExclusions::default(),
+        )
     }
     fn has(store: &Store, id: &str) -> bool {
         let find = "SELECT 1 FROM replies WHERE key = ?1";
@@ -240,7 +233,7 @@ mod tests {
     fn old_and_excess_replies_are_removed() {
         let store = Store::new(None);
         for (id, days) in [("fresh", 0), ("older", 5), ("old", 31)] {
-            store.insert_at(now() - days * 86_400, 0, &key(id), &"0123456789");
+            store.insert_at(now() - days * 86_400, 0, &key(id), "0123456789");
         }
         store.trim_replies(now(), 24).unwrap();
         assert!(has(&store, "fresh") && has(&store, "older") && !has(&store, "old"));
@@ -252,11 +245,11 @@ mod tests {
     fn a_reply_from_before_an_edit_is_not_kept() {
         let store = Store::new(None);
         let generation = store.generation();
-        assert_eq!(store.insert(generation, &key("a"), &1), Change::New);
-        assert_eq!(store.insert(generation, &key("a"), &1), Change::Same);
-        assert_eq!(store.insert(generation, &key("a"), &2), Change::Different);
+        assert_eq!(store.insert(generation, &key("a"), "1"), Change::New);
+        assert_eq!(store.insert(generation, &key("a"), "1"), Change::Same);
+        assert_eq!(store.insert(generation, &key("a"), "2"), Change::Different);
         store.forget(&Resource::Album("a".into()));
-        store.insert(generation, &key("a"), &1);
+        store.insert(generation, &key("a"), "1");
         assert!(!has(&store, "a"));
     }
 
@@ -271,7 +264,7 @@ mod tests {
         )
         .unwrap();
         let store = Store::new(Some(directory.clone()));
-        store.insert(0, &key("a"), &1);
+        store.insert(0, &key("a"), "1");
         drop(store);
         assert!(has(&Store::new(Some(directory)), "a"));
     }

@@ -21,7 +21,7 @@ use super::filter;
 use crate::{
     config::{Settings, SettingsChanges},
     model::TrackInfo,
-    spotify::{Account, connection::is_signed_out, records::Album},
+    spotify::{Account, is_signed_out, records::Album},
     text::form_encoded,
 };
 use anyhow::{Result, ensure};
@@ -62,7 +62,7 @@ pub struct Catalog {
 /// Where the cache of the account that is signed in belongs. Without a known one,
 /// nothing is kept, so that nobody sees the library of someone else.
 pub fn directory() -> Option<PathBuf> {
-    let account = crate::spotify::login::cached_account()?;
+    let account = crate::spotify::login::credentials()?.username?;
     let name = format!("user-{}", form_encoded(&account));
     Some(crate::paths::cache().join("catalog-v4").join(name))
 }

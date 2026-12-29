@@ -181,8 +181,8 @@ fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
 async fn warm_catalog(engine: Arc<Engine>) {
     let mut clients = engine.clients.subscribe();
     loop {
-        let signed_in = tokio::task::spawn_blocking(crate::credentials_available).await;
-        if !matches!(signed_in, Ok(Ok(true))) {
+        let signed_in = tokio::task::spawn_blocking(crate::is_signed_in).await;
+        if !matches!(signed_in, Ok(true)) {
             sleep(Duration::from_secs(10)).await;
             continue;
         }

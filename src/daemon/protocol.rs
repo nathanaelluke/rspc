@@ -12,7 +12,7 @@ use crate::{
     fields::{Fields, on_one_line},
     model::TrackInfo,
     playback::Direction,
-    spotify::{CollectionEdit, connection::is_signed_out},
+    spotify::{CollectionEdit, is_signed_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{ops::Range, sync::Arc};

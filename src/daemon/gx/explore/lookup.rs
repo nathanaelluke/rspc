@@ -17,9 +17,9 @@ use crate::{
     },
     model::TrackInfo,
     spotify::{
-        discover,
-        reads::{PageOf, Search, SearchFor, SongList},
-        records::{Album, Playlist, SearchResults},
+        discovery as discover,
+        reads::{Resource, Search, SearchFor, SongList},
+        records::{Album, Page, Playlist, SearchResults},
     },
 };
 use anyhow::Result;
@@ -162,7 +162,7 @@ async fn search_for(
             genre = true;
         }
     }
-    let search = Search {
+    let search = Resource::Search(Search {
         text: term.to_owned(),
         kind: if exactly {
             SearchFor::Playlists
@@ -170,8 +170,8 @@ async fn search_for(
             SearchFor::Everything
         },
         limit: 10,
-    };
-    let found = catalog.read(&search).await?;
+    });
+    let found: SearchResults = catalog.read(&search, 0).await?;
     let (share, playlists) = playlists_about(&found.playlists, term);
     let exact = share >= 1.0;
     // Spotify returns results for any text, even nonsense.
@@ -182,8 +182,8 @@ async fn search_for(
     };
     let mut meaning = Meaning::default();
     let pages = playlists.into_iter().map(|id| async move {
-        let list = SongList::Playlist(id);
-        catalog.read(&PageOf { list, offset: 0 }).await
+        let songs = Resource::Songs(SongList::Playlist(id));
+        catalog.read::<Page<Option<TrackInfo>>>(&songs, 0).await
     });
     let mut lists = Vec::new();
     let mut tracks = HashMap::new();

@@ -50,13 +50,7 @@ fn spotify(state: &str) -> String {
         Some("librespot_ready") => ", librespot ready",
         _ => "",
     };
-    let sent = get(state, "spotify_requests").unwrap_or("0");
-    let refused = get(state, "spotify_requests_refused").unwrap_or("0");
-    if refused == "0" {
-        format!("{status}{playback}, {sent} requests")
-    } else {
-        format!("{status}{playback}, {sent} requests, {refused} refused as too many")
-    }
+    format!("{status}{playback}")
 }
 
 fn mpd(state: &str) -> String {
@@ -106,14 +100,14 @@ mod tests {
 
     #[test]
     fn report_marks_problems() {
-        let state = "audio_backend: cpal\naudio_device: default\ncrossfade_secs: 4\ncatalog_auth: signed_in\nspotify_requests: 12\nspotify_requests_refused: 3\nmpd_connected: 0\nmpd_configured: 1\nactive_source: spotify\ngx_map: 900\ngx_map_new: 500\ngx_new_that_fit: 20\ngx_endless: 1\ngx_problem: \nerror: Audio output unavailable\n";
+        let state = "audio_backend: cpal\naudio_device: default\ncrossfade_secs: 4\ncatalog_auth: signed_in\nmpd_connected: 0\nmpd_configured: 1\nactive_source: spotify\ngx_map: 900\ngx_map_new: 500\ngx_new_that_fit: 20\ngx_endless: 1\ngx_problem: \nerror: Audio output unavailable\n";
         let report = report(state);
         let lines: Vec<_> = report.lines().skip(1).collect();
         assert_eq!(
             lines,
             [
                 "Audio           cpal (default), crossfade 4s",
-                "Spotify         signed in, 12 requests, 3 refused as too many",
+                "Spotify         signed in",
                 "MPD library     not connected",
                 "Playing from    Spotify",
                 "GX              900 songs on the map, 500 new, 20 of them fit the boxes, endless",

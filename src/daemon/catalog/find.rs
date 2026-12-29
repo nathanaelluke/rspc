@@ -1,6 +1,9 @@
 //! Finding songs and tags on Spotify and in MPD's library.
 use super::{Catalog, TrackInfo, filter};
-use crate::spotify::reads::{ArtistAlbums, Search, SearchFor};
+use crate::spotify::{
+    reads::{Resource, Search, SearchFor},
+    records::{Album, SearchResults},
+};
 use anyhow::{Result, bail};
 use filter::Predicate;
 use std::{
@@ -52,26 +55,14 @@ impl Catalog {
         Ok(self.remember(songs))
     }
     async fn search_songs(self: &Arc<Self>, filters: &[Predicate]) -> Result<Vec<TrackInfo>> {
-        let word = |filter: &Predicate| {
-            let field = match filter.tag.as_str() {
-                "artist" | "albumartist" => "artist",
-                "album" => "album",
-                "title" => "track",
-                _ => return filter.value.clone(),
-            };
-            if filter.value.contains(char::is_whitespace) {
-                format!("{field}:\"{}\"", filter.value.replace('"', ""))
-            } else {
-                format!("{field}:{}", filter.value)
-            }
-        };
-        let words = filters.iter().filter(|filter| !filter.is_negated).map(word);
-        let search = Search {
-            text: words.collect::<Vec<_>>().join(" "),
+        let words = filters.iter().filter(|filter| !filter.is_negated);
+        let words: Vec<_> = words.map(|filter| filter.value.as_str()).collect();
+        let search = Resource::Search(Search {
+            text: words.join(" "),
             kind: SearchFor::Tracks,
             limit: MAX_MATCHES,
-        };
-        let error = match self.read(&search).await {
+        });
+        let error = match self.read::<SearchResults>(&search, 0).await {
             Ok(found) => return Ok(found.tracks),
             Err(error) => error,
         };
@@ -109,7 +100,7 @@ impl Catalog {
             let Some(id) = self.artist_id(artist).await? else {
                 return Ok(Vec::new());
             };
-            self.all(ArtistAlbums(id)).await?
+            self.all::<Album>(&Resource::ArtistAlbums(id)).await?
         } else if album.is_some() || exact("albumartist").is_some() {
             self.saved_albums().await?
         } else {

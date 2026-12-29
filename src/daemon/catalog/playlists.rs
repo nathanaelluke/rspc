@@ -4,7 +4,8 @@ use crate::{
     daemon::{local, queue::within},
     spotify::{
         PlaylistChange,
-        reads::{Playlists, Resource, SongList},
+        reads::{Resource, SongList},
+        records::Playlist,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -25,7 +26,7 @@ impl Catalog {
     /// The IDs of the user's playlists by the name to show.
     pub(super) async fn playlist_names(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
         let mut names = BTreeMap::new();
-        for playlist in self.all(Playlists).await? {
+        for playlist in self.all::<Playlist>(&Resource::Playlists).await? {
             let name = playlist.name.replace(['/', '\n', '\r', '\0'], " ");
             insert_named(&mut names, name, playlist.id);
         }
@@ -53,7 +54,7 @@ impl Catalog {
         if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
             return Ok(self.remember(self.local.playlist(name).await?));
         }
-        self.songs(&SongList::Playlist(self.playlist_id(name).await?))
+        self.songs(SongList::Playlist(self.playlist_id(name).await?))
             .await
     }
 
@@ -107,7 +108,8 @@ impl Catalog {
     /// The songs that rspc shows, with their positions in Spotify's list, which
     /// also counts rows that are not shown.
     pub(super) async fn rows(self: &Arc<Self>, id: &str) -> Result<Vec<(usize, String)>> {
-        let songs = self.all(SongList::Playlist(id.to_owned())).await?;
+        let list = Resource::Songs(SongList::Playlist(id.to_owned()));
+        let songs: Vec<Option<TrackInfo>> = self.all(&list).await?;
         let songs = songs.into_iter().enumerate();
         Ok(songs
             .filter_map(|(position, song)| Some((position, song?.uri?)))

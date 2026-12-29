@@ -1,6 +1,9 @@
 //! Loads the library before the user opens it.
 use super::{Catalog, TrackInfo, requests::in_advance};
-use crate::spotify::reads::{ArtistAlbums, PAGE_SIZE, PageOf, SongList};
+use crate::spotify::{
+    reads::{PAGE_SIZE, Resource, SongList},
+    records::{Album, Page},
+};
 use anyhow::Result;
 use std::{collections::HashSet, sync::Arc};
 
@@ -55,16 +58,15 @@ impl Catalog {
 
     async fn prepare(self: &Arc<Self>, item: Item, covers: &mut HashSet<String>) -> Result<()> {
         match item {
-            Item::Songs(list) => self.prepare_covers(self.songs(&list).await?, covers).await,
+            Item::Songs(list) => self.prepare_covers(self.songs(list).await?, covers).await,
             Item::Album(id) => {
                 self.prepare_covers(self.album_tracks(&id).await?, covers)
                     .await
             }
             Item::Artist(id) => {
-                let mut offset = 0;
+                let (releases, mut offset) = (Resource::ArtistAlbums(id), 0);
                 loop {
-                    let list = ArtistAlbums(id.clone());
-                    let page = self.read(&PageOf { list, offset }).await?;
+                    let page: Page<Album> = self.read(&releases, offset).await?;
                     self.keep_albums(&page.items);
                     for album in page.items {
                         self.prepare_covers(self.album_tracks(&album.id).await?, covers)

@@ -7,7 +7,10 @@ use super::{
 use crate::model::{ArtistRef, TrackInfo};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    slice,
+};
 
 const USER: &str = "demo-user";
 const ALBUM: &str = "demoalbum";
@@ -133,6 +136,33 @@ fn take(songs: &mut Vec<TrackInfo>, mut entries: Vec<(usize, String)>) -> Result
     Ok(taken)
 }
 
+fn change<T>(
+    saved: &mut Vec<T>,
+    uris: &[String],
+    edit: CollectionEdit,
+    uri_of: impl Fn(&T) -> Option<String>,
+    find: impl Fn(&String) -> Result<T>,
+) -> Result<(usize, usize)> {
+    let (mut added, mut removed) = (Vec::new(), 0);
+    let mut seen = HashSet::new();
+    for uri in uris.iter().filter(|uri| seen.insert(*uri)) {
+        let position = saved
+            .iter()
+            .position(|item| uri_of(item).as_ref() == Some(uri));
+        match position {
+            Some(position) if edit != CollectionEdit::Add => {
+                saved.remove(position);
+                removed += 1;
+            }
+            None if edit != CollectionEdit::Remove => added.push(find(uri)?),
+            _ => {}
+        }
+    }
+    let result = (added.len(), removed);
+    saved.splice(0..0, added);
+    Ok(result)
+}
+
 impl Demo {
     pub(super) fn introduce(&self, tracks: &[TrackInfo]) {
         let known = &mut self.state.lock().known;
@@ -179,9 +209,6 @@ impl Demo {
         ensure!(id == ALBUM, "album not found");
         Ok(album())
     }
-    pub(super) fn all_tracks(&self) -> Vec<TrackInfo> {
-        tracks()
-    }
     /// The songs with these IDs. Unknown ones are left out.
     pub(super) fn tracks(&self, ids: &[String]) -> Vec<TrackInfo> {
         let known = &self.state.lock().known;
@@ -196,60 +223,27 @@ impl Demo {
         }]
     }
 
-    /// Returns how many songs were added and removed.
-    pub(super) fn edit_liked(
+    /// Returns how many entries were added and removed.
+    pub(super) fn edit_saved(
         &self,
         uris: &[String],
         edit: CollectionEdit,
     ) -> Result<(usize, usize)> {
-        let mut state = self.state.lock();
-        let mut seen = HashSet::new();
-        let (old, new): (Vec<_>, Vec<_>) = uris
-            .iter()
-            .filter(|uri| seen.insert(*uri))
-            .cloned()
-            .partition(|uri| {
-                state
-                    .liked
-                    .iter()
-                    .any(|track| track.uri.as_ref() == Some(uri))
-            });
-        let added = if edit == CollectionEdit::Remove {
-            Vec::new()
-        } else {
-            added_now(&state.known, &new)?
-        };
-        let liked = &mut state.liked;
-        let before = liked.len();
-        if edit != CollectionEdit::Add {
-            liked.retain(|track| track.uri.as_ref().is_none_or(|uri| !old.contains(uri)));
-        }
-        let result = (added.len(), before - liked.len());
-        liked.splice(0..0, added);
-        Ok(result)
-    }
-    /// Returns how many entries changed.
-    pub(super) fn update_saved(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
-        fn update<T>(saved: &mut Vec<T>, item: T, edit: CollectionEdit) -> usize {
-            // There is only one album and one artist.
-            let remove = match edit {
-                CollectionEdit::Add => false,
-                CollectionEdit::Remove => true,
-                CollectionEdit::Toggle => !saved.is_empty(),
-            };
-            if saved.is_empty() == remove {
-                return 0;
+        let state = &mut *self.state.lock();
+        match uris[0].rsplit_once(':') {
+            Some(("spotify:track", _)) => {
+                let find =
+                    |uri: &String| Ok(added_now(&state.known, slice::from_ref(uri))?.remove(0));
+                change(&mut state.liked, uris, edit, |song| song.uri.clone(), find)
             }
-            saved.clear();
-            if !remove {
-                saved.push(item);
+            Some(("spotify:album", ALBUM)) => {
+                let uri = |album: &Album| Some(album.uri());
+                change(&mut state.albums, uris, edit, uri, |_| Ok(album()))
             }
-            1
-        }
-        let mut state = self.state.lock();
-        match uri.rsplit_once(':') {
-            Some(("spotify:album", ALBUM)) => Ok(update(&mut state.albums, album(), edit)),
-            Some(("spotify:artist", ARTIST)) => Ok(update(&mut state.artists, artist(), edit)),
+            Some(("spotify:artist", ARTIST)) => {
+                let uri = |artist: &Profile| Some(format!("spotify:artist:{}", artist.id));
+                change(&mut state.artists, uris, edit, uri, |_| Ok(artist()))
+            }
             _ => bail!("album or artist not found"),
         }
     }

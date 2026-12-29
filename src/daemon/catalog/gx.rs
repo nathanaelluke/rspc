@@ -2,7 +2,10 @@
 use super::{Catalog, TrackInfo, in_background, requests::in_advance};
 use crate::{
     daemon::gx::song_key,
-    spotify::reads::{Playlists, Search, SearchFor, SongList},
+    spotify::{
+        reads::{Resource, Search, SearchFor, SongList},
+        records::{Playlist, SearchResults},
+    },
 };
 use anyhow::Result;
 use std::{
@@ -66,14 +69,12 @@ impl Catalog {
         let titles = titles.chain(["On Repeat".into(), "Repeat Rewind".into()]);
         let mut playlists = Vec::new();
         for text in titles {
-            let kind = SearchFor::Playlists;
-            let found = self
-                .read(&Search {
-                    text,
-                    kind,
-                    limit: 10,
-                })
-                .await;
+            let search = Resource::Search(Search {
+                text,
+                kind: SearchFor::Playlists,
+                limit: 10,
+            });
+            let found = self.read::<SearchResults>(&search, 0).await;
             playlists.extend(unwrap_or_log("top songs", found).playlists);
         }
         // Titles are not unique, so check that Spotify owns the playlist.
@@ -83,7 +84,7 @@ impl Catalog {
             .collect();
         let mut songs = Vec::new();
         for (id, played) in found {
-            let list = self.songs(&SongList::Playlist(id)).await;
+            let list = self.songs(SongList::Playlist(id)).await;
             let list = unwrap_or_log("top songs", list).into_iter();
             songs.extend(list.map(|track| (track, played)));
         }
@@ -123,15 +124,21 @@ impl Catalog {
 
     async fn complete_library(self: &Arc<Self>, library: &mut GxLibrary) {
         let albums = self.saved_songs();
-        let (albums, playlists, played) =
-            tokio::join!(albums, self.all(Playlists), in_advance(self.played()));
+        let (albums, playlists, played) = tokio::join!(
+            albums,
+            self.all::<Playlist>(&Resource::Playlists),
+            in_advance(self.played())
+        );
         library.played = played;
         library.add_saved_albums(unwrap_or_log("saved albums", albums));
-        let user = self.account.username().await.map(Some);
+        let user = self.account.client().await;
+        let user = user
+            .map(|client| Some(client.username.clone()))
+            .map_err(Into::into);
         let user = unwrap_or_log("user name", user);
         for playlist in unwrap_or_log("playlists", playlists) {
             let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
-            let tracks = self.songs(&SongList::Playlist(playlist.id.clone())).await;
+            let tracks = self.songs(SongList::Playlist(playlist.id.clone())).await;
             let tracks = unwrap_or_log("playlist", tracks);
             if tracks.is_empty() {
                 continue;

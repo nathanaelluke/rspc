@@ -3,12 +3,12 @@ use super::{Catalog, Folder, TrackInfo, check_id};
 use crate::{
     model::LibraryItem,
     spotify::{
-        CollectionEdit, CollectionKind, NOT_LIKABLE,
-        reads::{AlbumById, FollowedArtists, PAGE_SIZE, Resource, SavedAlbums, SongList, Tracks},
+        CollectionEdit,
+        reads::{PAGE_SIZE, Resource, SongList},
         records::{Album, Profile},
     },
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{
@@ -17,12 +17,12 @@ use std::{
 };
 
 impl Catalog {
-    pub(super) async fn songs(self: &Arc<Self>, list: &SongList) -> Result<Vec<TrackInfo>> {
-        let songs = self.all(list.clone()).await?;
+    pub(super) async fn songs(self: &Arc<Self>, list: SongList) -> Result<Vec<TrackInfo>> {
+        let songs = self.all::<Option<_>>(&Resource::Songs(list)).await?;
         Ok(self.remember(songs.into_iter().flatten().collect()))
     }
     pub async fn liked(self: &Arc<Self>) -> Result<Vec<TrackInfo>> {
-        let songs = self.songs(&SongList::Liked).await?;
+        let songs = self.songs(SongList::Liked).await?;
         let dates = songs
             .iter()
             .filter_map(|song| Some((song.uri.clone()?, song.added_at?)));
@@ -33,7 +33,7 @@ impl Catalog {
         self.remember(self.account.recent())
     }
     pub async fn saved_albums(self: &Arc<Self>) -> Result<Vec<Album>> {
-        let albums = self.all(SavedAlbums).await?;
+        let albums: Vec<Album> = self.all(&Resource::SavedAlbums).await?;
         let dates = albums
             .iter()
             .filter_map(|album| Some((album.uri(), album.added_at?)));
@@ -53,7 +53,7 @@ impl Catalog {
     }
     /// The artists that the user follows, by name.
     pub async fn artists(self: &Arc<Self>) -> Result<Vec<Profile>> {
-        let mut artists = self.all(FollowedArtists).await?;
+        let mut artists: Vec<Profile> = self.all(&Resource::FollowedArtists).await?;
         // Pages can overlap if the list changed between them.
         let mut known = HashSet::new();
         artists.retain(|artist| known.insert(artist.id.clone()));
@@ -76,7 +76,7 @@ impl Catalog {
         let known = self.albums.lock().get(id).cloned();
         match known {
             Some(album) => Ok(album),
-            None => self.read(&AlbumById(id.to_owned())).await,
+            None => self.read(&Resource::Album(id.to_owned()), 0).await,
         }
     }
     pub async fn album_tracks(self: &Arc<Self>, id: &str) -> Result<Vec<TrackInfo>> {
@@ -100,8 +100,8 @@ impl Catalog {
             .filter(|uri| !songs.contains_key(*uri) && requested.insert(*uri))
             .filter_map(|uri| Some(uri.strip_prefix("spotify:track:")?.to_owned()))
             .collect();
-        let found: Vec<_> = stream::iter(missing.chunks(PAGE_SIZE).map(<[_]>::to_vec))
-            .map(|ids| async move { self.read(&Tracks(ids)).await })
+        let found: Vec<Vec<_>> = stream::iter(missing.chunks(PAGE_SIZE).map(<[_]>::to_vec))
+            .map(|ids| async move { self.read(&Resource::Tracks(ids), 0).await })
             .buffered(4)
             .try_collect()
             .await?;
@@ -128,19 +128,23 @@ impl Catalog {
         ensure!(!uris.is_empty(), "No songs selected");
         ensure!(
             uris.iter().all(|uri| uri.starts_with("spotify:track:")),
-            NOT_LIKABLE
+            "Only songs from Spotify can be liked"
         );
-        let result = self.account.edit_liked(uris, edit).await;
+        let result = self.account.edit_saved(uris, edit).await;
         self.edited(&Resource::Songs(SongList::Liked), result)
     }
     /// Save or remove an album or artist. Returns how many entries changed.
     pub async fn update_saved_item(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
-        let resource = match CollectionKind::of_saved(uri)? {
-            CollectionKind::Artist => Resource::FollowedArtists,
-            _ => Resource::SavedAlbums,
+        let resource = if uri.starts_with("spotify:artist:") {
+            Resource::FollowedArtists
+        } else if uri.starts_with("spotify:album:") {
+            Resource::SavedAlbums
+        } else {
+            bail!("Select a Spotify album or artist");
         };
-        let result = self.account.update_saved(uri, edit).await;
-        self.edited(&resource, result)
+        let result = self.account.edit_saved(&[uri.to_owned()], edit).await;
+        let (added, removed) = self.edited(&resource, result)?;
+        Ok(added + removed)
     }
     /// Load what was edited again.
     pub(super) fn edited<T>(&self, resource: &Resource, result: Result<T>) -> Result<T> {

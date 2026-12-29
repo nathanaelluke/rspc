@@ -109,7 +109,7 @@ impl Engine {
 
     #[cfg(test)]
     pub(super) async fn offline(queue_path: PathBuf, updates: Updates) -> Result<Arc<Self>> {
-        let catalog = Catalog::new(Account::spotify_offline(None), None);
+        let catalog = Catalog::new(Account::spotify(None), None);
         Self::new(catalog, None, queue_path, updates).await
     }
 
@@ -359,7 +359,7 @@ impl Engine {
             self.stop_playing().await;
         }
         self.audio.close_spotify().await;
-        self.catalog.account.reset_session().await;
+        self.catalog.account.disconnect().await;
         self.catalog.reload_auth();
         self.gx.reload();
         self.changed([
@@ -396,7 +396,6 @@ impl Engine {
         let mpd = &self.catalog.local;
         fields.add("mpd_configured", u8::from(mpd.is_configured()));
         fields.add("mpd_connected", u8::from(mpd.is_connected().await));
-        crate::spotify::client::diagnostics(&mut fields);
         self.gx.diagnostics(&mut fields);
         fields.into_text()
     }

@@ -3,7 +3,10 @@ use super::{Catalog, TrackInfo, check_id, free_label, insert_named, releases::AR
 use crate::{
     daemon::local,
     fields::on_one_line,
-    spotify::reads::{FollowedPeople, Playlists, PublicPlaylists, SongList},
+    spotify::{
+        reads::{Resource, SongList},
+        records::{Album, Playlist, Profile},
+    },
     text::{form_decoded, form_encoded},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -172,14 +175,15 @@ impl Catalog {
                 labelled(PERSON, people.map(|(name, id)| (id, name)))
             }
             Folder::Person(user) => {
-                let playlists = self.read(&PublicPlaylists(user.clone())).await?.into_iter();
+                let playlists = Resource::PublicPlaylists(user.clone());
+                let playlists = self.read::<Vec<Playlist>>(&playlists, 0).await?.into_iter();
                 let rules = self.settings.lock().rules.clone();
                 let shown = playlists.filter(|list| !rules.playlist(&list.uri(), &list.name));
                 labelled(PUBLIC_PLAYLIST, shown.map(|list| (list.id, list.name)))
             }
             Folder::ArtistOfSong { song, name } => {
                 let releases = self.releases_of(song, name).await?.into_iter();
-                let label = |album: crate::spotify::records::Album| {
+                let label = |album: Album| {
                     let (date, kind) = (&album.release_date, album.group.label());
                     let label = format!("{date} {} [{kind}]", album.name);
                     (album.id, label.trim().to_owned())
@@ -197,7 +201,7 @@ impl Catalog {
             Folder::Artist(name) => self.find_tag("artist", name).await?,
             Folder::PublicPlaylist(id) => {
                 check_id(id)?;
-                self.songs(&SongList::Playlist((*id).to_owned())).await?
+                self.songs(SongList::Playlist((*id).to_owned())).await?
             }
             Folder::AlbumOfSong(song) => self.album_of_song(song).await?,
             Folder::Release(id) => self.album_tracks(id).await?,
@@ -209,7 +213,10 @@ impl Catalog {
 
     /// Everyone the user follows, and the owners of the playlists they saved.
     async fn people(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
-        let (following, playlists) = tokio::join!(self.read(&FollowedPeople), self.all(Playlists));
+        let (following, playlists) = tokio::join!(
+            self.read::<Vec<Profile>>(&Resource::FollowedPeople, 0),
+            self.all::<Playlist>(&Resource::Playlists)
+        );
         let playlists = match (&following, playlists) {
             (Ok(following), Err(_)) if !following.is_empty() => Vec::new(),
             (_, playlists) => playlists?,

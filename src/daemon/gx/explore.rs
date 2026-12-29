@@ -9,7 +9,7 @@ use super::{
     galaxy::{Galaxy, Metadata, Origin, Store, artist_uri, artist_uris},
     picker::Filter,
 };
-use crate::{daemon::catalog::Catalog, spotify::discover};
+use crate::{daemon::catalog::Catalog, spotify::discovery as discover};
 use anyhow::Result;
 use futures::{StreamExt, stream};
 use rand::{Rng, seq::SliceRandom};

@@ -5,10 +5,12 @@ use super::{
 };
 use crate::spotify::{
     ApiError,
-    reads::{List, PAGE_SIZE, PageOf, Read, Resource},
+    reads::{PAGE_SIZE, Resource},
+    records::Page,
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
+use serde::de::DeserializeOwned;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -16,8 +18,6 @@ use std::{
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
-/// How long to send nothing after Spotify refused a request as one too many.
-const PAUSE: Duration = Duration::from_secs(30);
 /// The time between two requests that nobody waits for.
 const BACKGROUND_INTERVAL: Duration = Duration::from_millis(500);
 /// More items than this are a broken reply, not a library.
@@ -147,9 +147,9 @@ impl Pace {
         let result = tokio::time::timeout(timeout, request).await;
         let result = result.context("Spotify did not answer in time")?;
         if let Err(error) = &result
-            && let Some(ApiError::Limited) = error.downcast_ref()
+            && let Some(ApiError::Limited(time)) = error.downcast_ref()
         {
-            self.pause(PAUSE);
+            self.pause(*time);
         }
         result
     }
@@ -171,27 +171,40 @@ impl Catalog {
         self.pace.send(Duration::from_secs(20), request).await
     }
 
-    /// The reply to a request. An old one is returned at once and refreshed in
-    /// the background.
-    pub async fn read<R: Read>(self: &Arc<Self>, read: &R) -> Result<R::Reply> {
-        let key = Key::new(read, &self.settings.lock().rules);
-        let Some((reply, age)) = self.store.get::<R>(&key) else {
-            return Box::pin(self.fetch(read, &key)).await;
+    /// The reply to a request, or to the page of it that starts at `offset`. An
+    /// old one is returned at once and refreshed in the background.
+    pub async fn read<T: DeserializeOwned>(
+        self: &Arc<Self>,
+        resource: &Resource,
+        offset: usize,
+    ) -> Result<T> {
+        let key = Key::new(resource, offset, &self.settings.lock().rules);
+        let reply = Box::pin(self.reply(resource, offset, key)).await?;
+        Ok(serde_json::from_str(&reply)?)
+    }
+    async fn reply(
+        self: &Arc<Self>,
+        resource: &Resource,
+        offset: usize,
+        key: Key,
+    ) -> Result<String> {
+        let Some((reply, age)) = self.store.get(&key) else {
+            return self.fetch(resource, offset, &key).await;
         };
-        if age <= max_age(&read.resource()) {
+        if age <= max_age(resource) {
             return Ok(reply);
         }
         if is_background() {
-            let refreshed = Box::pin(self.fetch(read, &key)).await;
+            let refreshed = self.fetch(resource, offset, &key).await;
             return refreshed.or_else(|error| {
                 log::debug!("refreshing the catalog: {error:#}");
                 Ok(reply)
             });
         }
         if self.refreshing.lock().insert(key.text.clone()) {
-            let (catalog, read) = (Arc::clone(self), read.clone());
+            let (catalog, resource) = (Arc::clone(self), resource.clone());
             tokio::spawn(in_background(async move {
-                if let Err(error) = catalog.fetch(&read, &key).await {
+                if let Err(error) = catalog.fetch(&resource, offset, &key).await {
                     log::debug!("refreshing the catalog: {error:#}");
                 }
                 catalog.refreshing.lock().remove(&key.text);
@@ -200,22 +213,21 @@ impl Catalog {
         Ok(reply)
     }
 
-    async fn fetch<R: Read>(&self, read: &R, key: &Key) -> Result<R::Reply> {
+    async fn fetch(&self, resource: &Resource, offset: usize, key: &Key) -> Result<String> {
         self.pace.check()?;
         // Whoever waits at the gate already has a slot, so that nobody waits for
         // someone who is still held back.
         let _permit = self.pace.permit().await?;
         let gate = self.gate(&key.text);
         let _guard = gate.lock().await;
-        let resource = read.resource();
-        if let Some((reply, age)) = self.store.get::<R>(key)
-            && age <= max_age(&resource)
+        if let Some((reply, age)) = self.store.get(key)
+            && age <= max_age(resource)
         {
             return Ok(reply);
         }
         let generation = self.store.generation();
         let rules = self.settings.lock().rules.clone();
-        let request = self.account.read(read, &rules);
+        let request = self.account.read(resource, offset, &rules);
         let reply = self.pace.send(TIMEOUT, request).await?;
         let change = self.store.insert(generation, key, &reply);
         let background = is_background();
@@ -240,11 +252,11 @@ impl Catalog {
     }
 
     /// All items of a list.
-    pub(super) async fn all<L: List>(self: &Arc<Self>, list: L) -> Result<Vec<L::Item>> {
-        let page = |offset| {
-            let list = list.clone();
-            async move { self.read(&PageOf { list, offset }).await }
-        };
+    pub(super) async fn all<T: DeserializeOwned>(
+        self: &Arc<Self>,
+        list: &Resource,
+    ) -> Result<Vec<T>> {
+        let page = |offset| self.read::<Page<T>>(list, offset);
         let first = page(0).await?;
         ensure!(
             first.total <= MAX_ITEMS,

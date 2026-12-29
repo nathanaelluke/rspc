@@ -1,4 +1,5 @@
 //! Normalized Spotify catalog record types.
+use super::reads::PAGE_SIZE;
 use crate::model::{ArtistRef, TrackInfo};
 use chrono::{DateTime, Utc};
 use librespot_core::SpotifyUri;
@@ -13,6 +14,29 @@ use serde::{Deserialize, Serialize};
 pub struct Page<T> {
     pub items: Vec<T>,
     pub total: usize,
+}
+impl<T> Page<T> {
+    /// The page of a list that starts at `offset`.
+    pub fn of(all: &[T], offset: usize) -> Self
+    where
+        T: Clone,
+    {
+        Self {
+            items: all.iter().skip(offset).take(PAGE_SIZE).cloned().collect(),
+            total: all.len(),
+        }
+    }
+    pub fn filter_map<U>(self, change: impl FnMut(T) -> Option<U>) -> Page<U> {
+        Page {
+            items: self.items.into_iter().filter_map(change).collect(),
+            total: self.total,
+        }
+    }
+    /// Combine each item with its counterpart.
+    pub fn zip<U, V>(self, others: Vec<U>, mut join: impl FnMut(T, U) -> Option<V>) -> Page<V> {
+        let mut others = others.into_iter();
+        self.filter_map(|item| join(item, others.next()?))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

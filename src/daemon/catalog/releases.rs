@@ -3,8 +3,8 @@ use super::{Catalog, TrackInfo, check_id};
 use crate::{
     model::{ArtistAlbum, ArtistAlbumPage, ArtistRef},
     spotify::{
-        reads::{AlbumById, ArtistAlbums, PAGE_SIZE, PageOf, Tracks},
-        records::Album,
+        reads::{PAGE_SIZE, Resource},
+        records::{Album, Page},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -26,8 +26,7 @@ impl Catalog {
         let Some(id) = self.artist_id(artist).await? else {
             return Ok(Default::default());
         };
-        let list = ArtistAlbums(id);
-        let page = self.read(&PageOf { list, offset }).await?;
+        let page: Page<Album> = self.read(&Resource::ArtistAlbums(id), offset).await?;
         self.keep_albums(&page.items);
         let query = Serializer::new(String::new())
             .append_pair("artist", artist)
@@ -136,7 +135,7 @@ impl Catalog {
     }
     pub(super) async fn request_song(self: &Arc<Self>, id: &str) -> Result<TrackInfo> {
         check_id(id)?;
-        let found = self.read(&Tracks(vec![id.to_owned()])).await?;
+        let found = self.read(&Resource::Tracks(vec![id.to_owned()]), 0).await?;
         self.remember(found).pop().context("track not found")
     }
     pub(super) async fn album_of_song(self: &Arc<Self>, song: &str) -> Result<Vec<TrackInfo>> {
@@ -158,11 +157,14 @@ impl Catalog {
         };
         let song = self.song_with_credits(song).await?;
         let id = match (find(&song.artist_refs), song.album_id) {
-            (None, Some(album)) => find(&self.read(&AlbumById(album)).await?.artists),
+            (None, Some(album)) => {
+                let album: Album = self.read(&Resource::Album(album), 0).await?;
+                find(&album.artists)
+            }
             (id, _) => id,
         };
         let id = id.context("this song does not name that artist")?;
-        let mut albums = self.all(ArtistAlbums(id)).await?;
+        let mut albums: Vec<Album> = self.all(&Resource::ArtistAlbums(id)).await?;
         let mut seen = HashSet::new();
         albums.retain(|album| seen.insert(album.id.clone()));
         self.keep_albums(&albums);

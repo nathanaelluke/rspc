@@ -12,7 +12,7 @@ use crate::{
             space::Position,
         },
     },
-    spotify::discover,
+    spotify::discovery as discover,
 };
 use anyhow::Result;
 use rand::{Rng, seq::SliceRandom};

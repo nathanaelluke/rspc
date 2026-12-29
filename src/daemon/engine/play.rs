@@ -104,7 +104,7 @@ impl Engine {
                 .play_soloist(&settings, uri, request, position)
                 .await
         } else {
-            let session = self.catalog.account.playback_session().await?;
+            let session = self.catalog.account.client().await?.session.clone();
             self.audio
                 .play_librespot(&settings, session, uri, request, position, crossfade)
                 .await

@@ -23,7 +23,7 @@ pub fn ask(question: &str) -> Result<String> {
 
 /// Ask a new user whether to sign in.
 pub fn offer() -> Result<bool> {
-    if spotify::login::available().unwrap_or(true) || declined().exists() {
+    if spotify::login::credentials().is_some() || declined().exists() {
         return Ok(false);
     }
     let answer = ask("Sign in to Spotify in your browser? [y/N]: ")?;
@@ -46,7 +46,8 @@ pub async fn sign_in() -> Result<()> {
     }
     println!("If it asks for a code, enter {}", login.code());
     println!("Waiting for your approval...");
-    spotify::connection::log_in(login.finish().await?).await?;
+    let session = spotify::connect(login.finish().await?, true, 0).await?;
+    session.shutdown();
     println!("Spotify login saved on this computer.");
 
     // Soloist has a login of its own.

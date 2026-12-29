@@ -10,7 +10,7 @@ use super::{
 use crate::{
     daemon::{catalog::Catalog, engine::Engine},
     paths::load_json,
-    spotify::discover,
+    spotify::discovery as discover,
 };
 use anyhow::{Context, Result, ensure};
 use std::{

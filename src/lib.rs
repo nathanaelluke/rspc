@@ -11,6 +11,6 @@ mod text;
 mod ui;
 pub use daemon::{DaemonOptions, import_history, lock_path, run_daemon};
 pub use ui::{run as run_ui, run_command};
-pub fn credentials_available() -> anyhow::Result<bool> {
-    spotify::login::available()
+pub fn is_signed_in() -> bool {
+    spotify::login::credentials().is_some()
 }
