@@ -56,6 +56,7 @@ librespot-metadata = { version = "=0.8.0", default-features = false }
 librespot-playback = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-protocol = { version = "=0.8.0", default-features = false }
 rusqlite = { version = "0.34", features = ["bundled"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 symphonia = { version = "0.5", default-features = false, features = ["aiff", "alac", "flac", "mp3", "aac", "isomp4", "mkv", "ogg", "vorbis", "wav", "pcm"] }
 opus-decoder = "0.1"
 cpal = "0.15"

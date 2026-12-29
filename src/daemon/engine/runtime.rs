@@ -242,7 +242,12 @@ impl Engine {
             }
         } else {
             let fade_secs = next_crossfade.unwrap_or(0);
-            let should_crossfade = if fade_secs > 0 {
+            let mixer_fade = self
+                .audio
+                .lock()
+                .as_ref()
+                .is_none_or(|audio| audio.supports_mixer_crossfade());
+            let should_crossfade = if fade_secs > 0 && mixer_fade {
                 let p = self.player.lock().await;
                 let pb = p.playback();
                 let fade_ms = u64::from(fade_secs) * 1000;
@@ -368,6 +373,13 @@ impl Engine {
                     .unwrap_or("default"),
             );
             fields.add("crossfade_secs", self.crossfade().unwrap_or(0));
+            let sp_backend =
+                if crate::audio::AudioEngine::use_soloist(&self.catalog.settings.lock().player) {
+                    "soloist_ready"
+                } else {
+                    "librespot_ready"
+                };
+            fields.add("spotify_playback", sp_backend);
         }
         let mpd_configured = !self.catalog.local.settings().address.is_empty();
         fields.add("mpd_configured", u8::from(mpd_configured));

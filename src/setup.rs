@@ -53,7 +53,34 @@ pub async fn sign_in(optional: bool) -> Result<bool> {
     }
     let _ = std::fs::remove_file(declined());
     oauth_login().await?;
+    setup_soloist_if_installed().await?;
     Ok(true)
+}
+
+/// If Spotify Soloist is installed on this machine and not yet paired, offer
+/// to configure its API key and pair via Soloist's native `--pair` command.
+async fn setup_soloist_if_installed() -> Result<()> {
+    use crate::audio::soloist;
+    if soloist::binary().is_none() || soloist::has_credentials() {
+        return Ok(());
+    }
+    let input = std::io::stdin();
+    if !input.is_terminal() {
+        return Ok(());
+    }
+    if soloist::api_key().is_none() {
+        print!("Soloist is installed. Paste your Soloist API key (or press Enter to skip): ");
+        std::io::stdout().flush()?;
+        let mut key = String::new();
+        let n = input.lock().read_line(&mut key)?;
+        if n == 0 || key.trim().is_empty() {
+            return Ok(());
+        }
+        soloist::save_api_key(key.trim())?;
+    }
+    soloist::pair_interactive("rspc").await?;
+    println!("Soloist paired with Spotify.");
+    Ok(())
 }
 
 /// Approve rspc in the browser and save the resulting login.

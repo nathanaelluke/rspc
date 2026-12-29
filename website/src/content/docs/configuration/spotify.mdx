@@ -65,7 +65,9 @@ spotify: (
 
 | Option | Default | Info |
 | --- | --- | --- |
-| `audio_device` | `None` | Output device name passed to `cpal` (ALSA/PipeWire device name on Linux or CoreAudio device name on macOS). Without it, rspc uses the system default output for all sources. |
-| `normalization` | `None` | `Quiet`, `Normal` or `Loud` to normalize Spotify track loudness, or `Off` |
-
-Legacy `0.2.0` player keys (`device_name`, `exclusive_output`, `cache_size_mb`) are ignored if present in an older config.
+| `backend` | `Auto` | Spotify playback backend: `Auto` (uses Spotify Soloist when installed and configured, otherwise built-in `librespot`), `Soloist`, or `Librespot`. Local files and HTTP streams always play in-process via `cpal`. |
+| `audio_device` | `None` | Output device name passed to `cpal` (or PipeWire device name when using Soloist). Without it, rspc uses the system default output. |
+| `normalization` | `None` | `Quiet`, `Normal` or `Loud` to normalize Spotify track loudness, or `Off`. |
+| `device_name` | `"rspc"` | Spotify Connect device name used when playing via Soloist. |
+| `cache_size_mb` | `256` | Audio cache limit in MB when playing via Soloist (`0` for unlimited, minimum `100` otherwise). |
+| `exclusive_output` | `false` | Request exclusive audio output when playing via Soloist. |

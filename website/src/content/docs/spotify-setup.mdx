@@ -20,6 +20,10 @@ You do not need a Spotify account for [local music](/rspc/guides/local-music/) o
 
 The interface opens once you have approved it.
 
+## Optional Soloist backend (newer Spotify accounts)
+
+Spotify enforces newer DRM rules on accounts created more recently that prevent open-source `librespot` playback from decrypting audio tracks. If Spotify catalog browsing works but playback reports an unavailable track, install `spotify-soloist` (Homebrew) or `spotify-soloist-bin` (AUR) and run `rspc login` again — `rspc` detects Soloist automatically and uses it for Spotify playback while keeping in-process playback for local files and streams.
+
 ## Managing your login
 
 ```sh

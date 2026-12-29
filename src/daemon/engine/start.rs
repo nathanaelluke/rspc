@@ -107,18 +107,28 @@ impl Engine {
         let audio = self.audio(volume).await?;
         match backend {
             Backend::Spotify => {
-                let session = crate::spotify::connection::playback_session().await?;
                 let settings = self.catalog.settings.lock().player.clone();
-                audio.play_spotify(session, &settings, uri, req, position_ms, crossfade)
+                if crate::audio::AudioEngine::use_soloist(&settings) {
+                    audio
+                        .play_spotify_soloist(&settings, uri, req, position_ms)
+                        .await
+                } else {
+                    let session = crate::spotify::connection::playback_session().await?;
+                    audio.play_spotify_librespot(
+                        session,
+                        &settings,
+                        uri,
+                        req,
+                        position_ms,
+                        crossfade,
+                    )
+                }
             }
             Backend::Mpd => {
                 let music_dir = self.catalog.local.music_directory().await;
-                let uri = uri.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    audio.play_local(&uri, req, position_ms, music_dir, crossfade)
-                })
-                .await
-                .context("starting local playback failed")?
+                audio
+                    .play_local(uri, req, position_ms, music_dir, crossfade)
+                    .await
             }
         }
     }

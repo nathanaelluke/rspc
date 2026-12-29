@@ -50,8 +50,24 @@ struct SpotifySettings {
     exclude_folders: Vec<String>,
     exclude_playlists: Vec<String>,
     crossfade: Option<u8>,
+    backend: SpotifyBackend,
+    device_name: Option<String>,
+    cache_size_mb: Option<u32>,
+    exclusive_output: bool,
     audio_device: Option<String>,
     normalization: Option<Normalization>,
+}
+
+/// Which playback engine to use for Spotify tracks.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum SpotifyBackend {
+    /// Use Spotify Soloist when installed and configured; otherwise use in-process librespot.
+    #[default]
+    Auto,
+    /// Require Spotify Soloist.
+    Soloist,
+    /// Always use in-process librespot-playback.
+    Librespot,
 }
 
 /// Loudness normalization applied to Spotify tracks.
@@ -64,13 +80,36 @@ pub enum Normalization {
 }
 
 /// Startup options for the unified audio engine.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerSettings {
+    pub backend: SpotifyBackend,
+    pub device_name: String,
+    pub cache_size_mb: u32,
+    pub exclusive_output: bool,
     pub audio_device: Option<String>,
     pub normalization: Option<Normalization>,
 }
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            backend: SpotifyBackend::Auto,
+            device_name: "rspc".into(),
+            cache_size_mb: 256,
+            exclusive_output: false,
+            audio_device: None,
+            normalization: None,
+        }
+    }
+}
 impl From<&SpotifySettings> for PlayerSettings {
     fn from(config: &SpotifySettings) -> Self {
+        let device_name = config
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("rspc")
+            .to_owned();
         let audio_device = config
             .audio_device
             .as_deref()
@@ -78,6 +117,14 @@ impl From<&SpotifySettings> for PlayerSettings {
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
         Self {
+            backend: config.backend,
+            device_name,
+            cache_size_mb: match config.cache_size_mb {
+                Some(0) => 0,
+                Some(mb) => mb.max(100),
+                None => 256,
+            },
+            exclusive_output: config.exclusive_output,
             audio_device,
             normalization: config.normalization,
         }
@@ -330,6 +377,10 @@ mod tests {
         assert_eq!(
             chosen.player,
             PlayerSettings {
+                backend: SpotifyBackend::Auto,
+                device_name: "Desk".into(),
+                cache_size_mb: 100,
+                exclusive_output: true,
                 audio_device: Some("alsa_output.usb".into()),
                 normalization: Some(Normalization::Quiet),
             }

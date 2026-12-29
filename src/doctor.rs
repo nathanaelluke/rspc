@@ -37,12 +37,21 @@ fn spotify(state: &Reply) -> String {
         Some("connecting") => "connecting",
         _ => "not connected",
     };
+    let playback = match state.get("spotify_playback") {
+        Some("soloist") => ", playback via Soloist",
+        Some("soloist_ready") => ", Soloist ready",
+        Some("soloist_unpaired") => ", Soloist not paired (run rspc login)",
+        Some("soloist_stopped") => ", Soloist stopped",
+        Some("librespot") => ", playback via librespot",
+        Some("librespot_ready") => ", librespot ready",
+        _ => "",
+    };
     let sent = state.get("spotify_requests").unwrap_or("0");
     let refused = state.get("spotify_requests_refused").unwrap_or("0");
     if refused == "0" {
-        format!("{status}, {sent} requests")
+        format!("{status}{playback}, {sent} requests")
     } else {
-        format!("{status}, {sent} requests, {refused} refused as too many")
+        format!("{status}{playback}, {sent} requests, {refused} refused as too many")
     }
 }
 

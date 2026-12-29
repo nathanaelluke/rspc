@@ -258,7 +258,9 @@ impl SpotifyPlayback {
                             .send(AudioUpdate {
                                 backend: Backend::Spotify,
                                 epoch: request,
-                                event: AudioEvent::Error("Spotify track is unavailable".into()),
+                                event: AudioEvent::Error(
+                                    "Spotify track is unavailable (if your account requires Spotify DRM, install spotify-soloist and run rspc login)".into(),
+                                ),
                             })
                             .is_err()
                         {

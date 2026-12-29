@@ -149,7 +149,7 @@ fn ui_rspc_extensions_match_daemon_command_registry() -> Result<()> {
 }
 
 #[test]
-fn packaging_and_workflows_have_no_legacy_soloist_or_mpd_lease_refs() -> Result<()> {
+fn no_legacy_mpd_lease_or_port_scraping_refs() -> Result<()> {
     let root = xtask::root();
     let files = [
         "flake.nix",
@@ -161,18 +161,25 @@ fn packaging_and_workflows_have_no_legacy_soloist_or_mpd_lease_refs() -> Result<
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
     ];
-    let forbidden = [
-        "soloist",
-        "takeover_output",
-        "rspc_mpd_output",
-        "mpd-output-lease",
-    ];
+    let forbidden = ["takeover_output", "rspc_mpd_output", "mpd-output-lease"];
     for rel in files {
         let content = fs::read_to_string(root.join(rel))?.to_lowercase();
         for needle in forbidden {
             assert!(
                 !content.contains(needle),
                 "{rel} still references removed feature {needle:?}"
+            );
+        }
+    }
+    for file in rust_files(&root.join("src"))? {
+        let Some(src) = production_source(&file)? else {
+            continue;
+        };
+        for needle in ["/proc/net/tcp", "\"lsof\"", "takeover_output"] {
+            assert!(
+                !src.contains(needle),
+                "{} contains forbidden legacy pattern {needle:?}",
+                file.display()
             );
         }
     }

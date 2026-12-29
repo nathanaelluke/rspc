@@ -181,7 +181,7 @@ impl Engine {
         let crossfade = self.crossfade().unwrap_or(0);
         let audio = tokio::task::spawn_blocking(move || {
             let audio = AudioEngine::open(device.as_deref(), force_null, tx)?;
-            audio.set_volume(volume.min(100));
+            audio.set_initial_volume(volume.min(100));
             audio.set_crossfade(crossfade);
             Ok::<_, anyhow::Error>(audio)
         })
@@ -326,11 +326,12 @@ impl Engine {
                 .start(PlayTarget::Position(index.unwrap_or(0)), state.position_ms)
                 .await;
         }
-        if let Some(audio) = self.audio.lock().as_ref() {
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio {
             if pause {
-                audio.pause();
+                audio.pause().await;
             } else {
-                audio.resume();
+                audio.resume().await;
             }
         }
         let mut p = self.player.lock().await;
@@ -363,8 +364,9 @@ impl Engine {
             left
         };
         self.record_listening(left);
-        if let Some(audio) = self.audio.lock().as_ref() {
-            audio.stop();
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio {
+            audio.stop().await;
         }
         self.changed([Subsystem::Player]);
     }
@@ -424,11 +426,11 @@ impl Engine {
             Change::To(seconds) => seek_position_ms(seconds, 0, duration)?,
             Change::By(seconds) => seek_position_ms(seconds, state.position_ms, duration)?,
         };
-        if backend.is_some()
-            && !self.catalog.account.is_demo()
-            && let Some(audio) = self.audio.lock().as_ref()
-        {
-            audio.seek(ms)?;
+        if backend.is_some() && !self.catalog.account.is_demo() {
+            let audio = self.audio.lock().clone();
+            if let Some(audio) = audio {
+                audio.seek(ms).await?;
+            }
         }
         let mut p = self.player.lock().await;
         if p.backend() == backend
@@ -454,8 +456,9 @@ impl Engine {
             p.volume = volume;
             volume
         };
-        if let Some(audio) = self.audio.lock().as_ref() {
-            audio.set_volume(volume);
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio {
+            audio.set_volume(volume).await;
         }
         self.changed([Subsystem::Mixer]);
     }

@@ -1,18 +1,21 @@
-//! Unified in-process audio engine for Spotify, local files, and HTTP streams.
+//! Unified audio engine for Spotify (Soloist or in-process librespot), local
+//! files, and HTTP streams.
 mod local;
 pub mod sink;
+pub mod soloist;
 mod spotify;
 
 use crate::{
-    config::PlayerSettings,
+    config::{PlayerSettings, SpotifyBackend},
     fields::Fields,
     model::TrackInfo,
     playback::{AudioUpdate, Backend},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use librespot_core::session::Session;
 use local::LocalPlayback;
 use sink::SharedMixer;
+use soloist::SoloistPlayback;
 use spotify::SpotifyPlayback;
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +39,10 @@ pub struct AudioEngine {
     local: LocalPlayback,
     spotify: parking_lot::Mutex<Option<SpotifyPlayback>>,
     fading_spotify: parking_lot::Mutex<Option<SpotifyPlayback>>,
+    soloist: parking_lot::Mutex<Option<Arc<SoloistPlayback>>>,
+    soloist_connect: tokio::sync::Mutex<()>,
     active_backend: parking_lot::Mutex<Option<Backend>>,
+    volume: AtomicU8,
     crossfade_secs: AtomicU8,
     tx: mpsc::UnboundedSender<AudioUpdate>,
 }
@@ -54,10 +60,21 @@ impl AudioEngine {
             local,
             spotify: parking_lot::Mutex::new(None),
             fading_spotify: parking_lot::Mutex::new(None),
+            soloist: parking_lot::Mutex::new(None),
+            soloist_connect: tokio::sync::Mutex::new(()),
             active_backend: parking_lot::Mutex::new(None),
+            volume: AtomicU8::new(100),
             crossfade_secs: AtomicU8::new(0),
             tx,
         }))
+    }
+
+    pub fn use_soloist(settings: &PlayerSettings) -> bool {
+        match settings.backend {
+            SpotifyBackend::Soloist => true,
+            SpotifyBackend::Librespot => false,
+            SpotifyBackend::Auto => !cfg!(test) && soloist::is_ready(),
+        }
     }
 
     #[cfg(test)]
@@ -65,8 +82,23 @@ impl AudioEngine {
         self.mixer.volume()
     }
 
-    pub fn set_volume(&self, value: u8) {
-        self.mixer.set_volume(value);
+    pub async fn set_volume(&self, value: u8) {
+        let clamped = value.min(100);
+        self.volume.store(clamped, Ordering::Relaxed);
+        self.mixer.set_volume(clamped);
+        let soloist = self.soloist.lock().clone();
+        if let Some(soloist) = soloist
+            && !soloist.is_invalid()
+            && soloist.logged_in()
+        {
+            let _ = soloist.set_volume(clamped).await;
+        }
+    }
+
+    pub fn set_initial_volume(&self, value: u8) {
+        let clamped = value.min(100);
+        self.volume.store(clamped, Ordering::Relaxed);
+        self.mixer.set_volume(clamped);
     }
 
     pub fn crossfade(&self) -> u8 {
@@ -76,6 +108,15 @@ impl AudioEngine {
     pub fn set_crossfade(&self, seconds: u8) {
         self.crossfade_secs
             .store(seconds.min(crate::config::MAX_CROSSFADE), Ordering::Relaxed);
+    }
+
+    /// Whether the currently active stream plays through [`SharedMixer`] and
+    /// therefore supports equal-power mixer crossfading.
+    pub fn supports_mixer_crossfade(&self) -> bool {
+        match *self.active_backend.lock() {
+            Some(Backend::Spotify) => self.soloist.lock().is_none(),
+            _ => true,
+        }
     }
 
     pub fn format(&self) -> String {
@@ -98,13 +139,16 @@ impl AudioEngine {
         if let Some(old) = self.spotify.lock().take() {
             old.shutdown();
         }
+        if let Some(old) = self.soloist.lock().take() {
+            old.shutdown();
+        }
         if *self.active_backend.lock() == Some(Backend::Spotify) {
             self.mixer.clear();
             *self.active_backend.lock() = None;
         }
     }
 
-    pub fn play_local(
+    pub async fn play_local(
         &self,
         uri: &str,
         request: u64,
@@ -112,7 +156,16 @@ impl AudioEngine {
         music_dir: Option<PathBuf>,
         crossfade_secs: Option<u8>,
     ) -> Result<()> {
-        let prepared = LocalPlayback::prepare(uri, music_dir.as_deref())?;
+        let uri_owned = uri.to_owned();
+        let prepared = tokio::task::spawn_blocking(move || {
+            LocalPlayback::prepare(&uri_owned, music_dir.as_deref())
+        })
+        .await
+        .context("opening local audio failed")??;
+        let soloist = self.soloist.lock().clone();
+        if let Some(soloist) = soloist {
+            soloist.stop().await;
+        }
         let fade = crossfade_secs.unwrap_or(0);
         self.stop_fading_spotify();
         let generation = if fade > 0 {
@@ -133,7 +186,44 @@ impl AudioEngine {
             .start_prepared(prepared, request, generation, position_ms, fade > 0)
     }
 
-    pub fn play_spotify(
+    pub async fn play_spotify_soloist(
+        &self,
+        settings: &PlayerSettings,
+        uri: &str,
+        request: u64,
+        position_ms: u64,
+    ) -> Result<()> {
+        self.local.stop();
+        self.stop_fading_spotify();
+        if let Some(sp) = self.spotify.lock().take() {
+            sp.shutdown();
+        }
+        self.mixer.begin_hard_cut();
+        let soloist = self.ensure_soloist(settings).await?;
+        let volume = self.volume.load(Ordering::Relaxed);
+        *self.active_backend.lock() = Some(Backend::Spotify);
+        soloist.load(uri, request, position_ms, volume).await
+    }
+
+    async fn ensure_soloist(&self, settings: &PlayerSettings) -> Result<Arc<SoloistPlayback>> {
+        if let Some(existing) = self.soloist.lock().as_ref()
+            && !existing.is_invalid()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let _guard = self.soloist_connect.lock().await;
+        if let Some(existing) = self.soloist.lock().as_ref()
+            && !existing.is_invalid()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let vol = self.volume.load(Ordering::Relaxed);
+        let connected = Arc::new(SoloistPlayback::connect(settings, vol, self.tx.clone()).await?);
+        *self.soloist.lock() = Some(Arc::clone(&connected));
+        Ok(connected)
+    }
+
+    pub fn play_spotify_librespot(
         &self,
         session: Session,
         settings: &PlayerSettings,
@@ -143,9 +233,11 @@ impl AudioEngine {
         crossfade_secs: Option<u8>,
     ) -> Result<()> {
         // Validate the URI before altering active/fading mixer state.
-        anyhow::Context::with_context(librespot_core::SpotifyUri::from_uri(uri), || {
-            format!("invalid Spotify URI: {uri}")
-        })?;
+        librespot_core::SpotifyUri::from_uri(uri)
+            .with_context(|| format!("invalid Spotify URI: {uri}"))?;
+        if let Some(old) = self.soloist.lock().take() {
+            old.shutdown();
+        }
         let fade = crossfade_secs.unwrap_or(0);
         self.stop_fading_spotify();
         let generation = if fade > 0 {
@@ -188,27 +280,37 @@ impl AudioEngine {
         }
     }
 
-    pub fn pause(&self) {
+    pub async fn pause(&self) {
         self.mixer.set_paused(true);
-        if *self.active_backend.lock() == Some(Backend::Spotify)
-            && let Some(sp) = self.spotify.lock().as_ref()
-        {
-            sp.pause();
+        if *self.active_backend.lock() == Some(Backend::Spotify) {
+            let soloist = self.soloist.lock().clone();
+            if let Some(soloist) = soloist {
+                let _ = soloist.pause().await;
+            } else if let Some(sp) = self.spotify.lock().as_ref() {
+                sp.pause();
+            }
         }
     }
 
-    pub fn resume(&self) {
+    pub async fn resume(&self) {
         self.mixer.set_paused(false);
-        if *self.active_backend.lock() == Some(Backend::Spotify)
-            && let Some(sp) = self.spotify.lock().as_ref()
-        {
-            sp.play();
+        if *self.active_backend.lock() == Some(Backend::Spotify) {
+            let soloist = self.soloist.lock().clone();
+            if let Some(soloist) = soloist {
+                let _ = soloist.resume().await;
+            } else if let Some(sp) = self.spotify.lock().as_ref() {
+                sp.play();
+            }
         }
     }
 
-    pub fn stop(&self) {
+    pub async fn stop(&self) {
         self.local.stop();
         self.stop_fading_spotify();
+        let soloist = self.soloist.lock().clone();
+        if let Some(soloist) = soloist {
+            soloist.stop().await;
+        }
         if let Some(sp) = self.spotify.lock().as_ref() {
             sp.stop();
         }
@@ -217,11 +319,16 @@ impl AudioEngine {
         *self.active_backend.lock() = None;
     }
 
-    pub fn seek(&self, position_ms: u64) -> Result<()> {
+    pub async fn seek(&self, position_ms: u64) -> Result<()> {
         self.stop_fading_spotify();
-        match *self.active_backend.lock() {
+        let active = *self.active_backend.lock();
+        match active {
             Some(Backend::Mpd) => self.local.seek(position_ms),
             Some(Backend::Spotify) => {
+                let soloist = self.soloist.lock().clone();
+                if let Some(soloist) = soloist {
+                    return soloist.seek(position_ms).await;
+                }
                 if let Some(sp) = self.spotify.lock().as_ref() {
                     let generation = self.mixer.clear();
                     sp.seek(generation, position_ms);
@@ -237,12 +344,27 @@ impl AudioEngine {
         fields.add("audio_backend", self.mixer.backend_name());
         fields.add("audio_device", self.mixer.device_label());
         fields.add("crossfade_secs", self.crossfade());
-        let sp_ready = self
+        let spotify_backend = if let Some(soloist) = self.soloist.lock().as_ref() {
+            if soloist.is_invalid() {
+                "soloist_stopped"
+            } else if soloist.logged_in() {
+                "soloist"
+            } else {
+                "soloist_unpaired"
+            }
+        } else if self
             .spotify
             .lock()
             .as_ref()
-            .is_some_and(|sp| !sp.is_invalid());
-        fields.add("spotify_audio_ready", u8::from(sp_ready));
+            .is_some_and(|sp| !sp.is_invalid())
+        {
+            "librespot"
+        } else if soloist::is_ready() {
+            "soloist_ready"
+        } else {
+            "librespot_ready"
+        };
+        fields.add("spotify_playback", spotify_backend);
     }
 
     pub fn shutdown(&self) {
@@ -250,6 +372,9 @@ impl AudioEngine {
         self.stop_fading_spotify();
         if let Some(sp) = self.spotify.lock().take() {
             sp.shutdown();
+        }
+        if let Some(soloist) = self.soloist.lock().take() {
+            soloist.shutdown();
         }
         self.mixer.shutdown();
     }
@@ -293,10 +418,11 @@ mod tests {
         write_test_wav(&wav, 4410, 440.0);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let audio = AudioEngine::open(None, true, tx).unwrap();
-        audio.set_volume(75);
+        audio.set_volume(75).await;
         assert_eq!(audio.volume(), 75);
         audio
             .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .await
             .unwrap();
         let mut saw_playing = false;
         let mut saw_ended = false;
@@ -329,6 +455,7 @@ mod tests {
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
             .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(u) = rx.recv().await {
@@ -342,9 +469,9 @@ mod tests {
         })
         .await
         .unwrap();
-        audio.pause();
+        audio.pause().await;
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        audio.seek(2000).unwrap();
+        audio.seek(2000).await.unwrap();
         let got_seek = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(u) = rx.recv().await {
                 if matches!(
@@ -487,6 +614,7 @@ mod tests {
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
             .play_local(&format!("mpd:{}", wav.display()), 1, 0, None, None)
+            .await
             .unwrap();
         // Wait for Playing, then let the decoder hit EOF and enter wait_drained.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -502,7 +630,7 @@ mod tests {
         .await
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        audio.seek(0).unwrap();
+        audio.seek(0).await.unwrap();
 
         let mut saw_seek = false;
         let mut saw_ended = false;
@@ -548,6 +676,7 @@ mod tests {
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
             .play_local(&format!("mpd:{}", first.display()), 1, 0, None, None)
+            .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(u) = rx.recv().await {
@@ -569,6 +698,7 @@ mod tests {
         // Crossfade into the second track over 1 second.
         audio
             .play_local(&format!("mpd:{}", second.display()), 2, 0, None, Some(1))
+            .await
             .unwrap();
         let mut req2_playing = false;
         let mut req2_ended = false;
@@ -635,6 +765,7 @@ mod tests {
         let audio = AudioEngine::open(None, true, tx).unwrap();
         audio
             .play_local(&format!("http://{addr}/live.wav"), 1, 0, None, None)
+            .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while let Some(u) = rx.recv().await {
@@ -652,7 +783,7 @@ mod tests {
         })
         .await
         .unwrap();
-        audio.stop();
+        audio.stop().await;
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         while let Ok(u) = rx.try_recv() {
             assert!(
