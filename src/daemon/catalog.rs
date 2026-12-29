@@ -96,6 +96,14 @@ impl Catalog {
         let mut notice = self.notice.lock();
         notice.get_or_insert_with(|| format!("{error}; showing local music only"));
     }
+    /// Leave out Spotify's part of a result if it failed and there is a local one.
+    fn or_only_local<T: Default>(&self, spotify: Result<T>, is_local: bool) -> Result<T> {
+        spotify.or_else(|error| {
+            ensure!(is_local, error);
+            self.report_partial(&error);
+            Ok(T::default())
+        })
+    }
     pub fn notice(&self) -> Option<String> {
         self.notice.lock().clone()
     }

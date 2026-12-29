@@ -8,7 +8,7 @@ use crate::{
         records::{Album, Profile},
     },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{
@@ -119,32 +119,25 @@ impl Catalog {
         Ok(uris.iter().filter_map(with_date).collect())
     }
 
-    /// Returns how many songs were added and removed.
-    pub async fn edit_liked(
+    /// Like songs, save albums or follow artists, or undo it. Returns how many were
+    /// added and removed.
+    pub async fn edit_saved(
         &self,
         uris: &[String],
         edit: CollectionEdit,
     ) -> Result<(usize, usize)> {
-        ensure!(!uris.is_empty(), "No songs selected");
-        ensure!(
-            uris.iter().all(|uri| uri.starts_with("spotify:track:")),
-            "Only songs from Spotify can be liked"
-        );
-        let result = self.account.edit_saved(uris, edit).await;
-        self.edited(&Resource::Songs(SongList::Liked), result)
-    }
-    /// Save or remove an album or artist. Returns how many entries changed.
-    pub async fn update_saved_item(&self, uri: &str, edit: CollectionEdit) -> Result<usize> {
-        let resource = if uri.starts_with("spotify:artist:") {
-            Resource::FollowedArtists
-        } else if uri.starts_with("spotify:album:") {
+        let all = |kind| !uris.is_empty() && uris.iter().all(|uri| uri.starts_with(kind));
+        let resource = if all("spotify:track:") {
+            Resource::Songs(SongList::Liked)
+        } else if all("spotify:album:") {
             Resource::SavedAlbums
+        } else if all("spotify:artist:") {
+            Resource::FollowedArtists
         } else {
-            bail!("Select a Spotify album or artist");
+            bail!("Select songs, albums or artists from Spotify");
         };
-        let result = self.account.edit_saved(&[uri.to_owned()], edit).await;
-        let (added, removed) = self.edited(&resource, result)?;
-        Ok(added + removed)
+        let result = self.account.edit_saved(uris, edit).await;
+        self.edited(&resource, result)
     }
     /// Load what was edited again.
     pub(super) fn edited<T>(&self, resource: &Resource, result: Result<T>) -> Result<T> {

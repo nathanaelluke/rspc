@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use catalog::Catalog;
 use engine::Engine;
 use std::{
+    io::Write as _,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -79,19 +80,18 @@ async fn remove_stale_socket(path: &Path) -> Result<()> {
 }
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
-fn format_log(
-    writer: &mut dyn std::io::Write,
-    now: &mut flexi_logger::DeferredNow,
-    record: &log::Record,
-) -> std::io::Result<()> {
-    write!(
-        writer,
-        "{} [{}] {}: {}",
-        now.now_utc_owned().to_rfc3339(),
-        record.level(),
-        record.target(),
-        record.args()
-    )
+/// Standard error goes to `daemon.log`.
+struct Logger;
+impl log::Log for Logger {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        let (level, target, text) = (record.level(), record.target(), record.args());
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = writeln!(std::io::stderr(), "{now} [{level}] {target}: {text}");
+    }
+    fn flush(&self) {}
 }
 
 struct Connected(Arc<Engine>);
@@ -270,8 +270,8 @@ async fn serve_clients(
 }
 
 pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
-    let _ = flexi_logger::Logger::try_with_str("info")
-        .map(|logger| logger.log_to_stderr().format(format_log).start());
+    let _ = log::set_logger(&Logger);
+    log::set_max_level(log::LevelFilter::Info);
     let (lock, listener, socket) = open_socket(&options.socket).await?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let engine = if options.demo {

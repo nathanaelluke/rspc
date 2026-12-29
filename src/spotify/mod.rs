@@ -21,7 +21,8 @@ pub use account::{Account, connect, is_signed_out};
 pub use client::{ApiError, Client};
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub enum CollectionEdit {
     Add,
     Remove,

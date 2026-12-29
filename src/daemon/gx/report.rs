@@ -53,30 +53,19 @@ impl Gx {
         session
     }
 
-    /// Omit song titles and the typed vibe, which may name a person.
+    /// Without what the user typed, which may name a person.
     pub fn diagnostics(&self, fields: &mut Fields) {
         let (galaxy, inputs) = {
             let state = self.state();
-            let saved = &state.saved;
-            fields.add("gx_endless", u8::from(saved.endless));
-            fields.add("gx_working", u8::from(state.working));
+            fields.add("gx_endless", u8::from(state.saved.endless));
             fields.add("gx_searching", u8::from(state.search.running));
-            fields.add("gx_waiting", state.waiting_count());
-            fields.add("gx_planned", saved.planned.len());
-            fields.add("gx_vibe", u8::from(!saved.inputs.get("sound").is_empty()));
-            fields.add("gx_vibe_unknown", u8::from(state.search.no_match.is_some()));
             fields.add("gx_problem", state.problem.as_deref().unwrap_or_default());
-            (state.map.galaxy.clone(), saved.inputs.clone())
+            let galaxy = state.map.galaxy.clone().unwrap_or_default();
+            (galaxy, state.saved.inputs.clone())
         };
-        for name in ["released", "plays", "listeners", "heard", "known", "songs"] {
-            fields.add(&format!("gx_{name}"), inputs.get(name));
-        }
-        let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
-            let fit = self.count_new(&galaxy, &Self::criteria(&inputs), 0.0);
-            (galaxy.stars.len(), galaxy.unheard(), fit)
-        });
-        fields.add("gx_map", songs);
-        fields.add("gx_map_new", new);
+        fields.add("gx_map", galaxy.stars.len());
+        fields.add("gx_map_new", galaxy.unheard());
+        let fit = self.count_new(&galaxy, &Self::criteria(&inputs), 0.0);
         fields.add("gx_new_that_fit", fit);
     }
 

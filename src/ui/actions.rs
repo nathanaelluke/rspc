@@ -127,13 +127,9 @@ pub fn edit_liked(ctx: &mut Ctx, edit: CollectionEdit, entries: Vec<Entry>) {
         let mut known = HashSet::new();
         files.retain(|file| file.starts_with("spotify:track:") && known.insert(file.clone()));
         anyhow::ensure!(!files.is_empty(), "Liked Songs accepts Spotify tracks only");
-        let name = match edit {
-            CollectionEdit::Add => "rspc_library_add",
-            CollectionEdit::Remove => "rspc_library_remove",
-            CollectionEdit::Toggle => "rspc_library_toggle",
-        };
+        let args = std::iter::once(edit.into()).chain(files.iter().map(String::as_str));
         let (mut added, mut removed) = (0, 0);
-        for (key, value) in client.run(&command(name, &files))? {
+        for (key, value) in client.run(&command("rspc_library", args))? {
             match key.as_str() {
                 "library_added" => added = value.parse()?,
                 "library_removed" => removed = value.parse()?,
@@ -372,8 +368,8 @@ fn saved_item(item: LibraryItem) -> Item {
     let question = format!("{label} \"{name}\"?");
     Item::new(format!("{label}: {name}"), move |ctx| {
         let update = move |ctx: &mut Ctx| {
-            let edit = if saved { "remove" } else { "save" };
-            let line = command("rspc_library_update", [&uri, edit]);
+            let edit = if saved { "remove" } else { "add" };
+            let line = command("rspc_library", [edit, &uri]);
             ctx.change(move |client| client.run(&line).map(|_| format!("{done}: {name}")));
         };
         if saved {

@@ -224,7 +224,7 @@ fn changing_likes_keeps_the_search() -> Result<()> {
 #[test]
 fn liked_song_toggle_inverts_each_marked_track() -> Result<()> {
     let h = Harness::demo()?;
-    h.raw("rspc_library_remove spotify:track:demo2")?;
+    h.raw("rspc_library remove spotify:track:demo2")?;
     h.tui("mjm | \x13l | +Liked 1 and unliked 1 in Liked Songs")?;
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert!(!liked.contains("spotify:track:demo1"));
@@ -238,7 +238,7 @@ fn like_menus_follow_the_library() -> Result<()> {
     let h = Harness::demo()?;
     let liked_menu = h.tui("\x1a | +Remove from Liked Songs | -Add to Liked Songs | \x1b")?;
     assert!(!liked_menu.contains("Add to Liked Songs"));
-    h.raw("rspc_library_remove spotify:track:demo1")?;
+    h.raw("rspc_library remove spotify:track:demo1")?;
     let mixed_menu = h.tui(
         "\x1a | +Add to Liked Songs | -Remove from Liked Songs | \x1b | mjmj | \x1a | \
         +Add to Liked Songs | +Remove from Liked Songs | / | Add to Liked Songs | \r | \r | \

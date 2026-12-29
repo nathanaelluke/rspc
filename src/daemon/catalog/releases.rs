@@ -59,13 +59,7 @@ impl Catalog {
         }
         // The first page has all local albums.
         let (spotify, local) = tokio::join!(spotify, self.local_releases(artist));
-        let mut page = match spotify {
-            Err(error) if !local.is_empty() => {
-                self.report_partial(&error);
-                ArtistAlbumPage::default()
-            }
-            page => page?.0,
-        };
+        let (mut page, _) = self.or_only_local(spotify, !local.is_empty())?;
         page.albums.extend(local);
         Ok(page)
     }

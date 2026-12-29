@@ -13,7 +13,7 @@ use crate::{
     fields::{Fields, on_one_line},
     model::TrackInfo,
     playback::Direction,
-    spotify::{CollectionEdit, is_signed_out},
+    spotify::is_signed_out,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{ops::Range, sync::Arc};
@@ -313,35 +313,14 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
         ["rspc_library_items", path] => {
             reply.add_json("library_items", &catalog.library_items(path).await?)?;
         }
-        [
-            name @ ("rspc_library_add" | "rspc_library_remove" | "rspc_library_toggle"),
-            uris @ ..,
-        ] => {
-            let edit = match *name {
-                "rspc_library_add" => CollectionEdit::Add,
-                "rspc_library_remove" => CollectionEdit::Remove,
-                _ => CollectionEdit::Toggle,
-            };
+        ["rspc_library", edit, uris @ ..] => {
             let uris: Vec<_> = uris.iter().map(|uri| (*uri).to_owned()).collect();
-            let (added, removed) = catalog.edit_liked(&uris, edit).await?;
+            let (added, removed) = catalog.edit_saved(&uris, edit.parse()?).await?;
             if (added, removed) != (0, 0) {
                 engine.changed([Subsystem::Database]);
             }
             reply.add("library_added", added);
             reply.add("library_removed", removed);
-        }
-        ["rspc_library_update", uri, edit @ ("save" | "remove")] => {
-            let save = *edit == "save";
-            let edit = if save {
-                CollectionEdit::Add
-            } else {
-                CollectionEdit::Remove
-            };
-            let count = catalog.update_saved_item(uri, edit).await?;
-            if count > 0 {
-                engine.changed([Subsystem::Database]);
-            }
-            reply.add("library_updated", count);
         }
 
         ["rspc_gx"] => {

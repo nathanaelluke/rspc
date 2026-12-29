@@ -129,20 +129,20 @@ async fn likes_and_saved_albums_leave_everything_else_alone() {
     let song = "spotify:track:demo1";
     for (command, reply) in [
         (
-            format!("rspc_library_remove {song} {song}"),
+            format!("rspc_library remove {song} {song}"),
             "library_added: 0\nlibrary_removed: 1\n",
         ),
         (
-            format!("rspc_library_toggle {song}"),
+            format!("rspc_library toggle {song}"),
             "library_added: 1\nlibrary_removed: 0\n",
         ),
         (
-            "rspc_library_update spotify:album:demoalbum remove".into(),
-            "library_updated: 1\n",
+            "rspc_library remove spotify:album:demoalbum".into(),
+            "library_added: 0\nlibrary_removed: 1\n",
         ),
         (
-            "rspc_library_update spotify:artist:demoartist remove".into(),
-            "library_updated: 1\n",
+            "rspc_library remove spotify:artist:demoartist".into(),
+            "library_added: 0\nlibrary_removed: 1\n",
         ),
     ] {
         assert_eq!(run(&engine, &command).await, reply);
@@ -154,8 +154,8 @@ async fn likes_and_saved_albums_leave_everything_else_alone() {
         );
     }
     for command in [
-        format!("rspc_library_add {song}"),
-        "rspc_library_update spotify:album:demoalbum remove".into(),
+        format!("rspc_library add {song}"),
+        "rspc_library remove spotify:album:demoalbum".into(),
     ] {
         run(&engine, &command).await;
         assert!(
@@ -164,9 +164,9 @@ async fn likes_and_saved_albums_leave_everything_else_alone() {
         );
     }
     for command in [
-        "rspc_library_add mpd:file.flac",
-        "rspc_library_update mpd:file.flac save",
-        "rspc_library_update spotify:album:demoalbum invalid",
+        "rspc_library add mpd:file.flac",
+        "rspc_library add mpd:file.flac spotify:track:demo1",
+        "rspc_library invalid spotify:album:demoalbum",
     ] {
         assert!(execute(&engine, command).await.is_err(), "{command}");
     }

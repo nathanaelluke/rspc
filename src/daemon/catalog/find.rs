@@ -4,7 +4,7 @@ use crate::spotify::{
     reads::{Resource, Search, SearchFor},
     records::{Album, SearchResults},
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, ensure};
 use filter::Predicate;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -30,13 +30,7 @@ impl Catalog {
         search: bool,
     ) -> Result<Vec<TrackInfo>> {
         let (spotify, local) = tokio::join!(self.spotify_find(filters, search), self.local.all());
-        let spotify = match spotify {
-            Err(error) if local.is_ok() => {
-                self.report_partial(&error);
-                Vec::new()
-            }
-            songs => songs?,
-        };
+        let spotify = self.or_only_local(spotify, local.is_ok())?;
         let local = local.unwrap_or_default();
         let matching = local.iter().filter(|song| filter::matches(song, filters));
         Ok(self.remember(prefer_local(spotify, matching.cloned().collect())))
@@ -121,46 +115,26 @@ impl Catalog {
         spotify: Result<Vec<TrackInfo>>,
     ) -> Result<Vec<TrackInfo>> {
         let local = self.local.all().await;
-        let spotify = match spotify {
-            Err(error) if local.is_ok() => {
-                self.report_partial(&error);
-                Vec::new()
-            }
-            songs => songs?,
-        };
-        Ok(prefer_local(
-            spotify,
-            local.unwrap_or_default().as_ref().clone(),
-        ))
+        let spotify = self.or_only_local(spotify, local.is_ok())?;
+        let local = local.unwrap_or_default();
+        Ok(prefer_local(spotify, local.as_ref().clone()))
     }
 
     /// The names of all artists or albums in the library.
     pub async fn tags(self: &Arc<Self>, tag: &str) -> Result<Vec<String>> {
+        let known = matches!(tag, "Artist" | "Album");
+        ensure!(known, "rspc only lists artists and albums");
         let spotify = async {
-            Ok(match tag {
-                "Artist" => self
-                    .artists()
-                    .await?
-                    .into_iter()
-                    .map(|artist| artist.name)
-                    .collect(),
-                "Album" => self
-                    .saved_albums()
-                    .await?
-                    .into_iter()
-                    .map(|album| album.name)
-                    .collect(),
-                _ => bail!("rspc only lists artists and albums"),
+            Ok::<BTreeSet<_>, _>(if tag == "Album" {
+                let albums = self.saved_albums().await?.into_iter();
+                albums.map(|album| album.name).collect()
+            } else {
+                let artists = self.artists().await?.into_iter();
+                artists.map(|artist| artist.name).collect()
             })
         };
         let (spotify, local) = tokio::join!(spotify, self.local.all());
-        let mut values: BTreeSet<String> = match spotify {
-            Err(error) if local.is_ok() => {
-                self.report_partial(&error);
-                BTreeSet::new()
-            }
-            values => values?,
-        };
+        let mut values = self.or_only_local(spotify, local.is_ok())?;
         for song in local.unwrap_or_default().iter() {
             if tag == "Album" {
                 values.insert(song.album.clone());

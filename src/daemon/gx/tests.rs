@@ -672,14 +672,12 @@ async fn plays_are_remembered_and_the_map_is_described() {
 
     // A report must not say who or what someone listens to.
     f.send(&["rspc_gx_set", "sound", "somebody's name"]).await;
-    f.send(&["rspc_gx_set", "released", "1990-"]).await;
     let report = f.engine.diagnostics().await;
     assert!(!report.contains("somebody"), "{report}");
-    for line in ["gx_endless: 1", "gx_vibe: 1", "gx_released: 1990-"] {
+    let map = format!("gx_map: {}", stars.len());
+    for line in ["gx_endless: 1", &map] {
         assert!(report.lines().any(|other| other == line), "{report}");
     }
-    let map = format!("gx_map: {}", stars.len());
-    assert!(report.lines().any(|line| line == map), "{report}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

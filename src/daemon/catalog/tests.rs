@@ -198,7 +198,7 @@ async fn liking_songs_does_not_change_playlists() {
     let uri = original[1].uri.clone().unwrap();
     let edit = async |edit| {
         catalog
-            .edit_liked(&[uri.clone(), uri.clone()], edit)
+            .edit_saved(&[uri.clone(), uri.clone()], edit)
             .await
             .unwrap()
     };
@@ -211,7 +211,7 @@ async fn liking_songs_does_not_change_playlists() {
     let file = ["mpd:file.flac".into()];
     assert!(
         catalog
-            .edit_liked(&file, CollectionEdit::Add)
+            .edit_saved(&file, CollectionEdit::Add)
             .await
             .is_err()
     );
