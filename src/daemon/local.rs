@@ -280,7 +280,7 @@ impl Library {
             return Ok(found);
         }
         let name = path.to_string_lossy().into_owned();
-        let probe = move || crate::audio::probe_local_track(&path);
+        let probe = move || crate::audio::info(&path);
         match tokio::task::spawn_blocking(probe).await? {
             Some(song) => quote(&name).map(|_| vec![song]),
             None => bare(&name),
@@ -296,7 +296,7 @@ impl Library {
         }
         let root = self.music_directory().await.unwrap_or_default();
         let path = root.join(Path::new(file));
-        let cover = move || crate::audio::read_local_artwork(&path);
+        let cover = move || crate::audio::cover(&path);
         let cover = tokio::task::spawn_blocking(cover).await?;
         cover.context("this song has no cover")
     }

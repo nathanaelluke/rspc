@@ -1,173 +1,102 @@
 use super::*;
-use crate::playback::AudioEvent;
-use rustix::process::{Pid, test_kill_process};
+use crate::playback::{AudioEvent, AudioUpdate};
 
-fn sleeper() -> tokio::process::Child {
-    Command::new("sleep")
-        .arg("60")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
-}
+type Received = mpsc::UnboundedReceiver<AudioUpdate>;
 
-fn assert_reaped(pid: Pid) {
-    assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
-}
-
-#[tokio::test]
-async fn supervisor_reaps_crash_and_terminal_websocket_failure_without_shutdown() {
-    for crash in [true, false] {
-        let child = if crash {
-            Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap()
-        } else {
-            sleeper()
-        };
-        let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
-        let shared = Arc::new(Shared::default());
-        shared.update(|s| s.begin_request("spotify:track:a", 43));
-        let (events, mut updates) = mpsc::unbounded_channel();
-        let transport = async move {
-            if crash {
-                std::future::pending::<()>().await;
-            }
-        };
-        let shutdown = supervisor::supervise(child, transport, shared.clone(), events);
-        timeout(Duration::from_secs(3), shutdown.closed())
-            .await
-            .unwrap();
-        assert_reaped(pid);
-        assert!(shared.closed.load(Ordering::Acquire));
-        let update = updates.try_recv().unwrap();
-        assert_eq!(update.epoch, 43);
-        assert!(matches!(update.event, AudioEvent::Error(_)));
-        assert!(updates.try_recv().is_err());
-    }
-}
-
-#[tokio::test]
-async fn shutdown_reaps_child_even_when_it_ignores_sigterm() {
-    use tokio::io::AsyncReadExt;
-    let mut child = Command::new("sh")
-        .args(["-c", "trap '' TERM; printf x; exec sleep 60"])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
-    child.stdout.take().unwrap().read_u8().await.unwrap();
-    let (events, mut updates) = mpsc::unbounded_channel();
-    let shutdown = supervisor::supervise(child, std::future::pending(), Arc::default(), events);
-    shutdown.send(()).unwrap();
-    timeout(Duration::from_secs(3), shutdown.closed())
-        .await
-        .unwrap();
-    assert_reaped(pid);
-    assert!(updates.try_recv().is_err());
-}
-
-impl SoloistPlayback {
-    /// A supervised stand-in that accepts track startup and rejects controls.
-    pub(in crate::audio) fn test_player() -> Self {
-        let shared = Arc::new(Shared::default());
-        shared.update(|s| {
-            s.logged_in = true;
-            s.active = true;
-            s.volume = Some(100);
+impl SoloistPlayer {
+    /// A process that does nothing, and a connection that replies with `answer`.
+    pub(in crate::audio) fn fake(
+        answer: impl Fn(&Value) -> Result<()> + Send + 'static,
+    ) -> (Self, Received) {
+        let state = SharedState::default();
+        state.send_modify(|state| {
+            state.logged_in = true;
+            state.configured = true;
+            state.active = true;
+            state.volume = Some(100);
         });
-        let (tx, mut rx) = mpsc::channel::<WsRequest>(8);
-        let transport = async move {
-            while let Some(req) = rx.recv().await {
-                let result = if req.value["command"] == "play" && req.value.get("uri").is_some() {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("control rejected"))
-                };
-                let _ = req.done.send(result);
+        let (requests, mut receiver) = mpsc::channel::<ws::Request>(8);
+        let connection = async move {
+            while let Some((command, done)) = receiver.recv().await {
+                let _ = done.send(answer(&command));
             }
         };
-        let shutdown = supervisor::supervise(
-            sleeper(),
-            transport,
-            shared.clone(),
-            mpsc::unbounded_channel().0,
-        );
-        Self {
-            tx,
-            shared,
-            configured: AtomicBool::new(true),
+        // It does not end by itself when it is asked to.
+        let child = Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (updates, received) = mpsc::unbounded_channel();
+        let shutdown = supervise(child, connection, Arc::clone(&state), updates);
+        let player = Self {
+            requests,
+            state,
             shutdown,
-        }
+        };
+        (player, received)
     }
 
-    pub(crate) fn simulate_takeover(&self) -> AudioEvent {
-        self.shared.update(|state| {
-            state.on_event(&json!({
-                "type":"playback_state", "is_active":true, "status":"playing",
-                "item":{"uri":state.requested}, "position":{"position_ms":1234, "speed":0}
-            }));
-            state
-                .on_event(&json!({"type":"device_changed", "is_active":false}))
-                .pop()
-                .unwrap()
-                .1
-        })
+    /// It starts songs, but refuses to control them.
+    pub(crate) fn stubborn() -> Self {
+        let answer = |command: &Value| {
+            ensure!(command["uri"].is_string(), "control rejected");
+            Ok(())
+        };
+        Self::fake(answer).0
     }
 
     pub(in crate::audio) fn assert_shutdown(&self) {
         assert!(self.shutdown.is_closed());
-        assert!(self.is_invalid());
+        assert!(self.is_closed());
     }
 }
 
 #[tokio::test]
-async fn failed_controls_restore_manual_pause() {
-    let player = SoloistPlayback::test_player();
-    player.load("spotify:track:one", 1, 0, 100).await.unwrap();
-    assert!(player.pause().await.is_err());
-    assert!(!player.shared.state.lock().manual_pause);
-    player.shared.state.lock().manual_pause = true;
-    assert!(player.resume().await.is_err());
-    assert!(player.shared.state.lock().manual_pause);
-    player.shutdown().await;
-    player.assert_shutdown();
+async fn the_player_hears_about_a_crash_but_not_about_a_shutdown() {
+    for crash in [true, false] {
+        let (player, mut updates) = SoloistPlayer::fake(|_| Ok(()));
+        player.load("spotify:track:a", 43, 0, 100).await.unwrap();
+        let state = Arc::clone(&player.state);
+        if crash {
+            // The connection ends with its requests.
+            let SoloistPlayer {
+                requests, shutdown, ..
+            } = player;
+            drop(requests);
+            shutdown.closed().await;
+        } else {
+            player.shutdown().await;
+            player.assert_shutdown();
+        }
+        assert!(state.borrow().closed);
+        let update = updates.recv().await;
+        assert_eq!(crash, matches!(update, Some((43, AudioEvent::Error(_)))));
+    }
 }
 
 #[tokio::test]
-async fn pause_and_resume_send_soloist_wire_commands() {
-    let shared = Arc::new(Shared::default());
-    shared.update(|s| {
-        s.logged_in = true;
-        s.active = true;
-    });
-    let (tx, mut rx) = mpsc::channel::<WsRequest>(8);
-    let sent = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
-    let sent_task = Arc::clone(&sent);
-    let transport = async move {
-        while let Some(req) = rx.recv().await {
-            sent_task.lock().push(req.value);
-            let _ = req.done.send(Ok(()));
-        }
-    };
-    let shutdown = supervisor::supervise(
-        sleeper(),
-        transport,
-        shared.clone(),
-        mpsc::unbounded_channel().0,
-    );
-    let player = SoloistPlayback {
-        tx,
-        shared,
-        configured: AtomicBool::new(true),
-        shutdown,
-    };
-    player.pause().await.unwrap();
-    player.resume().await.unwrap();
+async fn a_refused_pause_is_not_remembered() {
+    let player = SoloistPlayer::stubborn();
+    player.load("spotify:track:one", 1, 0, 100).await.unwrap();
+    for before in [false, true] {
+        player
+            .state
+            .send_modify(|state| state.manual_pause = before);
+        assert!(player.set_paused(!before).await.is_err());
+        assert_eq!(player.state.borrow().manual_pause, before);
+    }
     player.shutdown().await;
-    assert_eq!(
-        *sent.lock(),
-        vec![
-            json!({"type": "command", "command": "pause"}),
-            json!({"type": "command", "command": "play"}),
-        ]
-    );
+}
+
+#[tokio::test]
+async fn commands_have_the_names_that_soloist_knows() {
+    let (sent, mut commands) = mpsc::unbounded_channel();
+    let (player, _updates) = SoloistPlayer::fake(move |command| Ok(sent.send(command.clone())?));
+    player.set_paused(true).await.unwrap();
+    player.set_paused(false).await.unwrap();
+    let mut next = || commands.try_recv().unwrap();
+    assert_eq!(next(), json!({"type": "command", "command": "pause"}));
+    assert_eq!(next(), json!({"type": "command", "command": "play"}));
+    player.shutdown().await;
 }

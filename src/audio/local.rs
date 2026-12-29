@@ -1,258 +1,169 @@
-//! In-process local file and HTTP/HTTPS stream playback controller.
+//! Plays local files and web streams.
 mod decode;
-mod probe;
 mod stream;
+mod tags;
 
-use super::{resample::SincResampler, sink::SharedMixer};
+use super::{mixer::Mixer, resample::Resampler};
 use crate::{
     config::Normalization,
-    playback::{AudioEvent, AudioUpdate, Backend},
+    playback::{AudioEvent, Updates},
 };
-use anyhow::{Context, Result, ensure};
-use decode::{
-    DecodeContext, DecodeState, OpenedSource, probe_source, replay_gain_linear, run_decode,
-};
+use anyhow::{Context, Result, anyhow, ensure};
+use decode::{Song, Source};
+use parking_lot::Mutex;
 use std::{
     fs::File,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
-use symphonia::core::{io::MediaSourceStream, probe::Hint};
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::task::AbortHandle;
 
-pub use probe::{probe_metadata, read_embedded_artwork};
+pub use tags::{cover, info};
 
-pub(super) const NO_SEEK: u64 = u64::MAX;
-
-struct ActiveStream {
-    stop_flag: Arc<AtomicBool>,
-    fading_flag: Arc<AtomicBool>,
-    pending_seek: Arc<AtomicU64>,
-    network_abort: Arc<parking_lot::Mutex<Option<AbortHandle>>>,
+/// How to reach the thread that decodes a song.
+#[derive(Default)]
+struct Control {
+    stopped: AtomicBool,
+    /// Another song fades in, so nobody wants to know about this one.
+    fading: AtomicBool,
+    /// In milliseconds.
+    seek_to: Mutex<Option<u64>>,
+    download: Mutex<Option<AbortHandle>>,
 }
 
-impl ActiveStream {
+impl Control {
     fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(abort) = self.network_abort.lock().take() {
-            abort.abort();
+        self.stopped.store(true, Relaxed);
+        if let Some(download) = self.download.lock().take() {
+            download.abort();
         }
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Relaxed)
+    }
+    fn is_audible(&self) -> bool {
+        !self.is_stopped() && !self.fading.load(Relaxed)
+    }
+    fn is_interrupted(&self) -> bool {
+        self.is_stopped() || (self.is_audible() && self.seek_to.lock().is_some())
     }
 }
 
-pub struct LocalPlayback {
-    mixer: Arc<SharedMixer>,
-    tx: mpsc::UnboundedSender<AudioUpdate>,
-    http: reqwest::Client,
-    active: parking_lot::Mutex<Option<ActiveStream>>,
-    fading: parking_lot::Mutex<Option<ActiveStream>>,
+/// A song that can start.
+pub enum Prepared {
+    /// Opened early, so that a missing file does not interrupt the last song.
+    File(Box<Source>),
+    /// Connecting can take long, so the decoder's thread does it.
+    Url(String),
 }
 
-impl LocalPlayback {
-    pub fn new(mixer: Arc<SharedMixer>, tx: mpsc::UnboundedSender<AudioUpdate>) -> Self {
+pub fn prepare(uri: &str, music_directory: Option<PathBuf>) -> Result<Prepared> {
+    let name = uri.strip_prefix("mpd:").unwrap_or(uri);
+    if name.starts_with("http://") || name.starts_with("https://") {
+        return Ok(Prepared::Url(name.to_owned()));
+    }
+    let path = if name.starts_with("file://") {
+        let path = url::Url::parse(name)?.to_file_path();
+        path.map_err(|()| anyhow!("this is not the address of a file"))?
+    } else if name.starts_with('/') {
+        PathBuf::from(name)
+    } else {
+        let directory = music_directory
+            .context("rspc does not know where MPD's files are. Set `mpd.music_directory`")?;
+        directory.join(name)
+    };
+    ensure!(path.is_file(), "local file not found: {}", path.display());
+    let source = Source::open(Box::new(File::open(&path)?), true);
+    let source = source.with_context(|| format!("could not open {}", path.display()))?;
+    Ok(Prepared::File(Box::new(source)))
+}
+
+/// Where and how a song starts.
+pub struct Start {
+    pub request: u64,
+    pub generation: u64,
+    /// In milliseconds.
+    pub position: u64,
+    pub normalization: Option<Normalization>,
+}
+
+pub struct LocalPlayer {
+    mixer: Arc<Mixer>,
+    updates: Updates,
+    current: Mutex<Option<Arc<Control>>>,
+    fading: Mutex<Option<Arc<Control>>>,
+}
+
+impl LocalPlayer {
+    pub fn new(mixer: Arc<Mixer>, updates: Updates) -> Self {
         Self {
             mixer,
-            tx,
-            http: stream::build_http_client(),
-            active: parking_lot::Mutex::new(None),
-            fading: parking_lot::Mutex::new(None),
+            updates,
+            current: Mutex::default(),
+            fading: Mutex::default(),
         }
     }
 
-    /// Stop active and fading local decoders immediately.
     pub fn stop(&self) {
-        if let Some(active) = self.active.lock().take() {
-            active.stop();
+        for slot in [&self.current, &self.fading] {
+            if let Some(song) = slot.lock().take() {
+                song.stop();
+            }
         }
-        if let Some(fading) = self.fading.lock().take() {
-            fading.stop();
-        }
-        self.mixer.wake_writers();
+        self.mixer.wake();
     }
 
-    /// Move the active local decoder into the fading slot so it keeps feeding
-    /// the outgoing crossfade tail silently (without emitting state events).
-    pub fn handoff_to_fading(&self) {
-        if let Some(old_fading) = self.fading.lock().take() {
-            old_fading.stop();
+    /// Keep the current song only until it has faded out.
+    pub fn fade_out(&self) {
+        let current = self.current.lock().take();
+        if let Some(song) = &current {
+            song.fading.store(true, Relaxed);
         }
-        if let Some(active) = self.active.lock().take() {
-            active.fading_flag.store(true, Ordering::Release);
-            *self.fading.lock() = Some(active);
+        if let Some(old) = std::mem::replace(&mut *self.fading.lock(), current) {
+            old.stop();
         }
     }
 
-    pub fn seek(&self, position_ms: u64) -> Result<()> {
-        let guard = self.active.lock();
-        let active = guard.as_ref().context("no local track is playing")?;
-        active.pending_seek.store(position_ms, Ordering::Release);
-        drop(guard);
-        self.mixer.wake_writers();
-        Ok(())
-    }
-
-    pub(super) fn prepare(uri: &str, music_dir: Option<&Path>) -> Result<PreparedLocal> {
-        let target = resolve_source(uri, music_dir)?;
-        // Local files validate/open eagerly so missing or corrupt files return
-        // an immediate error before touching the mixer or fading track. HTTP
-        // streams open on the decoder thread so they never block Tokio.
-        let input = match target {
-            SourceTarget::File(path) => DecodeInput::Opened(open_file(&path)?),
-            SourceTarget::Url(url) => DecodeInput::Url(url),
-        };
-        Ok(PreparedLocal { input })
-    }
-
-    pub(super) fn start_prepared(
-        &self,
-        prepared: PreparedLocal,
-        request: u64,
-        generation: u64,
-        position_ms: u64,
-        preserve_fading: bool,
-        normalization: Option<Normalization>,
-    ) -> Result<()> {
-        if preserve_fading {
-            self.handoff_to_fading();
-        } else {
-            self.stop();
+    pub fn seek(&self, position: u64) {
+        if let Some(song) = &*self.current.lock() {
+            *song.seek_to.lock() = Some(position);
         }
-        let initial = prepared.input;
+        self.mixer.wake();
+    }
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let fading_flag = Arc::new(AtomicBool::new(false));
-        let pending_seek = Arc::new(AtomicU64::new(NO_SEEK));
-        let network_abort = Arc::new(parking_lot::Mutex::new(None));
-        let mixer = Arc::clone(&self.mixer);
-        let tx = self.tx.clone();
+    pub fn play(&self, prepared: Prepared, start: Start) {
+        let control = Arc::new(Control::default());
+        *self.current.lock() = Some(Arc::clone(&control));
+        let (mixer, updates) = (Arc::clone(&self.mixer), self.updates.clone());
         let runtime = tokio::runtime::Handle::current();
-        let abort_slot = Arc::clone(&network_abort);
-        let http = self.http.clone();
-
-        *self.active.lock() = Some(ActiveStream {
-            stop_flag: Arc::clone(&stop_flag),
-            fading_flag: Arc::clone(&fading_flag),
-            pending_seek: Arc::clone(&pending_seek),
-            network_abort,
-        });
-
-        std::thread::Builder::new()
-            .name("rspc-local-decode".into())
-            .spawn(move || {
-                let opened = match initial {
-                    DecodeInput::Opened(opened) => opened,
-                    DecodeInput::Url(url) => {
-                        match stream::open_url(&url, Arc::clone(&stop_flag), &runtime, http) {
-                            Ok((opened, abort)) => {
-                                if stop_flag.load(Ordering::Acquire) {
-                                    abort.abort();
-                                    return;
-                                }
-                                *abort_slot.lock() = Some(abort);
-                                opened
-                            }
-                            Err(error) => {
-                                if !stop_flag.load(Ordering::Acquire)
-                                    && !fading_flag.load(Ordering::Acquire)
-                                {
-                                    let _ = tx.send(AudioUpdate {
-                                        backend: Backend::Mpd,
-                                        epoch: request,
-                                        event: AudioEvent::Error(format!("{error:#}")),
-                                    });
-                                }
-                                return;
-                            }
-                        }
-                    }
-                };
-                let ctx = DecodeContext {
+        std::thread::spawn(move || {
+            let request = start.request;
+            let played = match prepared {
+                Prepared::File(source) => Ok(*source),
+                Prepared::Url(url) => stream::open(&url, &control, &runtime),
+            }
+            .and_then(|source| {
+                let song = Song {
+                    gain: source.gain(start.normalization),
+                    source,
+                    start,
+                    resampler: Resampler::default(),
+                    reported: None,
+                    control: &control,
                     mixer: &mixer,
-                    stop_flag: &stop_flag,
-                    fading_flag: &fading_flag,
-                    pending_seek: &pending_seek,
-                    tx: &tx,
+                    updates: &updates,
                 };
-                let gain = replay_gain_linear(opened.replay_gain_db, normalization);
-                let state = DecodeState {
-                    opened,
-                    request,
-                    generation,
-                    position_ms,
-                    gain,
-                    resampler: SincResampler::new(),
-                };
-                let outcome = run_decode(state, &ctx);
-                if let Some(abort) = abort_slot.lock().take() {
-                    abort.abort();
-                }
-                if let Err(error) = outcome
-                    && !stop_flag.load(Ordering::Acquire)
-                    && !fading_flag.load(Ordering::Acquire)
-                {
-                    let _ = tx.send(AudioUpdate {
-                        backend: Backend::Mpd,
-                        epoch: request,
-                        event: AudioEvent::Error(format!("{error:#}")),
-                    });
-                }
-            })
-            .context("spawn local decoder thread")?;
-        Ok(())
+                song.play()
+            });
+            if let Err(error) = played
+                && control.is_audible()
+            {
+                let _ = updates.send((request, AudioEvent::Error(format!("{error:#}"))));
+            }
+            control.stop();
+        });
     }
-}
-
-enum SourceTarget {
-    File(PathBuf),
-    Url(String),
-}
-
-pub(super) struct PreparedLocal {
-    input: DecodeInput,
-}
-
-enum DecodeInput {
-    Opened(OpenedSource),
-    Url(String),
-}
-
-fn resolve_source(uri: &str, music_dir: Option<&Path>) -> Result<SourceTarget> {
-    let raw = uri.strip_prefix("mpd:").unwrap_or(uri);
-    ensure!(!raw.is_empty(), "empty local audio URI");
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Ok(SourceTarget::Url(raw.to_owned()));
-    }
-    let path = if raw.starts_with("file://") {
-        url::Url::parse(raw)
-            .context("invalid file:// URL")?
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("invalid local file path"))?
-    } else if raw.starts_with('/') {
-        PathBuf::from(raw)
-    } else if let Some(dir) = music_dir {
-        dir.join(raw)
-    } else {
-        anyhow::bail!(
-            "cannot locate {raw:?}: set `mpd.music_directory` to the local path of the MPD library"
-        );
-    };
-    ensure!(
-        path.is_file(),
-        "local audio file not found: {}",
-        path.display()
-    );
-    Ok(SourceTarget::File(path))
-}
-
-fn open_file(path: &Path) -> Result<OpenedSource> {
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    probe_source(hint, mss, true)
 }

@@ -118,6 +118,14 @@ impl Queue {
             .position(|e| e.id == id)
             .with_context(|| format!("no song in the queue has the ID {id}"))
     }
+    /// Differs whenever there is something to save.
+    pub fn state(&self) -> (u32, Option<u32>, Mode) {
+        (self.version, self.current, self.consume)
+    }
+    /// The current song.
+    pub fn entry(&self) -> Option<&Entry> {
+        self.entries.get(self.cursor()?)
+    }
     pub fn cursor(&self) -> Option<usize> {
         self.current.and_then(|id| self.index(id).ok())
     }

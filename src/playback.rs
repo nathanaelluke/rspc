@@ -1,6 +1,8 @@
-//! Shared playback backend types and audio event updates.
+//! Words that the player and the code that makes the sound share.
 use anyhow::{Result, bail};
+use tokio::sync::mpsc;
 
+/// Where a song comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Spotify,
@@ -24,26 +26,20 @@ pub enum Direction {
     Previous,
 }
 
-#[derive(Debug)]
-pub struct AudioUpdate {
-    pub backend: Backend,
-    pub epoch: u64,
-    pub event: AudioEvent,
-}
+/// The number of the request that started a song, and what happened to it.
+pub type AudioUpdate = (u64, AudioEvent);
+pub type Updates = mpsc::UnboundedSender<AudioUpdate>;
 
-#[derive(Debug)]
+/// Positions are in milliseconds.
+#[derive(Debug, PartialEq)]
 pub enum AudioEvent {
     State {
-        request: u64,
         position: u64,
         playing: bool,
     },
-    Position {
-        request: u64,
-        position: u64,
-    },
-    Ended {
-        request: u64,
-    },
+    Position(u64),
+    Ended,
+    /// Another device or song took over the Spotify player.
+    TakenOver(u64),
     Error(String),
 }

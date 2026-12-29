@@ -15,7 +15,7 @@ use super::{
 use crate::{
     daemon::{
         Subsystem,
-        engine::{Engine, PlayTarget},
+        engine::{Engine, Phase, PlayTarget},
     },
     model::TrackInfo,
 };
@@ -99,7 +99,7 @@ impl<'a> Session<'a> {
             count.is_none_or(|count| (1..=most).contains(&count)),
             "GX adds 1 to {most} songs at once"
         );
-        let stopped = self.engine.player.lock().await.is_stopped();
+        let stopped = self.engine.player.lock().await.phase == Phase::Stopped;
         {
             let mut state = self.gx.state();
             let count = count.unwrap_or_else(|| state.songs(&state.saved.inputs));
@@ -146,8 +146,10 @@ impl<'a> Session<'a> {
             (state.map.galaxy.clone(), heard)
         };
         let galaxy = galaxy.context("the galaxy is not ready yet")?;
-        let current = self.engine.playback().await.entry;
-        let current = current.and_then(|entry| entry.track.uri);
+        let current = {
+            let queue = &self.engine.player.lock().await.queue;
+            queue.entry().and_then(|entry| entry.track.uri.clone())
+        };
         let star = random_star(&galaxy, view, region, |star| {
             star.track.uri.is_some()
                 && star.track.uri != current
@@ -164,7 +166,7 @@ impl<'a> Session<'a> {
             let place = player.queue.cursor().map_or(0, |index| index + 1);
             let prev_current = player.queue.current;
             // Without an active song there is nothing to replace.
-            let old = prev_current.filter(|_| !player.is_stopped());
+            let old = prev_current.filter(|_| player.phase != Phase::Stopped);
             let id = player.queue.add(vec![track.clone()], place)?[0];
             let mut state = self.gx.state();
             state.problem = None;
@@ -179,7 +181,7 @@ impl<'a> Session<'a> {
             state.saved.planned.push(song);
             (id, prev_current, old)
         };
-        let result = self.engine.start(PlayTarget::Id(id), 0).await;
+        let result = self.engine.start(PlayTarget::Id(id), 0, 0).await;
         let gone = if result.is_ok() { old } else { Some(id) };
         {
             let mut player = self.engine.player.lock().await;
@@ -212,7 +214,7 @@ impl<'a> Session<'a> {
     pub async fn set_endless(&self, on: bool) {
         let over = {
             let player = self.engine.player.lock().await;
-            player.is_stopped() && player.unplayed().next().is_none()
+            player.phase == Phase::Stopped && player.unplayed().next().is_none()
         };
         {
             let mut state = self.gx.state();
@@ -255,8 +257,7 @@ impl<'a> Session<'a> {
         }
         let _control = self.engine.control.lock().await;
         let mut changed = !added.is_empty();
-        if let Some((criteria, count)) = self.endless_batch(&galaxy) {
-            let replan = std::mem::take(&mut self.gx.state().replan);
+        if let Some((criteria, count, replan)) = self.endless_batch(&galaxy) {
             changed |= self.prune_queue(replan).await;
             let endless = self.add_endless_songs(&galaxy, &criteria, count).await;
             changed |= !endless.is_empty();
@@ -275,7 +276,7 @@ impl<'a> Session<'a> {
         if let Some(id) = first
             && std::mem::take(&mut self.gx.state().out_of_songs)
         {
-            self.engine.start(PlayTarget::Id(id), 0).await?;
+            self.engine.start(PlayTarget::Id(id), 0, 0).await?;
         }
         Ok(())
     }
@@ -298,26 +299,30 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Check the same filters we will use after pruning the queue.
-    fn endless_batch(&self, galaxy: &Galaxy) -> Option<(Criteria, usize)> {
-        let (criteria, count, pending) = {
-            let state = self.gx.state();
+    /// The filters, how many songs to add, and whether to choose the upcoming ones
+    /// again. Filters that change later need another pass.
+    fn endless_batch(&self, galaxy: &Galaxy) -> Option<(Criteria, usize, bool)> {
+        let (criteria, count, pending, replan) = {
+            let mut state = self.gx.state();
             if !state.saved.endless {
                 return None;
             }
+            let replan = std::mem::take(&mut state.replan);
             let inputs = &state.saved.inputs;
             (
                 Gx::criteria(inputs),
                 state.songs(inputs),
                 state.search.pending(),
+                replan,
             )
         };
         if (galaxy.partial || pending)
             && self.gx.available_early(galaxy, &criteria, UPCOMING_SONGS) < UPCOMING_SONGS
         {
+            self.gx.state().replan |= replan;
             return None;
         }
-        Some((criteria, count))
+        Some((criteria, count, replan))
     }
 
     /// Add batches until enough songs are upcoming.
@@ -479,7 +484,7 @@ impl<'a> Session<'a> {
             (id, resume.map(|(_, position)| position))
         };
         if let Some(position) = resume_at {
-            return self.engine.start(PlayTarget::Id(failed), position).await;
+            return self.engine.start(PlayTarget::Id(failed), position, 0).await;
         }
         let next = {
             let mut player = self.engine.player.lock().await;
@@ -491,7 +496,7 @@ impl<'a> Session<'a> {
         };
         self.engine.queue_changed().await;
         match next {
-            Some(target) => self.engine.start(target, 0).await,
+            Some(target) => self.engine.start(target, 0, 0).await,
             None => {
                 self.gx.queue_ended();
                 Ok(())

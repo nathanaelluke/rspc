@@ -3,7 +3,7 @@
 use super::{
     Subsystem,
     catalog::{Contents, Folder, PlaylistEdit},
-    engine::{Change, Engine},
+    engine::{Change, Engine, Phase},
     filter, gx,
     options::Mode,
     queue::Entry,
@@ -137,7 +137,7 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
                 add_place(&mut reply, index, &queue.entries[index]);
             }
         }
-        ["getvol"] => reply.add("volume", engine.playback().await.volume),
+        ["getvol"] => reply.add("volume", engine.volume()),
         ["play"] | ["pause", "0"] => engine.pause(Some(false)).await?,
         ["play", index] => engine.play(index.parse()?).await?,
         ["playid", id] => engine.play_id(id.parse()?).await?,
@@ -151,8 +151,8 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
             let to = if relative { Change::By } else { Change::To };
             engine.seek(to(time.parse()?)).await?;
         }
-        ["setvol", volume] => engine.volume(Change::To(volume.parse()?)).await,
-        ["volume", step] => engine.volume(Change::By(step.parse()?)).await,
+        ["setvol", volume] => engine.set_volume(Change::To(volume.parse()?)).await,
+        ["volume", step] => engine.set_volume(Change::By(step.parse()?)).await,
         [name @ ("repeat" | "random" | "single" | "consume"), mode] => {
             let mode = match *mode {
                 "0" => Mode::Off,
@@ -390,18 +390,13 @@ async fn edit_playlist(engine: &Engine, name: &str, edit: PlaylistEdit) -> Resul
 
 async fn status(engine: &Engine, reply: &mut Fields) {
     let player = engine.player.lock().await;
-    let playback = player.playback();
     let seconds = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
-    let duration = playback
-        .entry
-        .as_ref()
-        .map_or(0, |entry| entry.track.duration_ms);
-    let state = match (playback.stopped, playback.playing) {
-        (true, _) => "stop",
-        (false, true) => "play",
-        (false, false) => "pause",
+    let state = match player.phase {
+        Phase::Stopped => "stop",
+        phase if phase.is_playing() => "play",
+        _ => "pause",
     };
-    reply.add("volume", playback.volume);
+    reply.add("volume", engine.volume());
     reply.add("repeat", u8::from(player.repeat));
     reply.add("random", u8::from(player.random));
     reply.add("single", player.single);
@@ -409,13 +404,13 @@ async fn status(engine: &Engine, reply: &mut Fields) {
     reply.add("playlist", player.queue.version);
     reply.add("playlistlength", player.queue.entries.len());
     reply.add("state", state);
-    reply.add("elapsed", seconds(playback.position_ms));
-    reply.add("duration", seconds(duration));
+    reply.add("elapsed", seconds(player.position()));
+    reply.add("duration", seconds(player.duration()));
     if let Some(index) = player.queue.cursor() {
         reply.add("song", index);
         reply.add("songid", player.queue.entries[index].id);
     }
-    let error = Some(playback.error).filter(|error| !error.is_empty());
+    let error = Some(player.error.clone()).filter(|error| !error.is_empty());
     if let Some(error) = error.or_else(|| engine.catalog.notice()) {
         reply.add("error", error);
     }

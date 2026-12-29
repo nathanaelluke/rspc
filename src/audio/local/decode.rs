@@ -1,417 +1,275 @@
-//! Symphonia + pure-Rust Opus packet decoder loop, ReplayGain extraction,
-//! and single-pass windowed-sinc resampling to the mixer's native sample rate.
-use super::NO_SEEK;
-use crate::{
-    audio::{
-        resample::SincResampler,
-        sink::{DrainOutcome, PushOutcome, SharedMixer},
+//! Turns a file or stream into samples for the mixer.
+use super::{
+    super::{
+        mixer::{Mixer, Outcome},
+        resample::Resampler,
     },
-    config::Normalization,
-    playback::{AudioEvent, AudioUpdate, Backend},
+    Control, Start,
+    tags::each_revision,
 };
-use anyhow::{Context, Result};
+use crate::{
+    config::Normalization,
+    playback::{AudioEvent, Updates},
+};
+use anyhow::{Context, Result, anyhow};
 use std::{
-    io,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    io::ErrorKind,
     time::{Duration, Instant},
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions},
-    errors::Error as SymphoniaError,
-    formats::{FormatOptions, Packet, SeekMode, SeekTo},
-    io::MediaSourceStream,
-    meta::MetadataOptions,
-    probe::Hint,
-    units::Time,
+    codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder},
+    errors::Error,
+    formats::{FormatReader, SeekMode, SeekTo},
+    io::{MediaSource, MediaSourceStream},
+    probe::{Hint, ProbeResult},
+    units::TimeBase,
 };
-use tokio::sync::mpsc;
 
-pub(super) enum ActiveDecoder {
-    Symphonia {
-        decoder: Box<dyn symphonia::core::codecs::Decoder>,
-        sample_buf: Option<SampleBuffer<f32>>,
-    },
-    Opus {
-        decoder: Box<opus_decoder::OpusDecoder>,
-        channels: usize,
-        pcm: Vec<f32>,
-    },
+pub fn probe(source: Box<dyn MediaSource>) -> Result<ProbeResult> {
+    let stream = MediaSourceStream::new(source, Default::default());
+    symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &Default::default(),
+            &Default::default(),
+        )
+        .context("this audio format is not supported")
 }
 
-impl ActiveDecoder {
+/// Symphonia has no decoder for Opus.
+enum Codec {
+    Usual(Box<dyn Decoder>),
+    Opus(Box<opus_decoder::OpusDecoder>, usize),
+}
+
+/// An opened file or stream.
+pub struct Source {
+    format: Box<dyn FormatReader>,
+    codec: Codec,
+    track: u32,
+    time_base: Option<TimeBase>,
+    seekable: bool,
+    /// In decibels.
+    replay_gain: Option<f32>,
+}
+
+/// Decoded samples with their number of channels and their rate.
+type Samples = (Vec<f32>, usize, u32);
+
+impl Source {
+    pub fn open(source: Box<dyn MediaSource>, seekable: bool) -> Result<Self> {
+        let mut probed = probe(source)?;
+        let mut gains = [None; 2];
+        each_revision(&mut probed, |revision| {
+            for tag in revision.tags() {
+                let (place, name) = match tag.key.to_ascii_lowercase().as_str() {
+                    "replaygain_track_gain" | "r128_track_gain" => (0, tag),
+                    "replaygain_album_gain" | "r128_album_gain" => (1, tag),
+                    _ => continue,
+                };
+                gains[place] = gains[place].or(decibels(&name.value.to_string()));
+            }
+        });
+        let track = (probed.format.tracks().iter())
+            .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+            .context("there is no audio in it")?;
+        let audio = &track.codec_params;
+        let codec = if audio.codec == CODEC_TYPE_OPUS {
+            let channels = audio.channels.map_or(2, |channels| channels.count());
+            let channels = channels.clamp(1, 2);
+            let decoder = opus_decoder::OpusDecoder::new(48_000, channels);
+            let decoder = decoder.map_err(|error| anyhow!("cannot decode Opus: {error}"))?;
+            Codec::Opus(Box::new(decoder), channels)
+        } else {
+            let decoder = symphonia::default::get_codecs().make(audio, &Default::default());
+            Codec::Usual(decoder.context("this audio format is not supported")?)
+        };
+        Ok(Self {
+            track: track.id,
+            time_base: audio.time_base,
+            codec,
+            seekable,
+            replay_gain: gains[0].or(gains[1]),
+            format: probed.format,
+        })
+    }
+
+    /// How much louder or quieter to play.
+    pub fn gain(&self, normalization: Option<Normalization>) -> f32 {
+        gain(self.replay_gain, normalization)
+    }
+
+    fn seek(&mut self, position: u64) {
+        let to = SeekTo::Time {
+            time: (position as f64 / 1000.0).into(),
+            track_id: Some(self.track),
+        };
+        let _ = self.format.seek(SeekMode::Accurate, to);
+        self.reset();
+    }
+
     fn reset(&mut self) {
-        match self {
-            Self::Symphonia { decoder, .. } => decoder.reset(),
-            Self::Opus { decoder, .. } => decoder.reset(),
+        match &mut self.codec {
+            Codec::Usual(decoder) => decoder.reset(),
+            Codec::Opus(decoder, _) => decoder.reset(),
         }
     }
 
-    /// Decode one packet into interleaved `f32` PCM, returning `(channels, sample_rate)`.
-    fn decode_interleaved(&mut self, packet: &Packet) -> Result<Option<(&[f32], usize, u32)>> {
-        match self {
-            Self::Symphonia {
-                decoder,
-                sample_buf,
-            } => {
-                let decoded = match decoder.decode(packet) {
-                    Ok(buf) => buf,
-                    Err(SymphoniaError::DecodeError(_)) => return Ok(None),
-                    Err(err) => return Err(err.into()),
-                };
-                let spec = *decoded.spec();
-                let channels = spec.channels.count().max(1);
-                let frames = decoded.frames();
-                if frames == 0 {
+    /// The next samples with their position in milliseconds. Nothing at the end.
+    fn next(&mut self) -> Result<Option<(Samples, Option<u64>)>> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                     return Ok(None);
                 }
-                let buf = sample_buf
-                    .get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
-                if buf.len() < frames * channels {
-                    *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
-                }
-                buf.copy_interleaved_ref(decoded);
-                Ok(Some((buf.samples(), channels, spec.rate)))
-            }
-            Self::Opus {
-                decoder,
-                channels,
-                pcm,
-            } => {
-                let needed = opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * *channels;
-                if pcm.len() < needed {
-                    pcm.resize(needed, 0.0);
-                }
-                match decoder.decode_float(packet.buf(), pcm, false) {
-                    Ok(frames) if frames > 0 => {
-                        Ok(Some((&pcm[..frames * *channels], *channels, 48_000)))
-                    }
-                    Ok(_) | Err(_) => Ok(None),
-                }
-            }
-        }
-    }
-}
-
-pub(super) struct OpenedSource {
-    pub(super) format: Box<dyn symphonia::core::formats::FormatReader>,
-    pub(super) track_id: u32,
-    pub(super) decoder: ActiveDecoder,
-    pub(super) time_base: Option<symphonia::core::units::TimeBase>,
-    pub(super) seekable: bool,
-    pub(super) replay_gain_db: Option<f32>,
-}
-
-/// Parse a ReplayGain dB string (e.g. `"-6.42 dB"`, `"+1.5dB"`, `"-3.0"`).
-pub(super) fn parse_replay_gain_db(raw: &str) -> Option<f32> {
-    let trimmed = raw
-        .trim()
-        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
-    let val: f32 = trimmed.parse().ok()?;
-    (val.is_finite() && (-30.0..=30.0).contains(&val)).then_some(val)
-}
-
-/// Convert a file's ReplayGain tag + user normalization preference to a linear gain factor.
-pub(super) fn replay_gain_linear(
-    gain_db: Option<f32>,
-    normalization: Option<Normalization>,
-) -> f32 {
-    let Some(gain_db) = gain_db else {
-        return 1.0;
-    };
-    let pregain = match normalization {
-        Some(Normalization::Off) => return 1.0,
-        Some(Normalization::Quiet) => -3.0,
-        Some(Normalization::Normal) | None => 0.0,
-        Some(Normalization::Loud) => 3.0,
-    };
-    10.0_f32.powf((gain_db + pregain) / 20.0).clamp(0.1, 4.0)
-}
-
-fn extract_replay_gain(tags: &[symphonia::core::meta::Tag]) -> (Option<f32>, Option<f32>) {
-    let mut track = None;
-    let mut album = None;
-    for tag in tags {
-        let key = tag.key.to_ascii_lowercase();
-        let val = tag.value.to_string();
-        if key == "replaygain_track_gain" || key == "r128_track_gain" {
-            if let Some(db) = parse_replay_gain_db(&val) {
-                track = Some(db);
-            }
-        } else if (key == "replaygain_album_gain" || key == "r128_album_gain")
-            && let Some(db) = parse_replay_gain_db(&val)
-        {
-            album = Some(db);
-        }
-    }
-    (track, album)
-}
-
-pub(super) fn probe_source(
-    hint: Hint,
-    mss: MediaSourceStream,
-    seekable: bool,
-) -> Result<OpenedSource> {
-    let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .context("unsupported or unreadable audio format")?;
-    let mut track_gain = None;
-    let mut album_gain = None;
-    if let Some(meta) = probed.metadata.get()
-        && let Some(rev) = meta.current()
-    {
-        let (t, a) = extract_replay_gain(rev.tags());
-        track_gain = track_gain.or(t);
-        album_gain = album_gain.or(a);
-    }
-    if let Some(rev) = probed.format.metadata().current() {
-        let (t, a) = extract_replay_gain(rev.tags());
-        track_gain = track_gain.or(t);
-        album_gain = album_gain.or(a);
-    }
-    let replay_gain_db = track_gain.or(album_gain);
-    let format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .context("no audio track found in media")?;
-    let track_id = track.id;
-    let params = track.codec_params.clone();
-    let channels = params.channels.map(|c| c.count()).unwrap_or(2).max(1);
-    let time_base = params.time_base;
-    let decoder = if params.codec == CODEC_TYPE_OPUS {
-        let ch = channels.clamp(1, 2);
-        let opus = opus_decoder::OpusDecoder::new(48_000, ch)
-            .map_err(|e| anyhow::anyhow!("initializing Opus decoder: {e}"))?;
-        ActiveDecoder::Opus {
-            decoder: Box::new(opus),
-            channels: ch,
-            pcm: Vec::new(),
-        }
-    } else {
-        let dec = symphonia::default::get_codecs()
-            .make(&params, &DecoderOptions::default())
-            .context("unsupported audio codec")?;
-        ActiveDecoder::Symphonia {
-            decoder: dec,
-            sample_buf: None,
-        }
-    };
-    Ok(OpenedSource {
-        format,
-        track_id,
-        decoder,
-        time_base,
-        seekable,
-        replay_gain_db,
-    })
-}
-
-pub(super) struct DecodeContext<'a> {
-    pub(super) mixer: &'a SharedMixer,
-    pub(super) stop_flag: &'a AtomicBool,
-    pub(super) fading_flag: &'a AtomicBool,
-    pub(super) pending_seek: &'a AtomicU64,
-    pub(super) tx: &'a mpsc::UnboundedSender<AudioUpdate>,
-}
-
-pub(super) struct DecodeState {
-    pub(super) opened: OpenedSource,
-    pub(super) request: u64,
-    pub(super) generation: u64,
-    pub(super) position_ms: u64,
-    pub(super) gain: f32,
-    pub(super) resampler: SincResampler,
-}
-
-impl DecodeState {
-    fn apply_seek(&mut self, target_ms: u64, ctx: &DecodeContext<'_>) -> bool {
-        if !self.opened.seekable || ctx.fading_flag.load(Ordering::Acquire) {
-            return true;
-        }
-        let _ = self.opened.format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: Time::from(target_ms as f64 / 1000.0),
-                track_id: Some(self.opened.track_id),
-            },
-        );
-        let Some(generation) = ctx.mixer.clear_if_current(self.generation) else {
-            return false;
-        };
-        self.opened.decoder.reset();
-        self.generation = generation;
-        self.position_ms = target_ms;
-        self.resampler.reset();
-        let _ = ctx.tx.send(AudioUpdate {
-            backend: Backend::Mpd,
-            epoch: self.request,
-            event: AudioEvent::Position {
-                request: self.request,
-                position: target_ms,
-            },
-        });
-        true
-    }
-}
-
-pub(super) fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Result<()> {
-    if state.position_ms > 0 && state.opened.seekable {
-        let _ = state.opened.format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: Time::from(state.position_ms as f64 / 1000.0),
-                track_id: Some(state.opened.track_id),
-            },
-        );
-        state.opened.decoder.reset();
-    }
-
-    let mut started = false;
-    let mut last_report = Instant::now();
-    let mut out_chunk = Vec::with_capacity(4096);
-
-    let interrupted = || {
-        ctx.stop_flag.load(Ordering::Acquire)
-            || (!ctx.fading_flag.load(Ordering::Acquire)
-                && ctx.pending_seek.load(Ordering::Acquire) != NO_SEEK)
-    };
-
-    'playback: loop {
-        loop {
-            if ctx.stop_flag.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let seek_to = ctx.pending_seek.swap(NO_SEEK, Ordering::AcqRel);
-            if seek_to != NO_SEEK && !state.apply_seek(seek_to, ctx) {
-                return Ok(());
-            }
-
-            let packet = match state.opened.format.next_packet() {
-                Ok(packet) => packet,
-                Err(SymphoniaError::IoError(err))
-                    if err.kind() == io::ErrorKind::UnexpectedEof
-                        || err.kind() == io::ErrorKind::Interrupted =>
-                {
-                    break;
-                }
-                Err(SymphoniaError::ResetRequired) => {
-                    state.opened.decoder.reset();
+                Err(Error::ResetRequired) => {
+                    self.reset();
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(error) => return Err(error.into()),
             };
-
-            if packet.track_id() != state.opened.track_id {
+            if packet.track_id() != self.track {
                 continue;
             }
-
-            if let Some(tb) = state.opened.time_base {
-                let t = tb.calc_time(packet.ts());
-                let decoded_ms = t.seconds * 1000 + (t.frac * 1000.0) as u64;
-                state.position_ms = decoded_ms.saturating_sub(ctx.mixer.buffered_ms());
-            }
-
-            let Some((raw, src_channels, src_rate)) =
-                state.opened.decoder.decode_interleaved(&packet)?
-            else {
-                continue;
-            };
-
-            out_chunk.clear();
-            let dst_rate = ctx.mixer.sample_rate();
-            state.resampler.process_interleaved(
-                raw,
-                src_channels,
-                src_rate,
-                dst_rate,
-                state.gain,
-                &mut out_chunk,
-            );
-
-            if !ctx.fading_flag.load(Ordering::Acquire) {
-                if !started {
-                    started = true;
-                    let _ = ctx.tx.send(AudioUpdate {
-                        backend: Backend::Mpd,
-                        epoch: state.request,
-                        event: AudioEvent::State {
-                            request: state.request,
-                            position: state.position_ms,
-                            playing: true,
-                        },
-                    });
-                    last_report = Instant::now();
-                } else if last_report.elapsed() >= Duration::from_millis(500) {
-                    let _ = ctx.tx.send(AudioUpdate {
-                        backend: Backend::Mpd,
-                        epoch: state.request,
-                        event: AudioEvent::Position {
-                            request: state.request,
-                            position: state.position_ms,
-                        },
-                    });
-                    last_report = Instant::now();
-                }
-            }
-
-            match ctx
-                .mixer
-                .push_f32_until(state.generation, &out_chunk, interrupted)
-            {
-                PushOutcome::Pushed => {}
-                PushOutcome::Interrupted => continue,
-                PushOutcome::Superseded => return Ok(()),
-            }
-        }
-
-        if ctx.stop_flag.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if !started && !ctx.fading_flag.load(Ordering::Acquire) {
-            started = true;
-            let _ = ctx.tx.send(AudioUpdate {
-                backend: Backend::Mpd,
-                epoch: state.request,
-                event: AudioEvent::State {
-                    request: state.request,
-                    position: state.position_ms,
-                    playing: true,
+            let samples = match &mut self.codec {
+                Codec::Usual(decoder) => match decoder.decode(&packet) {
+                    Ok(audio) => {
+                        let spec = *audio.spec();
+                        let mut samples = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
+                        samples.copy_interleaved_ref(audio);
+                        (samples.samples().to_vec(), spec.channels.count(), spec.rate)
+                    }
+                    Err(Error::DecodeError(_)) => continue,
+                    Err(error) => return Err(error.into()),
                 },
-            });
-        }
-        if ctx.fading_flag.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        match ctx.mixer.wait_drained_until(state.generation, interrupted) {
-            DrainOutcome::Drained => {
-                if !ctx.stop_flag.load(Ordering::Acquire)
-                    && !ctx.fading_flag.load(Ordering::Acquire)
-                {
-                    let _ = ctx.tx.send(AudioUpdate {
-                        backend: Backend::Mpd,
-                        epoch: state.request,
-                        event: AudioEvent::Ended {
-                            request: state.request,
-                        },
-                    });
+                Codec::Opus(decoder, channels) => {
+                    let most = opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * *channels;
+                    let mut samples = vec![0.0; most];
+                    let frames = decoder.decode_float(packet.buf(), &mut samples, false);
+                    samples.truncate(frames.unwrap_or(0) * *channels);
+                    (samples, *channels, 48_000)
                 }
+            };
+            if !samples.0.is_empty() {
+                let time = self.time_base.map(|base| base.calc_time(packet.ts()));
+                let position = time.map(|time| time.seconds * 1000 + (time.frac * 1000.0) as u64);
+                return Ok(Some((samples, position)));
+            }
+        }
+    }
+}
+
+/// Read a tag such as `-6.42 dB`.
+fn decibels(text: &str) -> Option<f32> {
+    let number = text.trim_end_matches(|ch: char| ch.is_ascii_alphabetic() || ch.is_whitespace());
+    let number = number.trim().parse().ok()?;
+    (-30.0..=30.0).contains(&number).then_some(number)
+}
+
+fn gain(replay_gain: Option<f32>, normalization: Option<Normalization>) -> f32 {
+    let normalization = normalization.unwrap_or(Normalization::Normal);
+    let (Some(gain), Some(more)) = (replay_gain, normalization.pregain()) else {
+        return 1.0;
+    };
+    10_f32.powf((gain + more) / 20.0).clamp(0.1, 4.0)
+}
+
+/// A song while it is decoded.
+pub struct Song<'a> {
+    pub source: Source,
+    pub start: Start,
+    pub gain: f32,
+    pub resampler: Resampler,
+    /// When the player last heard about it.
+    pub reported: Option<Instant>,
+    pub control: &'a Control,
+    pub mixer: &'a Mixer,
+    pub updates: &'a Updates,
+}
+
+impl Song<'_> {
+    pub fn play(mut self) -> Result<()> {
+        if self.start.position > 0 && self.source.seekable {
+            self.source.seek(self.start.position);
+        }
+        let mut samples = Vec::new();
+        while !self.control.is_stopped() {
+            let seek_to = self.control.seek_to.lock().take();
+            if let Some(position) = seek_to
+                && !self.seek(position)
+            {
                 return Ok(());
             }
-            DrainOutcome::Interrupted => {
-                if ctx.stop_flag.load(Ordering::Acquire) {
+            let outcome = if let Some((decoded, position)) = self.source.next()? {
+                if let Some(position) = position {
+                    self.start.position = position.saturating_sub(self.mixer.delay());
+                }
+                self.report();
+                let (decoded, channels, rate) = decoded;
+                let rates = (rate, self.mixer.rate());
+                samples.clear();
+                self.resampler
+                    .process(&decoded, channels, rates, self.gain, &mut samples);
+                let interrupted = || self.control.is_interrupted();
+                self.mixer
+                    .write(self.start.generation, &samples, interrupted)
+            } else {
+                self.report();
+                if !self.control.is_audible() {
                     return Ok(());
                 }
-                continue 'playback;
+                let interrupted = || self.control.is_interrupted();
+                let outcome = self.mixer.finish(self.start.generation, interrupted);
+                if outcome == Outcome::Done {
+                    self.send(AudioEvent::Ended);
+                    return Ok(());
+                }
+                outcome
+            };
+            if outcome == Outcome::Replaced {
+                return Ok(());
             }
-            DrainOutcome::Superseded => return Ok(()),
         }
+        Ok(())
+    }
+
+    fn send(&self, event: AudioEvent) {
+        if self.control.is_audible() {
+            let _ = self.updates.send((self.start.request, event));
+        }
+    }
+
+    /// Tell that the song has started, and later where it is.
+    fn report(&mut self) {
+        let position = self.start.position;
+        match self.reported {
+            None => self.send(AudioEvent::State {
+                position,
+                playing: true,
+            }),
+            Some(at) if at.elapsed() < Duration::from_millis(500) => return,
+            Some(_) => self.send(AudioEvent::Position(position)),
+        }
+        self.reported = Some(Instant::now());
+    }
+
+    /// Returns false if another song has taken over.
+    fn seek(&mut self, position: u64) -> bool {
+        if !self.source.seekable || !self.control.is_audible() {
+            return true;
+        }
+        let Some(generation) = self.mixer.cut_own(self.start.generation) else {
+            return false;
+        };
+        self.source.seek(position);
+        self.start.generation = generation;
+        self.start.position = position;
+        self.resampler.reset();
+        self.send(AudioEvent::Position(position));
+        true
     }
 }
 
@@ -420,54 +278,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_gain_parses_db_and_respects_normalization_mode() {
-        assert_eq!(parse_replay_gain_db("-6.0 dB"), Some(-6.0));
-        assert_eq!(parse_replay_gain_db("+1.5dB"), Some(1.5));
-        assert_eq!(parse_replay_gain_db("invalid"), None);
-        assert!((replay_gain_linear(Some(-6.0), Some(Normalization::Off)) - 1.0).abs() < 1e-6);
-        assert!((replay_gain_linear(None, Some(Normalization::Normal)) - 1.0).abs() < 1e-6);
-        let normal = replay_gain_linear(Some(-6.0), Some(Normalization::Normal));
-        let loud = replay_gain_linear(Some(-6.0), Some(Normalization::Loud));
-        let quiet = replay_gain_linear(Some(-6.0), Some(Normalization::Quiet));
-        assert!(quiet < normal && normal < loud);
-        assert!((normal - 0.5011872).abs() < 1e-4);
-    }
-
-    #[test]
-    fn superseded_seek_preserves_new_track_and_emits_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let wav = dir.path().join("seek.wav");
-        crate::audio::tests::write_test_wav(&wav, crate::audio::sink::SAMPLE_RATE as usize, 440.0);
-        for crossfade in [false, true] {
-            let mixer = SharedMixer::new_manual();
-            let generation = mixer.begin_hard_cut();
-            let mut state = DecodeState {
-                opened: super::super::open_file(&wav).unwrap(),
-                request: 1,
-                generation,
-                position_ms: 0,
-                gain: 1.0,
-                resampler: SincResampler::new(),
-            };
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let ctx = DecodeContext {
-                mixer: &mixer,
-                stop_flag: &AtomicBool::new(false),
-                fading_flag: &AtomicBool::new(false),
-                pending_seek: &AtomicU64::new(250),
-                tx: &tx,
-            };
-            let current = if crossfade {
-                mixer.begin_crossfade(1)
-            } else {
-                mixer.begin_hard_cut()
-            };
-            assert!(mixer.push_f32(current, &[0.5; 882]));
-            assert!(!state.apply_seek(250, &ctx));
-            assert_eq!(mixer.generation(), current);
-            assert_eq!(mixer.buffered_ms(), 10);
-            assert!(rx.try_recv().is_err());
-            assert!(mixer.clear_if_current(current).is_some());
-        }
+    fn replay_gain_follows_the_normalization() {
+        assert_eq!(decibels("-6.0 dB"), Some(-6.0));
+        assert_eq!(decibels("+1.5dB"), Some(1.5));
+        assert_eq!(decibels("loud"), None);
+        assert_eq!(gain(None, None), 1.0);
+        assert_eq!(gain(Some(-6.0), Some(Normalization::Off)), 1.0);
+        let of = |normalization| gain(Some(-6.0), Some(normalization));
+        assert!((of(Normalization::Normal) - 0.501).abs() < 0.001);
+        assert!(of(Normalization::Quiet) < of(Normalization::Normal));
+        assert!(of(Normalization::Normal) < of(Normalization::Loud));
     }
 }

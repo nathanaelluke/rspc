@@ -1,201 +1,154 @@
-//! Localhost WebSocket transport loop for Spotify Soloist.
-use super::{COMMAND_TIMEOUT, Shared, WsRequest};
-use crate::playback::{AudioEvent, AudioUpdate, Backend};
+//! The connection to Soloist, which speaks JSON over a local WebSocket.
+use super::{COMMAND_TIMEOUT, SharedState, state::Phase};
+use crate::playback::{AudioEvent, Updates};
+use anyhow::{Result, anyhow, bail};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    sync::Arc,
-    time::{Duration, Instant},
+use std::time::Duration;
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+    time::timeout,
 };
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-pub(super) type WsSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(super) async fn ws_loop(
-    mut socket: WsSocket,
-    endpoint: String,
-    shared: Arc<Shared>,
-    events: mpsc::UnboundedSender<AudioUpdate>,
-    mut requests: mpsc::Receiver<WsRequest>,
-) {
-    let mut pending: VecDeque<WsRequest> = VecDeque::new();
-    let mut check = tokio::time::interval(Duration::from_secs(1));
-    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+/// A command, and where to report how it went.
+pub type Request = (Value, oneshot::Sender<Result<()>>);
 
-    loop {
-        let next_deadline = pending.iter().map(|r| r.deadline).min();
-        let step: Result<(), &'static str> = tokio::select! {
-            req = requests.recv() => match req {
-                Some(req) => forward_request(&mut socket, &mut pending, req).await,
-                None => return,
-            },
-            msg = socket.next() => match msg {
-                Some(Ok(msg)) => handle_message(&mut socket, &mut pending, &shared, &events, msg).await,
-                Some(Err(_)) | None => Err("Soloist disconnected"),
-            },
-            () = sleep_until_opt(next_deadline) => Err("Soloist did not respond"),
-            _ = check.tick() => {
-                if shared.state.lock().is_near_end() {
-                    write_cmd(&mut socket, "get_state", json!({})).await
-                } else {
-                    Ok(())
+pub fn command(name: &str, mut fields: Value) -> Value {
+    fields["type"] = "command".into();
+    fields["command"] = name.into();
+    fields
+}
+
+pub async fn connect(address: &str) -> Option<Socket> {
+    let connected = timeout(Duration::from_secs(1), connect_async(address));
+    Some(connected.await.ok()?.ok()?.0)
+}
+
+pub struct Connection {
+    pub socket: Socket,
+    pub address: String,
+    pub state: SharedState,
+    pub updates: Updates,
+    pub waiting: Vec<Request>,
+}
+
+impl Connection {
+    /// Runs until Soloist cannot be reached any more.
+    pub async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
+        while let Err(error) = self.exchange(&mut requests).await {
+            for (_, done) in self.waiting.drain(..) {
+                let _ = done.send(Err(anyhow!("{error:#}")));
+            }
+            let mut again = None;
+            for delay in [100, 300, 1000] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                again = connect(&self.address).await;
+                if again.is_some() {
+                    break;
                 }
             }
-        };
-        if let Err(reason) = step {
-            for req in pending.drain(..) {
-                let _ = req.done.send(Err(anyhow::anyhow!("{reason}")));
+            match again {
+                Some(socket) => self.socket = socket,
+                None => return,
             }
-            if let Some(reconnected) = reconnect(&endpoint).await {
-                socket = reconnected;
-                continue;
-            }
-            return;
         }
     }
-}
 
-async fn forward_request(
-    socket: &mut WsSocket,
-    pending: &mut VecDeque<WsRequest>,
-    req: WsRequest,
-) -> Result<(), &'static str> {
-    if req.done.is_closed() || req.deadline <= Instant::now() {
-        let _ = req
-            .done
-            .send(Err(anyhow::anyhow!("Soloist command expired")));
-        return Ok(());
-    }
-    let msg = Message::Text(req.value.to_string().into());
-    match tokio::time::timeout_at(req.deadline.into(), socket.send(msg)).await {
-        Ok(Ok(())) => {}
-        _ => {
-            let _ = req.done.send(Err(anyhow::anyhow!("Soloist socket error")));
-            return Err("Soloist socket error");
-        }
-    }
-    if req.value["command"] == "get_state" {
-        let _ = req.done.send(Ok(()));
-    } else {
-        pending.push_back(req);
-    }
-    Ok(())
-}
-
-async fn handle_message(
-    socket: &mut WsSocket,
-    pending: &mut VecDeque<WsRequest>,
-    shared: &Shared,
-    events: &mpsc::UnboundedSender<AudioUpdate>,
-    msg: Message,
-) -> Result<(), &'static str> {
-    match msg {
-        Message::Text(text) => {
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                return Ok(());
-            };
-            match value["type"].as_str() {
-                Some("command_result") => {
-                    let cmd = value["command"].as_str();
-                    if let Some(idx) = pending
-                        .iter()
-                        .position(|r| r.value["command"].as_str() == cmd)
-                        && let Some(req) = pending.remove(idx)
-                    {
-                        let result = if value["success"] == false || value["ok"] == false {
-                            let message = value["message"].as_str().unwrap_or("command failed");
-                            Err(anyhow::anyhow!("Soloist: {message}"))
-                        } else {
-                            Ok(())
-                        };
-                        let _ = req.done.send(result);
+    async fn exchange(&mut self, requests: &mut mpsc::Receiver<Request>) -> Result<()> {
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some((command, done)) = request else { return Ok(()) };
+                    if !done.is_closed() {
+                        self.waiting.push((command.clone(), done));
+                        self.send(command).await?;
                     }
                 }
-                Some("error") => {
-                    let message = value["message"].as_str().unwrap_or("command failed");
-                    if let Some(req) = pending.pop_front() {
-                        let _ = req.done.send(Err(anyhow::anyhow!("Soloist: {message}")));
-                    } else {
-                        let req_id = shared.state.lock().request;
-                        if req_id != 0 {
-                            let _ = events.send(AudioUpdate {
-                                backend: Backend::Spotify,
-                                epoch: req_id,
-                                event: AudioEvent::Error(message.into()),
-                            });
+                message = self.socket.next() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(event) = serde_json::from_str(&text) {
+                            self.receive(&event).await?;
                         }
                     }
-                }
-                _ => {
-                    let (updates, restore_vol) =
-                        shared.update(|s| match s.replaced_volume(&value) {
-                            Some(vol) => (Vec::new(), Some(vol)),
-                            None => (s.on_event(&value), None),
-                        });
-                    for (epoch, event) in updates {
-                        let _ = events.send(AudioUpdate {
-                            backend: Backend::Spotify,
-                            epoch,
-                            event,
-                        });
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => bail!("Soloist disconnected"),
+                    Some(Ok(_)) => {}
+                },
+                _ = check.tick() => {
+                    // Whoever waits for a reply gives up after a while.
+                    if self.waiting.iter().any(|(_, done)| done.is_closed()) {
+                        bail!("Soloist did not respond");
                     }
-                    if let Some(vol) = restore_vol {
-                        write_cmd(socket, "set_volume", json!({"volume": vol})).await?;
-                    }
-                    let signed_in = value["type"] == "auth_state" && value["logged_in"] == true;
-                    let activated = value["type"] == "device_changed" && value["is_active"] == true;
-                    if signed_in || activated {
-                        write_cmd(socket, "get_state", json!({})).await?;
+                    if self.state.borrow().is_ending() {
+                        self.send(command("get_state", json!({}))).await?;
                     }
                 }
             }
-            Ok(())
         }
-        Message::Ping(data) => {
-            match timeout(COMMAND_TIMEOUT, socket.send(Message::Pong(data))).await {
-                Ok(Ok(())) => Ok(()),
-                _ => Err("Soloist ping failed"),
+    }
+
+    async fn send(&mut self, command: Value) -> Result<()> {
+        let message = Message::Text(command.to_string().into());
+        Ok(timeout(COMMAND_TIMEOUT, self.socket.send(message)).await??)
+    }
+
+    async fn receive(&mut self, event: &Value) -> Result<()> {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let problem = || {
+            let message = event["message"].as_str().unwrap_or("command failed");
+            anyhow!("Soloist: {message}")
+        };
+        let request = match kind {
+            "command_result" => {
+                let mut waiting = self.waiting.iter();
+                waiting.position(|(command, _)| command["command"] == event["command"])
             }
+            "error" if !self.waiting.is_empty() => Some(0),
+            _ => None,
+        };
+        if let Some(index) = request {
+            let (_, done) = self.waiting.remove(index);
+            let failed = kind == "error" || event["success"] == false || event["ok"] == false;
+            let _ = done.send(if failed { Err(problem()) } else { Ok(()) });
+            return Ok(());
         }
-        Message::Close(_) => Err("Soloist disconnected"),
-        _ => Ok(()),
-    }
-}
-
-async fn write_cmd(
-    socket: &mut WsSocket,
-    command: &str,
-    mut fields: Value,
-) -> Result<(), &'static str> {
-    fields["type"] = json!("command");
-    fields["command"] = json!(command);
-    let msg = Message::Text(fields.to_string().into());
-    match timeout(COMMAND_TIMEOUT, socket.send(msg)).await {
-        Ok(Ok(())) => Ok(()),
-        _ => Err("Soloist write failed"),
-    }
-}
-
-async fn sleep_until_opt(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn reconnect(endpoint: &str) -> Option<WsSocket> {
-    for delay_ms in [100, 300, 1000] {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        if let Ok(Ok((socket, _))) = timeout(
-            Duration::from_secs(1),
-            tokio_tungstenite::connect_async(endpoint),
-        )
-        .await
+        if kind == "error" {
+            fail(&self.state, &self.updates, format!("{:#}", problem()));
+            return Ok(());
+        }
+        let mut restore = None;
+        let mut events = Vec::new();
+        self.state.send_modify(|state| {
+            restore = state.volume_to_restore(event);
+            if restore.is_none() {
+                events = state.receive(event);
+            }
+        });
+        let request = self.state.borrow().request;
+        for event in events {
+            let _ = self.updates.send((request, event));
+        }
+        if let Some(volume) = restore {
+            self.send(command("set_volume", json!({"volume": volume})))
+                .await?;
+        }
+        if kind == "auth_state" && event["logged_in"] == true
+            || kind == "device_changed" && event["is_active"] == true
         {
-            return Some(socket);
+            self.send(command("get_state", json!({}))).await?;
         }
+        Ok(())
     }
-    None
+}
+
+/// Report a problem if it stops one of our songs.
+pub fn fail(state: &SharedState, updates: &Updates, problem: String) {
+    let state = state.borrow();
+    if matches!(state.phase, Phase::Requested | Phase::Confirmed) {
+        let _ = updates.send((state.request, AudioEvent::Error(problem)));
+    }
 }

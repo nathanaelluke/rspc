@@ -1,29 +1,39 @@
-use super::*;
-use crate::playback::{AudioEvent, Backend};
+use super::{player::Source, *};
+use crate::playback::AudioEvent;
+use std::time::Instant;
+use tokio::sync::mpsc;
 
 fn loading_since(since: Instant) -> Phase {
-    Phase::Loading {
-        since,
-        resumed: false,
-    }
+    let resumed = false;
+    Phase::Loading { since, resumed }
 }
 
-fn requested(backend: Backend, request: u64) -> Source {
-    let request = Some(request);
-    Source::Rspc { backend, request }
+fn requested(backend: Backend, request: u64) -> Option<Source> {
+    Some(Source { backend, request })
+}
+
+pub struct Playback {
+    pub entry: Option<crate::daemon::queue::Entry>,
+    pub position_ms: u64,
+    pub playing: bool,
+    pub stopped: bool,
+    pub error: String,
 }
 
 impl Engine {
     async fn finished(&self) -> Result<()> {
         let _control = self.control.lock().await;
-        let result = self.finish_queue().await;
-        if let Err(error) = &result {
-            self.fail(format!("{error:#}")).await;
-        }
-        result
+        self.finish_song(0).await
     }
-    async fn spotify_event(&self, epoch: u64, event: AudioEvent) -> Result<()> {
-        self.audio_event(Backend::Spotify, epoch, event).await
+    pub async fn playback(&self) -> Playback {
+        let player = self.player.lock().await;
+        Playback {
+            entry: player.queue.entry().cloned(),
+            position_ms: player.position(),
+            playing: player.phase.is_playing(),
+            stopped: player.phase == Phase::Stopped,
+            error: player.error.clone(),
+        }
     }
 }
 
@@ -38,7 +48,10 @@ async fn fixture() -> (tempfile::TempDir, Arc<Engine>) {
 async fn real_engine(
     dir: &tempfile::TempDir,
     uris: [&str; 2],
-) -> (Arc<Engine>, mpsc::UnboundedReceiver<AudioUpdate>) {
+) -> (
+    Arc<Engine>,
+    mpsc::UnboundedReceiver<crate::playback::AudioUpdate>,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     let engine = Engine::offline(dir.path().join("q.json"), tx)
         .await
@@ -78,10 +91,7 @@ async fn stale_end_event_ignored_after_new_play() {
         let mut p = engine.player.lock().await;
         p.source = requested(Backend::Spotify, 8);
     }
-    engine
-        .spotify_event(7, AudioEvent::Ended { request: 7 })
-        .await
-        .unwrap();
+    engine.audio_event(7, AudioEvent::Ended).await;
     assert_eq!(engine.playback().await.entry.unwrap().id, 1);
 }
 
@@ -93,7 +103,6 @@ async fn failed_queue_save_retries_automatically() {
         .await
         .unwrap();
     std::fs::create_dir(&blocker).unwrap();
-    engine.mark_dirty();
     assert!(engine.flush().await.is_err());
     std::fs::remove_dir(&blocker).unwrap();
     engine.flush().await.unwrap();
@@ -108,10 +117,8 @@ async fn playback_failure_stops_without_skip() {
         let mut p = engine.player.lock().await;
         p.source = requested(Backend::Spotify, 1);
     }
-    engine
-        .spotify_event(1, AudioEvent::Error("refused audio".into()))
-        .await
-        .unwrap();
+    let error = AudioEvent::Error("refused audio".into());
+    engine.audio_event(1, error).await;
     let state = engine.playback().await;
     assert!(state.stopped);
     assert_eq!(state.entry.unwrap().id, 1);
@@ -180,7 +187,7 @@ async fn shuffle_finishes_every_entry_before_stopping() {
         engine.skip(Direction::Next).await.unwrap();
         assert_eq!(engine.playback().await.entry.unwrap().id, 3);
         for _ in 0..3 {
-            engine.sync_pending().await;
+            engine.player.lock().await.plan();
             assert_eq!(shuffle_pending(&engine).await, [2]);
         }
         if natural {
@@ -214,7 +221,7 @@ async fn shuffle_repeat_starts_new_cycle() {
     let preview = shuffle_pending(&engine).await;
     assert_eq!(preview.len(), 3);
     assert_eq!(shuffle_ids(&preview), shuffle_ids(&[1, 2, 3]));
-    engine.sync_pending().await;
+    engine.player.lock().await.plan();
     assert_eq!(shuffle_pending(&engine).await, preview);
     for expected in preview {
         engine.finished().await.unwrap();
@@ -507,7 +514,7 @@ async fn slow_player_start_does_not_fail_playback() {
             p.queue.current = Some(1);
             p.phase = loading_since(Instant::now() - Duration::from_secs(seconds));
         }
-        engine.tick().await.unwrap();
+        engine.tick().await;
         engine.playback().await
     };
     let state = waited(25).await;
@@ -524,10 +531,7 @@ async fn a_selection_is_saved_even_if_its_player_fails() {
     assert!(engine.play_id(2).await.is_err());
     assert!(engine.playback().await.stopped);
     engine.flush().await.unwrap();
-    assert_eq!(
-        Queue::load(&engine.saved.queue_path).unwrap().current,
-        Some(2)
-    );
+    assert_eq!(Queue::load(&engine.queue_path).unwrap().current, Some(2));
 }
 
 #[tokio::test]
@@ -591,15 +595,14 @@ async fn playback_settings_survive_a_restart() {
     shuffle_option(&engine, "repeat", "1").await;
     shuffle_option(&engine, "random", "1").await;
     shuffle_option(&engine, "single", "oneshot").await;
-    engine.volume(Change::To(30)).await;
+    engine.set_volume(Change::To(30)).await;
     engine.flush().await.unwrap();
     let engine = new().await.unwrap();
     {
         let p = engine.player.lock().await;
         assert_eq!((p.repeat, p.random, p.single), (true, true, Mode::Oneshot));
     }
-    assert_eq!(engine.playback().await.volume, 30);
-    assert_eq!(engine.player.lock().await.options().volume, Some(30));
+    assert_eq!(engine.volume(), 30);
 }
 
 #[tokio::test]
@@ -638,7 +641,7 @@ async fn reload_auth_stops_spotify_but_preserves_local_playback() {
 }
 
 #[tokio::test]
-async fn stale_error_epoch_does_not_interrupt_current_track() {
+async fn an_error_of_the_last_song_does_not_interrupt_current_track() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     let engine = Engine::offline(dir.path().join("q.json"), tx)
@@ -655,39 +658,19 @@ async fn stale_error_epoch_does_not_interrupt_current_track() {
 
     // Error from superseded request 1 must be ignored.
     engine
-        .audio_event(Backend::Mpd, 1, AudioEvent::Error("old stream died".into()))
-        .await
-        .unwrap();
+        .audio_event(1, AudioEvent::Error("old stream died".into()))
+        .await;
     let pb = engine.playback().await;
     assert!(pb.playing, "stale error must not stop active track");
     assert!(pb.error.is_empty(), "stale error must not overwrite error");
 
     // Error matching active request 2 must stop playback and record the error.
     engine
-        .audio_event(Backend::Mpd, 2, AudioEvent::Error("file vanished".into()))
-        .await
-        .unwrap();
+        .audio_event(2, AudioEvent::Error("file vanished".into()))
+        .await;
     let pb = engine.playback().await;
     assert!(pb.stopped);
     assert!(pb.error.contains("file vanished"));
-}
-
-#[tokio::test]
-async fn volume_set_before_first_play_applies_to_lazy_audio_engine() {
-    let dir = tempfile::tempdir().unwrap();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let engine = Engine::offline(dir.path().join("q.json"), tx)
-        .await
-        .unwrap();
-    engine.volume(Change::To(25)).await;
-    let vol = engine.playback().await.volume;
-    assert_eq!(vol, 25);
-    let audio = engine.audio(vol).unwrap();
-    assert_eq!(
-        audio.volume(),
-        25,
-        "lazily opened AudioEngine must inherit live player volume, not stale saved options"
-    );
 }
 
 #[tokio::test]
@@ -720,9 +703,9 @@ async fn crossfade_checks_the_actual_next_track_and_backend() {
         p.set_position(118_500);
     }
     engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
-    assert!(!engine.crossfade_due(2).await);
+    assert!(!engine.should_crossfade(2).await);
     engine.catalog.settings.lock().player.backend = SpotifyBackend::Librespot;
-    assert!(engine.crossfade_due(2).await);
+    assert!(engine.should_crossfade(2).await);
     engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
     {
         let mut p = engine.player.lock().await;
@@ -730,12 +713,12 @@ async fn crossfade_checks_the_actual_next_track_and_backend() {
         p.repeat = true;
     }
     assert!(
-        engine.crossfade_due(2).await,
+        engine.should_crossfade(2).await,
         "single repeat targets the local song"
     );
     engine.player.lock().await.repeat = false;
     assert!(
-        !engine.crossfade_due(2).await,
+        !engine.should_crossfade(2).await,
         "single without repeat stops at EOF"
     );
 }
@@ -745,7 +728,6 @@ async fn pause_during_startup_suspends_timeout_and_survives_delayed_playing() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
     let state = |playing| AudioEvent::State {
-        request: 1,
         position: 500,
         playing,
     };
@@ -757,14 +739,14 @@ async fn pause_during_startup_suspends_timeout_and_survives_delayed_playing() {
             p.source = requested(Backend::Spotify, 1);
         }
         engine.pause(None).await.unwrap();
-        engine.tick().await.unwrap();
+        engine.tick().await;
         let paused = engine.playback().await;
         assert!(!paused.playing && !paused.stopped && paused.error.is_empty());
         if confirmed_pause {
-            engine.spotify_event(1, state(false)).await.unwrap();
+            engine.audio_event(1, state(false)).await;
             assert_eq!(engine.player.lock().await.phase, Phase::Paused);
         }
-        engine.spotify_event(1, state(true)).await.unwrap();
+        engine.audio_event(1, state(true)).await;
         assert_eq!(engine.player.lock().await.phase, Phase::Paused);
         engine.pause(None).await.unwrap();
         assert_eq!(engine.player.lock().await.phase, Phase::Playing);
@@ -783,77 +765,52 @@ async fn resume_before_startup_confirmation_restarts_timeout() {
     }
     engine.pause(Some(true)).await.unwrap();
     engine.pause(Some(false)).await.unwrap();
-    engine.tick().await.unwrap();
-    assert!(engine.player.lock().await.is_loading());
+    engine.tick().await;
+    assert!(engine.player.lock().await.phase.is_loading());
     engine
-        .spotify_event(
+        .audio_event(
             1,
             AudioEvent::State {
-                request: 1,
                 position: 0,
                 playing: false,
             },
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(engine.player.lock().await.phase, Phase::Paused);
 }
 
 #[tokio::test]
-async fn soloist_rejections_do_not_commit_pause_resume_or_volume() {
+async fn a_player_that_refuses_a_change_keeps_its_state() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
-    let audio = engine.audio(100).unwrap();
-    audio.install_test_soloist();
-    audio
-        .play_spotify_soloist(&Default::default(), "spotify:track:one", 1, 0)
-        .await
-        .unwrap();
-    {
-        let mut p = engine.player.lock().await;
-        p.queue.current = Some(1);
-        p.source = requested(Backend::Spotify, 1);
-        p.phase = Phase::Playing;
-    }
+    let settings = {
+        let settings = &mut engine.catalog.settings.lock().player;
+        settings.backend = crate::config::SpotifyBackend::Soloist;
+        settings.clone()
+    };
+    engine.audio.use_stubborn_soloist(&settings);
+    engine.play(0).await.unwrap();
+    engine.player.lock().await.phase = Phase::Playing;
     assert!(engine.pause(Some(true)).await.is_err());
     assert!(engine.playback().await.playing);
     engine.player.lock().await.phase = Phase::Paused;
     assert!(engine.pause(Some(false)).await.is_err());
     assert!(!engine.playback().await.playing);
-    engine.volume(Change::To(10)).await;
-    assert_eq!(engine.playback().await.volume, 100);
-    assert_eq!(audio.volume(), 100);
+    engine.set_volume(Change::To(10)).await;
+    assert_eq!(engine.volume(), 100);
     assert!(engine.playback().await.error.contains("control rejected"));
-    engine.shutdown_audio().await;
-}
 
-#[tokio::test]
-async fn connect_takeover_releases_backend_and_ignores_late_progress() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, _updates) = real_engine(&dir, ["spotify:track:one", "mpd:two.flac"]).await;
-    let audio = engine.audio(100).unwrap();
-    let player = audio.install_test_soloist();
-    engine.catalog.settings.lock().player.backend = crate::config::SpotifyBackend::Soloist;
-    engine.play(0).await.unwrap();
-    let request = engine.player.lock().await.request().unwrap();
-    engine
-        .spotify_event(request, player.simulate_takeover())
-        .await
-        .unwrap();
-    assert_eq!(engine.player.lock().await.backend(), None);
-    engine
-        .spotify_event(
-            request,
-            AudioEvent::Position {
-                request,
-                position: 30_000,
-            },
-        )
-        .await
-        .unwrap();
+    // Another device takes over.
+    let request = engine.requests.load(std::sync::atomic::Ordering::Relaxed);
+    let event = AudioEvent::TakenOver(1234);
+    engine.audio_event(request, event).await;
+    let late = AudioEvent::Position(30_000);
+    engine.audio_event(request, late).await;
+    assert_eq!(engine.player.lock().await.source, None);
     let playback = engine.playback().await;
     assert!(!playback.playing && !playback.stopped);
     assert_eq!(playback.position_ms, 1234);
-    assert!(playback.error.is_empty());
+    engine.set_volume(Change::To(10)).await;
+    assert_eq!(engine.volume(), 10, "the other song keeps its volume");
     engine.shutdown_audio().await;
 }

@@ -204,7 +204,7 @@ async fn an_edit_is_saved_even_if_the_next_song_fails() {
     run(&engine, "playid 1").await;
     assert!(execute(&engine, "deleteid 1").await.is_err());
     engine.flush().await.unwrap();
-    let saved = Queue::load(&engine.saved.queue_path).unwrap();
+    let saved = Queue::load(&engine.queue_path).unwrap();
     assert_eq!((saved.entries.len(), saved.current), (2, Some(2)));
     assert!(engine.playback().await.stopped);
 }
@@ -257,7 +257,7 @@ async fn volume_stays_in_its_range() {
         ("setvol 150".into(), 100),
     ] {
         run(&engine, &command).await;
-        assert_eq!(engine.playback().await.volume, volume, "{command}");
+        assert_eq!(engine.volume(), volume, "{command}");
     }
 }
 

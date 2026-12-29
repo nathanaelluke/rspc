@@ -126,29 +126,6 @@ async fn open_socket(path: &Path) -> Result<(std::fs::File, UnixListener, Socket
     Ok((lock, listener, guard))
 }
 
-async fn configure(engine: &Engine, config: Option<PathBuf>) {
-    let config = config
-        .unwrap_or_else(|| crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron"));
-    let (mpd, cache_size, gx) = {
-        let mut settings = engine.catalog.settings.lock();
-        if let Err(error) = settings.configure(Some(config)) {
-            // The interface explains config errors. Music must still play, and the
-            // settings load as soon as the file is fixed.
-            log::warn!("the config is not used until it is fixed: {error:#}");
-        }
-        (
-            settings.mpd.clone(),
-            settings.player.cache_size_mb,
-            settings.gx,
-        )
-    };
-    if !engine.catalog.account.is_demo() {
-        engine.catalog.local.configure(&mpd).await;
-        engine.catalog.account.set_audio_cache_mb(cache_size);
-    }
-    engine.gx.configure(gx);
-}
-
 /// Do something now and then every `period`, but never twice at the same time.
 fn repeat<F: Future<Output = ()> + Send + 'static>(
     tasks: &mut JoinSet<()>,
@@ -306,7 +283,13 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
         let gx = gx::Files::next_to(&options.queue);
         Engine::new(catalog, Some(gx), options.queue, tx).await?
     };
-    configure(&engine, options.config).await;
+    let config = || crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("rspc/config.ron");
+    engine.catalog.settings.lock().path = Some(options.config.unwrap_or_else(config));
+    engine.reload_settings().await;
+    if !options.demo {
+        let mpd = engine.catalog.settings.lock().mpd.clone();
+        engine.catalog.local.configure(&mpd).await;
+    }
     let mut tasks = JoinSet::new();
     if !options.demo {
         start_background_work(&engine, &mut tasks);
@@ -317,29 +300,19 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let saving = tokio::spawn(save_changes(Arc::clone(&engine), stopped));
     let updates = Arc::clone(&engine);
     tasks.spawn(async move {
-        while let Some(update) = events.recv().await {
-            if let Err(error) = updates
-                .audio_event(update.backend, update.epoch, update.event)
-                .await
-            {
-                log::error!("player event: {error}");
-            }
+        while let Some((request, event)) = events.recv().await {
+            updates.audio_event(request, event).await;
         }
     });
     let tick = Duration::from_millis(if options.demo { 100 } else { 250 });
     repeat(&mut tasks, &engine, tick, async |engine| {
-        if let Err(error) = engine.tick().await {
-            log::error!("player tick: {error}");
-        }
+        engine.tick().await
     });
     let result = serve_clients(&listener, &engine, &mut tasks).await;
     tasks.shutdown().await;
     let _ = stop_saving.send(());
     let _ = saving.await;
-    // An interrupted task may have changed the queue without announcing it.
-    // Save before stopping the players, which can take longer than the caller
-    // waits.
-    engine.mark_dirty();
+    // Stopping the players can take longer than the caller waits.
     let saved = engine.flush().await;
     engine.stop().await;
     engine.gx.flush_history().await;
