@@ -178,3 +178,33 @@ fn packaging_and_workflows_have_no_legacy_soloist_or_mpd_lease_refs() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn core_production_files_stay_under_size_ceiling() -> Result<()> {
+    const MAX_PROD_LOC: usize = 600;
+    let root = xtask::root();
+    let dirs = [
+        "src/audio",
+        "src/spotify",
+        "src/daemon/local",
+        "src/daemon/protocol",
+        "src/daemon/engine",
+        "src/daemon/catalog",
+    ];
+    let mut files = vec![root.join("src/daemon/engine.rs")];
+    for dir in dirs {
+        files.extend(rust_files(&root.join(dir))?);
+    }
+    for file in files {
+        let Some(src) = production_source(&file)? else {
+            continue;
+        };
+        let loc = src.lines().count();
+        assert!(
+            loc <= MAX_PROD_LOC,
+            "{} has {loc} production lines (ceiling is {MAX_PROD_LOC}); split it into smaller cohesive modules",
+            file.display()
+        );
+    }
+    Ok(())
+}

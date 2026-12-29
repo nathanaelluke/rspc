@@ -1,4 +1,6 @@
 //! SQLite-backed Spotify reply cache with an in-memory LRU layer.
+mod memory;
+
 use super::{background, now};
 use crate::{
     config::PlaylistExclusions,
@@ -7,11 +9,14 @@ use crate::{
     spotify::reads::{Read, Resource},
 };
 use anyhow::Result;
+use memory::Memory;
+#[cfg(test)]
+use memory::{MAX_BYTES, MAX_REPLIES, MAX_SONG_REPLIES};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::{RawValue, to_raw_value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -21,11 +26,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const MAX_REPLIES: usize = 2048;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Replies with single songs to keep. Songs are also in `Catalog::tracks`,
-/// so this only covers concurrent lookups.
-const MAX_SONG_REPLIES: usize = 8;
 const DB_FILE: &str = "catalog.db";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -68,59 +68,6 @@ impl Reply {
     }
     fn size(&self) -> usize {
         self.value.get().len()
-    }
-}
-
-#[derive(Default)]
-struct Memory {
-    replies: HashMap<Key, (Arc<Reply>, u64)>,
-    songs: VecDeque<Key>,
-    bytes: usize,
-    clock: u64,
-}
-impl Memory {
-    fn insert(&mut self, key: Key, reply: Arc<Reply>) {
-        self.remove(&key);
-        if reply.size() > MAX_BYTES {
-            return;
-        }
-        self.clock += 1;
-        let used = self.clock;
-        if matches!(key.resource, Resource::Tracks(_)) {
-            self.songs.push_back(key.clone());
-            if self.songs.len() > MAX_SONG_REPLIES
-                && let Some(oldest) = self.songs.front().cloned()
-            {
-                self.remove(&oldest);
-            }
-        }
-        if self.replies.len() >= MAX_REPLIES || self.bytes + reply.size() > MAX_BYTES {
-            self.make_room(reply.size());
-        }
-        self.bytes += reply.size();
-        self.replies.insert(key, (reply, used));
-    }
-    fn make_room(&mut self, needed: usize) {
-        let target_bytes = (MAX_BYTES / 8 * 7).min(MAX_BYTES.saturating_sub(needed));
-        let mut oldest: Vec<_> = self
-            .replies
-            .iter()
-            .map(|(key, &(_, used))| (used, key.clone()))
-            .collect();
-        oldest.sort_unstable_by_key(|(used, _)| *used);
-        for (_, key) in oldest {
-            let few = self.replies.len() <= MAX_REPLIES / 8 * 7;
-            if few && self.bytes <= target_bytes {
-                break;
-            }
-            self.remove(&key);
-        }
-    }
-    fn remove(&mut self, key: &Key) {
-        self.songs.retain(|song| song != key);
-        if let Some((reply, _)) = self.replies.remove(key) {
-            self.bytes -= reply.size();
-        }
     }
 }
 

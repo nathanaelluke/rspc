@@ -1,5 +1,5 @@
 use super::*;
-use crate::playback::AudioEvent;
+use crate::playback::{AudioEvent, Backend};
 
 fn loading_since(since: Instant) -> Phase {
     Phase::Loading {
