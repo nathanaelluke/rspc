@@ -1,5 +1,5 @@
 //! What can be done with songs and folders everywhere.
-use crate::model::LibraryItem;
+use crate::{model::LibraryItem, spotify::CollectionEdit};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -22,7 +22,7 @@ pub fn act(
     match action {
         Action::Add => enqueue(ctx, &chosen(false), false, None),
         Action::AddAll => enqueue(ctx, &chosen(true), false, None),
-        Action::ToggleLiked => edit_liked(ctx, Liked::Toggle, chosen(false)),
+        Action::ToggleLiked => edit_liked(ctx, CollectionEdit::Toggle, chosen(false)),
         Action::Save => save(ctx, chosen(false), &name(false)),
         Action::SaveAll => save(ctx, chosen(true), &name(true)),
         Action::ShowInfo => show_info(ctx, chosen(false)),
@@ -118,14 +118,7 @@ fn show_info(ctx: &mut Ctx, entries: Vec<Entry>) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Liked {
-    Add,
-    Remove,
-    Toggle,
-}
-
-pub fn edit_liked(ctx: &mut Ctx, edit: Liked, entries: Vec<Entry>) {
+pub fn edit_liked(ctx: &mut Ctx, edit: CollectionEdit, entries: Vec<Entry>) {
     ctx.change(move |client| {
         let mut files = files_of(client, &entries)?;
         if files.is_empty() {
@@ -135,9 +128,9 @@ pub fn edit_liked(ctx: &mut Ctx, edit: Liked, entries: Vec<Entry>) {
         files.retain(|file| file.starts_with("spotify:track:") && known.insert(file.clone()));
         anyhow::ensure!(!files.is_empty(), "Liked Songs accepts Spotify tracks only");
         let name = match edit {
-            Liked::Add => "rspc_library_add",
-            Liked::Remove => "rspc_library_remove",
-            Liked::Toggle => "rspc_library_toggle",
+            CollectionEdit::Add => "rspc_library_add",
+            CollectionEdit::Remove => "rspc_library_remove",
+            CollectionEdit::Toggle => "rspc_library_toggle",
         };
         let (mut added, mut removed) = (0, 0);
         for (key, value) in client.run(&command(name, &files))? {
@@ -148,7 +141,7 @@ pub fn edit_liked(ctx: &mut Ctx, edit: Liked, entries: Vec<Entry>) {
             }
         }
         Ok(match (added, removed) {
-            (0, 0) if edit == Liked::Remove => "Not in Liked Songs".into(),
+            (0, 0) if edit == CollectionEdit::Remove => "Not in Liked Songs".into(),
             (0, 0) => "Already in Liked Songs".into(),
             (added, 0) => format!("Added {} to Liked Songs", count(added, "song")),
             (0, removed) => format!("Removed {} from Liked Songs", count(removed, "song")),
@@ -168,7 +161,7 @@ pub fn unlike(ctx: &mut Ctx, songs: Vec<Entry>) {
         count(songs.len(), "song")
     );
     let confirm = Confirm::ask(&question, "Remove", |ctx| {
-        edit_liked(ctx, Liked::Remove, songs)
+        edit_liked(ctx, CollectionEdit::Remove, songs)
     });
     ctx.open(confirm.size(60, 6));
 }
@@ -307,7 +300,7 @@ impl Library {
         let mut items = Vec::new();
         if !state.like.is_empty() {
             items.push(Item::new("Add to Liked Songs", |ctx| {
-                edit_liked(ctx, Liked::Add, state.like);
+                edit_liked(ctx, CollectionEdit::Add, state.like);
             }));
         }
         if !state.unlike.is_empty() {

@@ -44,6 +44,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::UiSettings;
 use crate::daemon::options::Mode;
+use crate::spotify::CollectionEdit;
 use client::{Client, Entry, Pending, Song, State, Status, Worker, command};
 use input::{TextInput, Typed};
 use keys::{Action, Keys, Scope};
@@ -441,7 +442,7 @@ impl App {
             Action::LikeCurrentSong => match ctx.song() {
                 Some((_, song)) => {
                     let song = vec![Entry::Song(song.clone())];
-                    actions::edit_liked(ctx, actions::Liked::Add, song);
+                    actions::edit_liked(ctx, CollectionEdit::Add, song);
                 }
                 None => ctx.info("No song is currently playing"),
             },

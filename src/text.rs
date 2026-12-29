@@ -45,18 +45,10 @@ pub fn form_decoded(part: &str) -> Option<String> {
     if part.is_empty() {
         return None;
     }
-    let decoded = part
-        .split('&')
-        .map(|chunk| {
-            let query = format!("={chunk}");
-            url::form_urlencoded::parse(query.as_bytes())
-                .next()
-                .map(|(_, value)| value.into_owned())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-    Some(decoded)
+    // Older paths contain the "&" of a name as it is.
+    let query = format!("={}", part.replace('&', "%26"));
+    let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+    pairs.next().map(|(_, value)| value.into_owned())
 }
 pub fn form_encoded(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes()).collect()

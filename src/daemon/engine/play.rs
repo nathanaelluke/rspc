@@ -2,7 +2,7 @@
 //! `audio_event`, the caller holds `control`.
 use super::{
     Engine, PlayTarget, START_TIMEOUT,
-    player::{Phase, Source},
+    player::{LeftSong, Phase, Source},
 };
 use crate::{
     audio::AudioEngine,
@@ -63,9 +63,7 @@ impl Engine {
         } else {
             self.start_audio(source, uri, position, crossfade).await
         };
-        if let Some(song) = left {
-            self.gx.listened(&song.track, song.position, song.skipped);
-        }
+        self.heard(left);
         if let Err(error) = started {
             self.fail(format!("{error:#}")).await;
             return Err(error);
@@ -111,6 +109,12 @@ impl Engine {
         }
     }
 
+    fn heard(&self, song: Option<LeftSong>) {
+        if let Some(song) = song {
+            self.gx.listened(&song.track, song.position, song.skipped);
+        }
+    }
+
     pub(super) async fn stop_playing(&self) {
         let left = {
             let mut player = self.player.lock().await;
@@ -120,9 +124,7 @@ impl Engine {
             player.pending_ids.clear();
             left
         };
-        if let Some(song) = left {
-            self.gx.listened(&song.track, song.position, song.skipped);
-        }
+        self.heard(left);
         self.audio.stop().await;
         self.changed([Subsystem::Player]);
     }
