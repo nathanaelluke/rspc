@@ -14,8 +14,6 @@ fn plays(h: &Harness, second: f64) -> Result<()> {
 #[test]
 fn local_songs_need_no_spotify_login() -> Result<()> {
     let h = Harness::mixed()?;
-    let found = h.raw("search \"(any contains 'long')\"")?;
-    assert!(found.contains("mpd:long.wav") && !found.contains("short"));
     h.raw("playid 4")?;
     plays(&h, 0.0)?;
     assert!(h.tui("")?.contains("long.wav"));
@@ -25,6 +23,8 @@ fn local_songs_need_no_spotify_login() -> Result<()> {
     h.raw("play")?;
     plays(&h, 0.0)?;
     assert!(h.status()?["elapsed"].as_f64() < Some(5.0));
+    let found = h.raw("search \"(any contains 'long')\"")?;
+    assert!(found.contains("mpd:long.wav") && !found.contains("short"));
     Ok(())
 }
 
