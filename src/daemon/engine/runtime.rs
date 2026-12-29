@@ -220,6 +220,9 @@ impl Engine {
                 }
                 if changes.player {
                     let player_settings = self.catalog.settings.lock().player.clone();
+                    self.catalog
+                        .account
+                        .set_audio_cache_mb(player_settings.cache_size_mb);
                     let audio = self.audio.lock().clone();
                     if let Some(audio) = audio {
                         let playing = self.playback().await.playing;
@@ -378,7 +381,7 @@ impl Engine {
         if let Some(audio) = audio {
             audio.reset_spotify().await;
         }
-        crate::spotify::connection::reset().await;
+        self.catalog.account.reset_session().await;
         let next_dir = crate::daemon::catalog::directory();
         self.catalog.reload_auth(Some(next_dir)).await;
         self.gx.reload();
@@ -396,7 +399,7 @@ impl Engine {
     pub async fn diagnostics(&self) -> String {
         let mut fields = Fields::default();
         fields.add("engine", "rspc");
-        fields.add("catalog_auth", crate::spotify::connection::description());
+        fields.add("catalog_auth", self.catalog.account.auth_description());
         {
             let p = self.player.lock().await;
             let source = match p.backend() {

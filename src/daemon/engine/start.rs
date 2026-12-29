@@ -114,7 +114,7 @@ impl Engine {
                         .play_spotify_soloist(&settings, uri, req, position_ms)
                         .await
                 } else {
-                    let session = crate::spotify::connection::playback_session().await?;
+                    let session = self.catalog.account.playback_session().await?;
                     audio
                         .play_spotify_librespot(
                             session,

@@ -20,7 +20,7 @@ pub(super) const DAY: u64 = 24 * 60 * 60;
 /// A catalog that is signed out, with an empty cache.
 pub(super) fn offline() -> (tempfile::TempDir, Arc<Catalog>) {
     let dir = tempfile::tempdir().unwrap();
-    let account = Account::spotify(None);
+    let account = Account::spotify_offline(None);
     let catalog = Catalog::new(account, Some(dir.path().join("cache/account")));
     (dir, Arc::new(catalog))
 }

@@ -1,7 +1,7 @@
 //! Requests for GX: song and artist metadata, and recommendations. Each is one
 //! round trip, except for `banned`.
 use super::super::{
-    connection,
+    client::Client,
     protocol::discovery::{RelatedArtists, Reputation, TrackDescriptors},
     request,
 };
@@ -13,7 +13,7 @@ use crate::model::TrackInfo;
 use librespot_metadata::{Album, Artist, Track};
 use librespot_protocol::extension_kind::ExtensionKind;
 use protobuf::Message;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// The most songs or artists for one request.
 pub const BATCH: usize = 100;
@@ -44,14 +44,14 @@ pub struct Neighbors {
 
 /// One reply per URI and requested kind.
 async fn extensions(
+    client: &Client,
     uris: &[String],
     kinds: &[ExtensionKind],
 ) -> anyhow::Result<Vec<(ExtensionKind, String, Vec<u8>)>> {
     if uris.is_empty() || kinds.is_empty() {
         return Ok(Vec::new());
     }
-    let client = connection::current().await?;
-    let reply = entities::request(&client, uris, kinds).await?;
+    let reply = entities::request(client, uris, kinds).await?;
     Ok(reply
         .extended_metadata
         .into_iter()
@@ -70,11 +70,11 @@ fn count(value: i64) -> Option<u64> {
 }
 
 /// Songs that no longer exist are missing from the result.
-pub async fn facts(uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
+pub async fn facts(client: Arc<Client>, uris: &[String]) -> anyhow::Result<HashMap<String, Facts>> {
     let mut songs = HashMap::new();
     let mut tags = HashMap::new();
     let mut plays = HashMap::new();
-    for (kind, uri, data) in extensions(uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
+    for (kind, uri, data) in extensions(&client, uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
         match kind {
             TRACK => {
                 if let Some(track) = parse_entity::<Track>(&uri, &data) {
@@ -120,9 +120,12 @@ fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
     found
 }
 
-pub async fn neighbors(artists: &[String]) -> anyhow::Result<HashMap<String, Neighbors>> {
+pub async fn neighbors(
+    client: Arc<Client>,
+    artists: &[String],
+) -> anyhow::Result<HashMap<String, Neighbors>> {
     let mut found: HashMap<String, Neighbors> = HashMap::new();
-    for (kind, uri, data) in extensions(artists, &[ARTIST, RELATED]).await? {
+    for (kind, uri, data) in extensions(&client, artists, &[ARTIST, RELATED]).await? {
         match kind {
             ARTIST => {
                 if let Some(artist) = parse_entity::<Artist>(&uri, &data) {
@@ -158,9 +161,12 @@ pub struct Audience {
     pub related: Vec<String>,
 }
 
-pub async fn audiences(artists: &[String]) -> anyhow::Result<HashMap<String, Audience>> {
+pub async fn audiences(
+    client: Arc<Client>,
+    artists: &[String],
+) -> anyhow::Result<HashMap<String, Audience>> {
     let mut found: HashMap<String, Audience> = HashMap::new();
-    for (kind, uri, data) in extensions(artists, &[RELATED, REPUTATION]).await? {
+    for (kind, uri, data) in extensions(&client, artists, &[RELATED, REPUTATION]).await? {
         match kind {
             RELATED => {
                 let list = related(&data);
@@ -194,8 +200,11 @@ fn monthly_listeners(data: &[u8]) -> Option<u64> {
 }
 
 /// The songs on each album.
-pub async fn album_songs(albums: &[String]) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    Ok(extensions(albums, &[ALBUM])
+pub async fn album_songs(
+    client: Arc<Client>,
+    albums: &[String],
+) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    Ok(extensions(&client, albums, &[ALBUM])
         .await?
         .into_iter()
         .filter_map(|(_, uri, data)| {
@@ -208,7 +217,7 @@ pub async fn album_songs(albums: &[String]) -> anyhow::Result<HashMap<String, Ve
 
 /// Recommended songs for this group, best first. Also works for little-known
 /// songs.
-pub async fn more_like(songs: &[String]) -> anyhow::Result<Vec<String>> {
+pub async fn more_like(client: Arc<Client>, songs: &[String]) -> anyhow::Result<Vec<String>> {
     let ids: Vec<_> = songs
         .iter()
         .filter_map(|uri| uri.strip_prefix("spotify:track:"))
@@ -216,7 +225,6 @@ pub async fn more_like(songs: &[String]) -> anyhow::Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let client = connection::current().await?;
     let reply = request::read(|| client.more_like(&ids, BATCH)).await?;
     Ok(reply["recommendedTracks"]
         .as_array()
@@ -227,16 +235,10 @@ pub async fn more_like(songs: &[String]) -> anyhow::Result<Vec<String>> {
 }
 
 /// Songs and artists that the user hid on Spotify.
-pub async fn banned() -> anyhow::Result<Vec<String>> {
-    let client = connection::current().await?;
+pub async fn banned(client: Arc<Client>) -> anyhow::Result<Vec<String>> {
     let (songs, artists) = tokio::try_join!(
         collection::members(&client, "ban"),
         collection::members(&client, "artistban")
     )?;
     Ok(songs.into_iter().chain(artists).collect())
-}
-
-/// The user name of the account.
-pub async fn username() -> anyhow::Result<String> {
-    Ok(connection::current().await?.username())
 }

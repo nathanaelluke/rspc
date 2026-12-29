@@ -166,7 +166,7 @@ impl Engine {
         queue_path: PathBuf,
         tx: mpsc::UnboundedSender<AudioUpdate>,
     ) -> Result<Arc<Self>> {
-        let catalog = Catalog::new(Account::spotify(None), None);
+        let catalog = Catalog::new(Account::spotify_offline(None), None);
         Self::new(catalog, None, queue_path, tx).await
     }
 

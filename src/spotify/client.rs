@@ -543,7 +543,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a saved Spotify login and network; reads catalog only"]
     async fn live_catalog_smoke() -> anyhow::Result<()> {
-        super::super::connection::enable();
         let account = Account::spotify(None);
         let rules = PlaylistExclusions::default();
         account.read(&first_page(Playlists), &rules).await?;

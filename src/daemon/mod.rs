@@ -169,6 +169,10 @@ fn configure(engine: &Engine, explicit: Option<&Path>) {
     }
     if !engine.catalog.account.is_demo() {
         engine.catalog.local.configure(&settings.mpd, explicit);
+        engine
+            .catalog
+            .account
+            .set_audio_cache_mb(settings.player.cache_size_mb);
     }
     engine.gx.configure(settings.gx);
 }
@@ -343,7 +347,6 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let engine = if options.demo {
         Engine::demo(options.queue, tx).await?
     } else {
-        crate::spotify::connection::enable();
         let recent = crate::paths::state().join("recent.json");
         let account = Account::spotify(Some(recent));
         let catalog = Catalog::new(account, Some(catalog::directory()));

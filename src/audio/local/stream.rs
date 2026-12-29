@@ -7,7 +7,7 @@ use std::{
     io::{self, Read},
     path::Path,
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -25,8 +25,6 @@ const MAX_PLAYLIST_BYTES: usize = 64 * 1024;
 const MAX_PLAYLIST_DEPTH: usize = 2;
 const CHANNEL_CHUNKS: usize = 16;
 const MAX_LIVE_RECONNECTS: usize = 3;
-
-static ASYNC_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(build_http_client);
 
 pub(crate) fn build_http_client() -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
@@ -308,9 +306,8 @@ pub(super) fn open_url(
     url: &str,
     stop_flag: Arc<AtomicBool>,
     runtime: &tokio::runtime::Handle,
-    client: Option<&reqwest::Client>,
+    http: reqwest::Client,
 ) -> Result<(OpenedSource, AbortHandle)> {
-    let http = client.cloned().unwrap_or_else(|| ASYNC_HTTP_CLIENT.clone());
     let (response, resolved_url) = runtime.block_on(connect_stream(&http, url))?;
     let content_type = response
         .headers()
@@ -474,7 +471,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
         let url = format!("http://{addr}/live");
-        let task = tokio::task::spawn_blocking(move || open_url(&url, stop_clone, &handle, None));
+        let http = build_http_client();
+        let task = tokio::task::spawn_blocking(move || open_url(&url, stop_clone, &handle, http));
         tokio::time::sleep(Duration::from_millis(150)).await;
         let t0 = std::time::Instant::now();
         stop.store(true, Ordering::Release);

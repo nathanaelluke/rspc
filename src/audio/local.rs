@@ -46,6 +46,7 @@ impl ActiveStream {
 pub struct LocalPlayback {
     mixer: Arc<SharedMixer>,
     tx: mpsc::UnboundedSender<AudioUpdate>,
+    http: reqwest::Client,
     active: parking_lot::Mutex<Option<ActiveStream>>,
     fading: parking_lot::Mutex<Option<ActiveStream>>,
     format: Arc<parking_lot::Mutex<String>>,
@@ -56,6 +57,7 @@ impl LocalPlayback {
         Self {
             mixer,
             tx,
+            http: stream::build_http_client(),
             active: parking_lot::Mutex::new(None),
             fading: parking_lot::Mutex::new(None),
             format: Arc::new(parking_lot::Mutex::default()),
@@ -146,6 +148,7 @@ impl LocalPlayback {
         let format_slot = Arc::clone(&self.format);
         let runtime = tokio::runtime::Handle::current();
         let abort_slot = Arc::clone(&network_abort);
+        let http = self.http.clone();
 
         *self.active.lock() = Some(ActiveStream {
             stop_flag: Arc::clone(&stop_flag),
@@ -160,7 +163,7 @@ impl LocalPlayback {
                 let opened = match initial {
                     DecodeInput::Opened(opened) => opened,
                     DecodeInput::Url(url) => {
-                        match stream::open_url(&url, Arc::clone(&stop_flag), &runtime, None) {
+                        match stream::open_url(&url, Arc::clone(&stop_flag), &runtime, http) {
                             Ok((opened, abort)) => {
                                 if stop_flag.load(Ordering::Acquire) {
                                     abort.abort();

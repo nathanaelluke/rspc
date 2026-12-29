@@ -20,6 +20,7 @@ pub(crate) use catalog::{
     collection::{CollectionEdit, CollectionKind, NOT_LIKABLE},
     discovery as discover,
 };
+pub(crate) use client::Client;
 pub(crate) use request::ApiError;
 use std::sync::OnceLock;
 

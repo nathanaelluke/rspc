@@ -36,11 +36,15 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
         return Ok(false);
     }
     let facts = songs.chunks(discover::BATCH).map(|chunk| async move {
-        let result = catalog.discover(discover::facts(chunk)).await;
+        let result = catalog
+            .discover(|client| discover::facts(client, chunk))
+            .await;
         (chunk, result)
     });
     let audiences = artists.chunks(discover::BATCH).map(|chunk| async move {
-        let result = catalog.discover(discover::audiences(chunk)).await;
+        let result = catalog
+            .discover(|client| discover::audiences(client, chunk))
+            .await;
         (chunk, result)
     });
     let (facts, audiences) = tokio::join!(

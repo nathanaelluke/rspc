@@ -158,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn artwork_loads_from_disk_offline() {
         let dir = tempfile::tempdir().unwrap();
-        let account = crate::spotify::Account::spotify(None);
+        let account = crate::spotify::Account::spotify_offline(None);
         let catalog = Arc::new(Catalog::new(account, Some(dir.path().into())));
         let uri = "https://unreachable.invalid/cover";
         let file = catalog.artwork_file(uri).unwrap();

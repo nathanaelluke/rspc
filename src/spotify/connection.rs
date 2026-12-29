@@ -1,11 +1,11 @@
-//! Spotify session manager for both catalog queries and in-process playback.
+//! Owned Spotify session manager for catalog queries and in-process playback.
 use super::{client::Client, login};
 use anyhow::{Context, Result};
 use librespot_core::{authentication::Credentials, config::SessionConfig, session::Session};
 use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -87,11 +87,6 @@ impl Manager {
     }
 }
 
-fn manager() -> &'static Mutex<Manager> {
-    static VALUE: OnceLock<Mutex<Manager>> = OnceLock::new();
-    VALUE.get_or_init(|| Mutex::new(Manager::default()))
-}
-
 enum OpenError {
     NotPremium,
     Other(anyhow::Error),
@@ -102,53 +97,100 @@ impl From<anyhow::Error> for OpenError {
     }
 }
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-/// Allow this process to use the saved Spotify login (daemon only).
-pub fn enable() {
-    ENABLED.store(true, Ordering::Relaxed);
+/// Owned, isolated Spotify session lifecycle controller (no process-global state).
+pub struct SpotifySession {
+    enabled: bool,
+    manager: Mutex<Manager>,
+    audio_cache_mb: AtomicU32,
 }
 
-pub async fn current() -> Result<Arc<Client>, Unavailable> {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return Err(Unavailable::NoLogin);
+impl Default for SpotifySession {
+    fn default() -> Self {
+        Self::new()
     }
-    let mut state = manager().lock().await;
-    if let Some(client) = state.ready() {
-        return Ok(client);
-    }
-    if let Some(reason) = state.blocked(Instant::now()) {
-        return Err(reason);
-    }
-    state.publish(open_cached(login::cache(), open_catalog).await)
 }
 
-/// Authenticated `librespot` session shared with the in-process audio player.
-pub(crate) async fn playback_session() -> Result<Session> {
-    let client = current().await.map_err(anyhow::Error::from)?;
-    client
-        .catalog_session()
-        .context("Spotify session unavailable")
+impl SpotifySession {
+    pub fn new() -> Self {
+        Self {
+            enabled: true,
+            manager: Mutex::new(Manager::default()),
+            audio_cache_mb: AtomicU32::new(256),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn offline() -> Self {
+        Self {
+            enabled: false,
+            manager: Mutex::new(Manager::default()),
+            audio_cache_mb: AtomicU32::new(256),
+        }
+    }
+
+    pub fn set_audio_cache_mb(&self, mb: u32) {
+        self.audio_cache_mb.store(mb, Ordering::Relaxed);
+    }
+
+    pub async fn current(&self) -> Result<Arc<Client>, Unavailable> {
+        if !self.enabled {
+            return Err(Unavailable::NoLogin);
+        }
+        let mut state = self.manager.lock().await;
+        if let Some(client) = state.ready() {
+            return Ok(client);
+        }
+        if let Some(reason) = state.blocked(Instant::now()) {
+            return Err(reason);
+        }
+        let cache_mb = self.audio_cache_mb.load(Ordering::Relaxed);
+        state.publish(
+            open_cached(login::cache_with_audio_limit(Some(cache_mb)), |c, p| {
+                open_catalog(c, p, Some(cache_mb))
+            })
+            .await,
+        )
+    }
+
+    /// Authenticated `librespot` session shared with the in-process audio player.
+    pub(crate) async fn playback_session(&self) -> Result<Session> {
+        let client = self.current().await.map_err(anyhow::Error::from)?;
+        client
+            .catalog_session()
+            .context("Spotify session unavailable")
+    }
+
+    /// Drop the cached Spotify session and backoff state (called on live login/logout).
+    pub async fn reset(&self) {
+        let mut state = self.manager.lock().await;
+        if let Some(client) = state.client.take() {
+            client.shutdown();
+        }
+        state.refusal = None;
+    }
+
+    pub(crate) fn description(&self) -> &'static str {
+        match self.manager.try_lock() {
+            Err(_) => "connecting",
+            Ok(state) => match state.ready() {
+                None => "not_connected",
+                Some(_) => "signed_in",
+            },
+        }
+    }
 }
 
+/// Verify credentials against Spotify Premium and persist them to disk,
+/// shutting down the temporary CLI session immediately afterward.
 pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
-    let mut state = manager().lock().await;
-    let ok = state
-        .publish(open_catalog(credentials, true).await.map(Some))
+    let mut manager = Manager::default();
+    let ok = manager
+        .publish(open_catalog(credentials, true, None).await.map(Some))
         .map(|_| ());
-    // Shut down and drop the temporary CLI session so it does not linger.
-    if let Some(client) = state.client.take() {
+    if let Some(client) = manager.client.take() {
         client.shutdown();
     }
     ok
-}
-
-/// Drop the cached Spotify session and backoff state (called on live login/logout).
-pub async fn reset() {
-    let mut state = manager().lock().await;
-    if let Some(client) = state.client.take() {
-        client.shutdown();
-    }
-    state.refusal = None;
 }
 
 async fn open_cached(
@@ -162,17 +204,27 @@ async fn open_cached(
     connect(credentials, false).await.map(Some)
 }
 
-async fn open_catalog(credentials: Credentials, persist: bool) -> Result<Client, OpenError> {
-    Ok(Client::new(open_session(credentials, persist).await?))
+async fn open_catalog(
+    credentials: Credentials,
+    persist: bool,
+    audio_cache_mb: Option<u32>,
+) -> Result<Client, OpenError> {
+    Ok(Client::new(
+        open_session(credentials, persist, audio_cache_mb).await?,
+    ))
 }
 
-async fn open_session(credentials: Credentials, persist: bool) -> Result<Session, OpenError> {
+async fn open_session(
+    credentials: Credentials,
+    persist: bool,
+    audio_cache_mb: Option<u32>,
+) -> Result<Session, OpenError> {
     let native = Session::new(
         SessionConfig {
             proxy: login::proxy(),
             ..Default::default()
         },
-        Some(login::cache()?),
+        Some(login::cache_with_audio_limit(audio_cache_mb)?),
     );
     native
         .spclient()
@@ -204,16 +256,6 @@ async fn open_session(credentials: Credentials, persist: bool) -> Result<Session
             native.shutdown();
             Err(OpenError::Other(error))
         }
-    }
-}
-
-pub(crate) fn description() -> &'static str {
-    match manager().try_lock() {
-        Err(_) => "connecting",
-        Ok(state) => match state.ready() {
-            None => "not_connected",
-            Some(_) => "signed_in",
-        },
     }
 }
 

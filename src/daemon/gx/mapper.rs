@@ -338,7 +338,7 @@ impl<'a> Mapper<'a> {
         if let Err(error) = explore::load_metadata(self.catalog, &mut store, uris).await {
             log::warn!("GX: some songs are missing details: {error:#}");
         }
-        match Box::pin(self.catalog.discover(discover::banned())).await {
+        match Box::pin(self.catalog.discover(discover::banned)).await {
             Ok(banned) => store.banned = banned.into_iter().collect(),
             Err(error) => log::debug!("GX: keeping the last list of hidden songs: {error:#}"),
         }

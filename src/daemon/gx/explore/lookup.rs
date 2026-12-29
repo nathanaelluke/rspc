@@ -296,7 +296,9 @@ fn artists_of(album: &Album) -> Vec<String> {
 async fn similar_songs(catalog: &Catalog, artists: &[String], origin: &Origin) -> Result<Found> {
     let mut finds = Found::default();
     if !artists.is_empty() {
-        let found = catalog.discover(discover::neighbors(artists)).await?;
+        let found = catalog
+            .discover(|client| discover::neighbors(client, artists))
+            .await?;
         let others = found.into_values().map(|artist| (artist, origin.clone()));
         songs_by(catalog, others.collect(), 6, 2, &mut finds).await;
     }
@@ -315,7 +317,7 @@ async fn add_artist(
     meaning: &mut Meaning,
 ) -> Result<bool> {
     let (artists, met) = tokio::join!(
-        catalog.discover(discover::neighbors(std::slice::from_ref(&uri))),
+        catalog.discover(|client| discover::neighbors(client, std::slice::from_ref(&uri))),
         load_artists(catalog, store, [uri.clone()]),
     );
     met?;
@@ -348,7 +350,9 @@ async fn add_artist(
         if best.is_empty() {
             return Ok(Vec::new());
         }
-        catalog.discover(discover::more_like(&best)).await
+        catalog
+            .discover(|client| discover::more_like(client, &best))
+            .await
     };
     let ((), others, alike) = tokio::join!(own, others, alike);
     meaning.core = finds.songs.keys().cloned().collect();
@@ -472,8 +476,10 @@ async fn title_called(
     else {
         return Ok(None);
     };
-    let albums = discover::album_songs(std::slice::from_ref(&album.uri));
-    let songs = catalog.discover(albums).await?.remove(&album.uri);
+    let songs = catalog
+        .discover(|client| discover::album_songs(client, std::slice::from_ref(&album.uri)))
+        .await?
+        .remove(&album.uri);
     let songs = songs.unwrap_or_default();
     if kind && !album.certain && !songs.iter().any(listed) {
         return Ok(None);
@@ -511,7 +517,7 @@ async fn add_title(
     let related = artist.and_then(|uri| store.related.get(&uri).cloned());
     let related = related.unwrap_or_default();
     let (alike, others) = tokio::join!(
-        catalog.discover(discover::more_like(&best)),
+        catalog.discover(|client| discover::more_like(client, &best)),
         similar_songs(catalog, &related, &origin),
     );
     let others = meaning.finds.optional(others);

@@ -87,7 +87,11 @@ async fn load_song_facts(
         .map(<[String]>::to_vec)
         .collect();
     let mut replies = stream::iter(chunks)
-        .map(|chunk| async move { catalog.discover(discover::facts(&chunk)).await })
+        .map(|chunk| async move {
+            catalog
+                .discover(|client| discover::facts(client, &chunk))
+                .await
+        })
         .buffer_unordered(MAX_REQUESTS);
     let mut problem = None;
     while let Some(facts) = replies.next().await {
@@ -148,7 +152,9 @@ async fn load_artist_cache(
         .collect();
     let mut replies = stream::iter(chunks)
         .map(|chunk| async move {
-            let audiences = catalog.discover(discover::audiences(&chunk)).await;
+            let audiences = catalog
+                .discover(|client| discover::audiences(client, &chunk))
+                .await;
             (chunk, audiences)
         })
         .buffer_unordered(MAX_REQUESTS);
@@ -210,7 +216,9 @@ async fn recommend(
 ) -> Vec<Recommendations> {
     let mut replies = stream::iter(questions)
         .map(|question| async move {
-            let songs = catalog.discover(discover::more_like(&question.songs)).await;
+            let songs = catalog
+                .discover(|client| discover::more_like(client, &question.songs))
+                .await;
             (question, songs)
         })
         .buffer_unordered(MAX_REQUESTS);
@@ -431,7 +439,11 @@ async fn songs_by(
     }
     for chunk in wanted.chunks(discover::BATCH) {
         let albums: Vec<_> = chunk.iter().map(|(album, _)| album.clone()).collect();
-        let mut songs = finds.optional(catalog.discover(discover::album_songs(&albums)).await);
+        let mut songs = finds.optional(
+            catalog
+                .discover(|client| discover::album_songs(client, &albums))
+                .await,
+        );
         for (album, origin) in chunk {
             finds.add(sample(songs.remove(album).unwrap_or_default(), 3), origin);
         }
@@ -474,7 +486,9 @@ async fn search_artists(
     if favorites.is_empty() {
         return Ok(());
     }
-    let artists = catalog.discover(discover::neighbors(&favorites)).await?;
+    let artists = catalog
+        .discover(|client| discover::neighbors(client, &favorites))
+        .await?;
     // The known artist that led to each related artist.
     let mut trail: HashMap<String, String> = HashMap::new();
     for artist in artists.values() {
@@ -493,7 +507,9 @@ async fn search_artists(
         // The second step fills the sizes that the first one rarely reaches.
         let chosen = choose_artists(strangers, artists_cache, filter, count, steps > 1);
         for chunk in chosen.chunks(discover::BATCH) {
-            let found = catalog.discover(discover::neighbors(chunk)).await?;
+            let found = catalog
+                .discover(|client| discover::neighbors(client, chunk))
+                .await?;
             let others = found
                 .into_iter()
                 .filter_map(|(uri, artist)| {

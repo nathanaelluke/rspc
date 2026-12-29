@@ -143,7 +143,7 @@ impl Catalog {
         let (albums, playlists, played) = tokio::join!(albums, self.all(Playlists), self.played());
         library.played = played;
         library.add_saved_albums(unwrap_or_log("saved albums", albums));
-        let user = crate::spotify::discover::username().await.map(Some);
+        let user = self.account.username().await.map(Some);
         let user = unwrap_or_log("user name", user);
         use futures::StreamExt as _;
         let playlists: Vec<_> = futures::stream::iter(unwrap_or_log("playlists", playlists))
@@ -177,8 +177,19 @@ impl Catalog {
     }
 
     /// Make a request for GX when the interface has none waiting.
-    pub async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        self.pace.discover(request).await
+    pub async fn discover<T, F>(
+        &self,
+        request: impl FnOnce(Arc<crate::spotify::Client>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.pace
+            .discover(async {
+                let client = self.account.client().await?;
+                request(client).await
+            })
+            .await
     }
 }
 
