@@ -15,10 +15,7 @@ use librespot_core::{
 };
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -52,11 +49,7 @@ pub fn is_signed_out(error: &anyhow::Error) -> bool {
 
 /// Connect with this login, and keep it if `save` is set. A login that cannot
 /// play anything is forgotten.
-pub async fn connect(
-    credentials: Credentials,
-    save: bool,
-    audio_cache_mb: u32,
-) -> Result<Session, Unavailable> {
+pub async fn connect(credentials: Credentials, save: bool) -> Result<Session, Unavailable> {
     let offline = |error: anyhow::Error| {
         log::warn!("Spotify connection: {error:#}");
         Unavailable::Offline
@@ -65,7 +58,7 @@ pub async fn connect(
         proxy: login::proxy(),
         ..Default::default()
     };
-    let session = Session::new(config, Some(login::cache(audio_cache_mb).map_err(offline)?));
+    let session = Session::new(config, Some(login::cache().map_err(offline)?));
     session
         .spclient()
         .set_strategy(RequestStrategy::TryTimes(1));
@@ -107,7 +100,6 @@ pub struct Account {
     demo: Option<Demo>,
     recent: Recent,
     connection: Mutex<Connection>,
-    audio_cache_mb: AtomicU32,
 }
 
 impl Account {
@@ -117,7 +109,6 @@ impl Account {
             demo: None,
             recent: Recent::new(recent),
             connection: Default::default(),
-            audio_cache_mb: AtomicU32::new(256),
         }
     }
     pub fn demo() -> Self {
@@ -148,10 +139,9 @@ impl Account {
         }
         *connection = Connection::default();
         let credentials = login::credentials().ok_or(Unavailable::NoLogin)?;
-        let cache = self.audio_cache_mb.load(Ordering::Relaxed);
         // This does not save the login again, because the user may have signed out
         // in the meantime.
-        match connect(credentials, false, cache).await {
+        match connect(credentials, false).await {
             Ok(session) => {
                 let client = Arc::new(Client::new(session));
                 connection.client = Some(Arc::clone(&client));
@@ -178,9 +168,6 @@ impl Account {
                 _ => "not_connected",
             },
         }
-    }
-    pub fn set_audio_cache_mb(&self, mb: u32) {
-        self.audio_cache_mb.store(mb, Ordering::Relaxed);
     }
 
     /// The JSON of the reply.

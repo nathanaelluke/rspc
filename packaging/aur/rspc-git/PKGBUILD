@@ -8,7 +8,8 @@ url='https://github.com/nathanaelluke/rspc'
 license=('MIT' 'BSD-3-Clause')
 depends=('alsa-lib' 'openssl' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'pkgconf' 'git')
-optdepends=('mpd: local files and internet radio')
+optdepends=('spotify-soloist-bin: play Spotify songs'
+            'mpd: local files and internet radio')
 provides=('rspc')
 conflicts=('rspc')
 source=('rspc::git+https://github.com/nathanaelluke/rspc.git#branch=main')

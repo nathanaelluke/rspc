@@ -14,18 +14,17 @@ const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 fn folder() -> PathBuf {
     crate::paths::cache().join("streaming_cache")
 }
-/// Where librespot keeps its login, and songs up to this size.
-pub fn cache(audio_mb: u32) -> Result<Cache> {
+/// Where librespot keeps its login.
+pub fn cache() -> Result<Cache> {
     let folder = folder();
     crate::paths::create_folder(&folder)?;
-    let audio = folder.join("audio");
-    let limit = u64::from(audio_mb) * 1024 * 1024;
-    let audio = (audio_mb > 0).then_some(audio);
-    Ok(Cache::new(Some(folder), None, audio, Some(limit))?)
+    // Older versions kept songs here.
+    let _ = std::fs::remove_dir_all(folder.join("audio"));
+    Ok(Cache::new(Some(folder), None, None, None)?)
 }
 pub fn credentials() -> Option<Credentials> {
     let exists = folder().join("credentials.json").is_file();
-    exists.then(|| cache(0).ok()?.credentials()).flatten()
+    exists.then(|| cache().ok()?.credentials()).flatten()
 }
 pub fn forget() -> Result<()> {
     match std::fs::remove_file(folder().join("credentials.json")) {

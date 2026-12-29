@@ -341,9 +341,6 @@ impl Engine {
         };
         self.gx.configure(gx);
         if changes.player {
-            self.catalog
-                .account
-                .set_audio_cache_mb(player.cache_size_mb);
             let playing = self.player.lock().await.phase.is_playing();
             self.audio.configure(&player, playing).await;
         }

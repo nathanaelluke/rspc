@@ -86,6 +86,8 @@ These come before what is in the config.
 | `RSPC_MPD_ADDRESS` | Address or Unix socket of MPD |
 | `RSPC_MPD_PASSWORD` | Password for MPD |
 | `RSPC_AUDIO_BACKEND` | Set it to `null` for no sound, for example on a computer without a sound card |
+| `RSPC_SOLOIST_PATH` | Where the `soloist` program is |
+| `RSPC_SOLOIST_API_KEY` | API key for Soloist, instead of the saved one |
 | `RSPC_STREAMING_PROXY`, `https_proxy`, `http_proxy` | An `http://` proxy for the connection to Spotify |
 
 The daemon reads them when it starts, so run `rspc stop` after you change them.

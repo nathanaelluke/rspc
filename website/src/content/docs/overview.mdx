@@ -14,7 +14,7 @@ rspc is a music player for the terminal. It plays Spotify, your local files and 
 - Vim-like [keybinds](/rspc/configuration/keybinds/) and mouse support
 - Sort the songs in playlists, albums and Liked Songs. The order is remembered for each of them.
 - GX, a 3D galaxy of songs you know and songs you do not, which can add similar songs to the queue
-- [Crossfade](/rspc/configuration/spotify/#crossfade) between local files and Spotify tracks played through `Librespot`
+- [Crossfade](/rspc/configuration/spotify/#crossfade) between local files
 - Command line interface for scripts and window manager keybinds
 
 ## Interface
@@ -27,13 +27,13 @@ Playback runs in a background daemon (`rspc daemon`) separate from the terminal 
 
 The daemon speaks a part of the MPD protocol over a Unix socket, so simple MPD clients can control it too. The socket is `$XDG_RUNTIME_DIR/rspc/mpd.sock`, or `~/.local/state/rspc/run/rspc/mpd.sock` where that variable is not set, like on macOS.
 
-## How playback, librespot, and MPD fit together
+## How Soloist, librespot and MPD fit together
 
 Spotify library browsing, playlists, search and GX use [librespot](https://github.com/librespot-org/librespot). You need Spotify Premium and sign in through your browser. Spotify's internal client API is undocumented, so upstream changes can occasionally affect Spotify features until rspc is updated. Local music is unaffected.
 
-For Spotify playback, rspc uses Soloist by default when it is installed and configured. Otherwise it uses the built-in librespot player. Some newer Spotify accounts require [Soloist setup](/rspc/spotify-setup/#optional-soloist-backend-newer-spotify-accounts), including a separate executable and a Soloist API key.
+Spotify songs play through [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own player for the background. It is a separate program that needs an API key, see [Spotify setup](/rspc/spotify-setup/#soloist).
 
-rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams using Symphonia. They share a mixer with librespot. Soloist uses its own output. If either track uses Soloist, the current track finishes before the next one starts, without crossfade.
+rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams using Symphonia. Soloist uses its own output, so a Spotify song always finishes before the next one starts, without crossfade.
 
 [MPD](https://www.musicpd.org/) `0.24` or newer is optional and used read-only to index your local music directory and manage `Local Playlists/`. rspc never modifies your MPD playback queue or leases MPD audio outputs.
 

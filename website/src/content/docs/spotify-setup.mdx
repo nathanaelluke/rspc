@@ -5,7 +5,7 @@ description: How to sign in to Spotify Premium in rspc
 
 import { Steps, Aside } from "@astrojs/starlight/components";
 
-To play music from Spotify you need Spotify Premium. Your login credentials are stored only on your computer.
+To play music from Spotify you need Spotify Premium and [Soloist](#soloist). Your login credentials are stored only on your computer.
 
 You do not need a Spotify account for [local music](/rspc/guides/local-music/) or to [try the demo](/rspc/try-without-an-account/).
 
@@ -20,11 +20,19 @@ You do not need a Spotify account for [local music](/rspc/guides/local-music/) o
 
 The interface opens once you have approved it.
 
-## Optional Soloist backend (newer Spotify accounts)
+## Soloist
 
-Some newer Spotify accounts can browse the catalog but cannot play tracks through the built-in librespot player. If playback reports unavailable tracks, install `spotify-soloist` (Homebrew) or `spotify-soloist-bin` (AUR). Run `rspc login` again in a terminal, enter your Soloist API key when prompted and follow the pairing instructions.
+Spotify songs play through [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own player for the background. Without it you can still browse your Spotify library and use GX, but Spotify songs do not play. Local files and streams do not need it.
 
-Once configured, Soloist handles Spotify playback by default. Local files and streams still play through rspc's mixer.
+<Steps>
+
+1. Install `spotify-soloist` (Homebrew) or `spotify-soloist-bin` (AUR). If `soloist` is not on your `PATH`, set `RSPC_SOLOIST_PATH` to it.
+2. Run `rspc login` in a terminal and paste your Soloist API key when it asks for one.
+3. Open Spotify on your phone or computer and select `rspc` as the device.
+
+</Steps>
+
+`rspc doctor` tells you whether Soloist is ready.
 
 ## Managing your login
 

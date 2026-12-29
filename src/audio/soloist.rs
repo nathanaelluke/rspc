@@ -29,6 +29,10 @@ const VOLUME_DEFENSE: Duration = Duration::from_secs(3);
 
 /// Locate an installed `soloist` executable if present on this system.
 pub fn binary() -> Option<PathBuf> {
+    // Tests must never use the login of whoever runs them.
+    if cfg!(test) {
+        return None;
+    }
     if let Some(explicit) = std::env::var_os("RSPC_SOLOIST_PATH") {
         let path = PathBuf::from(explicit);
         return is_executable(&path).then_some(path);
@@ -103,13 +107,10 @@ pub fn forget_session() -> Result<()> {
     Ok(())
 }
 
-/// Whether Soloist is installed and has either an API key or saved session.
-pub fn is_ready() -> bool {
-    binary().is_some() && (api_key().is_some() || has_credentials())
-}
+pub const NOT_INSTALLED: &str = "Spotify songs need Soloist. Install spotify-soloist (Homebrew) or \
+                             spotify-soloist-bin (AUR), and then run `rspc login`";
 
-const NOT_INSTALLED: &str = "Soloist is not installed. Install spotify-soloist (Homebrew) or \
-                             spotify-soloist-bin (AUR), or set RSPC_SOLOIST_PATH";
+const NOT_PAIRED: &str = "Soloist is not paired with Spotify; run `rspc login` to pair it";
 
 /// A command that uses our Soloist account.
 async fn soloist() -> Result<Command> {
@@ -170,6 +171,7 @@ pub struct SoloistPlayer {
 impl SoloistPlayer {
     pub async fn start(settings: &PlayerSettings, volume: u8, updates: Updates) -> Result<Self> {
         let mut command = soloist().await?;
+        ensure!(api_key().is_some() || has_credentials(), NOT_PAIRED);
         let log_path = crate::paths::state().join("soloist.log");
         let log = crate::paths::open_log(&log_path)?;
         command
@@ -239,10 +241,7 @@ impl SoloistPlayer {
     }
 
     async fn send(&self, command: &str, fields: Value) -> Result<()> {
-        ensure!(
-            self.is_logged_in(),
-            "Soloist is not paired with Spotify; run `rspc login` to pair it"
-        );
+        ensure!(self.is_logged_in(), NOT_PAIRED);
         let (done, reply) = oneshot::channel();
         let request = (ws::command(command, fields), done);
         timeout(COMMAND_TIMEOUT, async {

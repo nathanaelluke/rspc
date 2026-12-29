@@ -46,8 +46,7 @@ fn spotify(state: &str) -> String {
         Some("soloist_ready") => ", Soloist ready",
         Some("soloist_unpaired") => ", Soloist not paired (run rspc login)",
         Some("soloist_stopped") => ", Soloist stopped",
-        Some("librespot") => ", playback via librespot",
-        Some("librespot_ready") => ", librespot ready",
+        Some("soloist_missing") => ", Soloist not installed (needed to play Spotify)",
         _ => "",
     };
     format!("{status}{playback}")

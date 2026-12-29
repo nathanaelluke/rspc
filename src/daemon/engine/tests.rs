@@ -581,16 +581,11 @@ async fn only_an_error_of_the_current_song_stops_it() {
 }
 
 #[tokio::test]
-async fn crossfade_checks_the_actual_next_track_and_backend() {
-    use crate::config::SpotifyBackend;
+async fn only_local_songs_fade_into_each_other() {
     let (_dir, engine) = real_engine(["mpd:local.flac", "spotify:track:next"]).await;
     engine.assume(Phase::Playing, Backend::Mpd, 1).await;
     engine.player.lock().await.set_position(118_500);
-    engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
     assert!(!engine.should_crossfade(2).await);
-    engine.catalog.settings.lock().player.backend = SpotifyBackend::Librespot;
-    assert!(engine.should_crossfade(2).await);
-    engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
     {
         let mut p = engine.player.lock().await;
         p.single = Mode::On;
@@ -648,11 +643,7 @@ async fn resume_before_startup_confirmation_restarts_timeout() {
 #[tokio::test]
 async fn a_player_that_refuses_a_change_keeps_its_state() {
     let (_dir, engine) = real_engine(["spotify:track:one", "mpd:two.flac"]).await;
-    let settings = {
-        let settings = &mut engine.catalog.settings.lock().player;
-        settings.backend = crate::config::SpotifyBackend::Soloist;
-        settings.clone()
-    };
+    let settings = engine.catalog.settings.lock().player.clone();
     engine.audio.use_stubborn_soloist(&settings);
     engine.play(0).await.unwrap();
     engine.player.lock().await.phase = Phase::Playing;

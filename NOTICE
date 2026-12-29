@@ -5,9 +5,8 @@ and contributors, under BSD-3-Clause. Its license is in LICENSE-BSD-3-Clause.
 
 The rest of rspc is under the MIT license in LICENSE-MIT.
 
-librespot-audio, librespot-core, librespot-metadata, librespot-oauth,
-librespot-playback, and librespot-protocol 0.8.0 provide Spotify login,
-playback, metadata, and protocol types. They are copyright (c) 2015 Paul Lietar
+librespot-core, librespot-metadata, librespot-oauth, and librespot-protocol
+0.8.0 provide Spotify login, metadata, and protocol types. They are copyright (c) 2015 Paul Lietar
 and contributors, under MIT. See LICENSE-librespot. The schema in
 protocol/collection.proto comes from librespot's collection2v2.proto. The
 licenses of all other crates are in LICENSE-THIRD-PARTY, which comes with the

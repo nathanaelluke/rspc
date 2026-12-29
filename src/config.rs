@@ -52,19 +52,7 @@ struct Overlap {
     crossfade: Option<u8>,
 }
 
-/// Which playback engine to use for Spotify tracks.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-pub enum SpotifyBackend {
-    /// Use Spotify Soloist when installed and configured; otherwise use in-process librespot.
-    #[default]
-    Auto,
-    /// Require Spotify Soloist.
-    Soloist,
-    /// Always use in-process librespot-playback.
-    Librespot,
-}
-
-/// Loudness normalization applied to Spotify tracks.
+/// How loud songs are made.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Normalization {
     Off,
@@ -88,7 +76,6 @@ impl Normalization {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct PlayerSettings {
-    pub backend: SpotifyBackend,
     pub device_name: String,
     pub cache_size_mb: u32,
     pub exclusive_output: bool,
@@ -98,7 +85,6 @@ pub struct PlayerSettings {
 impl Default for PlayerSettings {
     fn default() -> Self {
         Self {
-            backend: SpotifyBackend::Auto,
             device_name: "rspc".into(),
             cache_size_mb: 256,
             exclusive_output: false,
@@ -323,7 +309,7 @@ mod tests {
         let chosen = read(
             r#"(
                 spotify: (
-                    device_name: "Desk", audio_device: "alsa_output.usb",
+                    backend: Librespot, device_name: "Desk", audio_device: "alsa_output.usb",
                     exclusive_output: true, normalization: Quiet, cache_size_mb: 20,
                 ),
                 mpd: (address: "~/mpd.sock", output: "Speakers"),
@@ -333,7 +319,6 @@ mod tests {
         assert_eq!(
             chosen.player,
             PlayerSettings {
-                backend: SpotifyBackend::Auto,
                 device_name: "Desk".into(),
                 cache_size_mb: 100,
                 exclusive_output: true,

@@ -5,7 +5,7 @@ sidebar:
     order: 2
 ---
 
-rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams directly. They share a queue with Spotify tracks. For [crossfade](/rspc/configuration/spotify/#crossfade) between local files and Spotify, use `Librespot`. When either track uses Soloist, the current track finishes before the next one starts.
+rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams directly. They share a queue with Spotify tracks. Local files can [crossfade](/rspc/configuration/spotify/#crossfade) into each other. Before or after a Spotify track, the current track finishes before the next one starts.
 
 Optionally connect [MPD](https://www.musicpd.org/) `0.24` or newer so rspc can index your local music directory and `Local Playlists/`. rspc only reads MPD's database and playlists; it never modifies MPD's playback queue, partitions, or audio outputs.
 

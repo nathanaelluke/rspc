@@ -147,8 +147,6 @@ async fn a_soloist_that_does_not_stop_is_closed() {
         .audio
         .play_soloist(&settings, "spotify:track:one", 1, 0);
     play.await.unwrap();
-    assert!(!player.audio.can_crossfade());
     player.play(0.1, 2, 0).await;
     soloist.assert_shutdown();
-    assert!(player.audio.can_crossfade());
 }

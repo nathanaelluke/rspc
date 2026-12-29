@@ -5,7 +5,6 @@ use super::{
     player::{LeftSong, Phase, Source},
 };
 use crate::{
-    audio::AudioEngine,
     daemon::{Subsystem, options::Mode},
     playback::{AudioEvent, Backend, Direction},
 };
@@ -68,16 +67,7 @@ impl Engine {
             self.fail(format!("{error:#}")).await;
             return Err(error);
         }
-        let next = {
-            let mut player = self.player.lock().await;
-            player.plan();
-            player.next_uri()
-        };
-        if source.backend == Backend::Spotify
-            && let Some(next) = next
-        {
-            self.audio.preload(&next);
-        }
+        self.player.lock().await.plan();
         self.changed([Subsystem::Player]);
         Ok(())
     }
@@ -97,14 +87,9 @@ impl Engine {
                 .audio
                 .play_local(&settings, directory, uri, request, position, crossfade);
             play.await
-        } else if AudioEngine::use_soloist(&settings) {
+        } else {
             self.audio
                 .play_soloist(&settings, uri, request, position)
-                .await
-        } else {
-            let session = self.catalog.account.client().await?.session.clone();
-            self.audio
-                .play_librespot(&settings, session, uri, request, position, crossfade)
                 .await
         }
     }
@@ -297,26 +282,15 @@ impl Engine {
         }
     }
 
+    /// Only local songs can overlap, because Soloist has its own output.
     pub(super) async fn should_crossfade(&self, seconds: u8) -> bool {
-        let next = {
-            let player = self.player.lock().await;
-            let (duration, fade) = (player.duration(), u64::from(seconds) * 1000);
-            if player.phase != Phase::Playing
-                || duration <= fade + 2000
-                || player.position() < duration - fade
-            {
-                return false;
-            }
-            player.next_uri()
-        };
-        let next = next.and_then(|uri| Backend::for_uri(&uri).ok());
-        self.audio.can_crossfade()
-            && match next {
-                Some(Backend::Mpd) => true,
-                Some(Backend::Spotify) => {
-                    !AudioEngine::use_soloist(&self.catalog.settings.lock().player)
-                }
-                None => false,
-            }
+        let player = self.player.lock().await;
+        let (duration, fade) = (player.duration(), u64::from(seconds) * 1000);
+        let is_local = |uri: String| matches!(Backend::for_uri(&uri), Ok(Backend::Mpd));
+        player.phase == Phase::Playing
+            && player.backend() == Some(Backend::Mpd)
+            && duration > fade + 2000
+            && player.position() >= duration - fade
+            && player.next_uri().is_some_and(is_local)
     }
 }

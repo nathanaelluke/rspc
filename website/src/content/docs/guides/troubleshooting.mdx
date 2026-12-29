@@ -26,6 +26,10 @@ The logs are in `~/.local/state/rspc/`. `daemon.log` is the one you usually want
 
 Run `rspc login` to start a fresh browser sign-in, or `rspc login --logout` followed by `rspc login` to clear saved credentials. Over SSH, open the printed address in a browser on any device and enter the code from the terminal if it asks for one.
 
+### Spotify songs do not play
+
+They need [Soloist](/rspc/spotify-setup/#soloist). `rspc doctor` tells you if it is not installed or not paired, and what it reports is in `soloist.log`.
+
 ### Local files are missing or cannot be opened
 
 Check that MPD is running, that it is `0.24` or newer and that rspc has the [right address](/rspc/guides/local-music/#connecting-to-mpd).

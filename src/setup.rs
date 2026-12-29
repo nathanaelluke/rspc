@@ -46,18 +46,20 @@ pub async fn sign_in() -> Result<()> {
     }
     println!("If it asks for a code, enter {}", login.code());
     println!("Waiting for your approval...");
-    let session = spotify::connect(login.finish().await?, true, 0).await?;
+    let session = spotify::connect(login.finish().await?, true).await?;
     session.shutdown();
     println!("Spotify login saved on this computer.");
 
     // Soloist has a login of its own.
-    let installed = soloist::binary().is_some() && std::io::stdin().is_terminal();
-    if !installed || soloist::has_credentials() {
+    if soloist::binary().is_none() {
+        println!("{}.", soloist::NOT_INSTALLED);
+        return Ok(());
+    }
+    if soloist::has_credentials() || !std::io::stdin().is_terminal() {
         return Ok(());
     }
     if soloist::api_key().is_none() {
-        let key =
-            ask("Soloist is installed. Paste your Soloist API key (or press Enter to skip): ")?;
+        let key = ask("Paste your Soloist API key to play Spotify (or press Enter to skip): ")?;
         if key.is_empty() {
             return Ok(());
         }

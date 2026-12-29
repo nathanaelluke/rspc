@@ -32,7 +32,6 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 protobuf = "3.7"
 librespot-core = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-metadata = { version = "=0.8.0", default-features = false }
-librespot-playback = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-protocol = { version = "=0.8.0", default-features = false }
 rusqlite = { version = "0.34", features = ["bundled"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }

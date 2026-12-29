@@ -137,10 +137,6 @@ impl Mixer {
         self.changed.notify_all();
     }
 
-    pub fn generation(&self) -> u64 {
-        self.songs.lock().generation
-    }
-
     /// Drop all sound, and return the number that the next samples need.
     pub fn cut(&self) -> u64 {
         self.cut_songs(&mut self.songs.lock())
@@ -174,17 +170,6 @@ impl Mixer {
         songs.generation += 1;
         self.wake();
         songs.generation
-    }
-
-    /// Refuse what a song still writes, whether it is the current one or the last.
-    pub fn retire(&self, generation: u64) {
-        let mut songs = self.songs.lock();
-        if songs.generation == generation {
-            self.cut_songs(&mut songs);
-        } else if songs.fade.as_ref().map(|fade| fade.generation) == Some(generation) {
-            songs.fade = None;
-            self.wake();
-        }
     }
 
     /// The number of samples to have in advance.
@@ -322,23 +307,5 @@ mod tests {
         assert!(!write(&mixer, old, 0.25, 4));
         assert!(write(&mixer, new, 0.75, 4));
         assert_eq!(read(&mixer, 4), [0.75; 4]);
-    }
-
-    #[test]
-    fn retiring_a_song_frees_its_writer_and_leaves_the_other_alone() {
-        for fading in [false, true] {
-            let mixer = Mixer::new(None, true);
-            let song = mixer.cut();
-            assert!(write(&mixer, song, 0.5, mixer.capacity()));
-            let other = fading.then(|| mixer.crossfade(1));
-            std::thread::scope(|scope| {
-                let writer = scope.spawn(|| write(&mixer, song, 0.5, 2));
-                std::thread::sleep(Duration::from_millis(40));
-                assert!(!writer.is_finished());
-                mixer.retire(song);
-                assert!(!writer.join().unwrap());
-            });
-            assert_eq!(mixer.generation(), other.unwrap_or(song + 1));
-        }
     }
 }

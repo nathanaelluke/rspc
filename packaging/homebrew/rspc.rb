@@ -30,6 +30,7 @@ cask "@NAME@" do
 
   caveats <<~EOS
     Run `rspc` to sign in to Spotify in your browser, or `rspc --demo` to try it offline.
+    Spotify songs also need Soloist: brew install --cask spotify-soloist
     See https://nathanaelluke.github.io/rspc/spotify-setup/
   EOS
 end

@@ -34,7 +34,7 @@ Hides single playlists, by name (`"Old Mix"`, not case sensitive) or by Spotify 
 
 ## `crossfade`
 
-How many seconds consecutive tracks overlap, from `0` to `12`. Anything above `12` counts as `12`.
+How many seconds consecutive local tracks overlap, from `0` to `12`. Anything above `12` counts as `12`.
 
 ```ron
 spotify: (
@@ -44,7 +44,7 @@ spotify: (
 
 `0` turns it off.
 
-Both tracks must use rspc's mixer for crossfade to work. This includes local files and Spotify tracks played through `Librespot`. Soloist uses a separate output. If either track uses Soloist, including when `Auto` selects it, rspc waits for the current track to finish before starting the next one. This setting leaves your Spotify account settings unchanged.
+Only local files overlap. Spotify songs play through Soloist, which has its own output, so rspc waits for the current track to finish before or after one. This setting leaves your Spotify account settings unchanged.
 
 ## Player
 
@@ -59,9 +59,8 @@ spotify: (
 
 | Option | Default | Info |
 | --- | --- | --- |
-| `backend` | `Auto` | Spotify playback backend: `Auto` (uses Spotify Soloist when installed and configured, otherwise built-in `librespot`), `Soloist`, or `Librespot`. Local files and HTTP streams always play in-process via `cpal`. |
-| `audio_device` | `None` | Output device name passed to `cpal` (or PipeWire device name when using Soloist). Without it, rspc uses the system default output. |
-| `normalization` | `None` | `Quiet`, `Normal` or `Loud` to normalize Spotify track loudness, or `Off`. |
-| `device_name` | `"rspc"` | Spotify Connect device name used when playing via Soloist. |
-| `cache_size_mb` | `256` | Audio cache limit in MB when playing via Soloist (`0` for unlimited, minimum `100` otherwise). |
-| `exclusive_output` | `false` | Request exclusive audio output when playing via Soloist. |
+| `audio_device` | `None` | Output device name passed to `cpal` (or PipeWire device name for Soloist). Without it, rspc uses the system default output. |
+| `normalization` | `None` | `Quiet`, `Normal` or `Loud` to make songs equally loud, or `Off`. Local files need ReplayGain tags for it. |
+| `device_name` | `"rspc"` | Spotify Connect device name of Soloist. |
+| `cache_size_mb` | `256` | Audio cache limit of Soloist in MB (`0` for unlimited, minimum `100` otherwise). |
+| `exclusive_output` | `false` | Request exclusive audio output for Soloist. |
