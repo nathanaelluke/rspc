@@ -1,6 +1,12 @@
 [extend]
 useDefault = true
 
+# The name of a tag in a comparison, not a key.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+regexes = ['replaygain_album_gain']
+regexTarget = "line"
+
 [[rules]]
 id = "home-directory"
 description = "Path in somebody's home directory"

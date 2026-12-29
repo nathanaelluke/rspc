@@ -26,18 +26,6 @@ license = "MIT"
 path = "LICENSE.txt"
 checksum = "ea240b0b1a772a073d2f8941f2145dd8f0b5b2d83c700107a84a1f7eb8ac7af1"
 
-[bon.clarify]
-license = "MIT"
-[[bon.clarify.git]]
-path = "LICENSE-MIT"
-checksum = "8f8dbb74f833dc8a2619fd1e86be60b06791c706e1be9e1b559ae715bbbc4551"
-
-[bon-macros.clarify]
-license = "MIT"
-[[bon-macros.clarify.git]]
-path = "LICENSE-MIT"
-checksum = "8f8dbb74f833dc8a2619fd1e86be60b06791c706e1be9e1b559ae715bbbc4551"
-
 [librespot-core.clarify]
 license = "MIT"
 [[librespot-core.clarify.git]]
