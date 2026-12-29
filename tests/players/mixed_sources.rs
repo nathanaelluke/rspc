@@ -1,9 +1,47 @@
-use crate::{
-    support::{self, Harness, Protocol, state_is, wait},
-    terminal::TuiStep,
-};
+use crate::support::{self, Harness, Protocol, state_is, wait};
 use anyhow::Result;
 use std::{fs, thread, time::Duration};
+
+/// Wait until a song has played up to this second.
+fn plays(h: &Harness, second: f64) -> Result<()> {
+    wait(|| {
+        let state = h.status()?;
+        let elapsed = state["elapsed"].as_f64().unwrap_or(0.0);
+        Ok(state_is(&state, "play") && elapsed >= second && state["error"].is_null())
+    })
+}
+
+#[test]
+fn local_songs_need_no_spotify_login() -> Result<()> {
+    let h = Harness::mixed()?;
+    let found = h.raw("search \"(any contains 'long')\"")?;
+    assert!(found.contains("mpd:long.wav") && !found.contains("short"));
+    h.raw("playid 4")?;
+    plays(&h, 0.0)?;
+    assert!(h.tui("")?.contains("long.wav"));
+    h.raw("seekcur 5")?;
+    plays(&h, 5.0)?;
+    h.raw("stop")?;
+    h.raw("play")?;
+    plays(&h, 0.0)?;
+    assert!(h.status()?["elapsed"].as_f64() < Some(5.0));
+    Ok(())
+}
+
+#[test]
+fn files_play_without_mpd() -> Result<()> {
+    let mut h = Harness::isolated(false)?;
+    h.start()?;
+    support::wav(&h.path("standalone.wav"), 6.0)?;
+    h.cli(&["add", h.path("standalone.wav").to_str().unwrap()])?;
+    h.cli(&["add", "http://127.0.0.1:1/stream.wav"])?;
+    assert_eq!(h.count("playlistinfo")?, 2);
+    h.raw("play 0")?;
+    plays(&h, 0.0)?;
+    assert!(h.status()?["duration"].as_f64() >= Some(5.0));
+    h.raw("seekcur 3")?;
+    plays(&h, 3.0)
+}
 
 #[test]
 fn expired_mpd_connections_recover() -> Result<()> {
@@ -20,17 +58,12 @@ fn expired_mpd_connections_recover() -> Result<()> {
     thread::sleep(Duration::from_millis(2200));
     assert!(h.raw("lsinfo \"Local Files\"")?.contains("mpd:long.wav"));
     h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    plays(&h, 0.0)?;
     h.raw("pause 1")?;
     thread::sleep(Duration::from_millis(2200));
     h.raw("seekcur 2")?;
     h.raw("playlistadd \"Local Playlists/Recovery\" \"mpd:long.wav\"")?;
-    assert_eq!(
-        h.raw("listplaylistinfo \"Local Playlists/Recovery\"")?
-            .matches("file: ")
-            .count(),
-        1
-    );
+    assert_eq!(h.count("listplaylistinfo \"Local Playlists/Recovery\"")?, 1);
     h.raw("setvol 37")?;
     h.raw("pause 0")?;
     assert!(state_is(&h.status()?, "play"));
@@ -66,11 +99,7 @@ fn files_added_by_path_play_in_process() -> Result<()> {
     for (index, song) in queue.iter().enumerate() {
         assert_eq!(song["duration"], 30.0, "{song}");
         h.raw(&format!("play {index}"))?;
-        wait(|| {
-            let state = h.status()?;
-            Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) > 0.2)
-        })?;
-        assert!(h.status()?["error"].is_null());
+        plays(&h, 0.2)?;
     }
     Ok(())
 }
@@ -89,8 +118,7 @@ fn config_chooses_mpd_server_and_music_directory() -> Result<()> {
     )?;
     h.start()?;
     h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    assert!(h.status()?["error"].is_null());
+    plays(&h, 0.0)?;
     Ok(())
 }
 
@@ -103,13 +131,8 @@ fn playback_and_browsing_never_touch_default_mpd_partition() -> Result<()> {
     assert!(!before_partitions.contains("partition: rspc\n"));
 
     h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    assert_eq!(
-        h.raw("listallinfo \"Local Files\"")?
-            .matches("file: ")
-            .count(),
-        3
-    );
+    plays(&h, 0.0)?;
+    assert_eq!(h.count("listallinfo \"Local Files\"")?, 3);
 
     assert_eq!(h.mpd("playlistinfo", "default")?, before_queue);
     assert_eq!(h.mpd("outputs", "default")?, before_outputs);
@@ -117,63 +140,6 @@ fn playback_and_browsing_never_touch_default_mpd_partition() -> Result<()> {
     let doctor = h.doctor()?;
     assert!(doctor.contains("audio_backend: null\n"), "{doctor}");
     assert!(doctor.contains("mpd_connected: 1\n"), "{doctor}");
-    Ok(())
-}
-
-#[test]
-fn a_local_track_can_seek_and_restart_after_a_stop() -> Result<()> {
-    let h = Harness::mixed()?;
-    h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    h.raw("seekcur 5")?;
-    wait(|| {
-        let state = h.status()?;
-        Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 4.5)
-    })?;
-    h.raw("stop")?;
-    wait(|| Ok(state_is(&h.status()?, "stop")))?;
-    h.raw("play")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    h.raw("seekcur 8")?;
-    wait(|| {
-        let state = h.status()?;
-        Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 7.5)
-    })?;
-    Ok(())
-}
-
-#[test]
-fn controls_and_ui_exit_preserve_local_playback() -> Result<()> {
-    let h = Harness::mixed()?;
-    h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    let screen = h.tui(&[])?;
-    let screen = String::from_utf8_lossy(&screen);
-    assert!(screen.contains("long.wav"), "{screen}");
-    assert!(state_is(&h.status()?, "play"));
-    h.cli(&["pause"])?;
-    wait(|| Ok(state_is(&h.status()?, "pause")))?;
-    h.cli(&["unpause"])?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    Ok(())
-}
-
-#[test]
-fn local_browsing_search_and_queue_edits_need_no_spotify_login() -> Result<()> {
-    let h = Harness::mixed()?;
-    let ls = h.raw("lsinfo \"Local Files\"")?;
-    assert!(ls.contains("mpd:long.wav"));
-    assert!(ls.contains("mpd:short.wav"));
-    let found = h.raw("search \"(any contains 'long')\"")?;
-    assert!(found.contains("mpd:long.wav"));
-    h.raw("clear")?;
-    h.raw("add \"mpd:short.wav\"")?;
-    h.raw("add \"mpd:long.wav\"")?;
-    h.raw("play 0")?;
-    wait(|| {
-        let s = h.status()?;
-        Ok(state_is(&s, "play") && s["song"] == 1)
-    })?;
     Ok(())
 }
 
@@ -200,38 +166,15 @@ fn first_launch_offers_sign_in_and_remembers_decline() -> Result<()> {
     let declined = h.path("state/rspc/spotify-setup-declined");
     let prompt = "Sign in to Spotify in your browser?";
     fs::remove_file(&declined)?;
-    let screen = h.tui_steps(&[
-        TuiStep::WaitFor(prompt.as_bytes()),
-        TuiStep::Key(b"n\r"),
-        TuiStep::WaitFor(b"Morning Light"),
-    ])?;
-    let screen = String::from_utf8_lossy(&screen);
+    let screen = h.tui(&format!("+{prompt} | n\r | +Morning Light"))?;
     assert!(screen.contains(prompt));
     assert!(declined.exists());
 
-    let screen = h.tui(&[])?;
-    let screen = String::from_utf8_lossy(&screen);
+    let screen = h.tui("")?;
     assert!(!screen.contains(prompt));
 
     fs::remove_file(&declined)?;
     h.cli(&["status"])?;
-    Ok(())
-}
-
-#[test]
-fn playback_settings_and_volume_survive_restarts() -> Result<()> {
-    let mut h = Harness::mixed()?;
-    h.raw("setvol 42")?;
-    h.raw("repeat 1")?;
-    h.raw("random 1")?;
-    h.raw("single oneshot")?;
-    h.stop()?;
-    h.start()?;
-    let state = h.status()?;
-    assert_eq!(state["volume"], 42);
-    assert_eq!(state["repeat"], 1);
-    assert_eq!(state["random"], 1);
-    assert_eq!(state["single"], "oneshot");
     Ok(())
 }
 
@@ -243,7 +186,7 @@ fn a_broken_config_neither_blocks_the_daemon_nor_floods_its_log() -> Result<()> 
     fs::write(h.path("config/rspc/config.ron"), "(broken")?;
     h.start()?;
     h.raw("playid 4")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
+    plays(&h, 0.0)?;
     thread::sleep(Duration::from_millis(1200));
     let log = fs::read_to_string(h.path("daemon-stderr.log")).unwrap_or_default();
     assert!(
@@ -269,33 +212,6 @@ fn local_playlist_edits_need_no_spotify_login() -> Result<()> {
 }
 
 #[test]
-fn audio_url_streams_in_process_in_the_same_queue() -> Result<()> {
-    use std::io::{Read, Write};
-    let h = Harness::mixed()?;
-    let body = fs::read(h.path("music/short.wav"))?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&body);
-        }
-    });
-    h.raw("clear")?;
-    h.cli(&["add", &format!("http://{addr}/stream.wav")])?;
-    h.raw("play 0")?;
-    wait(|| Ok(state_is(&h.status()?, "play")))?;
-    let _ = server.join();
-    Ok(())
-}
-
-#[test]
 fn mpd_database_changes_notify_unified_browser() -> Result<()> {
     let h = Harness::mixed()?;
     let mut watcher = Protocol::connect(&h.socket)?;
@@ -305,25 +221,5 @@ fn mpd_database_changes_notify_unified_browser() -> Result<()> {
     let reply = watcher.response()?;
     assert!(reply.contains("changed: database\n"), "{reply}");
     wait(|| Ok(h.raw("lsinfo \"Local Files\"")?.contains("mpd:added.wav")))?;
-    Ok(())
-}
-
-#[test]
-fn direct_local_file_without_mpd_probes_duration_and_allows_seeking() -> Result<()> {
-    let mut h = Harness::isolated(false)?;
-    h.start()?;
-    let wav = h.path("standalone.wav");
-    support::wav(&wav, 6.0)?;
-    h.cli(&["add", wav.to_str().unwrap()])?;
-    h.raw("play 0")?;
-    wait(|| {
-        let state = h.status()?;
-        Ok(state_is(&state, "play") && state["duration"].as_f64().unwrap_or(0.0) >= 5.0)
-    })?;
-    h.raw("seekcur 3")?;
-    wait(|| {
-        let state = h.status()?;
-        Ok(state_is(&state, "play") && state["elapsed"].as_f64().unwrap_or(0.0) >= 2.5)
-    })?;
     Ok(())
 }

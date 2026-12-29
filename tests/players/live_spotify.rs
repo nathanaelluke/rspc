@@ -21,21 +21,6 @@ fn catalog_harness() -> Result<Harness> {
 }
 
 #[test]
-#[ignore = "requires a saved login and contacts Spotify; prints timings only"]
-fn catalog_latency_from_an_empty_cache() -> Result<()> {
-    let mut h = catalog_harness()?;
-    h.start()?;
-    for command in ["list Artist", "list Album", "listplaylists"] {
-        for run in ["first", "second"] {
-            let start = std::time::Instant::now();
-            h.raw(command)?;
-            println!("{command}, {run}: {:?}", start.elapsed());
-        }
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "creates, edits and removes a private playlist named rspc verification"]
 fn private_playlist_round_trip() -> Result<()> {
     use support::quote;

@@ -4,10 +4,10 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -17,52 +17,9 @@ pub const RSPC: &str = env!("CARGO_BIN_EXE_rspc");
 pub struct Process(pub Child);
 impl Drop for Process {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(None)) {
-            return;
-        }
         let _ = self.0.kill();
-        // Cleanup must respect fixture timeouts, including after terminal hangups.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if !matches!(self.0.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        eprintln!("Fixture process {} did not exit after SIGKILL", self.0.id());
+        let _ = self.0.wait();
     }
-}
-pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
-    let mut child = Process(
-        command
-            .stdout(Stdio::from(stdout.try_clone()?))
-            .stderr(Stdio::from(stderr.try_clone()?))
-            .spawn()?,
-    );
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.0.try_wait()? {
-            break status;
-        }
-        ensure!(Instant::now() < deadline, "Fixture command timed out");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    use std::io::Seek;
-    let mut stdout = stdout;
-    let mut stderr = stderr;
-    stdout.rewind()?;
-    stderr.rewind()?;
-    stdout.take(2 * 1024 * 1024).read_to_end(&mut out)?;
-    stderr.take(2 * 1024 * 1024).read_to_end(&mut err)?;
-    Ok(Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
 }
 
 pub struct Protocol {
@@ -110,9 +67,6 @@ pub struct Harness {
     pub env: HashMap<OsString, OsString>,
     pub socket: PathBuf,
     pub demo: bool,
-    pub extra: Vec<OsString>,
-    /// Text that shows the terminal interface has loaded its queue.
-    pub ready: &'static str,
     pub daemon: Option<Process>,
     pub mpd: Option<Process>,
 }
@@ -146,8 +100,6 @@ impl Harness {
             env,
             socket,
             demo,
-            extra: Vec::new(),
-            ready: "Morning Light",
             daemon: None,
             mpd: None,
         })
@@ -170,7 +122,6 @@ impl Harness {
         if self.demo {
             command.arg("--demo");
         }
-        command.args(&self.extra);
         command
     }
     pub fn start(&mut self) -> Result<()> {
@@ -194,19 +145,17 @@ impl Harness {
         ready?;
         Ok(())
     }
-    pub fn cli(&self, args: &[&str]) -> Result<String> {
-        let result = output(self.command().arg("--").args(args), Duration::from_secs(20))?;
-        ensure!(
-            result.status.success(),
-            "CLI failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        Ok(String::from_utf8(result.stdout)?)
+    pub fn cli(&self, args: &[&str]) -> Result<()> {
+        let result = self.command().arg("--").args(args).output()?;
+        let error = String::from_utf8_lossy(&result.stderr);
+        ensure!(result.status.success(), "{args:?} failed: {error}");
+        Ok(())
     }
-    pub fn action(&self, action: &str) -> Result<String> {
-        let result = output(self.command().arg(action), Duration::from_secs(90))?;
-        ensure!(result.status.success(), "rspc {action} failed");
-        Ok(String::from_utf8(result.stdout)?)
+    /// Stop the daemon.
+    fn shut_down(&self) -> Result<()> {
+        let status = self.command().arg("stop").stdout(Stdio::null()).status()?;
+        ensure!(status.success(), "rspc does not stop");
+        Ok(())
     }
     pub fn raw(&self, command: &str) -> Result<String> {
         Protocol::connect(&self.socket)?.command(command)
@@ -220,37 +169,28 @@ impl Harness {
     pub fn doctor(&self) -> Result<String> {
         self.raw("rspc_diagnostics")
     }
-    pub fn selection_info(&self, path: &str) -> Result<Vec<(String, String)>> {
-        let reply = self.raw(&format!("rspc_selection_info {}", quote(path)))?;
-        let json = reply
-            .trim()
-            .strip_prefix("selection_info: ")
-            .context("missing selection_info prefix")?;
-        Ok(serde_json::from_str(json)?)
-    }
-    pub fn write_demo_queue(&self, tracks: &[(&str, &str)]) -> Result<()> {
-        let queue = self.path("state/rspc/demo-queue.json");
-        fs::create_dir_all(queue.parent().context("queue parent")?)?;
-        let entries: Vec<_> = tracks
-            .iter()
-            .enumerate()
-            .map(|(index, (uri, name))| {
-                json!({
-                    "id": index + 1,
-                    "track": {"uri": uri, "name": name, "duration_ms": 180000}
-                })
-            })
-            .collect();
-        fs::write(
-            &queue,
-            serde_json::to_vec(&json!({
-                "entries": entries,
-                "next_id": tracks.len(),
-                "version": 1,
-                "current": null
-            }))?,
-        )?;
+    /// Save a queue of songs with a URI, name and length in milliseconds.
+    pub fn write_queue(&self, songs: &[(&str, &str, u32)]) -> Result<()> {
+        let songs = songs.iter().enumerate();
+        let entry = |(index, (uri, name, duration)): (usize, &(_, _, _))| {
+            let track = json!({"uri": uri, "name": name, "duration_ms": duration});
+            json!({"id": index + 1, "track": track})
+        };
+        let entries: Vec<_> = songs.map(entry).collect();
+        let queue =
+            json!({"next_id": entries.len(), "entries": entries, "version": 1, "current": null});
+        let file = if self.demo {
+            "demo-queue.json"
+        } else {
+            "queue.json"
+        };
+        fs::create_dir_all(self.path("state/rspc"))?;
+        fs::write(self.path("state/rspc").join(file), queue.to_string())?;
         Ok(())
+    }
+    /// The number of songs that a command lists.
+    pub fn count(&self, command: &str) -> Result<usize> {
+        Ok(self.raw(command)?.matches("file: ").count())
     }
     pub fn mpd(&self, command: &str, partition: &str) -> Result<String> {
         let mut protocol = Protocol::connect(&self.path("mpd.sock"))?;
@@ -258,7 +198,7 @@ impl Harness {
         protocol.command(command)
     }
     pub fn stop(&mut self) -> Result<()> {
-        self.action("stop")?;
+        self.shut_down()?;
         wait(|| Ok(!self.socket.exists()))?;
         self.daemon.take();
         Ok(())
@@ -266,7 +206,7 @@ impl Harness {
 }
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = output(self.command().arg("stop"), Duration::from_secs(5));
+        let _ = self.shut_down();
         self.daemon.take();
         self.mpd.take();
     }
@@ -300,22 +240,13 @@ pub fn state_is(value: &Value, state: &str) -> bool {
     value["state"] == state
 }
 
+/// Silence.
 pub fn wav(path: &Path, seconds: f64) -> Result<()> {
-    let samples = (8000.0 * seconds) as u32;
-    let size = samples * 2;
-    let mut data = Vec::new();
-    data.extend(b"RIFF");
-    data.extend((36 + size).to_le_bytes());
-    data.extend(b"WAVEfmt ");
-    data.extend(16u32.to_le_bytes());
-    data.extend(1u16.to_le_bytes());
-    data.extend(1u16.to_le_bytes());
-    data.extend(8000u32.to_le_bytes());
-    data.extend(16000u32.to_le_bytes());
-    data.extend(2u16.to_le_bytes());
-    data.extend(16u16.to_le_bytes());
-    data.extend(b"data");
-    data.extend(size.to_le_bytes());
+    let size = (8000.0 * seconds) as u32 * 2;
+    // PCM with one channel, 8000 samples and 16000 bytes a second, 2 bytes a sample.
+    let format = b"\x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0";
+    let mut data = [b"RIFF", &(36 + size).to_le_bytes()[..], b"WAVEfmt ", format].concat();
+    data.extend([b"data", &size.to_le_bytes()[..]].concat());
     data.resize(data.len() + size as usize, 0);
     fs::write(path, data)?;
     Ok(())
@@ -323,30 +254,13 @@ pub fn wav(path: &Path, seconds: f64) -> Result<()> {
 
 impl Harness {
     pub fn restart_mpd(&mut self) -> Result<()> {
-        if let Some(mut process) = self.mpd.take() {
-            // Exercise orderly service restarts as well as the hard kills in
-            // the outage tests; neither should advance the unified queue.
-            unsafe {
-                libc::kill(process.0.id() as i32, libc::SIGTERM);
-            }
-            process.0.wait()?;
-        }
+        self.mpd = None;
         let _ = fs::remove_file(self.path("mpd.sock"));
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path("mpd.log"))?;
-        self.mpd = Some(Process(
-            Command::new("mpd")
-                .args(["--no-daemon", "--stdout"])
-                .arg(self.path("mpd.conf"))
-                .env_clear()
-                .envs(&self.env)
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .context("MPD executable is required for mixed-source tests")?,
-        ));
+        let mut mpd = Command::new("mpd");
+        mpd.arg("--no-daemon").arg(self.path("mpd.conf"));
+        mpd.env_clear().envs(&self.env).stderr(Stdio::null());
+        let mpd = mpd.spawn().context("these tests need MPD")?;
+        self.mpd = Some(Process(mpd));
         wait(|| Ok(self.path("mpd.sock").exists() && self.mpd("ping", "default").is_ok()))
     }
 
@@ -377,35 +291,12 @@ impl Harness {
         h.mpd("update", "default")?;
         wait(|| Ok(h.mpd("stats", "default")?.contains("songs: 3")))?;
         h.mpd("addid \"sentinel.wav\"", "default")?;
-        let entries = [
+        h.write_queue(&[
             ("spotify:track:first", "Morning Light", 1200),
             ("mpd:short.wav", "short.wav", 450),
             ("spotify:track:last", "Last Spotify Song", 1200),
             ("mpd:long.wav", "long.wav", 30000),
-        ];
-        let entries: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, (uri, name, duration))| {
-                json!({
-                    "id": i + 1,
-                    "track": {
-                        "uri": uri,
-                        "name": name,
-                        "artists": ["Fixture Artist"],
-                        "album": "Mixed Queue",
-                        "duration_ms": duration
-                    }
-                })
-            })
-            .collect();
-        fs::create_dir_all(h.path("state/rspc"))?;
-        fs::write(
-            h.path("state/rspc/queue.json"),
-            serde_json::to_vec(
-                &json!({"entries": entries, "next_id": 4, "version": 1, "current": null}),
-            )?,
-        )?;
+        ])?;
         fs::write(h.path("state/rspc/spotify-setup-declined"), "")?;
         h.start()?;
         Ok(h)

@@ -1,28 +1,17 @@
-use crate::{
-    support::{Harness, Protocol, quote, state_is, wait},
-    terminal::{TuiStep, contains},
-};
+use crate::support::{Harness, Protocol, quote, state_is, wait};
 use anyhow::Result;
 use serde_json::Value;
 use std::{fs, io::BufRead, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 #[test]
 fn capital_d_clears_gx_without_clearing_the_queue() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
     let before = h.raw("playlistinfo")?;
     assert!(!before.is_empty());
     h.raw("rspc_gx_set sound \"hip hop\"")?;
     h.raw("rspc_gx_set released 1990-2000")?;
     h.raw("rspc_gx_set songs 12")?;
-    h.tui_steps(&[
-        Key(b"\t"),
-        WaitFor(b"1990-2000"),
-        Key(b"D"),
-        WaitUntilGone(b"1990-2000"),
-        WaitFor(b"<5>"),
-    ])?;
+    h.tui("\t | +1990-2000 | D | -1990-2000 | +<5>")?;
     let session = h.raw("rspc_gx")?;
     let gx: Value = serde_json::from_str(session.trim().strip_prefix("gx: ").unwrap())?;
     assert!(
@@ -38,31 +27,11 @@ fn capital_d_clears_gx_without_clearing_the_queue() -> Result<()> {
 
 #[test]
 fn popups_survive_terminal_resizes() -> Result<()> {
-    use TuiStep::{Key, Resize, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
-    h.tui_steps(&[
-        Key(b"oi"),
-        WaitFor(b"Song info"),
-        Resize {
-            rows: 48,
-            columns: 240,
-        },
-        Key(b"j"),
-        WaitFor(b"Song info"),
-        Resize {
-            rows: 20,
-            columns: 64,
-        },
-        Key(b"k"),
-        WaitFor(b"Song info"),
-        Key(b"\x1b"),
-        WaitUntilGone(b"Song info"),
-        Key(b"?"),
-        WaitFor(b"Keybinds"),
-        Key(b"\x1b"),
-        WaitUntilGone(b"Keybinds"),
-    ])?;
+    h.tui(
+        "oi | +Song info | =48x240 | j | +Song info | =20x64 | k | +Song info | \x1b | \
+        -Song info | ? | +Keybinds | \x1b | -Keybinds",
+    )?;
     assert_eq!(h.queue()?.len(), 3);
     Ok(())
 }
@@ -71,7 +40,7 @@ fn popups_survive_terminal_resizes() -> Result<()> {
 fn visual_selection_moves_and_deletes_a_contiguous_queue_block() -> Result<()> {
     let h = Harness::demo()?;
     let original = h.queue()?;
-    h.tui(&[b"V", b"j", b"J"])?;
+    h.tui("V | j | J")?;
     let moved = h.queue()?;
     assert_eq!(
         moved.iter().map(|track| &track["file"]).collect::<Vec<_>>(),
@@ -81,7 +50,7 @@ fn visual_selection_moves_and_deletes_a_contiguous_queue_block() -> Result<()> {
             &original[1]["file"]
         ]
     );
-    h.tui(&[b"V", b"j", b"d"])?;
+    h.tui("V | j | d")?;
     assert_eq!(h.queue()?.len(), 1);
     Ok(())
 }
@@ -91,13 +60,13 @@ fn quit_reopen_and_terminal_hangup_keep_playing() -> Result<()> {
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     let before = h.status()?;
-    h.tui(&[])?;
+    h.tui("")?;
     thread::sleep(Duration::from_millis(400));
     let after = h.status()?;
     assert!(state_is(&after, "play"));
     assert_eq!(before["songid"], after["songid"]);
     assert!(after["elapsed"].as_f64() > before["elapsed"].as_f64());
-    h.tui(&[])?;
+    h.tui("")?;
     h.hang_up_tui()?;
     assert!(state_is(&h.status()?, "play"));
     assert_eq!(h.socket.metadata()?.permissions().mode() & 0o777, 0o600);
@@ -115,24 +84,14 @@ fn launcher_starts_daemon_automatically() -> Result<()> {
 
 #[test]
 fn song_info_opens_full_catalog_without_changing_playback() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     let id = h.status()?["songid"].clone();
-    let output = h.tui_steps(&[
-        Key(b"oI"),
-        WaitFor(b"spotify:track:demo1"),
-        Key(b"jjjj"),
-        Key(b"\r"),
-        WaitFor(b"Spotify catalog"),
-        Key(b"/"),
-        Key(b"Morning"),
-        Key(b"\r"),
-        Key(b"h"),
-        WaitUntilGone(b"Spotify catalog"),
-    ])?;
-    assert!(contains(&output, b"Spotify catalog"));
+    let output = h.tui(
+        "oI | +spotify:track:demo1 | jjjj | \r | +Spotify catalog | / | Morning | \r | h | \
+        -Spotify catalog",
+    )?;
+    assert!(output.contains("Spotify catalog"));
     assert_eq!(h.status()?["songid"], id);
     Ok(())
 }
@@ -151,8 +110,8 @@ fn curator_browser_and_public_playlists() -> Result<()> {
                 .contains(expected)
         );
     }
-    let output = h.tui(&[b"7", b"/", b"People", b"\r", b"l", b"l", b"l", b"1"])?;
-    assert!(contains(&output, b"Example Curator") && contains(&output, b"Demo Mix"));
+    let output = h.tui("7 | / | People | \r | l | l | l | 1")?;
+    assert!(output.contains("Example Curator") && output.contains("Demo Mix"));
     assert!(state_is(&h.status()?, "stop"));
     Ok(())
 }
@@ -203,48 +162,40 @@ fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
     );
     h.raw("clear")?;
     h.raw(&format!("add {}", quote(uri)))?;
-    assert_eq!(h.raw("playlistinfo")?.matches("file: ").count(), 3);
-    let output = h.tui(&[b"3", b"l", b"l", b"oi", b"\x1b"])?;
-    assert!(!contains(&output, b"timed out"));
-    assert!(contains(&output, b"Morning Light"));
-    assert_eq!(h.raw("playlistinfo")?.matches("file: ").count(), 3);
+    assert_eq!(h.count("playlistinfo")?, 3);
+    let output = h.tui("3 | l | l | oi | \x1b")?;
+    assert!(!output.contains("timed out"));
+    assert!(output.contains("Morning Light"));
+    assert_eq!(h.count("playlistinfo")?, 3);
     Ok(())
 }
 
 #[test]
 fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
-    use TuiStep::{Key, WaitFor};
-
     let mut h = Harness::isolated(true)?;
-    h.write_demo_queue(&[
-        ("spotify:track:current-fixture", "Current fixture"),
-        ("spotify:track:selected-fixture", "Selected fixture"),
-        ("spotify:track:demo1", "Morning Light"),
+    h.write_queue(&[
+        ("spotify:track:current-fixture", "Current fixture", 180_000),
+        (
+            "spotify:track:selected-fixture",
+            "Selected fixture",
+            180_000,
+        ),
+        ("spotify:track:demo1", "Morning Light", 180_000),
     ])?;
     h.start()?;
     h.cli(&["play", "0"])?;
     let before = h.status()?["songid"].clone();
-    h.tui_steps(&[
-        WaitFor(b"Selected fixture"),
-        Key(b"j"),
-        Key(b"\x13l"),
-        WaitFor(b"1 song to Liked Songs"),
-        Key(b"4"),
-        WaitFor(b"File: spotify:track:selected-fixture"),
-    ])?;
+    h.tui(
+        "+Selected fixture | j | \x13l | +1 song to Liked Songs | 4 | \
+        +File: spotify:track:selected-fixture",
+    )?;
     let liked = h.raw("listallinfo \"Liked Songs\"")?;
     assert!(liked.contains("spotify:track:selected-fixture"));
     assert!(!liked.contains("spotify:track:current-fixture"));
-    h.tui_steps(&[
-        WaitFor(b"Selected fixture"),
-        Key(b"j"),
-        Key(b"3"),
-        WaitFor(b"The Example Ensemble"),
-        Key(b"\x13L"),
-        WaitFor(b"1 song to Liked Songs"),
-        Key(b"4"),
-        WaitFor(b"File: spotify:track:current-fixture"),
-    ])?;
+    h.tui(
+        "+Selected fixture | j | 3 | +The Example Ensemble | \x13L | \
+        +1 song to Liked Songs | 4 | +File: spotify:track:current-fixture",
+    )?;
     let liked = h.raw("listallinfo \"Liked Songs\"")?;
     assert!(liked.contains("spotify:track:current-fixture"));
     assert!(liked.contains("spotify:track:selected-fixture"));
@@ -255,65 +206,26 @@ fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
 
 #[test]
 fn changing_likes_keeps_the_search() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
-    h.tui_steps(&[
-        Key(b"8"),
-        WaitFor(b"Any Tag"),
-        Key(b"i"),
-        Key(b"wInDoW\r"),
-        WaitFor(b"Found 1 matching songs"),
-        Key(b"l"),
-        Key(b"\x1a"),
-        WaitFor(b"Remove from Liked Songs"),
-        Key(b"/"),
-        Key(b"Remove from Liked Songs"),
-        Key(b"\r"),
-        Key(b"\r"),
-        WaitFor(b"Remove 1 song from Spotify Liked Songs?"),
-        Key(b"\r"),
-        WaitFor(b"Removed 1 song from Liked Songs"),
-        Key(b"4"),
-        WaitFor(b"Morning Light"),
-        WaitUntilGone(b"Second Window"),
-        Key(b"8"),
-        WaitFor(b"wInDoW"),
-        WaitFor(b"Second Window"),
-        Key(b"\x1a"),
-        WaitFor(b"Add to Liked Songs"),
-        Key(b"/"),
-        Key(b"Add to Liked Songs"),
-        Key(b"\r"),
-        Key(b"\r"),
-        WaitFor(b"Added 1 song to Liked Songs"),
-        Key(b"4"),
-        WaitFor(b"Second Window"),
-        Key(b"8"),
-        WaitFor(b"wInDoW"),
-        WaitFor(b"Second Window"),
-        Key(b"\x13l"),
-        WaitFor(b"Removed 1 song from Liked Songs"),
-        WaitFor(b"wInDoW"),
-        WaitFor(b"Second Window"),
-        Key(b"\x13l"),
-        WaitFor(b"Added 1 song to Liked Songs"),
-    ])?;
+    h.tui(
+        "8 | +Any Tag | i | wInDoW\r | +Found 1 matching songs | l | \x1a | \
+        +Remove from Liked Songs | / | Remove from Liked Songs | \r | \r | \
+        +Remove 1 song from Spotify Liked Songs? | \r | +Removed 1 song from Liked Songs | \
+        4 | +Morning Light | -Second Window | 8 | +wInDoW | +Second Window | \x1a | \
+        +Add to Liked Songs | / | Add to Liked Songs | \r | \r | \
+        +Added 1 song to Liked Songs | 4 | +Second Window | 8 | +wInDoW | +Second Window | \
+        \x13l | +Removed 1 song from Liked Songs | +wInDoW | +Second Window | \x13l | \
+        +Added 1 song to Liked Songs",
+    )?;
     assert!(h.raw("lsinfo \"Liked Songs\"")?.contains("Second Window"));
     Ok(())
 }
 
 #[test]
 fn liked_song_toggle_inverts_each_marked_track() -> Result<()> {
-    use TuiStep::{Key, WaitFor};
-
     let h = Harness::demo()?;
     h.raw("rspc_library_remove spotify:track:demo2")?;
-    h.tui_steps(&[
-        Key(b"mjm"),
-        Key(b"\x13l"),
-        WaitFor(b"Liked 1 and unliked 1 in Liked Songs"),
-    ])?;
+    h.tui("mjm | \x13l | +Liked 1 and unliked 1 in Liked Songs")?;
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert!(!liked.contains("spotify:track:demo1"));
     assert!(liked.contains("spotify:track:demo2"));
@@ -323,222 +235,106 @@ fn liked_song_toggle_inverts_each_marked_track() -> Result<()> {
 
 #[test]
 fn like_menus_follow_the_library() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
-    let liked_menu = h.tui_steps(&[
-        Key(b"\x1a"),
-        WaitFor(b"Remove from Liked Songs"),
-        WaitUntilGone(b"Add to Liked Songs"),
-        Key(b"\x1b"),
-    ])?;
-    assert!(!contains(&liked_menu, b"Add to Liked Songs"));
+    let liked_menu = h.tui("\x1a | +Remove from Liked Songs | -Add to Liked Songs | \x1b")?;
+    assert!(!liked_menu.contains("Add to Liked Songs"));
     h.raw("rspc_library_remove spotify:track:demo1")?;
-    let mixed_menu = h.tui_steps(&[
-        Key(b"\x1a"),
-        WaitFor(b"Add to Liked Songs"),
-        WaitUntilGone(b"Remove from Liked Songs"),
-        Key(b"\x1b"),
-        Key(b"mjmj"),
-        Key(b"\x1a"),
-        WaitFor(b"Add to Liked Songs"),
-        WaitFor(b"Remove from Liked Songs"),
-        Key(b"/"),
-        Key(b"Add to Liked Songs"),
-        Key(b"\r"),
-        Key(b"\r"),
-        WaitUntilGone(b"Add to Liked Songs"),
-        WaitFor(b"Added 1 song to Liked Songs"),
-        Key(b"ggmjmj"),
-        Key(b"\x1a"),
-        WaitFor(b"Remove from Liked Songs"),
-        WaitUntilGone(b"Add to Liked Songs"),
-        Key(b"/"),
-        Key(b"Remove from Liked Songs"),
-        Key(b"\r"),
-        Key(b"\r"),
-        WaitFor(b"Remove 2 songs from Spotify Liked Songs?"),
-        Key(b"\r"),
-        WaitUntilGone(b"Remove 2 songs from Spotify Liked Songs?"),
-        WaitFor(b"Removed 2 songs from Liked Songs"),
-    ])?;
-    assert!(!contains(&mixed_menu, b"music database has been updated"));
+    let mixed_menu = h.tui(
+        "\x1a | +Add to Liked Songs | -Remove from Liked Songs | \x1b | mjmj | \x1a | \
+        +Add to Liked Songs | +Remove from Liked Songs | / | Add to Liked Songs | \r | \r | \
+        -Add to Liked Songs | +Added 1 song to Liked Songs | ggmjmj | \x1a | \
+        +Remove from Liked Songs | -Add to Liked Songs | / | Remove from Liked Songs | \r | \
+        \r | +Remove 2 songs from Spotify Liked Songs? | \r | \
+        -Remove 2 songs from Spotify Liked Songs? | +Removed 2 songs from Liked Songs",
+    )?;
+    assert!(!mixed_menu.contains("music database has been updated"));
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert_eq!(liked.matches("file: ").count(), 1);
     assert!(liked.contains("spotify:track:demo3"));
-    assert_eq!(h.raw("playlistinfo")?.matches("file: ").count(), 3);
+    assert_eq!(h.count("playlistinfo")?, 3);
     Ok(())
 }
 
 #[test]
 fn local_song_menus_do_not_offer_spotify_library_actions() -> Result<()> {
-    use TuiStep::{Key, WaitFor};
-
     let mut h = Harness::isolated(true)?;
-    h.write_demo_queue(&[
-        ("spotify:track:demo1", "Morning Light"),
-        ("mpd:local.flac", "Local fixture"),
+    h.write_queue(&[
+        ("spotify:track:demo1", "Morning Light", 180_000),
+        ("mpd:local.flac", "Local fixture", 180_000),
     ])?;
     h.start()?;
-    let output = h.tui_steps(&[
-        WaitFor(b"Local fixture"),
-        Key(b"j\x1a"),
-        WaitFor(b"Add to playlist"),
-        Key(b"\x1b"),
-    ])?;
-    assert!(!contains(&output, b"Add to Liked Songs"));
-    assert!(!contains(&output, b"Remove from Liked Songs"));
-    assert_eq!(
-        h.raw("lsinfo \"Liked Songs\"")?.matches("file: ").count(),
-        3
-    );
+    let output = h.tui("+Local fixture | j\x1a | +Add to playlist | \x1b")?;
+    assert!(!output.contains("Add to Liked Songs"));
+    assert!(!output.contains("Remove from Liked Songs"));
+    assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     Ok(())
 }
 
 #[test]
 fn album_and_artist_menus_follow_saved_state() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
     let queue = h.raw("playlistinfo")?;
-    let output = h.tui_steps(&[
-        Key(b"\x1a"),
-        WaitFor(b"Remove album: Example Sessions"),
-        WaitFor(b"Unfollow artist: The Example Ensemble"),
-        Key(b"/"),
-        Key(b"Remove album"),
-        Key(b"\r\r"),
-        WaitFor(b"Remove album \"Example Sessions\"?"),
-        Key(b"\x1b"),
-        WaitUntilGone(b"Remove album \"Example Sessions\"?"),
-        Key(b"\x1a"),
-        WaitFor(b"Remove album: Example Sessions"),
-        Key(b"/"),
-        Key(b"Remove album"),
-        Key(b"\r\r"),
-        WaitFor(b"Remove album \"Example Sessions\"?"),
-        Key(b"\r"),
-        WaitFor(b"Removed album: Example Sessions"),
-        Key(b"\x1a"),
-        WaitFor(b"Save album: Example Sessions"),
-        WaitUntilGone(b"Remove album: Example Sessions"),
-        Key(b"/"),
-        Key(b"Save album"),
-        Key(b"\r\r"),
-        WaitFor(b"Saved album: Example Sessions"),
-        Key(b"\x1a"),
-        WaitFor(b"Unfollow artist: The Example Ensemble"),
-        Key(b"/"),
-        Key(b"Unfollow artist"),
-        Key(b"\r\r"),
-        WaitFor(b"Unfollow artist \"The Example Ensemble\"?"),
-        Key(b"\r"),
-        WaitFor(b"Unfollowed artist: The Example Ensemble"),
-        Key(b"\x1a"),
-        WaitFor(b"Follow artist: The Example Ensemble"),
-        WaitUntilGone(b"Unfollow artist: The Example Ensemble"),
-        Key(b"/"),
-        Key(b"Follow artist"),
-        Key(b"\r\r"),
-        WaitFor(b"Following artist: The Example Ensemble"),
-        Key(b"5"),
-        WaitFor(b"Example Sessions"),
-        Key(b"\x1a"),
-        WaitFor(b"Remove album: Example Sessions"),
-        Key(b"\x1b"),
-        Key(b"3"),
-        WaitFor(b"The Example Ensemble"),
-        Key(b"\x1a"),
-        WaitFor(b"Unfollow artist: The Example Ensemble"),
-        Key(b"\x1b"),
-    ])?;
-    assert!(!contains(&output, b"music database has been updated"));
+    let output = h.tui(
+        "\x1a | +Remove album: Example Sessions | +Unfollow artist: The Example Ensemble | \
+        / | Remove album | \r\r | +Remove album \"Example Sessions\"? | \x1b | \
+        -Remove album \"Example Sessions\"? | \x1a | +Remove album: Example Sessions | / | \
+        Remove album | \r\r | +Remove album \"Example Sessions\"? | \r | \
+        +Removed album: Example Sessions | \x1a | +Save album: Example Sessions | \
+        -Remove album: Example Sessions | / | Save album | \r\r | \
+        +Saved album: Example Sessions | \x1a | +Unfollow artist: The Example Ensemble | \
+        / | Unfollow artist | \r\r | +Unfollow artist \"The Example Ensemble\"? | \r | \
+        +Unfollowed artist: The Example Ensemble | \x1a | \
+        +Follow artist: The Example Ensemble | -Unfollow artist: The Example Ensemble | / | \
+        Follow artist | \r\r | +Following artist: The Example Ensemble | 5 | \
+        +Example Sessions | \x1a | +Remove album: Example Sessions | \x1b | 3 | \
+        +The Example Ensemble | \x1a | +Unfollow artist: The Example Ensemble | \x1b",
+    )?;
+    assert!(!output.contains("music database has been updated"));
     assert_eq!(h.raw("playlistinfo")?, queue);
-    assert_eq!(
-        h.raw("lsinfo \"Liked Songs\"")?.matches("file: ").count(),
-        3
-    );
+    assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     Ok(())
 }
 
 #[test]
 fn marking_with_m_keeps_the_cursor_on_the_marked_song() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
-    for tab in [b"1".as_slice(), b"4".as_slice()] {
-        let output = h.tui_steps(&[
-            Key(tab),
-            WaitFor(b"Morning Light"),
-            Key(b"mm"),
-            Key(b"oi"),
-            WaitFor(b"Song info"),
-            WaitFor(b"spotify:track:demo1"),
-            Key(b"\x1b"),
-            WaitUntilGone(b"Song info"),
-            Key(b"mjm"),
-            Key(b"\x1a"),
-            WaitFor(b"Remove from Liked Songs"),
-            Key(b"/"),
-            Key(b"Remove from Liked Songs"),
-            Key(b"\r\r"),
-            WaitFor(b"Remove 2 songs from Spotify Liked Songs?"),
-            Key(b"\x1b"),
-        ])?;
-        assert!(contains(&output, b"M "));
+    for tab in [1, 4] {
+        let output = h.tui(&format!(
+            "{tab} | +Morning Light | mm | oi | +Song info | +spotify:track:demo1 | \x1b | \
+        -Song info | mjm | \x1a | +Remove from Liked Songs | / | Remove from Liked Songs | \
+        \r\r | +Remove 2 songs from Spotify Liked Songs? | \x1b"
+        ))?;
+        assert!(output.contains("M "));
     }
-    assert_eq!(
-        h.raw("lsinfo \"Liked Songs\"")?.matches("file: ").count(),
-        3
-    );
+    assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     Ok(())
 }
 
 #[test]
 fn removing_likes_supports_marks_and_menus() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     let queue = h.raw("playlistinfo")?;
     let playlist = h.raw("listplaylistinfo \"Demo Mix\"")?;
-    h.tui_steps(&[
-        Key(b"4"),
-        WaitFor(b"File: spotify:track:demo1"),
-        Key(b"sr"),
-        Key(b"gg"),
-        Key(b"mjmj"),
-        Key(b"D"),
-        WaitFor(b"Remove 2 songs from Spotify Liked Songs?"),
-        Key(b"\x1b"),
-        WaitUntilGone(b"Remove 2 songs from Spotify Liked Songs?"),
-    ])?;
-    assert_eq!(
-        h.raw("lsinfo \"Liked Songs\"")?.matches("file: ").count(),
-        3
-    );
-    h.tui_steps(&[
-        Key(b"4"),
-        WaitFor(b"File: spotify:track:demo3"),
-        Key(b"mjmj"),
-        Key(b"D"),
-        WaitFor(b"Remove 2 songs from Spotify Liked Songs?"),
-        Key(b"\r"),
-        WaitUntilGone(b"Remove 2 songs from Spotify Liked Songs?"),
-        WaitFor(b"File: spotify:track:demo1"),
-    ])?;
+    h.tui(
+        "4 | +File: spotify:track:demo1 | sr | gg | mjmj | D | \
+        +Remove 2 songs from Spotify Liked Songs? | \x1b | \
+        -Remove 2 songs from Spotify Liked Songs?",
+    )?;
+    assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
+    h.tui(
+        "4 | +File: spotify:track:demo3 | mjmj | D | \
+        +Remove 2 songs from Spotify Liked Songs? | \r | \
+        -Remove 2 songs from Spotify Liked Songs? | +File: spotify:track:demo1",
+    )?;
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert_eq!(liked.matches("file: ").count(), 1);
     assert!(liked.contains("spotify:track:demo1"));
-    h.tui_steps(&[
-        Key(b"\x1a"),
-        WaitFor(b"Remove from Liked Songs"),
-        Key(b"/"),
-        Key(b"Remove from Liked Songs"),
-        Key(b"\r"),
-        Key(b"\r"),
-        WaitFor(b"Remove 1 song from Spotify Liked Songs?"),
-        Key(b"\r"),
-        WaitUntilGone(b"Remove 1 song from Spotify Liked Songs?"),
-    ])?;
+    h.tui(
+        "\x1a | +Remove from Liked Songs | / | Remove from Liked Songs | \r | \r | \
+        +Remove 1 song from Spotify Liked Songs? | \r | \
+        -Remove 1 song from Spotify Liked Songs?",
+    )?;
     assert!(!h.raw("lsinfo \"Liked Songs\"")?.contains("file: "));
     assert_eq!(h.raw("playlistinfo")?, queue);
     assert_eq!(h.raw("listplaylistinfo \"Demo Mix\"")?, playlist);
@@ -548,62 +344,29 @@ fn removing_likes_supports_marks_and_menus() -> Result<()> {
 
 #[test]
 fn removing_a_like_keeps_the_page_open() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
-    h.tui_steps(&[
-        Key(b"7"),
-        WaitFor(b"Liked Songs"),
-        Key(b"/"),
-        Key(b"Liked Songs"),
-        Key(b"\r"),
-        Key(b"l"),
-        WaitFor(b"File: spotify:track:demo1"),
-        Key(b"D"),
-        WaitFor(b"Remove 1 song from Spotify Liked Songs?"),
-        Key(b"\r"),
-        WaitUntilGone(b"Remove 1 song from Spotify Liked Songs?"),
-        WaitFor(b"File: spotify:track:demo2"),
-    ])?;
-    assert_eq!(
-        h.raw("lsinfo \"Liked Songs\"")?.matches("file: ").count(),
-        2
-    );
+    h.tui(
+        "7 | +Liked Songs | / | Liked Songs | \r | l | +File: spotify:track:demo1 | D | \
+        +Remove 1 song from Spotify Liked Songs? | \r | \
+        -Remove 1 song from Spotify Liked Songs? | +File: spotify:track:demo2",
+    )?;
+    assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 2);
     assert!(state_is(&h.status()?, "play"));
     Ok(())
 }
 
 #[test]
 fn selection_info_on_every_library_page() -> Result<()> {
-    use TuiStep::{Key, WaitFor, WaitUntilGone};
-
     let h = Harness::demo()?;
-    let pages: &[(&[u8], &[u8])] = &[
-        (b"7", b"Liked Songs"),
-        (b"3", b"The Example Ensemble"),
-        (b"4", b"Morning Light"),
-        (b"5", b"Example Sessions"),
-        (b"6", b"Demo Mix"),
-    ];
-    for &(tab, ready) in pages {
-        let mut steps = vec![Key(tab), WaitFor(ready)];
-        if tab == b"7" {
-            steps.extend([Key(b"/"), Key(b"Liked Songs"), Key(b"\r")]);
-        }
-        let title = if tab == b"4" {
-            b"Song info".as_slice()
-        } else {
-            b"Selection info".as_slice()
-        };
-        steps.extend([
-            Key(b"oi"),
-            WaitFor(title),
-            Key(b"\x1b"),
-            WaitUntilGone(title),
-        ]);
-        let output = h.tui_steps(&steps)?;
-        assert!(contains(&output, title));
-        assert!(!contains(&output, b"timed out"));
+    for (open, title) in [
+        ("7 | +Liked Songs | / | Liked Songs | \r", "Selection info"),
+        ("3 | +The Example Ensemble", "Selection info"),
+        ("4 | +Morning Light", "Song info"),
+        ("5 | +Example Sessions", "Selection info"),
+        ("6 | +Demo Mix", "Selection info"),
+    ] {
+        h.tui(&format!("{open} | oi | +{title} | \x1b | -{title}"))?;
     }
     for (path, field) in [
         ("Playlists", "Playlists"),
@@ -615,8 +378,8 @@ fn selection_info_on_every_library_page() -> Result<()> {
         ),
         ("Artists/The Example Ensemble", "Releases"),
     ] {
-        let info = h.selection_info(path)?;
-        assert!(info.iter().any(|(key, value)| key == field && value == "1"));
+        let info = h.raw(&format!("rspc_selection_info {}", quote(path)))?;
+        assert!(info.contains(&format!("[\"{field}\",\"1\"]")), "{info}");
     }
     for path in ["Liked Songs", "Albums", "Playlists", "People"] {
         assert_eq!(
@@ -689,13 +452,10 @@ fn repeated_seeks_and_updates_keep_tui_connected() -> Result<()> {
         }
         Ok(())
     });
-    let keys: Vec<&[u8]> = (0..16)
-        .flat_map(|_| [b"f".as_slice(), b"b".as_slice()])
-        .collect();
-    let output = h.tui(&keys);
+    let output = h.tui(&vec!["f | b"; 16].join(" | "));
     done.store(true, Ordering::Relaxed);
     worker.join().unwrap()?;
-    let output = String::from_utf8_lossy(&output?).to_lowercase();
+    let output = output?.to_lowercase();
     for error in [
         "lost connection",
         "reconnected to mpd",
@@ -735,23 +495,16 @@ fn saved_playlist_edits_preserve_queue() -> Result<()> {
 #[test]
 fn exclusions_reload_without_restarting_playback() -> Result<()> {
     let mut h = Harness::isolated(true)?;
-    let config = h.path("exclusions.ron");
-    fs::write(
-        &config,
-        "(spotify: (exclude_folders: [], exclude_playlists: [\"Demo Mix\"]),)\n",
-    )?;
-    h.extra
-        .extend(["--config".into(), config.clone().into_os_string()]);
+    let config = h.path("config/rspc/config.ron");
+    fs::create_dir(h.path("config/rspc"))?;
+    fs::write(&config, "(spotify: (exclude_playlists: [\"Demo Mix\"]))")?;
     h.start()?;
     h.cli(&["play", "0"])?;
     assert!(!h.raw("listplaylists")?.contains("Demo Mix"));
     let id = h.status()?["songid"].clone();
     let mut client = Protocol::connect(&h.socket)?;
     client.send("idle stored_playlist")?;
-    fs::write(
-        config,
-        "(spotify: (exclude_folders: [], exclude_playlists: []),)\n",
-    )?;
+    fs::write(config, "(spotify: (exclude_playlists: []))")?;
     assert_eq!(client.response()?, "changed: stored_playlist\n");
     wait(|| Ok(h.raw("listplaylists")?.contains("Demo Mix")))?;
     assert_eq!(h.status()?["songid"], id);
