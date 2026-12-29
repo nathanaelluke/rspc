@@ -36,6 +36,9 @@ pub enum Kind {
     Catalog,
 }
 
+/// The songs that were played last. This is not a playlist that can be changed.
+const RECENT: &str = "Recently Played";
+
 /// Names of folders inside each other.
 type Path = Vec<String>;
 
@@ -152,7 +155,15 @@ fn load_root(client: &mut Client, kind: Kind) -> Result<Vec<Entry>> {
             names.map(|name| library_folder("album", name)).collect()
         }
         Kind::Playlists => {
-            let playlists = names("listplaylists")?.into_iter().map(|name| {
+            let names = names("listplaylists")?;
+            let recent = (!names.iter().any(|name| name == RECENT)).then(|| {
+                Entry::Folder(Folder {
+                    name: RECENT.into(),
+                    paths: vec![RECENT.into()],
+                    playlist: false,
+                })
+            });
+            let playlists = names.into_iter().map(|name| {
                 let local = name.starts_with("Local Playlists/");
                 let path = if local {
                     name.clone()
@@ -165,7 +176,7 @@ fn load_root(client: &mut Client, kind: Kind) -> Result<Vec<Entry>> {
                     playlist: true,
                 })
             });
-            playlists.collect()
+            recent.into_iter().chain(playlists).collect()
         }
         Kind::Liked => load_folder(client, &["Liked Songs".into()])?,
         Kind::People => load_folder(client, &["People".into()])?,
@@ -518,11 +529,13 @@ impl Browser {
             return;
         }
         let playlist = self.path.first().cloned();
-        let mut chosen: Vec<_> = self
-            .list()
-            .chosen(false)
-            .into_iter()
+        if playlist.is_some() && !self.in_playlist() {
+            return;
+        }
+        let chosen = self.list().chosen(false).into_iter();
+        let mut chosen: Vec<_> = chosen
             .map(|(_, item)| item)
+            .filter(|item| !matches!(&item.entry, Entry::Folder(folder) if !folder.playlist))
             .collect();
         // From last to first, so the other places stay the same.
         chosen.sort_by_key(|item| std::cmp::Reverse(item.place));
@@ -555,6 +568,9 @@ impl Browser {
         let (Kind::Playlists, [playlist]) = (self.kind, self.path.as_slice()) else {
             return;
         };
+        if !self.in_playlist() {
+            return;
+        }
         let playlist = playlist.clone();
         let level = self.level();
         if level.sort != SongSort::default() {
@@ -580,10 +596,14 @@ impl Browser {
         }
     }
 
+    fn in_playlist(&self) -> bool {
+        self.folder(&self.path).is_some_and(|open| open.playlist)
+    }
+
     /// The playlist under the cursor.
     fn playlist(&self) -> Option<String> {
         match self.selected()? {
-            Entry::Folder(folder) if self.kind == Kind::Playlists => Some(folder.name.clone()),
+            Entry::Folder(folder) if folder.playlist => Some(folder.name.clone()),
             _ => None,
         }
     }
@@ -735,6 +755,13 @@ impl View for Browser {
         match change {
             Change::Connected | Change::Library => {}
             Change::Playlists if self.kind == Kind::Playlists => {}
+            // Not while it is open, where songs would move away from the cursor.
+            Change::Shown if self.kind == Kind::Playlists => {
+                if let Some(recent) = self.levels.get_mut([RECENT.to_owned()].as_slice()) {
+                    recent.stale = true;
+                }
+                return;
+            }
             Change::Open(name) => {
                 self.goto = Some(name.to_owned());
                 self.path.clear();
