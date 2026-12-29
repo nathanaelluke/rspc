@@ -138,6 +138,10 @@ pub struct KnownSong {
     pub spotify_uri: Option<String>,
 }
 impl KnownSong {
+    fn on_spotify(&mut self, uri: Option<&String>) {
+        let uri = uri.filter(|uri| uri.starts_with(TRACK));
+        self.spotify_uri = self.spotify_uri.take().or_else(|| uri.cloned());
+    }
     /// The last time the user is known to have listened to it.
     pub fn last(&self) -> Option<i64> {
         let best = self.best.last().map(|year| middle(*year));
@@ -248,80 +252,63 @@ impl Collection {
 /// Merge the library and the listening history.
 fn heard_songs(library: &GxLibrary, history: &History) -> HashMap<String, (TrackInfo, KnownSong)> {
     let mut songs: HashMap<String, (TrackInfo, KnownSong)> = HashMap::new();
-    for (track, liked) in (library.liked.iter().map(|track| (track, true)))
-        .chain(library.saved.iter().map(|track| (track, false)))
-    {
+    let liked = library.liked.iter().map(|track| (track, true, None));
+    let saved = library.saved.iter().map(|track| (track, false, None));
+    let played = library.played.iter();
+    let played = played.map(|(track, played)| (track, false, Some(played)));
+    for (track, liked, played) in liked.chain(saved).chain(played) {
         let Some(artist) = track.artists.first() else {
             continue;
         };
-        let added = track.added_at.map(|at| at.timestamp());
-        let entry = songs
+        let (known, heard) = songs
             .entry(key(&track.name, artist))
             .or_insert_with(|| (track.clone(), KnownSong::default()));
-        if let Some(uri) = &track.uri
-            && uri.starts_with("spotify:track:")
-        {
-            entry.1.spotify_uri.get_or_insert_with(|| uri.clone());
-        }
-        entry.1.liked |= liked;
-        entry.1.added = match (entry.1.added, added) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        // Local files are preferred, because they play without a connection.
-        if is_local(track) && !is_local(&entry.0) {
-            entry.0 = track.clone();
-        }
-    }
-    for (track, played) in &library.played {
-        let Some(artist) = track.artists.first() else {
-            continue;
-        };
-        let entry = songs
-            .entry(key(&track.name, artist))
-            .or_insert_with(|| (track.clone(), KnownSong::default()));
-        if let Some(uri) = &track.uri
-            && uri.starts_with("spotify:track:")
-        {
-            entry.1.spotify_uri.get_or_insert_with(|| uri.clone());
-        }
-        if let Played::In(year) = played {
-            entry.1.best.insert(*year);
+        heard.on_spotify(track.uri.as_ref());
+        match played {
+            Some(Played::In(year)) => _ = heard.best.insert(*year),
+            Some(Played::Once) => {}
+            None => {
+                heard.liked |= liked;
+                let added = track.added_at.map(|at| at.timestamp());
+                heard.added = heard.added.into_iter().chain(added).min();
+                // Local files are preferred, because they play without a connection.
+                if is_local(track) && !is_local(known) {
+                    *known = track.clone();
+                }
+            }
         }
     }
     for (key, listening) in history.songs() {
-        if let Some((_, heard)) = songs.get_mut(key) {
-            heard.listening = listening.clone();
-            if let Some(uri) = &listening.uri
-                && uri.starts_with("spotify:track:")
-            {
-                heard.spotify_uri.get_or_insert_with(|| uri.clone());
-            }
-        } else if let Some(uri) = &listening.uri
-            && listening.plays > 0
-            && uri.starts_with("spotify:track:")
-        {
-            let track = TrackInfo {
-                uri: Some(uri.clone()),
-                name: listening.title.clone(),
-                artists: vec![listening.artist.clone()],
-                ..Default::default()
-            };
-            let heard = KnownSong {
-                listening: listening.clone(),
-                ..Default::default()
-            };
-            songs.insert(key.clone(), (track, heard));
+        let known = songs.get_mut(key);
+        let on_spotify = (listening.uri.as_ref()).is_some_and(|uri| uri.starts_with(TRACK));
+        if known.is_none() && (listening.plays == 0 || !on_spotify) {
+            continue;
         }
+        let heard = match known {
+            Some((_, heard)) => heard,
+            None => {
+                let track = TrackInfo {
+                    uri: listening.uri.clone(),
+                    name: listening.title.clone(),
+                    artists: vec![listening.artist.clone()],
+                    ..Default::default()
+                };
+                &mut songs
+                    .entry(key.clone())
+                    .or_insert((track, KnownSong::default()))
+                    .1
+            }
+        };
+        heard.listening = listening.clone();
+        heard.on_spotify(listening.uri.as_ref());
     }
     songs
 }
 
+const TRACK: &str = "spotify:track:";
+
 pub fn is_local(track: &TrackInfo) -> bool {
-    track
-        .uri
-        .as_ref()
-        .is_some_and(|uri| uri.starts_with("mpd:"))
+    (track.uri.as_ref()).is_some_and(|uri| uri.starts_with("mpd:"))
 }
 /// The main artist.
 pub fn artist_uri(track: &TrackInfo) -> Option<String> {

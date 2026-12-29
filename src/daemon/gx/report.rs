@@ -8,8 +8,7 @@ use super::{
 };
 use crate::fields::Fields;
 use serde::Serialize;
-use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 /// A queued pick and its star.
 #[derive(Serialize)]
@@ -18,12 +17,6 @@ struct Shown<'a> {
     song: &'a Planned,
     /// Index into the map version returned with this snapshot.
     star: Option<usize>,
-}
-
-/// The map in its protocol form.
-pub(super) struct SentMap {
-    version: u64,
-    json: Arc<str>,
 }
 
 impl Gx {
@@ -107,36 +100,18 @@ impl Gx {
 
     /// Omit song titles and the typed vibe, which may name a person.
     pub fn diagnostics(&self, fields: &mut Fields) {
-        let rev = self.saved_rev.load(std::sync::atomic::Ordering::Relaxed);
-        let (galaxy, inputs, version, plays, cached_fit) = {
+        let (galaxy, inputs) = {
             let state = self.state();
             let saved = &state.saved;
-            let waiting = state.waiting_count();
             fields.add("gx_endless", u8::from(saved.endless));
             fields.add("gx_working", u8::from(state.working));
             fields.add("gx_searching", u8::from(state.search.running));
-            fields.add("gx_waiting", waiting);
+            fields.add("gx_waiting", state.waiting_count());
             fields.add("gx_planned", saved.planned.len());
             fields.add("gx_vibe", u8::from(!saved.inputs.sound.is_empty()));
             fields.add("gx_vibe_unknown", u8::from(state.search.no_match.is_some()));
             fields.add("gx_problem", state.problem.as_deref().unwrap_or_default());
-            let cached_fit = state
-                .map
-                .fit_cache
-                .filter(|&(v, p, r, at, _)| {
-                    v == state.map.version
-                        && p == state.map.plays
-                        && r == rev
-                        && at.elapsed() < std::time::Duration::from_secs(60)
-                })
-                .map(|(_, _, _, _, fit)| fit);
-            (
-                state.map.galaxy.clone(),
-                saved.inputs.clone(),
-                state.map.version,
-                state.map.plays,
-                cached_fit,
-            )
+            (state.map.galaxy.clone(), saved.inputs.clone())
         };
         fields.add("gx_released", &inputs.released);
         fields.add("gx_plays", &inputs.plays);
@@ -145,15 +120,7 @@ impl Gx {
         fields.add("gx_known", &inputs.known);
         fields.add("gx_songs", &inputs.songs);
         let (songs, new, fit) = galaxy.map_or((0, 0, 0), |galaxy| {
-            let fit = cached_fit.unwrap_or_else(|| {
-                let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
-                let mut state = self.state();
-                if state.map.version == version && state.map.plays == plays {
-                    state.map.fit_cache =
-                        Some((version, plays, rev, std::time::Instant::now(), fit));
-                }
-                fit
-            });
+            let fit = self.count_new(&galaxy, &Self::criteria(&inputs));
             (galaxy.stars.len(), galaxy.unheard(), fit)
         });
         fields.add("gx_map", songs);
@@ -162,34 +129,14 @@ impl Gx {
     }
 
     /// The map as JSON.
-    pub fn stars(&self) -> Arc<str> {
+    pub fn stars(&self) -> String {
         let (galaxy, inputs, version) = {
             let state = self.state();
-            // Every client asks for the same.
-            if let Some(sent) = &state.map.sent
-                && sent.version == state.map.version
-            {
-                return Arc::clone(&sent.json);
-            }
-            (
-                state.map.galaxy.clone(),
-                state.saved.inputs.clone(),
-                state.map.version,
-            )
+            let inputs = state.saved.inputs.clone();
+            (state.map.galaxy.clone(), inputs, state.map.version)
         };
-        let Some(galaxy) = galaxy else {
-            let empty = json!({"version": version, "regions": {}, "stars": []});
-            return empty.to_string().into();
-        };
-        let json: Arc<str> = busy(|| Self::map_json(&galaxy, &inputs, version)).into();
-        let mut state = self.state();
-        if state.map.version == version {
-            state.map.sent = Some(SentMap {
-                version,
-                json: Arc::clone(&json),
-            });
-        }
-        json
+        let galaxy = galaxy.unwrap_or_default();
+        busy(|| Self::map_json(&galaxy, &inputs, version))
     }
     fn map_json(galaxy: &Galaxy, inputs: &Inputs, version: u64) -> String {
         #[derive(Serialize)]

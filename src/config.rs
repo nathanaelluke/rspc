@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io::ErrorKind, path::PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -36,26 +36,19 @@ fn same_name(a: &str, b: &str) -> bool {
     lower(a).split_whitespace().eq(lower(b).split_whitespace())
 }
 
+/// The config, with some of the options for Spotify.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Config {
-    spotify: SpotifySettings,
+struct Config<S: Default> {
+    spotify: S,
     mpd: MpdSettings,
     gx: GxSettings,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct SpotifySettings {
-    exclude_folders: Vec<String>,
-    exclude_playlists: Vec<String>,
+struct Overlap {
     crossfade: Option<u8>,
-    backend: SpotifyBackend,
-    device_name: Option<String>,
-    cache_size_mb: Option<u32>,
-    exclusive_output: bool,
-    audio_device: Option<String>,
-    normalization: Option<Normalization>,
 }
 
 /// Which playback engine to use for Spotify tracks.
@@ -91,7 +84,8 @@ impl Normalization {
 }
 
 /// Startup options for the unified audio engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct PlayerSettings {
     pub backend: SpotifyBackend,
     pub device_name: String,
@@ -112,35 +106,6 @@ impl Default for PlayerSettings {
         }
     }
 }
-impl From<&SpotifySettings> for PlayerSettings {
-    fn from(config: &SpotifySettings) -> Self {
-        let device_name = config
-            .device_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .unwrap_or("rspc")
-            .to_owned();
-        let audio_device = config
-            .audio_device
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned);
-        Self {
-            backend: config.backend,
-            device_name,
-            cache_size_mb: match config.cache_size_mb {
-                Some(0) => 0,
-                Some(mb) => mb.max(100),
-                None => 256,
-            },
-            exclusive_output: config.exclusive_output,
-            audio_device,
-            normalization: config.normalization,
-        }
-    }
-}
 
 /// How to reach the optional MPD server for local library browsing and playlists.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -152,19 +117,24 @@ pub struct MpdSettings {
     pub music_directory: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GxSettings {
     /// Songs to add when the Songs box is empty.
     pub songs: usize,
     /// Whether to store listening history, which separates new songs from known ones.
     pub listening_history: bool,
+    pub view: GxView,
+    /// 0 keeps the galaxy still.
+    pub rotation_speed: f64,
 }
 impl Default for GxSettings {
     fn default() -> Self {
         Self {
             songs: 5,
             listening_history: true,
+            view: GxView::default(),
+            rotation_speed: 1.0,
         }
     }
 }
@@ -184,13 +154,13 @@ pub enum GxView {
 #[serde(default)]
 pub struct UiSettings {
     pub volume_step: u8,
-    pub gx: GxUiSettings,
+    pub gx: GxSettings,
 }
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             volume_step: 5,
-            gx: GxUiSettings::default(),
+            gx: GxSettings::default(),
         }
     }
 }
@@ -198,24 +168,6 @@ impl UiSettings {
     pub fn read(path: &std::path::Path) -> Result<Self> {
         let error = || format!("read the config {}", path.display());
         parse(&std::fs::read_to_string(path).with_context(error)?).with_context(error)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(default)]
-pub struct GxUiSettings {
-    pub songs: usize,
-    pub view: GxView,
-    /// 0 keeps the galaxy still.
-    pub rotation_speed: f64,
-}
-impl Default for GxUiSettings {
-    fn default() -> Self {
-        Self {
-            songs: 5,
-            view: GxView::default(),
-            rotation_speed: 1.0,
-        }
     }
 }
 
@@ -260,29 +212,29 @@ impl Settings {
         }
         self.seen = seen;
         let problem = || format!("read the config {}", path.display());
-        let config: Config = parse(&read.with_context(problem)?).with_context(problem)?;
-        let next_player = PlayerSettings::from(&config.spotify);
-        let player_changed = next_player != self.player;
-        self.player = next_player;
+        let text = read.with_context(problem)?;
+        let config: Config<PlaylistExclusions> = parse(&text).with_context(problem)?;
+        let mut player = parse::<Config<PlayerSettings>>(&text)?.spotify;
+        let blank = |text: &str| text.trim().is_empty();
+        if blank(&player.device_name) {
+            player.device_name = "rspc".into();
+        }
+        player.audio_device = player.audio_device.filter(|name| !blank(name));
+        if player.cache_size_mb > 0 {
+            player.cache_size_mb = player.cache_size_mb.max(100);
+        }
+        let crossfade = parse::<Config<Overlap>>(&text)?.spotify.crossfade;
+        self.crossfade = crossfade.unwrap_or(0).min(MAX_CROSSFADE);
         self.gx = config.gx;
-        let mpd_changed = config.mpd != self.mpd;
-        self.mpd = config.mpd;
-        let rules = PlaylistExclusions {
-            exclude_folders: config.spotify.exclude_folders,
-            exclude_playlists: config.spotify.exclude_playlists,
-        };
-        let rules_changed = rules != self.rules;
-        self.rules = rules;
-        self.crossfade = config.spotify.crossfade.unwrap_or(0).min(MAX_CROSSFADE);
         Ok(SettingsChanges {
-            rules: rules_changed,
-            mpd: mpd_changed,
-            player: player_changed,
+            rules: std::mem::replace(&mut self.rules, config.spotify) != self.rules,
+            mpd: std::mem::replace(&mut self.mpd, config.mpd) != self.mpd,
+            player: std::mem::replace(&mut self.player, player) != self.player,
         })
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(text: &str) -> ron::error::SpannedResult<T> {
+fn parse<T: DeserializeOwned>(text: &str) -> ron::error::SpannedResult<T> {
     // `crossfade: 6` should not need an extension at the top of the file.
     let options =
         ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
@@ -306,12 +258,12 @@ mod tests {
     }
     #[test]
     fn config_ignores_trailing_text_after_valid_value() {
-        let config: Config =
+        let config: Config<Overlap> =
             parse(r#"(spotify: (crossfade: 4), mpd: (address: "/tmp/music.sock")) ) leftover"#)
                 .unwrap();
         assert_eq!(config.spotify.crossfade, Some(4));
         assert_eq!(config.mpd.address.as_deref(), Some("/tmp/music.sock"));
-        assert!(parse::<Config>("(spotify: (crossfade: 4) leftover").is_err());
+        assert!(parse::<Config<Overlap>>("(spotify: (crossfade: 4) leftover").is_err());
     }
     #[test]
     fn exclusions_match_names_paths_and_uris() {
@@ -335,17 +287,14 @@ mod tests {
         assert!(!rules.playlist("spotify:playlist:xyz", "Renamed"));
     }
     #[test]
-    fn spotify_options_can_share_an_existing_rmpc_config() {
-        let config: Config = parse(r##"#![enable(implicit_some)]
+    fn old_configs_still_load() {
+        let config: Config<PlaylistExclusions> = parse(r##"#![enable(implicit_some)]
 #![enable(unwrap_newtypes)]
 #![enable(unwrap_variant_newtypes)]
 (address:"/tmp/mpd.sock",password:Some("fixture"),album_art:(method:Auto),
  tabs:[(name:"Queue",pane:Pane(Queue))],spotify:(exclude_folders:["archive"],exclude_playlists:["Old Mix"]))"##).unwrap();
         assert_eq!(config.spotify.exclude_folders, ["archive"]);
         assert_eq!(config.spotify.exclude_playlists, ["Old Mix"]);
-        let defaults: Config = parse("(address: \"/tmp/mpd.sock\",)").unwrap();
-        assert!(defaults.spotify.exclude_folders.is_empty());
-        assert_eq!(defaults.spotify.crossfade, None);
     }
     #[test]
     fn a_broken_config_keeps_the_previous_rules() {

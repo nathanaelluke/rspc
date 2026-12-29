@@ -4,7 +4,6 @@ use super::{
     criteria::{self, Criteria, Inputs},
     demo, explore,
     galaxy::{Collection, Galaxy, Store},
-    history::History,
     now, picker,
 };
 use crate::{
@@ -24,20 +23,18 @@ const EXPLORE_AFTER: i64 = 20 * 60 * 60;
 /// How often to check whether the map is out of date for an endless queue.
 const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Redraw the map after this many plays.
-const PLAYS_PER_REDRAW: u32 = 8;
+pub(super) const PLAYS_PER_REDRAW: u32 = 8;
 /// Coalesce successive edits before rebuilding the map.
 const DEBOUNCE: Duration = Duration::from_millis(50);
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
-const MAP_CACHE_VERSION: u32 = 1;
 
-/// Disk-cached built GX galaxy for instant cold-start availability across restarts.
+/// The last map, which is shown at once after a restart.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SavedMap {
-    layout: u32,
+struct SavedMap<G = Galaxy> {
     explored: i64,
     searched: HashMap<String, i64>,
-    galaxy: Galaxy,
+    galaxy: G,
 }
 
 /// Keeps the map current. Runs for the life of the daemon.
@@ -84,7 +81,6 @@ pub async fn keep_map_current(engine: Arc<Engine>) {
             // Do not hammer a server that is out of reach.
             tokio::time::sleep(FIRST_RETRY_DELAY).await;
         }
-        gx.map_passes.send_modify(|n| *n += 1);
     }
 }
 
@@ -104,8 +100,6 @@ enum UpdateOutcome {
 
 pub(super) struct Mapper<'a> {
     gx: &'a Gx,
-    /// History generation captured once per map pass.
-    imports: u64,
     catalog: &'a Arc<Catalog>,
 }
 
@@ -113,7 +107,6 @@ impl<'a> Mapper<'a> {
     pub fn new(engine: &'a Engine) -> Self {
         Self {
             gx: &engine.gx,
-            imports: engine.gx.state().map.imports,
             catalog: &engine.catalog,
         }
     }
@@ -136,20 +129,11 @@ impl<'a> Mapper<'a> {
             let mut state = self.gx.state();
             state.working = false;
             state.search.running = false;
-            if state.map.imports != self.imports {
-                // The reload already invalidated the map and requested another pass.
-                return Ok(false);
-            }
             if !matches!(result, Ok(UpdateOutcome::Replaced)) {
                 for order in &mut state.orders {
                     if order.search == search {
                         order.searched = true;
                     }
-                }
-                if let Some(active) = &mut state.active_order
-                    && active.search == search
-                {
-                    active.searched = true;
                 }
                 if search == state.search.requested || !state.has_unsearched_order() {
                     state.search.finished = state.search.finished.max(search);
@@ -163,7 +147,8 @@ impl<'a> Mapper<'a> {
             if let Err(error) = &result {
                 log::warn!("GX: {error:#}");
                 if state.map.galaxy.as_ref().is_some_and(|map| map.partial) {
-                    state.map.invalidate();
+                    state.map.galaxy = None;
+                    state.map.version += 1;
                 }
                 if state.map.galaxy.is_none() {
                     // Songs must not arrive when nobody expects them.
@@ -203,26 +188,17 @@ impl<'a> Mapper<'a> {
             }
         } else {
             self.gx.set_working();
-            if let Some(saved) = self.read_cached_map().await
-                && saved.layout == MAP_CACHE_VERSION
-                && !saved.galaxy.partial
-                && !saved.galaxy.stars.is_empty()
+            let files = self.gx.files.as_ref();
+            let bytes = files.and_then(|files| std::fs::read(&files.map).ok());
+            let saved = busy(|| serde_json::from_slice::<SavedMap>(&bytes?).ok());
+            if let Some(saved) = saved
                 && now() - saved.explored <= EXPLORE_AFTER
             {
-                let needs = self.needs_search(
-                    (saved.explored, &saved.searched),
-                    &saved.galaxy,
-                    criteria,
-                    retry,
-                );
-                {
-                    let mut state = self.gx.state();
-                    if state.map.imports == self.imports {
-                        state.search.last = Some((saved.explored, saved.searched));
-                    }
-                }
-                self.gx.publish_if_current(saved.galaxy, self.imports);
-                if !needs {
+                let last_search = (saved.explored, &saved.searched);
+                let due = self.needs_search(last_search, &saved.galaxy, criteria, retry);
+                self.gx.state().search.last = Some((saved.explored, saved.searched));
+                self.gx.publish(saved.galaxy);
+                if !due {
                     return Ok(UpdateOutcome::Built);
                 }
             }
@@ -242,30 +218,28 @@ impl<'a> Mapper<'a> {
             let galaxy = Arc::new(galaxy);
             // The songs that are known already can be seen until then.
             if current.is_none() || plays >= PLAYS_PER_REDRAW {
-                self.gx
-                    .publish_if_current(Arc::clone(&galaxy), self.imports);
+                self.gx.publish(Arc::clone(&galaxy));
             }
             Box::pin(self.search(&collection, &mut store, galaxy, criteria, search)).await
         } else {
-            self.gx.publish_if_current(galaxy, self.imports);
+            self.gx.publish(galaxy);
             Ok(UpdateOutcome::Built)
         };
-        let built_galaxy = self
-            .gx
-            .state()
-            .map
-            .galaxy
-            .clone()
-            .filter(|g| !g.partial && !g.stars.is_empty());
-        let explored = store.explored;
-        let searched = store.searched.clone();
-        // What was found before an error is worth saving.
-        self.save_store(store, &collection).await?;
-        if let Some(galaxy) = built_galaxy
-            && let Err(error) = self.write_cached_map(explored, searched, galaxy).await
+        let galaxy = self.gx.state().map.galaxy.clone();
+        if let Some(files) = &self.gx.files
+            && let Some(galaxy) = galaxy.filter(|galaxy| !galaxy.partial)
         {
-            log::debug!("GX: could not cache map snapshot: {error:#}");
+            let saved = SavedMap {
+                explored: store.explored,
+                searched: store.searched.clone(),
+                galaxy: galaxy.as_ref(),
+            };
+            if let Err(error) = busy(|| crate::paths::save_json(&files.map, &saved)) {
+                log::debug!("GX: could not save the drawn map: {error:#}");
+            }
         }
+        // What was found before an error is worth saving.
+        self.save_store(store, &collection)?;
         result
     }
 
@@ -273,13 +247,8 @@ impl<'a> Mapper<'a> {
         if self.gx.state().map.galaxy.is_none() {
             self.gx.set_working();
             let (galaxy, history) = tokio::task::spawn_blocking(demo::galaxy).await?;
-            let mut state = self.gx.state();
-            if state.map.imports != self.imports {
-                return Ok(());
-            }
-            state.history = Some(Arc::new(parking_lot::RwLock::new(history)));
-            drop(state);
-            self.gx.publish_if_current(galaxy, self.imports);
+            *self.gx.history.write() = history;
+            self.gx.publish(galaxy);
         }
         Ok(())
     }
@@ -310,20 +279,20 @@ impl<'a> Mapper<'a> {
 
     /// Load the library, the listening history and the metadata of their songs.
     async fn load(&self) -> Result<(Arc<Collection>, Store)> {
-        let (mut store, history) = tokio::try_join!(self.read_store(), self.history())?;
+        let mut store = self.read_store();
         let library = self
             .catalog
             .gx_library(|library| {
                 if self.gx.state().map.galaxy.is_none() {
-                    let history = history.read().clone();
+                    let history = self.gx.history.read();
                     let initial = busy(|| Galaxy::initial(library, &history, &store, now()));
                     if !initial.stars.is_empty() {
-                        self.gx.publish_if_current(initial, self.imports);
+                        self.gx.publish(initial);
                     }
                 }
             })
             .await?;
-        let collection = busy(|| Collection::new(library, history.read().clone()));
+        let collection = busy(|| Collection::new(library, self.gx.history.read().clone()));
         ensure!(
             !collection.heard.is_empty(),
             "GX needs songs to start from. Like or save some music first."
@@ -380,7 +349,7 @@ impl<'a> Mapper<'a> {
             store.about.retain(|term, _| searched.contains_key(term));
         }
         busy(|| explore::trim(&mut galaxy, criteria, store));
-        self.gx.publish_if_current(galaxy, self.imports);
+        self.gx.publish(galaxy);
         match outcome {
             Outcome::Failed(error) => Err(error),
             Outcome::Finished => Ok(UpdateOutcome::Built),
@@ -409,8 +378,7 @@ impl<'a> Mapper<'a> {
             match draw(collection, store).await {
                 Ok(drawn) => {
                     galaxy = Arc::new(drawn);
-                    self.gx
-                        .publish_if_current(Arc::clone(&galaxy), self.imports);
+                    self.gx.publish(Arc::clone(&galaxy));
                 }
                 Err(error) => return Outcome::Failed(error),
             }
@@ -425,7 +393,7 @@ impl<'a> Mapper<'a> {
             };
             match step {
                 Ok(true) => match draw(collection, store).await {
-                    Ok(drawn) => self.gx.publish_if_current(drawn, self.imports),
+                    Ok(drawn) => self.gx.publish(drawn),
                     Err(error) => return Outcome::Failed(error),
                 },
                 // Without an answer to the lookup, the text is still unknown.
@@ -443,7 +411,7 @@ impl<'a> Mapper<'a> {
             changed.as_mut().enable();
             {
                 let state = self.gx.state();
-                if state.map.imports != self.imports || state.next_search().0 != search {
+                if state.next_search().0 != search {
                     return;
                 }
             }
@@ -457,7 +425,7 @@ impl<'a> Mapper<'a> {
         if self.gx.files.is_none() {
             return Ok(true);
         }
-        let mut store = self.read_store().await?;
+        let mut store = self.read_store();
         let mut changed = false;
         let result = loop {
             {
@@ -481,96 +449,31 @@ impl<'a> Mapper<'a> {
                 busy(|| Arc::make_mut(&mut galaxy).recount(&store));
                 {
                     let map = &mut self.gx.state().map;
-                    // An import in the meantime needs a new map, not this one.
-                    if map.imports == self.imports && map.galaxy.is_some() {
-                        map.galaxy = Some(galaxy);
-                        map.version += 1;
-                    }
+                    map.galaxy = Some(galaxy);
+                    map.version += 1;
                 }
                 self.gx.notify();
             }
-            self.write_store(store).await?;
+            self.write_store(&store)?;
         }
         result
     }
 
-    async fn history(&self) -> Result<Arc<parking_lot::RwLock<History>>> {
-        if let Some(history) = &self.gx.state().history {
-            return Ok(Arc::clone(history));
-        }
-        loop {
-            let file = self.gx.files.as_ref().map(|files| files.plays.clone());
-            let lock = Arc::clone(&self.gx.plays_write);
-            let before = self.gx.state().map.plays;
-            let history = tokio::task::spawn_blocking(move || {
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                History::load(file)
-            })
-            .await?;
-            let mut state = self.gx.state();
-            // A song that ended just now may be missing.
-            if state.map.plays == before {
-                let history = Arc::new(parking_lot::RwLock::new(history));
-                if state.map.imports == self.imports {
-                    state.history = Some(Arc::clone(&history));
-                }
-                return Ok(history);
-            }
-        }
-    }
-
-    async fn save_store(&self, mut store: Store, collection: &Collection) -> Result<()> {
+    fn save_store(&self, mut store: Store, collection: &Collection) -> Result<()> {
         busy(|| explore::drop_unused_metadata(&mut store, collection));
         self.gx.state().search.last = Some((store.explored, store.searched.clone()));
-        self.write_store(store).await
+        self.write_store(&store)
     }
-    async fn read_store(&self) -> Result<Store> {
-        let Some(files) = &self.gx.files else {
-            return Ok(Store::default().current());
-        };
-        let path = files.store.clone();
-        Ok(tokio::task::spawn_blocking(move || load_json::<Store>(&path).current()).await?)
+    fn read_store(&self) -> Store {
+        let files = self.gx.files.as_ref();
+        let store = files.map(|files| busy(|| load_json::<Store>(&files.store)));
+        store.unwrap_or_default().current()
     }
-    async fn write_store(&self, store: Store) -> Result<()> {
+    fn write_store(&self, store: &Store) -> Result<()> {
         let Some(files) = &self.gx.files else {
             return Ok(());
         };
-        let path = files.store.clone();
-        tokio::task::spawn_blocking(move || crate::paths::save_json(&path, &store))
-            .await?
-            .context("save the map")
-    }
-    async fn read_cached_map(&self) -> Option<SavedMap> {
-        let path = self.gx.files.as_ref()?.map.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(&path).ok()?;
-            serde_json::from_slice::<SavedMap>(&bytes).ok()
-        })
-        .await
-        .ok()
-        .flatten()
-    }
-    async fn write_cached_map(
-        &self,
-        explored: i64,
-        searched: HashMap<String, i64>,
-        galaxy: Arc<Galaxy>,
-    ) -> Result<()> {
-        let Some(files) = &self.gx.files else {
-            return Ok(());
-        };
-        let path = files.map.clone();
-        tokio::task::spawn_blocking(move || {
-            let snapshot = SavedMap {
-                layout: MAP_CACHE_VERSION,
-                explored,
-                searched,
-                galaxy: (*galaxy).clone(),
-            };
-            crate::paths::save_json(&path, &snapshot)
-        })
-        .await?
-        .context("save cached GX map")
+        busy(|| crate::paths::save_json(&files.store, store)).context("save the map")
     }
 }
 

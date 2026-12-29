@@ -524,7 +524,7 @@ fn known_artists_do_not_dominate_small_selections() {
         let small = star.tags[0].0 == "trap" || star.tags[0].0 == "jazz" && !known;
         star.listeners = Some(if small { 5_000 } else { 5_000_000 });
     }
-    let small = [("listeners", "<10k"), ("sound", "jazz, trap")];
+    let small = [("listeners", "-10k"), ("sound", "jazz, trap")];
     let mut jazz = false;
     for seed in 0..5 {
         for batch in seeded(&galaxy, &criteria(&small), 2, seed) {

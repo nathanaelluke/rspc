@@ -1,6 +1,6 @@
 //! Refreshes stale metadata and trims stored GX songs and unused entries.
 use super::{
-    KEEP_CHANCE, KEEP_EARLIER_MATCH, KEEP_MATCH, MAX_FOUND, MAX_REQUESTS, WEEK, seeds::by_size,
+    KEEP_CHANCE, KEEP_EARLIER_MATCH, KEEP_MATCH, MAX_FOUND, MAX_REQUESTS, WEEK, ask, seeds::by_size,
 };
 use crate::{
     daemon::{
@@ -35,74 +35,37 @@ pub async fn refresh(catalog: &Catalog, store: &mut Store, now: i64) -> Result<b
     if songs.is_empty() && artists.is_empty() {
         return Ok(false);
     }
-    let facts = songs.chunks(discover::BATCH).map(|chunk| async move {
-        let result = catalog
-            .discover(|client| discover::facts(client, chunk))
-            .await;
-        (chunk, result)
-    });
-    let audiences = artists.chunks(discover::BATCH).map(|chunk| async move {
-        let result = catalog
-            .discover(|client| discover::audiences(client, chunk))
-            .await;
-        (chunk, result)
-    });
     let (facts, audiences) = tokio::join!(
-        futures::future::join_all(facts),
-        futures::future::join_all(audiences),
+        ask(catalog, &songs, discover::facts),
+        ask(catalog, &artists, discover::audiences),
     );
-    let mut problem = None;
-    for (chunk, result) in facts {
-        match result {
-            Ok(batch) => {
-                for (uri, facts) in batch {
-                    let Some(known) = store.songs.get_mut(&uri) else {
-                        continue;
-                    };
-                    known.plays = facts.plays.or(known.plays);
-                    if !facts.tags.is_empty() {
-                        known.tags = Arc::new(facts.tags);
-                    }
-                    known.track = Arc::new(facts.song);
-                }
-                // Songs that no longer exist are retried after a week, like the others.
-                for uri in chunk {
-                    if let Some(known) = store.songs.get_mut(uri) {
-                        known.checked = now;
-                    }
-                }
-            }
-            Err(error) => {
-                problem.get_or_insert(error);
-            }
+    // Songs that no longer exist are retried after a week, like the others.
+    for uri in facts.answered {
+        if let Some(known) = store.songs.get_mut(&uri) {
+            known.checked = now;
         }
     }
-    for (chunk, result) in audiences {
-        match result {
-            Ok(batch) => {
-                for (uri, audience) in batch {
-                    if audience.monthly_listeners.is_some() {
-                        store
-                            .listeners
-                            .insert(uri.clone(), audience.monthly_listeners);
-                    }
-                    if !audience.related.is_empty() {
-                        store.related.insert(uri, audience.related);
-                    }
-                }
-                store
-                    .listeners_checked
-                    .extend(chunk.iter().map(|uri| (uri.clone(), now)));
+    for (uri, facts) in facts.found {
+        if let Some(known) = store.songs.get_mut(&uri) {
+            known.plays = facts.plays.or(known.plays);
+            if !facts.tags.is_empty() {
+                known.tags = Arc::new(facts.tags);
             }
-            Err(error) => {
-                problem.get_or_insert(error);
-            }
+            known.track = Arc::new(facts.song);
         }
     }
-    if let Some(error) = problem {
-        return Err(error);
+    let checked = audiences.answered.into_iter().map(|uri| (uri, now));
+    store.listeners_checked.extend(checked);
+    for (uri, audience) in audiences.found {
+        if !audience.related.is_empty() {
+            store.related.insert(uri.clone(), audience.related);
+        }
+        if audience.monthly_listeners.is_some() {
+            store.listeners.insert(uri, audience.monthly_listeners);
+        }
     }
-    Ok(true)
+    let problem = facts.problem.or(audiences.problem);
+    problem.map_or(Ok(true), Err)
 }
 
 /// Songs for recent Vibe texts, newest first, limited to leave space for

@@ -25,7 +25,7 @@ use galaxy::Galaxy;
 pub(super) use history::key as song_key;
 use history::{History, Play};
 pub use mapper::keep_map_current;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use picker::{Pick, PickHistory};
 use serde::{Deserialize, Serialize};
 pub use session::{Session, keep_queue_filled};
@@ -40,7 +40,6 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
-/// Only clients that explicitly subscribe receive GX events.
 const DAY: i64 = 24 * 60 * 60;
 /// Start a new search below this many matching unplayed songs.
 const MIN_UNPLAYED: usize = 40;
@@ -77,7 +76,9 @@ struct Saved {
 }
 
 /// A pending request to queue similar songs.
+#[derive(Clone, Default)]
 struct Order {
+    id: u64,
     count: usize,
     /// The criteria at the time of the order.
     inputs: Inputs,
@@ -105,21 +106,8 @@ struct MapState {
     /// Incremented when clients need to fetch the map again, for example after
     /// a filter change.
     version: u64,
-    /// The last map sent to a client.
-    sent: Option<report::SentMap>,
-    /// Cached `gx_new_that_fit` count: `(version, plays, rev, computed_at, fit)`.
-    fit_cache: Option<(u64, u32, u64, Instant, usize)>,
     /// Songs played since the map was built.
     plays: u32,
-    /// Incremented by a history import, which makes a running build obsolete.
-    imports: u64,
-}
-
-impl MapState {
-    fn invalidate(&mut self) {
-        self.galaxy = None;
-        self.version += 1;
-    }
 }
 
 #[derive(Default)]
@@ -153,27 +141,16 @@ struct Recovery {
     retried: Option<u32>,
 }
 
-struct ActiveOrder {
-    search: u64,
-    searched: bool,
-    inputs: Inputs,
-    count: usize,
-}
-
 #[derive(Default)]
 struct State {
     config: GxSettings,
     saved: Saved,
-    /// Read when GX is first used.
-    history: Option<Arc<parking_lot::RwLock<History>>>,
     map: MapState,
     search: SearchState,
     recovery: Recovery,
     orders: Vec<Order>,
-    /// Order currently being filled by `Session::fill_order`.
-    active_order: Option<ActiveOrder>,
-    /// Counts cleared queues. Songs chosen before the last one are discarded.
-    clears: u64,
+    /// Orders made so far.
+    ordered: u64,
     /// A map is being built or a search runs.
     working: bool,
     problem: Option<String>,
@@ -185,27 +162,20 @@ struct State {
 impl State {
     /// The next search and its filters. Outstanding orders come first.
     fn next_search(&self) -> (u64, Inputs) {
-        if let Some(order) = &self.active_order
-            && !order.searched
-        {
-            return (order.search, order.inputs.clone());
-        }
-        let mut orders = self.orders.iter();
-        let waiting = orders.find(|order| !order.searched);
+        let waiting = self.orders.iter().find(|order| !order.searched);
         waiting.map_or_else(
             || (self.search.requested, self.saved.inputs.clone()),
             |order| (order.search, order.inputs.clone()),
         )
     }
+    fn order(&mut self, id: u64) -> Option<&mut Order> {
+        self.orders.iter_mut().find(|order| order.id == id)
+    }
     fn has_unsearched_order(&self) -> bool {
-        self.active_order
-            .as_ref()
-            .is_some_and(|order| !order.searched)
-            || self.orders.iter().any(|order| !order.searched)
+        self.orders.iter().any(|order| !order.searched)
     }
     fn waiting_count(&self) -> usize {
-        self.orders.iter().map(|order| order.count).sum::<usize>()
-            + self.active_order.as_ref().map_or(0, |order| order.count)
+        self.orders.iter().map(|order| order.count).sum()
     }
     fn songs(&self, inputs: &Inputs) -> usize {
         criteria::songs(inputs, self.config.songs).0
@@ -243,22 +213,15 @@ pub struct Gx {
     /// Disabled in demo mode.
     files: Option<Files>,
     state: Mutex<State>,
-    plays_write: Arc<std::sync::Mutex<()>>,
-    last_play_write: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    history: RwLock<History>,
     events: watch::Sender<HashMap<Subsystem, u64>>,
     /// Wakes the task that fills the queue.
     queue_wake: Notify,
-    /// Counts finished queue passes.
-    queue_passes: watch::Sender<u64>,
     /// Wakes the task that builds the map.
     map_wake: Notify,
-    /// Counts finished map passes.
-    map_passes: watch::Sender<u64>,
     /// Signals that a running search may be obsolete.
     search_changed: Notify,
     dirty: AtomicBool,
-    /// Monotonic counter bumped whenever saved session data changes.
-    saved_rev: std::sync::atomic::AtomicU64,
 }
 
 /// Run slow work without blocking the player.
@@ -293,21 +256,17 @@ impl Gx {
             .map(|files| load_json::<Saved>(&files.saved))
             .unwrap_or_default();
         Self {
+            history: RwLock::new(History::load(files.as_ref().map(|files| &*files.plays))),
             files,
             state: Mutex::new(State {
                 saved,
                 ..Default::default()
             }),
-            plays_write: Arc::new(std::sync::Mutex::new(())),
-            last_play_write: Mutex::new(None),
             events,
             queue_wake: Notify::new(),
-            queue_passes: watch::Sender::new(0),
             map_wake: Notify::new(),
-            map_passes: watch::Sender::new(0),
             search_changed: Notify::new(),
             dirty: AtomicBool::new(false),
-            saved_rev: std::sync::atomic::AtomicU64::new(0),
         }
     }
     pub fn configure(&self, config: GxSettings) {
@@ -329,7 +288,6 @@ impl Gx {
 
     /// Mark the session for the next queue flush.
     fn save(&self) {
-        self.saved_rev.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
     }
     /// The daemon serializes session and queue writes.
@@ -356,17 +314,9 @@ impl Gx {
     }
     fn count_new_from(&self, galaxy: &Galaxy, criteria: &Criteria, min_strength: f32) -> usize {
         // Release the session lock before counting.
-        let (history, memory) = {
-            let state = self.state();
-            (state.history.clone(), state.saved.memory.clone())
-        };
-        busy(|| match history {
-            Some(history) => {
-                let history = history.read();
-                picker::count_new(galaxy, criteria, &history, &memory, min_strength)
-            }
-            None => picker::count_new(galaxy, criteria, &History::default(), &memory, min_strength),
-        })
+        let memory = self.state().saved.memory.clone();
+        let history = self.history.read();
+        busy(|| picker::count_new(galaxy, criteria, &history, &memory, min_strength))
     }
     /// How many of the wanted songs can be picked before the search completes.
     fn available_early(&self, galaxy: &Galaxy, criteria: &Criteria, count: usize) -> usize {
@@ -402,44 +352,17 @@ impl Gx {
         if ms < 1000 && !skipped || track.name.is_empty() {
             return;
         }
-        let play = Play::new(track, ms, skipped);
-        let (history, path) = {
+        {
             let mut state = self.state();
             state.recovery.failures = 0;
             if !state.config.listening_history {
                 return;
             }
             state.map.plays += 1;
-            (
-                state.history.clone(),
-                self.files.as_ref().map(|files| files.plays.clone()),
-            )
-        };
-        if let Some(history) = history {
-            history.write().record_in_memory(play.clone());
         }
-        let Some(path) = path else {
-            return;
-        };
-        let lock = Arc::clone(&self.plays_write);
-        let write = move || {
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = History::write(&path, &play) {
-                log::warn!("{error:#}");
-            }
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let handle = runtime.spawn_blocking(write);
-            *self.last_play_write.lock() = Some(handle);
-        } else {
-            write();
-        }
-    }
-
-    pub async fn flush_history(&self) {
-        let handle = self.last_play_write.lock().take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
+        let saved = self.history.write().add(Play::new(track, ms, skipped));
+        if let Err(error) = saved {
+            log::warn!("{error:#}");
         }
     }
 
@@ -453,18 +376,20 @@ impl Gx {
             self.map_wake.notify_one();
         }
     }
-    /// Build a new map, because the listening history was imported again.
+    /// Build a new map, because the listening history or the account changed.
     pub fn reload(&self) {
         if let Some(files) = &self.files {
             let _ = std::fs::remove_file(&files.map);
+            *self.history.write() = History::load(Some(&files.plays));
         }
-        let mut state = self.state();
-        state.history = None;
-        state.map.invalidate();
-        state.map.imports += 1;
-        drop(state);
+        {
+            let map = &mut self.state().map;
+            map.galaxy = None;
+            map.version += 1;
+            // A map that is being drawn now is out of date as well.
+            map.plays += mapper::PLAYS_PER_REDRAW;
+        }
         self.notify();
-        self.search_changed.notify_waiters();
         self.map_wake.notify_one();
     }
     /// Change the text of an input box.
@@ -496,12 +421,8 @@ impl Gx {
         Ok(())
     }
 
-    /// Only publish maps drawn from the current listening history.
-    fn publish_if_current(&self, galaxy: impl Into<Arc<Galaxy>>, imports: u64) {
+    fn publish(&self, galaxy: impl Into<Arc<Galaxy>>) {
         let mut state = self.state();
-        if state.map.imports != imports {
-            return;
-        }
         state.map.galaxy = Some(galaxy.into());
         state.map.version += 1;
         state.map.built += 1;
@@ -532,8 +453,6 @@ impl Gx {
         {
             let mut state = self.state();
             state.orders.clear();
-            state.active_order = None;
-            state.clears += 1;
             state.out_of_songs = false;
             self.search_changed.notify_waiters();
             if !state.saved.endless && state.saved.planned.is_empty() {

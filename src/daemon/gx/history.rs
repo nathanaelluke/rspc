@@ -122,20 +122,18 @@ pub struct History {
     songs: HashMap<String, Listening>,
 }
 impl History {
-    pub fn load(path: Option<PathBuf>) -> Self {
-        let mut history = Self {
-            path,
-            songs: HashMap::new(),
-        };
-        let Some(path) = &history.path else {
+    pub fn load(path: Option<&Path>) -> Self {
+        let mut history = Self::default();
+        let Some(path) = path else {
             return history;
         };
+        history.path = Some(path.to_owned());
         let bytes = read_if_exists(path).unwrap_or_else(|error| {
             log::warn!("could not read the listening history: {error}");
             None
         });
         for play in parse(&bytes.unwrap_or_default()) {
-            history.songs.entry(play.key()).or_default().add(play);
+            history.count(play);
         }
         history
     }
@@ -146,21 +144,16 @@ impl History {
     pub fn heard(&self, key: &str) -> bool {
         self.songs.get(key).is_some_and(|song| song.plays > 0)
     }
-    /// Append a play without reading the file.
-    pub fn write(path: &Path, play: &Play) -> Result<()> {
-        append(path, std::slice::from_ref(play))
-    }
-    /// Record a play in memory without touching disk.
-    pub fn record_in_memory(&mut self, play: Play) {
+    fn count(&mut self, play: Play) {
         self.songs.entry(play.key()).or_default().add(play);
     }
     pub fn add(&mut self, play: Play) -> Result<()> {
         let written = match &self.path {
-            Some(path) => Self::write(path, &play),
+            Some(path) => append(path, std::slice::from_ref(&play)),
             None => Ok(()),
         };
         // Count the play even if it cannot be saved.
-        self.record_in_memory(play);
+        self.count(play);
         written
     }
 }
@@ -259,70 +252,39 @@ impl Exported {
     }
 }
 
-const MAX_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
-
 /// The history files of a download, given as its zip file, folder or one file.
-fn export_files(source: &Path, limit: u64) -> Result<Vec<Vec<u8>>> {
+fn export_files(source: &Path) -> Result<Vec<Vec<u8>>> {
     let wanted = |name: &str| {
         let name = name.rsplit('/').next().unwrap_or(name).to_lowercase();
-        name.ends_with(".json")
-            && (name.starts_with("streaming_history_audio")
-                || name.starts_with("streaminghistory")
-                || name.starts_with("endsong"))
+        let starts = ["streaming_history_audio", "streaminghistory", "endsong"];
+        name.ends_with(".json") && starts.iter().any(|start| name.starts_with(start))
     };
+    let mut files = Vec::new();
     if source.is_dir() {
-        let mut files = Vec::new();
-        let mut remaining = limit;
-        let mut folders = vec![(source.to_owned(), 0)];
-        while let Some((folder, depth)) = folders.pop() {
-            for entry in std::fs::read_dir(folder)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    if depth < 2 {
-                        folders.push((entry.path(), depth + 1));
-                    }
-                } else if kind.is_file() && wanted(&entry.file_name().to_string_lossy()) {
-                    let file = read_limited(std::fs::File::open(entry.path())?, remaining)?;
-                    remaining -= file.len() as u64;
-                    files.push(file);
-                }
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                files.extend(export_files(&entry.path())?);
+            } else if wanted(&entry.file_name().to_string_lossy()) {
+                files.push(std::fs::read(entry.path())?);
             }
         }
         return Ok(files);
     }
-    let bytes = read_limited(
-        std::fs::File::open(source).with_context(|| format!("open {}", source.display()))?,
-        limit,
-    )?;
-    if bytes.starts_with(b"PK") {
-        zipped_files(&bytes, wanted, limit)
-    } else {
-        Ok(vec![bytes])
+    let bytes = std::fs::read(source).with_context(|| format!("open {}", source.display()))?;
+    if !bytes.starts_with(b"PK") {
+        return Ok(vec![bytes]);
     }
-}
-fn zipped_files(bytes: &[u8], wanted: impl Fn(&str) -> bool, limit: u64) -> Result<Vec<Vec<u8>>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("open the archive")?;
-    let mut remaining = limit;
-    let mut files = Vec::new();
     for index in 0..archive.len() {
-        let file = archive.by_index(index)?;
+        let mut file = archive.by_index(index)?;
         if file.name().is_ok_and(|name| wanted(&name)) {
-            let contents = read_limited(file, remaining)?;
-            remaining -= contents.len() as u64;
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents)?;
             files.push(contents);
         }
     }
     Ok(files)
-}
-fn read_limited(file: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "the history export is too large"
-    );
-    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -335,7 +297,7 @@ enum ExportEntry {
 /// Add Spotify's record of past plays. Importing the same file twice adds
 /// nothing. Returns the number of new plays.
 pub fn import(source: &Path, history: &Path) -> Result<usize> {
-    let files = export_files(source, MAX_EXPORT_BYTES)?;
+    let files = export_files(source)?;
     ensure!(
         !files.is_empty(),
         "no streaming history found in {}",
@@ -402,7 +364,7 @@ mod tests {
     fn history_survives_restarts_and_damaged_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rspc/plays.jsonl");
-        let mut history = History::load(Some(path.clone()));
+        let mut history = History::load(Some(&path));
         history.add(play(1_700_000_000, "A", 200_000)).unwrap();
         history.add(play(1_710_000_000, "A", 200_000)).unwrap();
         history.add(play(1_710_000_100, "B", 4_000)).unwrap();
@@ -413,7 +375,7 @@ mod tests {
         file.write_all(b"{\"at\":17").unwrap();
         // The line that was cut short does not take the next one with it.
         history.add(play(1_710_000_200, "C", 200_000)).unwrap();
-        let loaded = History::load(Some(path));
+        let loaded = History::load(Some(&path));
         assert_eq!(loaded.songs(), history.songs());
         let a = &loaded.songs()[&key("A", "Fixture")];
         assert_eq!((a.plays, a.months.len()), (2, 2));
@@ -430,7 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plays.jsonl");
         std::fs::create_dir(&path).unwrap();
-        let mut history = History::load(Some(path));
+        let mut history = History::load(Some(&path));
         assert!(history.add(play(1_700_000_000, "A", 200_000)).is_err());
         assert!(history.heard(&key("A", "Fixture")));
     }
@@ -447,18 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn history_import_limits_size_and_skips_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("endsong_0.json");
-        std::fs::write(&first, "[]").unwrap();
-        std::fs::write(dir.path().join("endsong_1.json"), "[]").unwrap();
-        std::os::unix::fs::symlink(first, dir.path().join("endsong_2.json")).unwrap();
-        assert_eq!(export_files(dir.path(), 4).unwrap().len(), 2);
-        assert!(export_files(dir.path(), 3).is_err());
-    }
-
-    #[test]
-    fn a_zipped_export_is_read_within_the_size_limit() {
+    fn a_zipped_export_is_read() {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         for (name, contents) in [
@@ -472,10 +423,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.zip");
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(export_files(&path, 1000).unwrap(), [b"[1]"]);
-        assert!(export_files(&path, bytes.len() as u64 - 1).is_err());
+        assert_eq!(export_files(&path).unwrap(), [b"[1]"]);
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(export_files(&path, 1000).is_err());
+        assert!(export_files(&path).is_err());
     }
 
     #[test]
@@ -500,7 +450,7 @@ mod tests {
         let path = dir.path().join("plays.jsonl");
         assert_eq!(import(&dir.path().join("export"), &path).unwrap(), 3);
         assert_eq!(import(&dir.path().join("export"), &path).unwrap(), 0);
-        let history = History::load(Some(path));
+        let history = History::load(Some(&path));
         assert_eq!(history.songs()[&key("A", "Fixture")].plays, 2);
         assert!(!history.heard(&key("B", "Fixture")));
         let empty = tempfile::tempdir().unwrap();

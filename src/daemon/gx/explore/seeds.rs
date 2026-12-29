@@ -1,5 +1,5 @@
 //! Chooses library, discovered, follow-up, and artist seeds for GX searches.
-use super::{ArtistCache, MIN_SEEDS, SEEDS, SEEDS_PER_REQUEST};
+use super::{MIN_SEEDS, SEEDS, SEEDS_PER_REQUEST};
 use crate::daemon::gx::{
     criteria::{Criteria, SIZE_SHARES, artist_size},
     galaxy::{Galaxy, Star, Store},
@@ -20,9 +20,9 @@ pub(super) struct SeedRequest {
 /// Recommended songs, best first.
 #[derive(Clone)]
 pub struct Recommendations {
-    pub(in crate::daemon::gx::explore) title: Option<String>,
-    pub(in crate::daemon::gx::explore) steps: u8,
-    pub(in crate::daemon::gx::explore) songs: Vec<String>,
+    pub(super) title: Option<String>,
+    pub(super) steps: u8,
+    pub(super) songs: Vec<String>,
 }
 
 pub(super) fn streamed(star: &Star) -> Option<&String> {
@@ -193,12 +193,12 @@ pub(super) fn follow_up(
 /// Artists whose size matches the criteria, or all sizes if none is set.
 pub(super) fn choose_artists(
     artists: Vec<String>,
-    cache: &ArtistCache<'_>,
+    store: &Store,
     filter: &Filter,
     count: usize,
     onward: bool,
 ) -> Vec<String> {
-    let listeners = |uri: &String| cache.listeners.get(uri).copied().flatten();
+    let listeners = |uri: &String| store.listeners.get(uri).copied().flatten();
     if onward || filter.limits_artist_size() {
         let mut artists = artists;
         artists.retain(|uri| filter.artist_can_seed(listeners(uri)));

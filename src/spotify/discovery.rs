@@ -42,11 +42,11 @@ pub struct Neighbors {
 }
 
 /// Songs that no longer exist are missing from the result.
-pub async fn facts(client: Arc<Client>, uris: &[String]) -> Result<HashMap<String, Facts>> {
+pub async fn facts(client: Arc<Client>, uris: Vec<String>) -> Result<HashMap<String, Facts>> {
     let mut songs = HashMap::new();
     let mut tags = HashMap::new();
     let mut plays = HashMap::new();
-    for (kind, uri, data) in extensions(&client, uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
+    for (kind, uri, data) in extensions(&client, &uris, &[TRACK, DESCRIPTORS, REPUTATION]).await? {
         match kind {
             TRACK => {
                 if let Some(track) = parse::<Track>(&uri, &data) {
@@ -94,10 +94,10 @@ fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
 
 pub async fn neighbors(
     client: Arc<Client>,
-    artists: &[String],
+    artists: Vec<String>,
 ) -> Result<HashMap<String, Neighbors>> {
     let mut found: HashMap<String, Neighbors> = HashMap::new();
-    for (kind, uri, data) in extensions(&client, artists, &[ARTIST, RELATED]).await? {
+    for (kind, uri, data) in extensions(&client, &artists, &[ARTIST, RELATED]).await? {
         match kind {
             ARTIST => {
                 if let Some(artist) = parse::<Artist>(&uri, &data) {
@@ -135,10 +135,10 @@ pub struct Audience {
 
 pub async fn audiences(
     client: Arc<Client>,
-    artists: &[String],
+    artists: Vec<String>,
 ) -> Result<HashMap<String, Audience>> {
     let mut found: HashMap<String, Audience> = HashMap::new();
-    for (kind, uri, data) in extensions(&client, artists, &[RELATED, REPUTATION]).await? {
+    for (kind, uri, data) in extensions(&client, &artists, &[RELATED, REPUTATION]).await? {
         match kind {
             RELATED => {
                 let list = related(&data);
@@ -175,9 +175,9 @@ fn monthly_listeners(data: &[u8]) -> Option<u64> {
 /// The songs on each album.
 pub async fn album_songs(
     client: Arc<Client>,
-    albums: &[String],
+    albums: Vec<String>,
 ) -> Result<HashMap<String, Vec<String>>> {
-    Ok(extensions(&client, albums, &[ALBUM])
+    Ok(extensions(&client, &albums, &[ALBUM])
         .await?
         .into_iter()
         .filter_map(|(_, uri, data)| {

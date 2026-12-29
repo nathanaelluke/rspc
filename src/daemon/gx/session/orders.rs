@@ -1,7 +1,7 @@
 //! Fulfils explicit GX Add orders, retrying searches when matches run short.
 use super::{ChosenBatch, MAX_EXTRA_SEARCHES, NO_ANSWER, NO_MATCHES, Session};
 use crate::daemon::gx::{
-    ActiveOrder, Gx, Order,
+    Gx, Order,
     criteria::{self, Criteria},
     galaxy::Galaxy,
     history::folded,
@@ -9,61 +9,41 @@ use crate::daemon::gx::{
 };
 use std::collections::HashSet;
 
-/// An order that can be filled now, completely or in part.
-pub(super) struct ReadyOrder {
-    order: Order,
-    /// Songs that can be picked from the current map.
-    available: usize,
-    clears: u64,
-}
-
 impl Session<'_> {
-    /// Take the oldest order if some of its songs can be picked now. While a
-    /// search is active, use each map at most once per order.
-    pub(super) fn take_order(&self, galaxy: &Galaxy) -> Option<ReadyOrder> {
-        let (count, search, early) = {
+    /// The oldest order and how many of its songs can be picked now, if any.
+    /// While a search is active, use each map at most once per order.
+    pub(super) fn next_order(&self, galaxy: &Galaxy) -> Option<(Order, usize)> {
+        let (order, early) = {
             let state = self.gx.state();
             let order = state.orders.first()?;
             let early = galaxy.partial || !order.searched || state.search.running;
             if early && order.picked_from == Some(state.map.built) {
                 return None;
             }
-            let early = early.then(|| Gx::criteria(&order.inputs));
-            (order.count, order.search, early)
+            (order.clone(), early)
         };
-        let available = early.map_or(count, |criteria| {
-            self.gx.available_early(galaxy, &criteria, count)
-        });
+        let available = if early {
+            let criteria = Gx::criteria(&order.inputs);
+            self.gx.available_early(galaxy, &criteria, order.count)
+        } else {
+            order.count
+        };
         let mut state = self.gx.state();
+        let built = state.map.built;
         // The user may have cleared the queue in the meantime.
-        let same = |order: &Order| order.search == search && order.count == count;
-        if available == 0 || !state.orders.first().is_some_and(same) {
-            return None;
-        }
-        let mut order = state.orders.remove(0);
-        order.picked_from = Some(state.map.built);
-        state.active_order = Some(ActiveOrder {
-            search: order.search,
-            searched: order.searched,
-            inputs: order.inputs.clone(),
-            count: order.count,
-        });
-        Some(ReadyOrder {
-            order,
-            available,
-            clears: state.clears,
-        })
+        let waiting = state.order(order.id).filter(|_| available > 0)?;
+        waiting.picked_from = Some(built);
+        Some((order, available))
     }
 
     /// Add as many songs as are available, and keep the order if some are missing.
-    pub(super) async fn fill_order(&self, galaxy: &Galaxy, ready: ReadyOrder) -> Vec<u32> {
-        let ReadyOrder {
-            mut order,
-            available,
-            clears,
-        } = ready;
+    pub(super) async fn fill_order(
+        &self,
+        galaxy: &Galaxy,
+        mut order: Order,
+        available: usize,
+    ) -> Vec<u32> {
         let criteria = Gx::criteria(&order.inputs);
-        let more_to_come = available < order.count;
         let (batches, may_search) = self
             .choose_for_order(galaxy, &criteria, &mut order, available)
             .await;
@@ -72,8 +52,7 @@ impl Session<'_> {
 
         let _control = self.engine.control.lock().await;
         let mut ids = Vec::new();
-        if self.gx.state().clears != clears {
-            self.gx.state().active_order = None;
+        if self.gx.state().order(order.id).is_none() {
             return ids;
         }
         for batch in batches {
@@ -82,21 +61,24 @@ impl Session<'_> {
             match self.append(batch, false).await {
                 Ok(more) => ids.extend(more),
                 Err(error) => {
-                    self.gx.state().active_order = None;
+                    self.gx.state().orders.retain(|other| other.id != order.id);
                     self.gx.set_problem(&format!("{error:#}"));
                     return ids;
                 }
             }
         }
-        if more_to_come {
+        if available < order.count {
             order.count -= chosen;
             order.search_helped |= chosen > 0;
-            let mut state = self.gx.state();
-            state.active_order = None;
-            state.orders.insert(0, order);
+            if let Some(waiting) = self.gx.state().order(order.id) {
+                // The search may have ended in the meantime.
+                order.searched = waiting.searched;
+                order.picked_from = waiting.picked_from;
+                *waiting = order;
+            }
             return ids;
         }
-        self.gx.state().active_order = None;
+        self.gx.state().orders.retain(|other| other.id != order.id);
         // Ignore searches for other criteria.
         self.gx.search_changed.notify_waiters();
         self.search_if_few_left(galaxy, &criteria);

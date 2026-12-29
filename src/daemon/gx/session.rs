@@ -6,7 +6,6 @@ use super::{
     Gx, Order, Planned, busy,
     criteria::{self, Criteria},
     galaxy::{Galaxy, Star},
-    history::History,
     now,
     picker::{self, Batch, BatchRequest, Pick},
     regions::View,
@@ -59,7 +58,6 @@ pub async fn keep_queue_filled(engine: Arc<Engine>) {
             log::warn!("GX: {error:#}");
             engine.gx.set_problem(&format!("{error:#}"));
         }
-        engine.gx.queue_passes.send_modify(|n| *n += 1);
         loop {
             tokio::select! {
                 changed = events.changed() => {
@@ -106,23 +104,16 @@ impl<'a> Session<'a> {
             let waiting = state.waiting_count();
             let count = count.min(most.saturating_sub(waiting));
             if count > 0 {
-                let (inputs, search, searched) = (
-                    state.saved.inputs.clone(),
-                    state.search.requested,
-                    state.search.requested <= state.search.finished,
-                );
-                state.orders.push(Order {
+                state.ordered += 1;
+                let order = Order {
+                    id: state.ordered,
                     count,
-                    inputs,
-                    search,
-                    searched,
-                    extra_searches: 0,
-                    added: HashSet::new(),
-                    artists: Vec::new(),
-                    picked_from: None,
-                    search_helped: false,
-                    center: None,
-                });
+                    inputs: state.saved.inputs.clone(),
+                    search: state.search.requested,
+                    searched: state.search.requested <= state.search.finished,
+                    ..Default::default()
+                };
+                state.orders.push(order);
             }
             state.out_of_songs |= stopped;
             state.recovery.failures = 0;
@@ -252,8 +243,8 @@ impl<'a> Session<'a> {
             }
         };
         let mut added = Vec::new();
-        while let Some(ready) = self.take_order(&galaxy) {
-            added.extend(self.fill_order(&galaxy, ready).await);
+        while let Some((order, available)) = self.next_order(&galaxy) {
+            added.extend(self.fill_order(&galaxy, order, available).await);
         }
         let _control = self.engine.control.lock().await;
         let mut changed = !added.is_empty();
@@ -371,27 +362,13 @@ impl<'a> Session<'a> {
 
     fn choose(&self, galaxy: &Galaxy, request: &BatchRequest) -> Option<ChosenBatch> {
         // Only this task changes the memory. Release the lock while picking.
-        let (history, mut memory) = {
-            let state = self.gx.state();
-            (state.history.clone(), state.saved.memory.clone())
-        };
+        let mut memory = self.gx.state().saved.memory.clone();
+        let history = self.gx.history.read();
         let batch = busy(|| {
             let mut rng = rand::rng();
-            match history {
-                Some(history) => {
-                    let history = history.read();
-                    picker::next_batch(galaxy, request, &history, &mut memory, now(), &mut rng)
-                }
-                None => picker::next_batch(
-                    galaxy,
-                    request,
-                    &History::default(),
-                    &mut memory,
-                    now(),
-                    &mut rng,
-                ),
-            }
+            picker::next_batch(galaxy, request, &history, &mut memory, now(), &mut rng)
         });
+        drop(history);
         self.gx.state().saved.memory = memory;
         let batch = batch?;
         let track = |pick: &Pick| {

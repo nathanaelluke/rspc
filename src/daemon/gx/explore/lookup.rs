@@ -1,7 +1,8 @@
 //! Resolves a Vibe text to a genre, mood, artist, song, album or playlist
 //! title.
 use super::{
-    Found, Recommendations, SEEDS_PER_REQUEST, load_artists, load_metadata, songs_by, store_found,
+    Found, Recommendations, SEEDS_PER_REQUEST, ask, load_artists, load_metadata, songs_by,
+    store_found,
 };
 use crate::{
     daemon::{
@@ -151,17 +152,9 @@ async fn search_for(
     store: &mut Store,
 ) -> Result<Meaning> {
     // A known genre wins over an artist with the same name.
-    let (mut genre, mut exactly) = (false, false);
-    for (tag, _) in store.songs.values().flat_map(|song| song.tags.iter()) {
-        if tag == term {
-            genre = true;
-            exactly = true;
-            break;
-        }
-        if !genre && contains_words(tag, term) {
-            genre = true;
-        }
-    }
+    let tags = || store.songs.values().flat_map(|song| song.tags.iter());
+    let exactly = tags().any(|(tag, _)| tag == term);
+    let genre = exactly || tags().any(|(tag, _)| contains_words(tag, term));
     let search = Resource::Search(Search {
         text: term.to_owned(),
         kind: if exactly {
@@ -210,7 +203,7 @@ async fn search_for(
         let title = meaning
             .finds
             .optional(title_called(catalog, &found, term, &lists, sure, store).await);
-        let plays = title.as_ref().and_then(|title| title.plays).unwrap_or(0);
+        let plays = title.as_ref().map_or(0, |title| title.plays);
         let certain = match artist_called(&found, term) {
             Some((same, uri)) => {
                 let least = match (sure, same) {
@@ -219,16 +212,8 @@ async fn search_for(
                     // Accept misspelled titles that also contain matching songs.
                     (false, false) => 10 * MIN_LISTENERS,
                 };
-                let result = Box::pin(add_artist(
-                    catalog,
-                    uri,
-                    plays,
-                    &lists,
-                    least,
-                    store,
-                    &mut meaning,
-                ))
-                .await;
+                let result = add_artist(catalog, uri, plays, &lists, least, store, &mut meaning);
+                let result = Box::pin(result).await;
                 meaning.finds.optional(result)
             }
             None => false,
@@ -295,14 +280,16 @@ fn artists_of(album: &Album) -> Vec<String> {
 
 async fn similar_songs(catalog: &Catalog, artists: &[String], origin: &Origin) -> Result<Found> {
     let mut finds = Found::default();
-    if !artists.is_empty() {
-        let found = catalog
-            .discover(|client| discover::neighbors(client, artists))
-            .await?;
-        let others = found.into_values().map(|artist| (artist, origin.clone()));
-        songs_by(catalog, others.collect(), 6, 2, &mut finds).await;
+    let replies = ask(catalog, artists, discover::neighbors).await;
+    let others = replies
+        .found
+        .into_values()
+        .map(|artist| (artist, origin.clone()));
+    songs_by(catalog, others, 6, 2, &mut finds).await;
+    match replies.problem {
+        Some(error) if finds.songs.is_empty() => Err(error),
+        _ => Ok(finds),
     }
-    Ok(finds)
 }
 
 /// Add songs by an artist and similar ones. Returns false if the text probably
@@ -317,7 +304,7 @@ async fn add_artist(
     meaning: &mut Meaning,
 ) -> Result<bool> {
     let (artists, met) = tokio::join!(
-        catalog.discover(|client| discover::neighbors(client, std::slice::from_ref(&uri))),
+        catalog.discover(|client| discover::neighbors(client, vec![uri.clone()])),
         load_artists(catalog, store, [uri.clone()]),
     );
     met?;
@@ -344,7 +331,13 @@ async fn add_artist(
         .cloned()
         .collect();
     let finds = &mut meaning.finds;
-    let own = songs_by(catalog, vec![(artist, origin.clone())], 10, 20, finds);
+    let own = songs_by(
+        catalog,
+        [(artist, origin.clone())].into_iter(),
+        10,
+        20,
+        finds,
+    );
     let others = similar_songs(catalog, &related, &origin);
     let alike = async {
         if best.is_empty() {
@@ -371,7 +364,7 @@ struct Title {
     name: String,
     /// The song itself, or songs from the album.
     songs: Vec<String>,
-    plays: Option<u64>,
+    plays: u64,
 }
 
 /// Find a song or album by title, optionally followed by its artist.
@@ -383,111 +376,68 @@ async fn title_called(
     sure: bool,
     store: &mut Store,
 ) -> Result<Option<Title>> {
-    struct SongCandidate {
-        certain: bool,
-        uri: String,
-        name: String,
-        plays: Option<u64>,
-    }
-    struct AlbumCandidate {
-        certain: bool,
-        uri: String,
-        name: String,
-        artist: String,
-        listeners: u64,
-    }
-
     let listed = |uri: &String| lists.iter().any(|songs| songs.contains(uri));
     // Skip albums named after a genre, such as "City Pop".
     let kind = !sure && share_songs(lists);
-    // Titles are not unique, so take the best-known song.
-    let songs: Vec<SongCandidate> = found
-        .tracks
-        .iter()
-        .filter_map(|track| {
-            let certain = names_title(term, &track.name, &track.artists)?;
-            Some(SongCandidate {
-                certain,
-                uri: track.uri.clone()?,
-                name: track.name.clone(),
-                plays: None,
-            })
-        })
-        .collect();
-    let uris = songs.iter().map(|song| song.uri.clone());
-    load_metadata(catalog, store, uris).await?;
-    let known = &*store;
-    let plays = |uri: &str| known.songs.get(uri).and_then(|song| song.plays);
-    let song = songs
-        .into_iter()
-        .rev()
-        .max_by_key(|song| plays(&song.uri))
-        .map(|song| SongCandidate {
-            plays: plays(&song.uri),
-            ..song
-        });
-    // For albums, compare the listeners of their artists.
-    let albums: Vec<AlbumCandidate> = found
-        .albums
-        .iter()
-        .filter_map(|album| {
-            let certain = names_title(term, &album.name, &artists_of(album))?;
-            let artist = album.artists.first().and_then(|artist| artist.id.as_ref());
-            let artist = artist.map_or_else(String::new, |id| format!("spotify:artist:{id}"));
-            Some(AlbumCandidate {
-                certain,
-                uri: album.uri(),
-                name: album.name.clone(),
-                artist,
-                listeners: 0,
-            })
-        })
-        .collect();
-    let artists = albums.iter().map(|album| album.artist.clone());
+    // Each with whether the text names its artist, too.
+    let songs = found.tracks.iter().filter_map(|track| {
+        let certain = names_title(term, &track.name, &track.artists)?;
+        Some((certain, track, track.uri.as_ref()?))
+    });
+    let songs: Vec<_> = songs.collect();
+    let albums = found.albums.iter().filter_map(|album| {
+        let certain = names_title(term, &album.name, &artists_of(album))?;
+        let artist = album.artists.first().and_then(|artist| artist.id.as_ref());
+        let artist = artist.map_or_else(String::new, |id| format!("spotify:artist:{id}"));
+        Some((certain, album, artist))
+    });
+    let albums: Vec<_> = albums.collect();
+    load_metadata(catalog, store, songs.iter().map(|song| song.2.clone())).await?;
+    let artists = albums.iter().map(|album| album.2.clone());
     load_artists(catalog, store, artists.filter(|uri| !uri.is_empty())).await?;
-    let listeners = |uri: &str| store.listeners.get(uri).copied().flatten().unwrap_or(0);
+    // Titles are not unique, so take the best-known song and album.
+    let plays = |uri: &String| {
+        store
+            .songs
+            .get(uri)
+            .and_then(|song| song.plays)
+            .unwrap_or(0)
+    };
+    let listeners = |uri: &String| store.listeners.get(uri).copied().flatten().unwrap_or(0);
+    let song = songs.into_iter().rev().max_by_key(|song| plays(song.2));
     let album = albums
         .into_iter()
         .rev()
-        .max_by_key(|album| listeners(&album.artist))
-        .map(|album| AlbumCandidate {
-            listeners: listeners(&album.artist),
-            ..album
-        });
+        .max_by_key(|album| listeners(&album.2));
 
-    let fame = album.as_ref().map_or(0, |album| {
-        album.listeners.saturating_mul(PLAYS_PER_LISTENER)
-    });
-    if let Some(song) = song
-        && song.plays.unwrap_or(0) >= fame
-        && (song.certain
-            || sure
-            || !kind && song.plays.is_some_and(|plays| plays >= MIN_PLAYS)
-            || listed(&song.uri))
+    let fame = album.as_ref().map_or(0, |album| listeners(&album.2));
+    if let Some((certain, track, uri)) = song
+        && plays(uri) >= fame.saturating_mul(PLAYS_PER_LISTENER)
+        && (certain || sure || !kind && plays(uri) >= MIN_PLAYS || listed(uri))
     {
         return Ok(Some(Title {
-            name: song.name,
-            songs: vec![song.uri],
-            plays: song.plays,
+            name: track.name.clone(),
+            songs: vec![uri.clone()],
+            plays: plays(uri),
         }));
     }
-    let Some(album) =
-        album.filter(|album| album.certain || sure || album.listeners >= FAMOUS_LISTENERS)
+    let Some((certain, album, _)) =
+        album.filter(|(certain, ..)| *certain || sure || fame >= FAMOUS_LISTENERS)
     else {
         return Ok(None);
     };
     let songs = catalog
-        .discover(|client| discover::album_songs(client, std::slice::from_ref(&album.uri)))
+        .discover(|client| discover::album_songs(client, vec![album.uri()]))
         .await?
-        .remove(&album.uri);
+        .remove(&album.uri());
     let songs = songs.unwrap_or_default();
-    if kind && !album.certain && !songs.iter().any(listed) {
+    if songs.is_empty() || kind && !certain && !songs.iter().any(listed) {
         return Ok(None);
     }
-    Ok((!songs.is_empty()).then_some(Title {
-        name: album.name,
+    Ok(Some(Title {
+        name: album.name.clone(),
         songs,
-        plays: None,
+        plays: 0,
     }))
 }
 

@@ -314,7 +314,6 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     // Stopping the players can take longer than the caller waits.
     let saved = engine.flush().await;
     engine.stop().await;
-    engine.gx.flush_history().await;
     engine.shutdown_audio().await;
     drop(listener);
     drop(socket);
