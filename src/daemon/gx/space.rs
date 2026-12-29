@@ -3,12 +3,13 @@
 //! space.
 use super::{DAY, links::Direction, tags::is_mood};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const MOOD_WEIGHT: f32 = 0.45;
 
 /// A sparse unit vector of tag weights, sorted by tag.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TagVector(Vec<(u16, f32)>);
 impl TagVector {
     pub fn is_empty(&self) -> bool {
@@ -42,7 +43,7 @@ const AXES: usize = 4;
 const AXIS_WEIGHTS: [f32; AXES] = [0.08, 0.04, 0.05, 0.04];
 
 /// A song's position in the similarity space.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     pub direction: Direction,
     /// Used for names only. The direction already includes the genres.
@@ -122,7 +123,7 @@ impl Position {
 }
 
 /// All tags in use, weighted by how rare they are.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Vocabulary {
     names: Vec<String>,
     index: HashMap<String, u16>,
@@ -376,7 +377,7 @@ fn spread(mut points: Vec<Point>) -> Vec<Point> {
 }
 
 /// A region label.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Label {
     pub name: String,
     pub at: Point,

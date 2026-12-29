@@ -125,7 +125,8 @@ impl Store {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KnownSong {
     pub liked: bool,
     /// When it was added to the library.
@@ -173,14 +174,16 @@ pub fn middle(year: i32) -> i64 {
         .map_or(0, |time| time.and_utc().timestamp())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Star {
+    #[serde(with = "shared")]
     pub track: Arc<TrackInfo>,
     pub key: String,
     /// The first artist, normalized for comparisons.
     pub artist: String,
     /// All artist names, normalized like Vibe texts.
     pub names: Vec<String>,
+    #[serde(with = "shared")]
     pub tags: Tags,
     pub spot: Position,
     pub at: Point,
@@ -194,7 +197,8 @@ pub struct Star {
     pub origin: Option<Origin>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Galaxy {
     /// Only familiar songs have loaded. Keep this flag with the queue's snapshot.
     pub partial: bool,
@@ -204,8 +208,11 @@ pub struct Galaxy {
     /// How much the user listens to each artist.
     pub artist_taste: HashMap<String, f32>,
     /// Search data shared by all filters on this map.
+    #[serde(skip)]
     locations: OnceLock<HashMap<String, usize>>,
+    #[serde(skip)]
     divisions: [OnceLock<super::regions::Division>; 4],
+    #[serde(skip)]
     unseen: OnceLock<usize>,
     /// Resolved Vibe texts.
     pub about: HashMap<String, VibeResult>,

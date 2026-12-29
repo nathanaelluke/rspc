@@ -381,6 +381,7 @@ impl Engine {
         crate::spotify::connection::reset().await;
         let next_dir = crate::daemon::catalog::directory();
         self.catalog.reload_auth(Some(next_dir)).await;
+        self.gx.reload();
         self.changed([
             Subsystem::Database,
             Subsystem::StoredPlaylist,

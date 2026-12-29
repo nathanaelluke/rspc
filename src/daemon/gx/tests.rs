@@ -121,6 +121,19 @@ fn initial_map() -> Galaxy {
     )
 }
 
+#[test]
+fn galaxy_snapshot_round_trips_and_rebuilds_lazy_indexes() {
+    let (original, _) = demo::galaxy();
+    let json = serde_json::to_vec(&original).unwrap();
+    let restored: Galaxy = serde_json::from_slice(&json).unwrap();
+    assert_eq!(restored.stars.len(), original.stars.len());
+    assert_eq!(restored.labels, original.labels);
+    assert_eq!(restored.artist_taste, original.artist_taste);
+    assert_eq!(restored.partial, original.partial);
+    assert_eq!(restored.unheard(), original.unheard());
+    assert_eq!(restored.stars[0].spot, original.stars[0].spot);
+}
+
 #[tokio::test]
 async fn initial_map_only_fills_heard_only_batches() {
     for endless in [false, true] {
@@ -599,6 +612,7 @@ fn test_files(dir: &Path) -> Files {
         saved: dir.join("queue.gx.json"),
         plays: dir.join("plays.jsonl"),
         store: dir.join("gx.json"),
+        map: dir.join("gx-map.json"),
     }
 }
 

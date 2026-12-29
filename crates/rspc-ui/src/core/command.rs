@@ -400,48 +400,58 @@ impl Command {
                 }
                 Ok(())
             })),
-            Command::Sticker {
-                cmd: StickerCmd::Set { uri, key, value },
-            } => Ok(Box::new(move |client| {
-                client.set_sticker(&uri, &key, &value)?;
-                Ok(())
-            })),
-            Command::Sticker {
-                cmd: StickerCmd::Get { uri, key },
-            } => Ok(Box::new(move |client| {
-                let sticker = client
-                    .sticker(&uri, &key)?
-                    .ok_or(NoResult::new("Sticker not found"))?;
-                println!("{}", serde_json::ser::to_string(&sticker)?);
-                Ok(())
-            })),
-            Command::Sticker {
-                cmd: StickerCmd::Delete { uri, key },
-            } => Ok(Box::new(move |client| {
-                client.delete_sticker(&uri, &key)?;
-                Ok(())
-            })),
-            Command::Sticker {
-                cmd: StickerCmd::DeleteAll { uri },
-            } => Ok(Box::new(move |client| {
-                client.delete_all_stickers(&uri)?;
-                Ok(())
-            })),
-            Command::Sticker {
-                cmd: StickerCmd::List { uri },
-            } => Ok(Box::new(move |client| {
-                let stickers = client.list_stickers(&uri)?;
-                println!("{}", serde_json::ser::to_string(&stickers)?);
-                Ok(())
-            })),
-            Command::Sticker {
-                cmd: StickerCmd::Find { uri, key },
-            } => Ok(Box::new(move |client| {
-                let stickers = client.find_stickers(&uri, &key, None)?;
-                println!("{}", serde_json::ser::to_string(&stickers)?);
+            Command::Sticker { .. } => Ok(Box::new(move |client| {
+                if client.is_rspc() {
+                    anyhow::bail!(
+                        "Stickers are only available when connected directly to MPD (use `rspc --local`)."
+                    );
+                }
+                match self {
+                    Command::Sticker {
+                        cmd: StickerCmd::Set { uri, key, value },
+                    } => {
+                        client.set_sticker(&uri, &key, &value)?;
+                    }
+                    Command::Sticker {
+                        cmd: StickerCmd::Get { uri, key },
+                    } => {
+                        let sticker = client
+                            .sticker(&uri, &key)?
+                            .ok_or(NoResult::new("Sticker not found"))?;
+                        println!("{}", serde_json::ser::to_string(&sticker)?);
+                    }
+                    Command::Sticker {
+                        cmd: StickerCmd::Delete { uri, key },
+                    } => {
+                        client.delete_sticker(&uri, &key)?;
+                    }
+                    Command::Sticker {
+                        cmd: StickerCmd::DeleteAll { uri },
+                    } => {
+                        client.delete_all_stickers(&uri)?;
+                    }
+                    Command::Sticker {
+                        cmd: StickerCmd::List { uri },
+                    } => {
+                        let stickers = client.list_stickers(&uri)?;
+                        println!("{}", serde_json::ser::to_string(&stickers)?);
+                    }
+                    Command::Sticker {
+                        cmd: StickerCmd::Find { uri, key },
+                    } => {
+                        let stickers = client.find_stickers(&uri, &key, None)?;
+                        println!("{}", serde_json::ser::to_string(&stickers)?);
+                    }
+                    _ => unreachable!(),
+                }
                 Ok(())
             })),
             Command::SendMessage { channel, content } => Ok(Box::new(move |client| {
+                if client.is_rspc() {
+                    anyhow::bail!(
+                        "MPD channels are only available when connected directly to MPD (use `rspc --local`)."
+                    );
+                }
                 client.send_message(&channel, &content)?;
                 Ok(())
             })),

@@ -44,7 +44,8 @@ impl Play {
 }
 
 /// Listening statistics of one song.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Listening {
     pub plays: u32,
     pub first: Option<i64>,

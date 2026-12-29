@@ -16,6 +16,28 @@ type Row = [f32; DIMENSIONS];
 /// links.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Direction(Option<std::sync::Arc<Row>>);
+
+impl serde::Serialize for Direction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0
+            .as_deref()
+            .map(|row| row.as_slice())
+            .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Direction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Option::<Vec<f32>>::deserialize(deserializer)?;
+        let Some(vec) = raw else {
+            return Ok(Self(None));
+        };
+        let arr: Row = vec
+            .try_into()
+            .map_err(|v: Vec<f32>| serde::de::Error::invalid_length(v.len(), &"128 floats"))?;
+        Ok(Self(Some(std::sync::Arc::new(arr))))
+    }
+}
 impl Direction {
     pub fn is_empty(&self) -> bool {
         self.0.is_none()

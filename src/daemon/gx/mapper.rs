@@ -29,6 +29,16 @@ const PLAYS_PER_REDRAW: u32 = 8;
 const DEBOUNCE: Duration = Duration::from_millis(50);
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAP_CACHE_VERSION: u32 = 1;
+
+/// Disk-cached built GX galaxy for instant cold-start availability across restarts.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMap {
+    layout: u32,
+    explored: i64,
+    searched: HashMap<String, i64>,
+    galaxy: Galaxy,
+}
 
 /// Keeps the map current. Runs for the life of the daemon.
 pub async fn keep_map_current(engine: Arc<Engine>) {
@@ -197,6 +207,29 @@ impl<'a> Mapper<'a> {
             }
         } else {
             self.gx.set_working();
+            if let Some(saved) = self.read_cached_map().await
+                && saved.layout == MAP_CACHE_VERSION
+                && !saved.galaxy.partial
+                && !saved.galaxy.stars.is_empty()
+                && now() - saved.explored <= EXPLORE_AFTER
+            {
+                let needs = self.needs_search(
+                    (saved.explored, &saved.searched),
+                    &saved.galaxy,
+                    criteria,
+                    retry,
+                );
+                {
+                    let mut state = self.gx.state();
+                    if state.map.imports == self.imports {
+                        state.search.last = Some((saved.explored, saved.searched));
+                    }
+                }
+                self.gx.publish_if_current(saved.galaxy, self.imports);
+                if !needs {
+                    return Ok(UpdateOutcome::Built);
+                }
+            }
         }
         let (collection, mut store) = self.load().await?;
         self.gx.set_working();
@@ -221,8 +254,22 @@ impl<'a> Mapper<'a> {
             self.gx.publish_if_current(galaxy, self.imports);
             Ok(UpdateOutcome::Built)
         };
+        let built_galaxy = self
+            .gx
+            .state()
+            .map
+            .galaxy
+            .clone()
+            .filter(|g| !g.partial && !g.stars.is_empty());
+        let explored = store.explored;
+        let searched = store.searched.clone();
         // What was found before an error is worth saving.
         self.save_store(store, &collection).await?;
+        if let Some(galaxy) = built_galaxy
+            && let Err(error) = self.write_cached_map(explored, searched, galaxy).await
+        {
+            log::debug!("GX: could not cache map snapshot: {error:#}");
+        }
         result
     }
 
@@ -501,6 +548,38 @@ impl<'a> Mapper<'a> {
         })
         .await?
         .context("save the map")
+    }
+    async fn read_cached_map(&self) -> Option<SavedMap> {
+        let path = self.gx.files.as_ref()?.map.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).ok()?;
+            serde_json::from_slice::<SavedMap>(&bytes).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    async fn write_cached_map(
+        &self,
+        explored: i64,
+        searched: HashMap<String, i64>,
+        galaxy: Arc<Galaxy>,
+    ) -> Result<()> {
+        let Some(files) = &self.gx.files else {
+            return Ok(());
+        };
+        let path = files.map.clone();
+        tokio::task::spawn_blocking(move || {
+            let snapshot = SavedMap {
+                layout: MAP_CACHE_VERSION,
+                explored,
+                searched,
+                galaxy: (*galaxy).clone(),
+            };
+            crate::paths::write_private_file_atomic(&path, &serde_json::to_vec(&snapshot)?)
+        })
+        .await?
+        .context("save cached GX map")
     }
 }
 

@@ -224,13 +224,16 @@ pub struct Files {
     saved: PathBuf,
     plays: PathBuf,
     store: PathBuf,
+    map: PathBuf,
 }
 impl Files {
     pub fn next_to(queue: &Path) -> Self {
+        let cache = crate::paths::cache();
         Self {
             saved: queue.with_extension("gx.json"),
             plays: plays_file(),
-            store: crate::paths::cache().join("gx.json"),
+            store: cache.join("gx.json"),
+            map: cache.join("gx-map.json"),
         }
     }
 }
@@ -454,6 +457,9 @@ impl Gx {
     }
     /// Build a new map, because the listening history was imported again.
     pub fn reload(&self) {
+        if let Some(files) = &self.files {
+            let _ = std::fs::remove_file(&files.map);
+        }
         let mut state = self.state();
         state.history = None;
         state.map.invalidate();
