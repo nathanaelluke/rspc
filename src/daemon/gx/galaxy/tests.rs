@@ -319,3 +319,32 @@ fn stores_of_older_versions_are_discarded() {
     again.explored = 7;
     assert_eq!(again.current().explored, 7);
 }
+
+#[test]
+fn initial_map_only_shows_familiar_songs_and_leaves_positions_for_the_full_map() {
+    let mut store = Store::default();
+    let liked = track("a", "Liked", "One");
+    remember(&mut store, liked.clone(), "folk", None);
+    remember(
+        &mut store,
+        track("b", "Suggestion", "Two"),
+        "rock",
+        Some(Origin::Artist),
+    );
+    let library = GxLibrary {
+        liked: vec![liked],
+        ..Default::default()
+    };
+    let initial = Galaxy::initial(&library, &History::default(), &store, NOW);
+    assert_eq!(initial.stars.len(), 1);
+    assert_eq!(initial.unheard(), 0);
+    assert!(store.songs.values().all(|song| song.at.is_none()));
+    let full = Galaxy::assemble(
+        &Collection::new(library, History::default()),
+        &mut store,
+        NOW,
+    );
+    assert_eq!(full.stars.len(), 2);
+    assert_eq!(full.unheard(), 1);
+    assert!(store.songs.values().all(|song| song.at.is_some()));
+}

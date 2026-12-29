@@ -271,7 +271,7 @@ fn resolve_source(uri: &str, music_dir: Option<&Path>) -> Result<SourceTarget> {
         dir.join(raw)
     } else {
         anyhow::bail!(
-            "cannot locate {raw:?}: configure `mpd.music_directory` or connect to MPD over a Unix socket"
+            "cannot locate {raw:?}: set `mpd.music_directory` to the local path of the MPD library"
         );
     };
     ensure!(

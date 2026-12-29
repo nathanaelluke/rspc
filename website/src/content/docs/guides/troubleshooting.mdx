@@ -40,11 +40,11 @@ Run `rspc login` to start a fresh browser sign-in, or `rspc login --logout` foll
 
 Check that MPD is running, that it is `0.24` or newer and that rspc has the [right address](/rspc/guides/local-music/#connecting-to-mpd).
 
-If you connect to MPD over TCP instead of a Unix socket, set [`mpd.music_directory`](/rspc/configuration/#mpd) (or `RSPC_MPD_MUSIC_DIR`) so rspc knows where relative library paths live on disk.
+For a local MPD server, check the `music_directory` line in `mpd.conf`. If automatic discovery fails or MPD runs on another machine, set [`mpd.music_directory`](/rspc/configuration/#mpd) or `RSPC_MPD_MUSIC_DIR` to the local path where rspc can open the files.
 
 ### The sound comes out of the wrong device
 
-All sources play through rspc's unified audio engine. Set [`spotify.audio_device`](/rspc/configuration/spotify/#player) to the exact output device name reported by your system (PipeWire/ALSA on Linux or CoreAudio on macOS), then run `rspc stop` and open rspc again.
+Set [`spotify.audio_device`](/rspc/configuration/spotify/#player) to the exact output device name reported by your system (PipeWire/ALSA on Linux or CoreAudio on macOS), then run `rspc stop` and open rspc again.
 
 ### Album art is missing or broken
 

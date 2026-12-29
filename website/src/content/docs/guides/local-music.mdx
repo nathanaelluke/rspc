@@ -5,7 +5,7 @@ sidebar:
     order: 2
 ---
 
-Local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams are decoded directly in `rspc` and go in the same queue and audio mixer as your Spotify tracks — with gapless transitions and crossfade across sources.
+rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams directly. They share a queue with Spotify tracks. For [crossfade](/rspc/configuration/spotify/#crossfade) between local files and Spotify, use `Librespot`. When either track uses Soloist, the current track finishes before the next one starts.
 
 Optionally connect [MPD](https://www.musicpd.org/) `0.24` or newer so rspc can index your local music directory and `Local Playlists/`. rspc only reads MPD's database and playlists; it never modifies MPD's playback queue, partitions, or audio outputs.
 
@@ -25,7 +25,9 @@ mpd: (
 ),
 ```
 
-When connecting to MPD over a Unix socket, rspc queries MPD's `music_directory` automatically. When connecting over TCP (`127.0.0.1:6600`), set `mpd.music_directory` (or `RSPC_MPD_MUSIC_DIR`) so rspc can open relative library paths directly from disk.
+For a Unix socket or loopback TCP address such as `127.0.0.1:6600`, rspc asks MPD for its music directory. If MPD cannot provide it, rspc looks for a `music_directory` line in the first readable file among `$XDG_CONFIG_HOME/mpd/mpd.conf` (usually `~/.config/mpd/mpd.conf`), `~/.mpdconf`, `~/.mpd/mpd.conf` and `/etc/mpd.conf`. Both absolute paths and paths starting with `~/` work.
+
+Set `mpd.music_directory` or `RSPC_MPD_MUSIC_DIR` to override discovery. For a remote MPD server, mount its library locally and set this option to the local mount point so rspc can open the files.
 
 If you change the address, set the password for the new server alongside it. rspc never sends a password saved for a different address. Run `rspc stop` after changing the connection settings.
 

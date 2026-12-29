@@ -61,7 +61,7 @@ mpd: (
 | --- | --- | --- |
 | `address` | `None` | `host:port` or the path of a Unix socket |
 | `password` | `None` | Password for MPD |
-| `music_directory` | `None` | Local path matching MPD's `music_directory`, used to open relative library paths when MPD is connected over TCP |
+| `music_directory` | `None` | Local path to MPD's music library. Overrides [automatic discovery](/rspc/guides/local-music/#connecting-to-mpd) for local servers. Set this to the mount point for a remote library. |
 
 Without an address rspc [looks for one itself](/rspc/guides/local-music/#connecting-to-mpd).
 

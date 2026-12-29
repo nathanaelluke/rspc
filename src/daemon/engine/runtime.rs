@@ -241,49 +241,17 @@ impl Engine {
                 return Err(error);
             }
         } else {
-            let fade_secs = next_crossfade.unwrap_or(0);
-            let mixer_fade = self
-                .audio
-                .lock()
-                .as_ref()
-                .is_none_or(|audio| audio.supports_mixer_crossfade());
-            let should_crossfade = if fade_secs > 0 && mixer_fade {
-                let p = self.player.lock().await;
-                let pb = p.playback();
-                let fade_ms = u64::from(fade_secs) * 1000;
-                let has_next = p
-                    .queue
-                    .cursor()
-                    .and_then(|idx| p.next_song_position(idx))
-                    .is_some();
-                pb.playing
-                    && !p.is_loading()
-                    && has_next
-                    && pb.entry.as_ref().is_some_and(|e| {
-                        e.track.duration_ms > fade_ms + 2000
-                            && pb.position_ms >= e.track.duration_ms.saturating_sub(fade_ms)
-                    })
-            } else {
-                false
-            };
-            if should_crossfade {
+            if let Some(seconds) = next_crossfade.filter(|&n| n > 0) {
+                // Decide and start under the same control lock. A skip or edit can
+                // change both the incoming track and its playback backend.
                 let _control = self.control.lock().await;
-                let still_due = {
-                    let p = self.player.lock().await;
-                    let pb = p.playback();
-                    let fade_ms = u64::from(fade_secs) * 1000;
-                    pb.playing
-                        && !p.is_loading()
-                        && pb.entry.as_ref().is_some_and(|e| {
-                            e.track.duration_ms > fade_ms + 2000
-                                && pb.position_ms >= e.track.duration_ms.saturating_sub(fade_ms)
-                        })
-                };
-                if still_due && let Err(error) = self.finish_queue_with(Some(fade_secs)).await {
-                    self.fail(format!("{error:#}")).await;
-                    return Err(error);
+                if self.crossfade_due(seconds).await {
+                    if let Err(error) = self.finish_queue_with(Some(seconds)).await {
+                        self.fail(format!("{error:#}")).await;
+                        return Err(error);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             let loading = self.player.lock().await.phase.loading_since();
             if loading.is_none() {
@@ -302,9 +270,48 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) async fn crossfade_due(&self, seconds: u8) -> bool {
+        let next = {
+            let p = self.player.lock().await;
+            if p.phase != Phase::Playing {
+                return false;
+            }
+            let Some(index) = p.queue.cursor() else {
+                return false;
+            };
+            let duration = p.queue.entries[index].track.duration_ms;
+            let fade_ms = u64::from(seconds) * 1000;
+            if duration <= fade_ms + 2000 || p.playback().position_ms < duration - fade_ms {
+                return false;
+            }
+            p.next_song_position(index)
+                .and_then(|idx| p.queue.entries.get(idx))
+                .and_then(|entry| entry.track.uri.as_deref())
+                .and_then(|uri| Backend::for_uri(uri).ok())
+        };
+        // Soloist owns its output. Both ends of a fade must use our mixer.
+        if self
+            .audio
+            .lock()
+            .as_ref()
+            .is_some_and(|audio| !audio.supports_mixer_crossfade())
+        {
+            return false;
+        }
+        match next {
+            Some(Backend::Mpd) => true,
+            Some(Backend::Spotify) => {
+                let settings = self.catalog.settings.lock().player.clone();
+                !crate::audio::AudioEngine::use_soloist(&settings)
+            }
+            None => false,
+        }
+    }
+
     pub async fn shutdown_audio(&self) {
-        if let Some(audio) = self.audio.lock().take() {
-            audio.shutdown();
+        let audio = self.audio.lock().take();
+        if let Some(audio) = audio {
+            audio.shutdown().await;
         }
     }
 
@@ -318,8 +325,9 @@ impl Engine {
         if playing_spotify {
             self.stop_playing().await;
         }
-        if let Some(audio) = self.audio.lock().as_ref() {
-            audio.reset_spotify();
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio {
+            audio.reset_spotify().await;
         }
         crate::spotify::connection::reset().await;
         let next_dir = crate::daemon::catalog::directory();

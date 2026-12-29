@@ -258,9 +258,19 @@ impl<'a> Mapper<'a> {
 
     /// Load the library, the listening history and the metadata of their songs.
     async fn load(&self) -> Result<(Arc<Collection>, Store)> {
-        let (library, store, history) =
-            tokio::join!(self.catalog.gx_library(), self.read_store(), self.history(),);
-        let (library, mut store, history) = (library?, store?, history?);
+        let (mut store, history) = tokio::try_join!(self.read_store(), self.history())?;
+        let library = self
+            .catalog
+            .gx_library(|library| {
+                if self.gx.state().map.galaxy.is_none() {
+                    let history = history.read().clone();
+                    let initial = busy(|| Galaxy::initial(library, &history, &store, now()));
+                    if !initial.stars.is_empty() {
+                        self.gx.publish(initial);
+                    }
+                }
+            })
+            .await?;
         let collection = busy(|| Collection::new(library, history.read().clone()));
         ensure!(
             !collection.heard.is_empty(),

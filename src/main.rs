@@ -320,9 +320,13 @@ async fn run_command(mut args: Args, paths: Paths) -> Result<ExitCode> {
             paths.prepare()?;
             if logout {
                 rspc::setup::logout()?;
-                if identity(&paths.socket).await.is_some() {
-                    let _ = request(&paths.socket, "rspc_auth_reload").await;
-                }
+                let reload = if identity(&paths.socket).await.is_some() {
+                    request(&paths.socket, "rspc_auth_reload").await.map(|_| ())
+                } else {
+                    Ok(())
+                };
+                rspc::setup::forget_soloist_session()?;
+                reload?;
                 println!("Removed Spotify login.");
                 return Ok(ExitCode::SUCCESS);
             }

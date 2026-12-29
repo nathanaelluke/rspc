@@ -7,7 +7,7 @@ rspc is a music player for the terminal. It plays Spotify, your local files and 
 
 ## Features
 
-- Spotify tracks, local files and HTTP/HTTPS streams in one queue and one audio mixer
+- Spotify tracks, local files and HTTP/HTTPS streams in one queue
 - Browse your saved albums, followed artists, Liked Songs and playlists from Spotify, as well as local directories and playlists
 - Music keeps playing after you close the interface
 - Album cover art if your terminal supports Kitty, Sixel or iTerm2, or via Überzug++
@@ -16,7 +16,7 @@ rspc is a music player for the terminal. It plays Spotify, your local files and 
 - Sort the songs in playlists, albums and Liked Songs. The order is remembered for each of them.
 - Play audio from YouTube, SoundCloud and NicoVideo through `yt-dlp`
 - GX, a 3D galaxy of songs you know and songs you do not, which can add similar songs to the queue
-- Client-side crossfade across Spotify tracks and local files
+- [Crossfade](/rspc/configuration/spotify/#crossfade) between local files and Spotify tracks played through `Librespot`
 - Command line interface for scripts and window manager keybinds
 
 ## Interface
@@ -33,9 +33,9 @@ If you do not want Spotify at all, [`rspc --local`](/rspc/guides/local-music/#wi
 
 ## How playback, librespot, and MPD fit together
 
-Spotify playback, library browsing, playlists, search and GX are built directly into `rspc` using [librespot](https://github.com/librespot-org/librespot). You need Spotify Premium and sign in once in your browser — there is no separate player binary or API key to manage. Because Spotify's internal client API is undocumented, upstream changes can occasionally affect Spotify features until rspc is updated; local music is unaffected.
+Spotify library browsing, playlists, search and GX use [librespot](https://github.com/librespot-org/librespot). You need Spotify Premium and sign in once in your browser. By default, rspc plays Spotify tracks through Soloist when installed and configured, or through the built-in librespot player otherwise. Because Spotify's internal client API is undocumented, upstream changes can occasionally affect Spotify features until rspc is updated. Local music is unaffected.
 
-Local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams are decoded directly in-process using Symphonia and mixed into the same audio output as Spotify, so crossfade and volume work uniformly across all sources.
+rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and HTTP/HTTPS streams using Symphonia. They share a mixer with librespot. Soloist has its own output, so transitions involving Soloist play through to the end of the current track without crossfade.
 
 [MPD](https://www.musicpd.org/) `0.24` or newer is optional and used read-only to index your local music directory and manage `Local Playlists/`. rspc never modifies your MPD playback queue or leases MPD audio outputs.
 

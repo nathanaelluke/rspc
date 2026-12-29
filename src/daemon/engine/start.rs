@@ -114,14 +114,16 @@ impl Engine {
                         .await
                 } else {
                     let session = crate::spotify::connection::playback_session().await?;
-                    audio.play_spotify_librespot(
-                        session,
-                        &settings,
-                        uri,
-                        req,
-                        position_ms,
-                        crossfade,
-                    )
+                    audio
+                        .play_spotify_librespot(
+                            session,
+                            &settings,
+                            uri,
+                            req,
+                            position_ms,
+                            crossfade,
+                        )
+                        .await
                 }
             }
             Backend::Mpd => {

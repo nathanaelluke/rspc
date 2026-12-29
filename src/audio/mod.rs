@@ -133,15 +133,20 @@ impl AudioEngine {
         }
     }
 
+    async fn close_soloist(&self) {
+        let old = self.soloist.lock().take();
+        if let Some(old) = old {
+            old.shutdown().await;
+        }
+    }
+
     /// Tear down cached Spotify playback handles (e.g. after `rspc login --logout`).
-    pub fn reset_spotify(&self) {
+    pub async fn reset_spotify(&self) {
         self.stop_fading_spotify();
         if let Some(old) = self.spotify.lock().take() {
             old.shutdown();
         }
-        if let Some(old) = self.soloist.lock().take() {
-            old.shutdown();
-        }
+        self.close_soloist().await;
         if *self.active_backend.lock() == Some(Backend::Spotify) {
             self.mixer.clear();
             *self.active_backend.lock() = None;
@@ -217,13 +222,15 @@ impl AudioEngine {
         {
             return Ok(Arc::clone(existing));
         }
+        // A disconnected process may still hold the data directory lock.
+        self.close_soloist().await;
         let vol = self.volume.load(Ordering::Relaxed);
         let connected = Arc::new(SoloistPlayback::connect(settings, vol, self.tx.clone()).await?);
         *self.soloist.lock() = Some(Arc::clone(&connected));
         Ok(connected)
     }
 
-    pub fn play_spotify_librespot(
+    pub async fn play_spotify_librespot(
         &self,
         session: Session,
         settings: &PlayerSettings,
@@ -235,9 +242,7 @@ impl AudioEngine {
         // Validate the URI before altering active/fading mixer state.
         librespot_core::SpotifyUri::from_uri(uri)
             .with_context(|| format!("invalid Spotify URI: {uri}"))?;
-        if let Some(old) = self.soloist.lock().take() {
-            old.shutdown();
-        }
+        self.close_soloist().await;
         let fade = crossfade_secs.unwrap_or(0);
         self.stop_fading_spotify();
         let generation = if fade > 0 {
@@ -367,15 +372,13 @@ impl AudioEngine {
         fields.add("spotify_playback", spotify_backend);
     }
 
-    pub fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         self.local.stop();
         self.stop_fading_spotify();
         if let Some(sp) = self.spotify.lock().take() {
             sp.shutdown();
         }
-        if let Some(soloist) = self.soloist.lock().take() {
-            soloist.shutdown();
-        }
+        self.close_soloist().await;
         self.mixer.shutdown();
     }
 }
@@ -443,7 +446,7 @@ mod tests {
         }
         assert!(saw_playing, "expected Playing state event");
         assert!(saw_ended, "expected Ended event");
-        audio.shutdown();
+        audio.shutdown().await;
     }
 
     #[tokio::test]
@@ -492,7 +495,7 @@ mod tests {
             got_seek,
             "paused local track must respond to seek immediately"
         );
-        audio.shutdown();
+        audio.shutdown().await;
     }
 
     #[test]
@@ -662,7 +665,7 @@ mod tests {
             saw_ended,
             "expected track to finish after restarted playback"
         );
-        audio.shutdown();
+        audio.shutdown().await;
     }
 
     #[tokio::test]
@@ -723,7 +726,7 @@ mod tests {
         }
         assert!(req2_playing, "expected incoming crossfade track to play");
         assert!(req2_ended, "expected incoming crossfade track to finish");
-        audio.shutdown();
+        audio.shutdown().await;
     }
 
     #[test]
@@ -792,7 +795,7 @@ mod tests {
                 u.event
             );
         }
-        audio.shutdown();
+        audio.shutdown().await;
         let _ = server.join();
     }
 }

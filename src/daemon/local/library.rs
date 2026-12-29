@@ -56,18 +56,30 @@ impl Library {
             .await
             .is_ok_and(|res| res.is_ok())
     }
-    /// Resolve MPD's music directory (configured explicitly or queried via Unix socket `config`).
+    /// Resolve MPD's music directory: explicit config, MPD `config` command
+    /// (Unix sockets), or local `mpd.conf` (`music_directory "..."`).
     pub async fn music_directory(&self) -> Option<PathBuf> {
-        if let Some(dir) = self.settings.lock().music_directory.clone() {
+        let settings = self.settings();
+        if let Some(dir) = settings.music_directory {
             return Some(dir);
+        }
+        if !super::local_mpd(&settings.address) {
+            return None;
         }
         if let Some(dir) = self.discovered_music_dir.lock().clone() {
             return Some(dir);
         }
-        let reply = self.request("config").await.ok()?;
-        let dir = fields(&reply)
-            .remove("music_directory")
-            .map(PathBuf::from)?;
+        let dir = if let Ok(reply) = self.request("config").await
+            && let Some(dir) = fields(&reply).remove("music_directory")
+        {
+            super::local_music_dir(&dir)?
+        } else {
+            super::discover_mpd_conf_music_dir().await?
+        };
+        let current = self.settings.lock();
+        if current.address != settings.address || current.music_directory.is_some() {
+            return current.music_directory.clone();
+        }
         *self.discovered_music_dir.lock() = Some(dir.clone());
         Some(dir)
     }

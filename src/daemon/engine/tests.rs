@@ -733,3 +733,36 @@ async fn failed_local_start_records_error_and_leaves_stopped_not_loading() {
     assert!(pb.stopped, "failed start must transition to Stopped");
     assert!(!pb.error.is_empty());
 }
+
+#[tokio::test]
+async fn crossfade_checks_the_actual_next_track_and_backend() {
+    use crate::config::SpotifyBackend;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _rx) = real_engine(&dir, ["mpd:local.flac", "spotify:track:next"]).await;
+    {
+        let mut p = engine.player.lock().await;
+        p.queue.current = Some(p.queue.entries[0].id);
+        p.phase = Phase::Playing;
+        p.source = requested(Backend::Mpd, 1);
+        p.set_position(118_500);
+    }
+    engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
+    assert!(!engine.crossfade_due(2).await);
+    engine.catalog.settings.lock().player.backend = SpotifyBackend::Librespot;
+    assert!(engine.crossfade_due(2).await);
+    engine.catalog.settings.lock().player.backend = SpotifyBackend::Soloist;
+    {
+        let mut p = engine.player.lock().await;
+        p.single = Mode::On;
+        p.repeat = true;
+    }
+    assert!(
+        engine.crossfade_due(2).await,
+        "single repeat targets the local song"
+    );
+    engine.player.lock().await.repeat = false;
+    assert!(
+        !engine.crossfade_due(2).await,
+        "single without repeat stops at EOF"
+    );
+}

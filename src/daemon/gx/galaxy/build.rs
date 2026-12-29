@@ -30,10 +30,42 @@ const NO_PLACE: Point = [f32::NAN; 2];
 impl Galaxy {
     /// Build the map. Positions are saved in the store.
     pub fn assemble(collection: &Collection, store: &mut Store, now: i64) -> Self {
+        let galaxy = Self::build(collection, store, now, true);
+        for star in &galaxy.stars {
+            if let Some(song) = star
+                .track
+                .uri
+                .as_ref()
+                .and_then(|uri| store.songs.get_mut(uri))
+            {
+                song.at = Some(star.at);
+            }
+        }
+        galaxy
+    }
+
+    /// Until the full library arrives, we cannot tell which recommendations
+    /// the user already knows. Don't persist positions from this partial map.
+    pub fn initial(
+        library: &super::GxLibrary,
+        history: &super::History,
+        store: &Store,
+        now: i64,
+    ) -> Self {
+        let collection = Collection {
+            heard: super::heard_songs(library, history),
+            ..Default::default()
+        };
+        Self::build(&collection, store, now, false)
+    }
+
+    fn build(collection: &Collection, store: &Store, now: i64, include_new: bool) -> Self {
         let builder = StarBuilder::new(collection, store);
         let mut stars = builder.known_songs();
-        let new = builder.new_songs(&stars);
-        stars.extend(new);
+        if include_new {
+            let new = builder.new_songs(&stars);
+            stars.extend(new);
+        }
         // Sort, so that the same library always gives the same map.
         stars.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let words = Vocabulary::new(stars.iter().map(|star| star.tags.as_slice()));
@@ -201,7 +233,7 @@ fn locate(
     stars: &mut [Star],
     words: &Vocabulary,
     playlists: &[(String, Vec<String>)],
-    store: &mut Store,
+    store: &Store,
 ) {
     let directions = directions(stars, words, playlists, store);
     for (star, direction) in stars.iter_mut().zip(directions) {
@@ -222,10 +254,6 @@ fn locate(
     let places = space::arrange(&spots, &known);
     for (star, at) in stars.iter_mut().zip(places) {
         star.at = at;
-        let uri = star.track.uri.as_ref();
-        if let Some(song) = uri.and_then(|uri| store.songs.get_mut(uri)) {
-            song.at = Some(at);
-        }
     }
 }
 

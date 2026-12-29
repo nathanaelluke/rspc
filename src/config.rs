@@ -137,7 +137,7 @@ impl From<&SpotifySettings> for PlayerSettings {
 pub struct MpdSettings {
     pub address: Option<String>,
     pub password: Option<String>,
-    /// Root directory of MPD's local music files (auto-detected over Unix sockets).
+    /// Local library root, discovered from MPD or mpd.conf for local servers.
     pub music_directory: Option<String>,
 }
 

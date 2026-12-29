@@ -213,6 +213,14 @@ impl SoloistState {
         }
         if let Some(status_name) = event["status"].as_str() {
             let status = Status::parse(status_name);
+            if self.phase == Phase::Requested
+                && uri.is_none()
+                && !self.requested.is_empty()
+                && self.uri == self.requested
+                && status == Status::Playing
+            {
+                self.phase = Phase::Confirmed;
+            }
             self.detect_end(status, &before, out);
             if event.get("position").is_none() {
                 if !new_song {
@@ -338,6 +346,34 @@ mod tests {
                 .any(|(req, ev)| *req == 7 && matches!(ev, AudioEvent::Ended { request: 7 }))
         );
         assert_eq!(s.phase, Phase::Finished);
+    }
+
+    #[test]
+    fn status_without_uri_confirms_only_a_replay_of_the_current_track() {
+        let mut s = SoloistState::default();
+        s.on_event(&json!({
+            "type": "playback_state", "is_active": true,
+            "item": {"uri": "spotify:track:a"}, "status": "paused"
+        }));
+        let playing = json!({"type": "playback_changed", "status": "playing"});
+        s.begin_request("spotify:track:a", 2);
+        let events = s.on_event(&playing);
+        assert!(!s.is_loading());
+        assert!(matches!(
+            events.as_slice(),
+            [(
+                2,
+                AudioEvent::State {
+                    request: 2,
+                    playing: true,
+                    ..
+                }
+            )]
+        ));
+
+        s.begin_request("spotify:track:b", 3);
+        assert!(s.on_event(&playing).is_empty());
+        assert!(s.is_loading());
     }
 
     #[test]

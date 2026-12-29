@@ -48,7 +48,7 @@ spotify: (
 
 `0` turns it off.
 
-Crossfade runs locally inside rspc's shared audio mixer, so it works smoothly across Spotify tracks and local files alike without modifying your Spotify account settings.
+Both tracks must use rspc's mixer for crossfade to work. This includes local files and Spotify tracks played through `Librespot`. Soloist uses a separate output. If either track uses Soloist, including when `Auto` selects it, rspc waits for the current track to finish before starting the next one. This setting leaves your Spotify account settings unchanged.
 
 You can also change it with the `CrossfadeUp` and `CrossfadeDown` actions or with MPD's `crossfade` command. That lasts until rspc restarts or `config.ron` changes.
 

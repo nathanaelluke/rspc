@@ -101,9 +101,14 @@ pub async fn oauth_login() -> Result<()> {
     Ok(())
 }
 
-/// Remove the saved Spotify login.
+/// Remove the saved Spotify login before asking the daemon to reload.
 pub fn logout() -> Result<()> {
     spotify::login::forget()
+}
+
+/// Soloist can write session data as it exits. Clean up after the daemon has stopped it.
+pub fn forget_soloist_session() -> Result<()> {
+    crate::audio::soloist::forget_session()
 }
 
 fn open_page(url: &str, opened: &'static str) -> &'static str {

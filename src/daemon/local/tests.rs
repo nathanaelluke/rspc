@@ -494,3 +494,86 @@ fn all_mpd_tags_are_forwarded() {
     assert!(found("(composer == 'Two')") && found("(originaldate == '1970')"));
     assert!(!found("(composer == 'Three')"));
 }
+
+#[test]
+fn mpd_conf_parser_extracts_music_directory_and_ignores_comments() {
+    let conf = r#"
+# music_directory "/ignored/comment"
+db_file "~/.local/share/mpd/database"
+music_directory   "/srv/My Music"
+"#;
+    assert_eq!(
+        parse_mpd_conf_music_dir(conf),
+        Some(PathBuf::from("/srv/My Music"))
+    );
+    assert_eq!(
+        parse_mpd_conf_music_dir("# no music_directory here\n"),
+        None
+    );
+}
+
+#[test]
+fn mpd_conf_discovery_requires_a_local_server_and_absolute_path() {
+    for address in [
+        "/tmp/mpd.sock",
+        "127.0.0.1:6600",
+        "[::1]:6600",
+        "localhost:6600",
+    ] {
+        assert!(local_mpd(address));
+    }
+    for address in [
+        "",
+        "musicbox:6600",
+        "localhost.example:6600",
+        "192.0.2.1:6600",
+    ] {
+        assert!(!local_mpd(address));
+    }
+    for value in [
+        "relative",
+        "smb://host/share",
+        "/truncated path",
+        "\"/unfinished",
+        "# missing",
+        "\"/a\"junk",
+    ] {
+        assert_eq!(
+            parse_mpd_conf_music_dir(&format!("music_directory {value}")),
+            None
+        );
+    }
+    assert_eq!(
+        parse_mpd_conf_music_dir("music_directory /srv/music # library"),
+        Some("/srv/music".into())
+    );
+    assert_eq!(
+        parse_mpd_conf_music_dir(
+            "music_directory_extra /wrong\n music_directory\t\"/a # b\" # note"
+        ),
+        Some("/a # b".into())
+    );
+}
+
+#[tokio::test]
+async fn mpd_storage_urls_are_not_local_paths() {
+    let mut mpd = FakeMpd::new();
+    let library = mpd.library();
+    let server = mpd.serve(vec![(
+        "config",
+        "music_directory: smb://server/music\nOK\n",
+    )]);
+    assert_eq!(library.music_directory().await, None);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_mpd_requires_an_explicit_local_mount() {
+    let library = Library::with_settings(Settings {
+        address: "musicbox:6600".into(),
+        ..Settings::default()
+    });
+    assert_eq!(library.music_directory().await, None);
+    library.settings.lock().music_directory = Some("/mnt/music".into());
+    assert_eq!(library.music_directory().await, Some("/mnt/music".into()));
+}

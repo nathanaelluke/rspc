@@ -133,11 +133,18 @@ impl Pace {
                 freed: &self.slots_freed,
             });
         }
+        // Tokio's mutex queues waiters FIFO. Keep our place until the next
+        // interval instead of making GX and the warmer race every 500 ms.
+        // Foreground callers bypass this queue, and no slot is held asleep.
+        let mut next = self.next_background.lock().await;
         loop {
             ensure!(
                 background::has_budget(),
                 "nothing more is loaded in advance for now"
             );
+            if let Some(delay) = next.checked_duration_since(Instant::now()) {
+                tokio::time::sleep(delay).await;
+            }
             self.wait_for_foreground().await;
             let freed = self.slots_freed.notified();
             tokio::pin!(freed);
@@ -153,27 +160,7 @@ impl Pace {
             };
             let slot = pair.split(1).expect("acquired two permits");
             drop(pair);
-            let delay = {
-                let mut next = self.next_background.lock().await;
-                let now = Instant::now();
-                if self.foreground.load(Ordering::Acquire) > 0 {
-                    drop(slot);
-                    self.slots_freed.notify_waiters();
-                    continue;
-                }
-                if *next > now {
-                    Some(*next - now)
-                } else {
-                    *next = now + BACKGROUND_INTERVAL;
-                    None
-                }
-            };
-            if let Some(delay) = delay {
-                drop(slot);
-                self.slots_freed.notify_waiters();
-                tokio::time::sleep(delay).await;
-                continue;
-            }
+            *next = Instant::now() + BACKGROUND_INTERVAL;
             background::spend_request();
             return Ok(Permit {
                 _slot: Some(slot),

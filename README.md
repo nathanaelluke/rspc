@@ -1,8 +1,8 @@
 # rusty spotify player client
 
 I like rmpc's interface, but most of my music is on Spotify. rspc keeps that
-interface and adds Spotify alongside local files and streams, all in one queue
-and one audio engine. Full documentation lives at
+interface and adds Spotify alongside local files and streams, all in one queue.
+Full documentation lives at
 [nathanaelluke.github.io/rspc](https://nathanaelluke.github.io/rspc/).
 
 ![rspc showing the queue](assets/screenshot.png)
@@ -44,11 +44,17 @@ rspc stop                     # stop the daemon and playback
 
 The GX tab finds new songs that are similar to the ones you play.
 
-Spotify tracks, local files, and HTTP/HTTPS streams all decode in-process into
-one shared mixer with crossfade across sources. Optionally connect MPD `0.24` or
-newer under `mpd` in `config.ron` (or `RSPC_MPD_ADDRESS` / `RSPC_MPD_PASSWORD`)
-to index your local music directory and `Local Playlists/`. `rspc` only reads
-MPD's database and never alters MPD's playback queue or audio outputs.
+Spotify tracks, local files, and HTTP/HTTPS streams share one queue. Crossfade
+works between tracks that use rspc's mixer, including Spotify via `Librespot`.
+Soloist uses its own output, so transitions to or from Soloist wait for the
+current track to finish.
+
+Optionally connect MPD `0.24` or newer under `mpd` in `config.ron` (or with
+`RSPC_MPD_ADDRESS` and `RSPC_MPD_PASSWORD`) to browse local music and `Local Playlists/`.
+For a local MPD server, rspc can discover `music_directory` from `mpd.conf`
+even over loopback TCP. Set `mpd.music_directory` in `config.ron` to override
+it or point to a locally mounted remote library. Browsing and playback leave
+MPD's queue and audio outputs alone.
 
 ## configuration
 

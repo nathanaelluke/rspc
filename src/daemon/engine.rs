@@ -187,13 +187,15 @@ impl Engine {
         })
         .await
         .context("opening audio output failed")??;
-        let mut slot = self.audio.lock();
-        if let Some(existing) = slot.as_ref() {
-            audio.shutdown();
-            return Ok(Arc::clone(existing));
+        let selected = self
+            .audio
+            .lock()
+            .get_or_insert_with(|| Arc::clone(&audio))
+            .clone();
+        if !Arc::ptr_eq(&selected, &audio) {
+            audio.shutdown().await;
         }
-        *slot = Some(Arc::clone(&audio));
-        Ok(audio)
+        Ok(selected)
     }
 
     pub fn crossfade(&self) -> Option<u8> {

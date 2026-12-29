@@ -85,17 +85,73 @@ impl Settings {
             self.password.clone_from(&chosen.password);
         }
         if let Some(dir) = &chosen.music_directory {
-            let expanded = if let Some(rest) = dir.strip_prefix("~/")
-                && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-            {
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(dir)
-            };
-            self.music_directory = Some(expanded);
+            self.music_directory = Some(expand_tilde(dir));
         }
     }
 }
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn local_mpd(address: &str) -> bool {
+    address.starts_with('/')
+        || address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+        || address.rsplit_once(':').is_some_and(|(host, port)| {
+            host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+        })
+}
+
+/// MPD can refuse the config command over TCP. Only inspect this machine's
+/// configuration for a local server, and only accept filesystem roots.
+async fn discover_mpd_conf_music_dir() -> Option<PathBuf> {
+    let mut candidates = vec![crate::paths::xdg("XDG_CONFIG_HOME", ".config").join("mpd/mpd.conf")];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".mpdconf"));
+        candidates.push(home.join(".mpd/mpd.conf"));
+    }
+    candidates.push(PathBuf::from("/etc/mpd.conf"));
+    for path in candidates {
+        if let Ok(text) = tokio::fs::read_to_string(path).await {
+            return parse_mpd_conf_music_dir(&text);
+        }
+    }
+    None
+}
+
+fn local_music_dir(path: &str) -> Option<PathBuf> {
+    let dir = expand_tilde(path);
+    dir.is_absolute().then_some(dir)
+}
+
+fn parse_mpd_conf_music_dir(text: &str) -> Option<PathBuf> {
+    text.lines().find_map(|line| {
+        let (key, rest) = line.trim().split_once(char::is_whitespace)?;
+        if key != "music_directory" {
+            return None;
+        }
+        let value = rest.trim_start();
+        let (path, tail) = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.split_once('"')?
+        } else {
+            value.split_once(char::is_whitespace).unwrap_or((value, ""))
+        };
+        let tail = tail.trim_start();
+        if !tail.is_empty() && !tail.starts_with('#') {
+            return None;
+        }
+        local_music_dir(path)
+    })
+}
+
 pub fn quote(text: &str) -> Result<String> {
     ensure!(!text.contains(['\n', '\r', '\0']), "invalid MPD argument");
     Ok(format!(

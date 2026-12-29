@@ -104,33 +104,45 @@ impl Catalog {
         songs
     }
 
-    /// Load the library. Missing sections are logged; an entirely empty result is an
-    /// error.
-    pub async fn gx_library(self: &Arc<Self>) -> Result<GxLibrary> {
-        super::background::run_unbounded(self.gx_library_inner()).await
-    }
-
-    async fn gx_library_inner(self: &Arc<Self>) -> Result<GxLibrary> {
-        let mut library = GxLibrary::default();
-        let albums = async { self.songs_on(self.saved_albums().await?).await };
-        let (liked, albums, recent, local, playlists, played) = tokio::join!(
-            self.liked(),
-            albums,
+    /// Publish familiar songs before fetching every saved album and playlist.
+    /// Keep the remaining requests at background priority.
+    pub async fn gx_library(
+        self: &Arc<Self>,
+        initial: impl FnOnce(&GxLibrary),
+    ) -> Result<GxLibrary> {
+        let (liked, recent, local) = tokio::join!(
+            super::background::run_unbounded(self.liked()),
             self.recent(),
-            self.local.all(),
-            self.all(Playlists),
-            self.played()
+            self.local.all()
         );
-        library.played = played;
-        let mut problem = None;
-        match liked {
-            Ok(tracks) => library.liked = tracks,
-            Err(error) => problem = Some(error),
-        }
-        library.saved.extend(unwrap_or_log("saved albums", albums));
-        library.saved.extend(recent);
+        let mut library = GxLibrary {
+            saved: recent,
+            ..Default::default()
+        };
+        let problem = match liked {
+            Ok(tracks) => {
+                library.liked = tracks;
+                None
+            }
+            Err(error) => Some(error),
+        };
         let local = unwrap_or_log("local files", local);
         library.saved.extend(local.iter().cloned());
+        library.retain_playable();
+        initial(&library);
+        super::background::run_unbounded(self.complete_library(&mut library)).await;
+        library.retain_playable();
+        match problem {
+            Some(error) if library.liked.is_empty() && library.saved.is_empty() => Err(error),
+            _ => Ok(library),
+        }
+    }
+
+    async fn complete_library(self: &Arc<Self>, library: &mut GxLibrary) {
+        let albums = async { self.songs_on(self.saved_albums().await?).await };
+        let (albums, playlists, played) = tokio::join!(albums, self.all(Playlists), self.played());
+        library.played = played;
+        library.saved.extend(unwrap_or_log("saved albums", albums));
         let user = crate::spotify::discover::username().await.map(Some);
         let user = unwrap_or_log("user name", user);
         use futures::StreamExt as _;
@@ -162,11 +174,17 @@ impl Catalog {
                 library.followed.extend(tracks.iter().cloned());
             }
         }
-        for tracks in [
-            &mut library.liked,
-            &mut library.saved,
-            &mut library.followed,
-        ] {
+    }
+
+    /// Make a request for GX when the interface has none waiting.
+    pub async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        self.pace.discover(request).await
+    }
+}
+
+impl GxLibrary {
+    fn retain_playable(&mut self) {
+        for tracks in [&mut self.liked, &mut self.saved, &mut self.followed] {
             let mut seen = HashSet::new();
             tracks.retain(|track| {
                 !track.name.is_empty()
@@ -177,15 +195,6 @@ impl Catalog {
                     })
             });
         }
-        match problem {
-            Some(error) if library.liked.is_empty() && library.saved.is_empty() => Err(error),
-            _ => Ok(library),
-        }
-    }
-
-    /// Make a request for GX when the interface has none waiting.
-    pub async fn discover<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        self.pace.discover(request).await
     }
 }
 

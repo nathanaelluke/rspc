@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use state::SoloistState;
 use std::{
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -106,6 +106,29 @@ pub fn has_credentials() -> bool {
     std::fs::read_dir(users)
         .ok()
         .is_some_and(|mut entries| entries.next().is_some())
+}
+
+/// Remove Soloist's stored user session on `rspc login --logout` while keeping
+/// any configured Soloist API key.
+pub fn forget_session() -> Result<()> {
+    let data = data_dir();
+    for parent in ["settings", "cache"] {
+        let parent = data.join(parent);
+        for dir in [&data, &parent] {
+            match dir.symlink_metadata() {
+                Ok(meta) => ensure!(meta.is_dir(), "{} must be a directory", dir.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let users = parent.join("Users");
+        if let Err(error) = std::fs::remove_dir_all(&users)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("removing {}", users.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Whether Soloist is installed and has either an API key or saved session.
@@ -236,11 +259,7 @@ impl SoloistPlayback {
         }
 
         let log_path = crate::paths::state().join("soloist.log");
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&log_path)
+        let log = crate::paths::open_private_log(&log_path)
             .with_context(|| format!("opening {}", log_path.display()))?;
 
         let mut cmd = Command::new(&exe);
@@ -445,17 +464,36 @@ impl SoloistPlayback {
         self.send("set_volume", json!({"volume": vol})).await
     }
 
-    pub fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         self.task.abort();
         self.shared.close();
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.start_kill();
+        let child = self.child.lock().take();
+        if let Some(mut child) = child {
+            terminate(&mut child).await;
         }
     }
 }
 
+async fn terminate(child: &mut Child) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32))
+        && kill_process(pid, Signal::TERM).is_ok()
+        && matches!(
+            timeout(Duration::from_millis(500), child.wait()).await,
+            Ok(Ok(_))
+        )
+    {
+        return;
+    }
+    // Child::kill also waits for the process to be reaped.
+    let _ = child.kill().await;
+}
+
 impl Drop for SoloistPlayback {
     fn drop(&mut self) {
-        self.shutdown();
+        // Cancelled startup can bypass shutdown. The child has kill_on_drop set.
+        self.task.abort();
+        self.shared.close();
     }
 }
