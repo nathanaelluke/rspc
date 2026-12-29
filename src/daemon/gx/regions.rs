@@ -95,7 +95,7 @@ fn released(decade: i32) -> Region {
         return region(name, "released", format!("-{last}"));
     }
     let name = format!("{:02}s", decade % 10 * 10);
-    region(&name, "released", &name)
+    region(name, "released", format!("{decade}0-{decade}9"))
 }
 
 /// One region per power of ten.
@@ -123,7 +123,6 @@ mod tests {
     #[test]
     fn region_filters_select_their_songs() {
         let (galaxy, _) = demo::galaxy();
-        let now = chrono::Utc::now();
         for view in View::ALL {
             let (regions, of) = divide(&galaxy, view);
             assert!((3..=20).contains(&regions.len()), "{view:?}: {regions:?}");
@@ -131,7 +130,7 @@ mod tests {
             for (index, region) in regions.iter().enumerate() {
                 let mut inputs = crate::gx::Inputs::default();
                 assert!(inputs.set(&region.input, &region.text));
-                let (criteria, problems) = criteria::read(&inputs, now);
+                let (criteria, problems) = criteria::read(&inputs);
                 assert!(problems.is_empty(), "{problems:?}");
                 assert_ne!(criteria, criteria::Criteria::default());
                 let filter = Filter::new(&galaxy, &criteria);
@@ -180,6 +179,7 @@ mod tests {
         assert_eq!(name(5_000_000_000, 9), "over 1b");
         assert_eq!(name(50_000_000, 7), "over 10m");
         assert_eq!(released(decade(2004)).name, "00s");
+        assert_eq!(released(decade(2004)).text, "2000-2009");
         assert_eq!(released(decade(1949)).text, "-1949");
     }
 }

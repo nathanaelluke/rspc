@@ -66,7 +66,7 @@ fn criteria(set: &[(&str, &str)]) -> Criteria {
     for (name, value) in set {
         assert!(inputs.set(name, value));
     }
-    let (criteria, problems) = read(&inputs, chrono::DateTime::from_timestamp(NOW, 0).unwrap());
+    let (criteria, problems) = read(&inputs);
     assert!(problems.is_empty(), "{problems:?}");
     criteria
 }
@@ -241,12 +241,9 @@ fn hits_are_rare_unless_requested() {
             star(&galaxy, pick).plays.unwrap() > 1_000_000_000
         })
     };
-    let new = hits(&criteria(&[("heard", "none")]));
+    let new = hits(&criteria(&[("heard", "0")]));
     assert!(new < 0.25, "{new}");
-    assert_eq!(
-        hits(&criteria(&[("heard", "none"), ("plays", "hits")])),
-        1.0
-    );
+    assert_eq!(hits(&criteria(&[("heard", "0"), ("plays", "100m-")])), 1.0);
 }
 
 #[test]
@@ -268,8 +265,8 @@ fn consecutive_batches_rarely_share_a_genre() {
 #[test]
 fn shares_of_zero_and_all_are_strict() {
     let galaxy = galaxy();
-    for (share, heard) in [("none", false), ("all", true)] {
-        let criteria = criteria(&[("sound", "jazz"), ("plays", "to 400k"), ("heard", share)]);
+    for (share, heard) in [("0", false), ("100", true)] {
+        let criteria = criteria(&[("sound", "jazz"), ("plays", "-400k"), ("heard", share)]);
         let filter = Filter::new(&galaxy, &criteria);
         let fitting = |star: &&Star| filter.allows(star) && star.heard.is_some() == heard;
         let most = galaxy.stars.iter().filter(fitting).count();
@@ -284,7 +281,7 @@ fn shares_of_zero_and_all_are_strict() {
             );
         }
     }
-    let criteria = criteria(&[("sound", "jazz"), ("heard", "none"), ("known", "none")]);
+    let criteria = criteria(&[("sound", "jazz"), ("heard", "0"), ("known", "0")]);
     for batch in batches(&galaxy, &criteria, 8) {
         for pick in &batch.tracks {
             assert!(star(&galaxy, pick).artist.starts_with("other"));
@@ -295,7 +292,7 @@ fn shares_of_zero_and_all_are_strict() {
 #[test]
 fn shares_are_kept_exactly() {
     let galaxy = galaxy();
-    for (text, expected) in [("none", 0.0), ("20", 0.2), ("70%", 0.7), ("all", 1.0)] {
+    for (text, expected) in [("0", 0.0), ("20", 0.2), ("70%", 0.7), ("100", 1.0)] {
         let batches = batches(&galaxy, &criteria(&[("heard", text)]), 12);
         let heard = share(&batches, |pick| star(&galaxy, pick).heard.is_some());
         assert!((heard - expected).abs() < 0.02, "{text}: {heard}");
@@ -303,14 +300,14 @@ fn shares_are_kept_exactly() {
     // The same for artists, with songs that the user knows and without.
     let known = |pick: &TrackInfo| star(&galaxy, pick).known_artist;
     for (artists, songs, by_known, heard) in [
-        ("none", "none", 0.0, 0.0),
-        ("all", "none", 1.0, 0.0),
-        ("none", "", 0.0, 0.0),
+        ("0", "0", 0.0, 0.0),
+        ("100", "0", 1.0, 0.0),
+        ("0", "", 0.0, 0.0),
         ("30", "", 0.3, 0.2),
         ("60%", "", 0.6, 0.4),
-        ("all", "", 1.0, 0.5),
+        ("100", "", 1.0, 0.5),
         ("60%", "20%", 0.6, 0.2),
-        ("all", "all", 1.0, 1.0),
+        ("100", "100", 1.0, 1.0),
         ("", "", 0.75, 0.5),
     ] {
         let batches = batches(
@@ -329,7 +326,7 @@ fn shares_are_kept_exactly() {
             );
         }
     }
-    let never = criteria(&[("known", "none"), ("heard", "all")]);
+    let never = criteria(&[("known", "0"), ("heard", "100")]);
     assert!(batches(&galaxy, &never, 1).is_empty());
 }
 
@@ -341,11 +338,11 @@ fn typed_limits_hold_for_every_pick() {
         ("sound", "folk, jazz", |s| {
             ["folk", "jazz"].contains(&s.tags[0].0.as_str())
         }),
-        ("released", "90s", |s| {
+        ("released", "1990-1999", |s| {
             s.year.is_some_and(|y| (1990..2000).contains(&y))
         }),
-        ("plays", "under 1m", |s| s.plays.unwrap() <= 1_000_000),
-        ("plays", "over 2m", |s| s.plays.unwrap() >= 2_000_000),
+        ("plays", "-1m", |s| s.plays.unwrap() <= 1_000_000),
+        ("plays", "2m-", |s| s.plays.unwrap() >= 2_000_000),
     ];
     for (name, text, check) in checks {
         let batches = batches(&galaxy, &criteria(&[(name, text)]), 6);
@@ -409,7 +406,7 @@ fn picker_handles_small_and_empty_pools() {
     let small = criteria(&[
         ("sound", "folk"),
         ("released", "1980-1999"),
-        ("heard", "all"),
+        ("heard", "100"),
     ]);
     let repeated = batches(&galaxy, &small, 30);
     assert_eq!(repeated.len(), 30);
@@ -426,10 +423,10 @@ fn picker_handles_small_and_empty_pools() {
     assert!(batches(&galaxy, &criteria(&[("sound", "polka")]), 1).is_empty());
     assert!(batches(&Galaxy::default(), &Criteria::default(), 1).is_empty());
     // Unknown numbers do not pass a limit.
-    assert!(batches(&galaxy, &criteria(&[("listeners", "niche")]), 1).is_empty());
+    assert!(batches(&galaxy, &criteria(&[("listeners", "-100k")]), 1).is_empty());
     let mut unknown = galaxy.clone();
     unknown.stars.iter_mut().for_each(|star| star.plays = None);
-    assert!(batches(&unknown, &criteria(&[("plays", "to 10k")]), 1).is_empty());
+    assert!(batches(&unknown, &criteria(&[("plays", "-10k")]), 1).is_empty());
     // Spotify hides small ones, which is not the same.
     let mut hidden = galaxy.clone();
     hidden
@@ -439,9 +436,9 @@ fn picker_handles_small_and_empty_pools() {
     for (text, fits) in [
         ("-1000", true),
         ("0-5k", true),
-        ("under 10k", true),
+        ("-10k", true),
         // From 1,000 on.
-        ("1-5k", false),
+        ("1k-5k", false),
         ("2k-", false),
         ("", true),
     ] {
@@ -473,7 +470,7 @@ fn recently_played_songs_are_not_picked() {
         let batch = five(&galaxy, &anything, &history, &mut memory, &mut rng).unwrap();
         assert_ne!(genre(&galaxy, &batch), "folk");
     }
-    let folk = criteria(&[("sound", "folk"), ("heard", "none")]);
+    let folk = criteria(&[("sound", "folk"), ("heard", "0")]);
     let batch = five(&galaxy, &folk, &history, &mut memory, &mut rng);
     assert!(batch.is_none());
 }
@@ -494,7 +491,7 @@ fn skipped_songs_may_come_back_later() {
         };
         history.add(play).unwrap();
     }
-    let criteria = criteria(&[("sound", "folk"), ("heard", "none")]);
+    let criteria = criteria(&[("sound", "folk"), ("heard", "0")]);
     let mut rng = SmallRng::seed_from_u64(1);
     let mut memory = PickHistory::default();
     let batch = five(&galaxy, &criteria, &history, &mut memory, &mut rng);
@@ -528,7 +525,7 @@ fn new_songs_cover_all_artist_sizes() {
     for (found, share) in mixed.iter().zip(SIZE_SHARES) {
         assert!((found - share).abs() < 0.12, "{mixed:?}");
     }
-    let niche = criteria(&[("listeners", "niche")]);
+    let niche = criteria(&[("listeners", "-100k")]);
     assert_eq!(sizes(&batches(&galaxy, &niche, 8)), [1.0, 0.0, 0.0]);
 }
 
@@ -553,7 +550,7 @@ fn known_artists_do_not_dominate_small_selections() {
             );
         }
         // A share that was typed holds all the same.
-        let typed = criteria(&[small[0], small[1], ("heard", "all")]);
+        let typed = criteria(&[small[0], small[1], ("heard", "100")]);
         let batches = seeded(&galaxy, &typed, 2, seed);
         assert!(
             batches

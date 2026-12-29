@@ -287,7 +287,7 @@ impl Gx {
         });
     }
     fn criteria(inputs: &Inputs) -> Criteria {
-        criteria::read(inputs, chrono::Utc::now()).0
+        criteria::read(inputs).0
     }
 
     /// Mark the session for the next queue flush.

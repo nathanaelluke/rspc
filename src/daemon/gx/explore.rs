@@ -450,7 +450,7 @@ mod tests {
         ] {
             assert!(inputs.set(name, text));
         }
-        let (criteria, errors) = criteria::read(&inputs, chrono::Utc::now());
+        let (criteria, errors) = criteria::read(&inputs);
         assert!(errors.is_empty());
         let mut exact = HashSet::new();
         let mut artists = HashSet::new();

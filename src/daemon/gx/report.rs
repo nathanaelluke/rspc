@@ -34,7 +34,7 @@ impl Gx {
             )
         };
         let inputs = &session.inputs;
-        let mut problems = criteria::read(inputs, chrono::Utc::now()).1;
+        let mut problems = criteria::read(inputs).1;
         if let Some(problem) = criteria::songs(inputs, usual).1 {
             problems.insert("songs".into(), problem);
         }

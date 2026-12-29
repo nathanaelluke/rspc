@@ -1,12 +1,8 @@
 use super::*;
 
-fn now() -> DateTime<Utc> {
-    "2026-12-22T12:00:00Z".parse().unwrap()
-}
-
 #[test]
 fn empty_boxes_set_no_criteria() {
-    let (criteria, problems) = read(&Inputs::default(), now());
+    let (criteria, problems) = read(&Inputs::default());
     assert_eq!(criteria, Criteria::default());
     assert!(problems.is_empty());
     assert_eq!(songs(&Inputs::default(), 5), (5, None));
@@ -28,91 +24,48 @@ fn the_number_of_songs_has_limits() {
 }
 
 #[test]
-fn release_years_are_read() {
+fn ranges_and_shares_are_read() {
     for (text, expected) in [
-        ("1994", (1994, 1994)),
-        ("88", (1988, 1988)),
-        ("05", (2005, 2005)),
-        ("90s", (1990, 1999)),
-        ("1990s", (1990, 1999)),
-        ("00s", (2000, 2009)),
-        ("Early 90s", (1990, 1993)),
-        ("late 80s to early 90s", (1986, 1993)),
-        ("80s-90s", (1980, 1999)),
-        ("2015-2020", (2015, 2020)),
-        ("2015 – 2020", (2015, 2020)),
-        ("2015 to 2020", (2015, 2020)),
-        ("2020-2015", (2015, 2020)),
-        ("98-02", (1998, 2002)),
-        ("1990-", (1990, i32::MAX)),
-        ("2010+", (2010, i32::MAX)),
-        ("since 2010", (2010, i32::MAX)),
-        ("after 2010", (2011, i32::MAX)),
-        ("-2005", (i32::MIN, 2005)),
-        ("-90s", (i32::MIN, 1999)),
-        ("until 2000", (i32::MIN, 2000)),
-        ("before 2000", (i32::MIN, 1999)),
-        ("before 90s", (i32::MIN, 1989)),
-        ("last 5 years", (2022, i32::MAX)),
-        ("recent", (2025, i32::MAX)),
+        ("1994", Some((1994, 1994))),
+        ("2015 - 2020", Some((2015, 2020))),
+        ("2020-2015", Some((2015, 2020))),
+        ("1990-", Some((1990, i32::MAX))),
+        ("-2005", Some((i32::MIN, 2005))),
+        ("", None),
+        ("-", None),
+        ("90s", None),
+        ("20155", None),
+        ("1990-soon", None),
     ] {
-        assert_eq!(years(&normalized(text), 2026), Some(expected), "{text}");
-    }
-    for text in [
-        "",
-        "-",
-        "soon",
-        "95s",
-        "20155",
-        "8",
-        "early",
-        "early 1994",
-        "last 0 years",
-    ] {
-        assert_eq!(years(&normalized(text), 2026), None, "{text}");
-    }
-}
-
-#[test]
-fn shares_and_counts_are_read() {
-    for (text, expected) in [
-        ("70", 0.7),
-        ("70 %", 0.7),
-        ("none", 0.0),
-        ("half", 0.5),
-        ("all", 1.0),
-    ] {
-        assert_eq!(share(text), Some(expected), "{text}");
-    }
-    for text in ["", "-5", "101", "nan", "plenty"] {
-        assert_eq!(share(text), None, "{text}");
+        assert_eq!(years(text), expected, "{text}");
     }
     for (text, expected) in [
-        ("niche", (0, 1_000_000)),
-        ("hits", (100_000_000, u64::MAX)),
-        ("50k", (0, 50_000)),
-        ("5 M", (0, 5_000_000)),
-        ("200,000", (0, 200_000)),
-        ("under 1.5m", (0, 1_500_000)),
-        ("-200k", (0, 200_000)),
-        ("over 200,000", (200_000, u64::MAX)),
-        ("10k+", (10_000, u64::MAX)),
-        ("10k –", (10_000, u64::MAX)),
-        ("10k-200k", (10_000, 200_000)),
-        ("500K to 1B", (500_000, 1_000_000_000)),
-        ("5m-1m", (1_000_000, 5_000_000)),
-        ("10-200k", (10_000, 200_000)),
-        ("500-1k", (500, 1000)),
+        ("50k", Some((0, 50_000))),
+        ("5 m", Some((0, 5_000_000))),
+        ("-1.5m", Some((0, 1_500_000))),
+        ("10k-", Some((10_000, u64::MAX))),
+        ("500k-1b", Some((500_000, 1_000_000_000))),
+        ("5m-1m", Some((1_000_000, 5_000_000))),
+        ("", None),
+        ("-", None),
+        ("niche", None),
+        ("1e99", None),
+        ("k", None),
+        ("5x", None),
     ] {
-        assert_eq!(
-            counts(&normalized(text), SONG_SIZES),
-            Some(expected),
-            "{text}"
-        );
+        assert_eq!(counts(text), expected, "{text}");
     }
-    assert_eq!(counts("niche", ARTIST_SIZES), Some((0, 100_000)));
-    for text in ["", "plenty", "under", "-", "1e99", "k", "5x", "1,5m"] {
-        assert_eq!(counts(&normalized(text), SONG_SIZES), None, "{text}");
+    for (text, expected) in [
+        ("70", Some(0.7)),
+        ("70 %", Some(0.7)),
+        ("0", Some(0.0)),
+        ("", None),
+        ("-5", None),
+        ("101", None),
+        ("nan", None),
+        ("half", None),
+    ] {
+        assert_eq!(share(text), expected, "{text}");
     }
 }
 
@@ -120,17 +73,21 @@ fn shares_and_counts_are_read() {
 fn vibe_terms_and_other_boxes_compose() {
     let mut inputs = Inputs::default();
     assert!(inputs.set("sound", "jazz, chill, -rap"));
-    for (name, text) in [("released", "90s"), ("plays", "hits"), ("heard", "half")] {
+    for (name, text) in [
+        ("released", "1990-1999"),
+        ("plays", "10K-1M"),
+        ("heard", "50%"),
+    ] {
         assert!(inputs.set(name, text));
     }
-    let (criteria, problems) = read(&inputs, now());
+    let (criteria, problems) = read(&inputs);
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(
         (criteria.vibes, criteria.without),
         (vec!["jazz".into(), "chill".into()], vec!["rap".into()])
     );
     assert_eq!(criteria.released, Some((1990, 1999)));
-    assert_eq!(criteria.plays, Some((100_000_000, u64::MAX)));
+    assert_eq!(criteria.plays, Some((10_000, 1_000_000)));
     assert_eq!(criteria.heard, Some(0.5));
 }
 
@@ -143,7 +100,7 @@ fn unusable_text_is_explained_and_ignored() {
     for name in ["volume", "artists", "avoid", "batch", "listened"] {
         assert!(!inputs.set(name, "11"));
     }
-    let (criteria, problems) = read(&inputs, now());
+    let (criteria, problems) = read(&inputs);
     assert_eq!(criteria.released, None);
     assert_eq!(criteria.plays, None);
     assert_eq!(criteria.vibes, ["indie folk", "chill", "r&b"]);

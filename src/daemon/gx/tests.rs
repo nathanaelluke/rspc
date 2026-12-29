@@ -140,7 +140,7 @@ async fn initial_map_only_fills_heard_only_batches() {
             let gx = &f.engine.gx;
             let session = Session::new(&f.engine);
             if heard_only {
-                gx.set("heard", "all").unwrap();
+                gx.set("heard", "100").unwrap();
             }
             gx.publish(initial_map());
             if endless {
@@ -214,7 +214,7 @@ async fn click(f: &Fixture, region: &str) -> u32 {
 async fn orders_keep_the_filters_they_were_made_with() {
     let f = Fixture::new().await;
     f.send(&["clear"]).await;
-    for decade in ["80s", "90s", "00s"] {
+    for decade in ["1980-1989", "1990-1999", "2000-2009"] {
         f.send(&["rspc_gx_set", "released", decade]).await;
         f.send(&["rspc_gx_add", "4"]).await;
     }
@@ -233,7 +233,7 @@ async fn orders_keep_the_filters_they_were_made_with() {
 async fn orders_are_partly_filled_during_a_search() {
     let mut f = Fixture::new().await;
     f.send(&["clear"]).await;
-    f.send(&["rspc_gx_set", "released", "1990 to 1993"]).await;
+    f.send(&["rspc_gx_set", "released", "1990-1993"]).await;
     f.until("an answer", async |f: &Fixture| {
         let state = f.engine.gx.state();
         state.map.galaxy.is_some()
@@ -317,7 +317,7 @@ async fn playing_a_region_replaces_the_current_song() {
     let track = f.engine.playback().await.entry.unwrap().track;
     assert!(track.release_date.unwrap().starts_with("198"));
     // Songs that were heard before can be left out, on the map as well.
-    for (share, heard) in [("none", false), ("all", true)] {
+    for (share, heard) in [("0", false), ("100", true)] {
         f.send(&["rspc_gx_set", "heard", share]).await;
         for _ in 0..5 {
             f.send(&["rspc_gx_play", "0", ""]).await;
@@ -386,7 +386,7 @@ async fn added_songs_start_playback_when_stopped() {
 async fn no_song_is_added_twice_when_only_a_few_fit() {
     let f = Fixture::new().await;
     f.send(&["rspc_gx_set", "sound", "jazz"]).await;
-    f.send(&["rspc_gx_set", "released", "1990 to 1992"]).await;
+    f.send(&["rspc_gx_set", "released", "1990-1992"]).await;
     f.send(&["rspc_gx_add", "500"]).await;
     f.until("an explanation", async |f: &Fixture| {
         f.engine.gx.snapshot()["problem"].is_string()
@@ -471,7 +471,7 @@ async fn new_filters_replace_upcoming_endless_songs() {
     let playing = f.current().await;
     let plan: HashSet<_> = f.planned().iter().map(|song| song.id).collect();
     f.send(&["rspc_gx_set", "sound", "jazz"]).await;
-    f.send(&["rspc_gx_set", "heard", "none"]).await;
+    f.send(&["rspc_gx_set", "heard", "0"]).await;
     f.until("new plan", async |f: &Fixture| {
         let songs = f.planned();
         songs.len() > 5
@@ -506,7 +506,7 @@ async fn new_filters_replace_upcoming_endless_songs() {
         snapshot["problems"]["released"]
             .as_str()
             .unwrap()
-            .contains("90s")
+            .contains("1990-1999")
     );
     assert_eq!(snapshot["inputs"]["sound"], "jazz");
     assert!(f.try_send(&["rspc_gx_set", "volume", "1"]).await.is_err());
