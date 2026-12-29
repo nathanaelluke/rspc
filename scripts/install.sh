@@ -19,7 +19,7 @@ case "$prefix" in
   *) printf 'The installation prefix must be absolute.\n' >&2; exit 1 ;;
 esac
 [[ -x "$build_dir/rspc" ]] || {
-  printf 'Missing %s. Build the executable with cargo build --release --locked -p rspc.\n' "$build_dir/rspc" >&2
+  printf 'Missing %s. Build the executable with cargo build --release --locked.\n' "$build_dir/rspc" >&2
   exit 1
 }
 dest="${DESTDIR:-}$prefix"

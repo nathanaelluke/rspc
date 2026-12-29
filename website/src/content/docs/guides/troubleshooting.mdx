@@ -10,9 +10,8 @@ import { Aside } from "@astrojs/starlight/components";
 ## Where to look
 
 ```sh
-rspc doctor        # Audio engine, Spotify login, MPD library and GX
-rspc status        # what is playing
-rspc -- debuginfo  # terminal, album art and yt-dlp
+rspc doctor  # audio, Spotify login, MPD library and GX
+rspc status  # what is playing
 ```
 
 The logs are in `~/.local/state/rspc/`. `daemon.log` is the one you usually want, and `demo.log` is from `rspc --demo`. Older logs end in `.old`.
@@ -23,29 +22,20 @@ The logs are in `~/.local/state/rspc/`. `daemon.log` is the one you usually want
 
 ## Problems
 
-### After an upgrade, rspc says that another version is still running
-
-The daemon from before the upgrade keeps running until you stop it, which also stops the music:
-
-```sh
-rspc stop
-rspc
-```
-
 ### Login does not work
 
-Run `rspc login` to start a fresh browser sign-in, or `rspc login --logout` followed by `rspc login` to clear saved credentials. Over SSH, copy the printed authorization URL into a local browser and paste the callback URL or code back into the terminal.
+Run `rspc login` to start a fresh browser sign-in, or `rspc login --logout` followed by `rspc login` to clear saved credentials. Over SSH, open the printed address in a browser on any device and enter the code from the terminal if it asks for one.
 
 ### Local files are missing or cannot be opened
 
 Check that MPD is running, that it is `0.24` or newer and that rspc has the [right address](/rspc/guides/local-music/#connecting-to-mpd).
 
-For a local MPD server, check the `music_directory` line in `mpd.conf`. If automatic discovery fails or MPD runs on another machine, set [`mpd.music_directory`](/rspc/configuration/#mpd) or `RSPC_MPD_MUSIC_DIR` to the local path where rspc can open the files.
+For a local MPD server, check the `music_directory` line in `mpd.conf`. If automatic discovery fails or MPD runs on another machine, set [`mpd.music_directory`](/rspc/configuration/#mpd) to the local path where rspc can open the files.
 
 ### The sound comes out of the wrong device
 
-Set [`spotify.audio_device`](/rspc/configuration/spotify/#player) to the exact output device name reported by your system (PipeWire/ALSA on Linux or CoreAudio on macOS), then run `rspc stop` and open rspc again.
+Set [`spotify.audio_device`](/rspc/configuration/spotify/#player) to the exact output device name reported by your system (PipeWire/ALSA on Linux or CoreAudio on macOS).
 
-### Album art is missing or broken
+### Album art is blocky
 
-Try a different `album_art.method` in `~/.config/rspc/config.ron` (`Auto` by default). See [Album art](/rspc/configuration/media/#album-art) for terminal and tmux requirements.
+rspc draws covers as images in Kitty and Ghostty. Other terminals get them as colored blocks. In tmux, set `allow-passthrough on` so that the images reach the terminal.

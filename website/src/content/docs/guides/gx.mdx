@@ -64,14 +64,3 @@ It also looks at your `On Repeat`, `Repeat Rewind` and yearly `Top Songs` playli
     ```sh
     rspc history ~/Downloads/my_spotify_data.zip
     ```
-
-## GX tab is missing
-
-rspc does not change a `config.ron` that you have edited, so you have to add the tab yourself. Put this in `tabs`:
-
-```ron
-(
-    name: "GX",
-    pane: Pane(GX),
-),
-```

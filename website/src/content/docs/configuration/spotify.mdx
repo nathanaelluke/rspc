@@ -9,22 +9,18 @@ These options go under `spotify` in `~/.config/rspc/config.ron`.
 
 ```ron
 (
-    theme: Some("default"),
     spotify: (
         exclude_folders: ["archive"],
         exclude_playlists: ["Old Mix"],
         crossfade: 6,
         normalization: Normal,
     ),
-    // ...
 )
 ```
 
-If the daemon cannot read these settings, it logs the error once and keeps using the previous settings until you fix the file.
+Changes apply without a restart. If the daemon cannot read the file, it logs the error once and keeps using the previous settings until you fix it.
 
 ## Playlists
-
-Changes to these apply without a restart.
 
 ### `exclude_folders`
 
@@ -38,7 +34,7 @@ Hides single playlists, by name (`"Old Mix"`, not case sensitive) or by Spotify 
 
 ## `crossfade`
 
-How many seconds consecutive tracks overlap, from `0` to `12`. Anything above `12` counts as `12`. Changes apply without a restart.
+How many seconds consecutive tracks overlap, from `0` to `12`. Anything above `12` counts as `12`.
 
 ```ron
 spotify: (
@@ -50,11 +46,9 @@ spotify: (
 
 Both tracks must use rspc's mixer for crossfade to work. This includes local files and Spotify tracks played through `Librespot`. Soloist uses a separate output. If either track uses Soloist, including when `Auto` selects it, rspc waits for the current track to finish before starting the next one. This setting leaves your Spotify account settings unchanged.
 
-You can also change it with the `CrossfadeUp` and `CrossfadeDown` actions or with MPD's `crossfade` command. That lasts until rspc restarts or `config.ron` changes.
-
 ## Player
 
-These options configure the built-in audio engine. They are read when the daemon starts, so run `rspc stop` and open rspc again after changing them.
+These options configure the audio engine. A Spotify song that is playing keeps the old ones until it ends.
 
 ```ron
 spotify: (

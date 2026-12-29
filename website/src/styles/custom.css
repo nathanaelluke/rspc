@@ -1,4 +1,4 @@
-/* The greys of config/themes/default.ron. */
+/* The greys of src/ui/widgets.rs. */
 :root {
     --sl-content-width: 54rem;
     --sl-sidebar-width: 18rem;

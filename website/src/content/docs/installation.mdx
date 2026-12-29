@@ -92,7 +92,7 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
         `make install` puts `rspc` in `~/.local/bin`. Pass `PREFIX=/your/path` to install somewhere else. Without `make`:
 
         ```sh
-        cargo build --release --locked -p rspc
+        cargo build --release --locked
         ./scripts/install.sh --prefix "$HOME/.local"
         ```
     </TabItem>
@@ -100,11 +100,4 @@ These pages cover rspc `0.3.0-beta.1`. Check your version with `rspc --version`.
 
 ## Upgrading
 
-The old daemon keeps running after an upgrade, so stop it once:
-
-```sh
-rspc stop
-rspc
-```
-
-This also stops the music. Your config in `~/.config/rspc/` is kept and never overwritten. Run `rspc -- config` or `rspc -- theme` to inspect the latest defaults.
+Open `rspc` again after an upgrade. It restarts the daemon, which also stops the music. Your config in `~/.config/rspc/` is kept and never overwritten.

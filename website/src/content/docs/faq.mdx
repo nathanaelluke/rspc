@@ -9,7 +9,7 @@ Yes, for Spotify playback. You can [try the demo](/rspc/try-without-an-account/)
 
 ### Do I need MPD?
 
-Not for Spotify or direct file/stream paths. You only need MPD `0.24` or newer if you want to browse your local music library and `Local Playlists/` or use [`rspc --local`](/rspc/guides/local-music/#without-spotify).
+Not for Spotify or direct file/stream paths. You only need MPD `0.24` or newer if you want to browse your local music library and `Local Playlists/`.
 
 ### Which platforms are supported?
 
@@ -19,9 +19,9 @@ Linux (`x86-64` and `AArch64`) and Apple Silicon macOS 13+ — see [Installation
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/rspc` | `config.ron` and `themes/` |
+| `~/.config/rspc` | `config.ron` |
 | `~/.local/state/rspc` | Queue, GX session, listening history and logs |
-| `~/.cache/rspc` | Saved Spotify login, SQLite catalog cache (`catalog.db`) and cover art |
+| `~/.cache/rspc` | Saved Spotify login, the map of GX, and what was loaded from Spotify |
 
 `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME` are respected.
 

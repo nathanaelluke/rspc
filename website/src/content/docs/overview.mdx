@@ -10,11 +10,9 @@ rspc is a music player for the terminal. It plays Spotify, your local files and 
 - Spotify tracks, local files and HTTP/HTTPS streams in one queue
 - Browse your saved albums, followed artists, Liked Songs and playlists from Spotify, as well as local directories and playlists
 - Music keeps playing after you close the interface
-- Album cover art if your terminal supports Kitty, Sixel or iTerm2, or via Überzug++
-- Cava visualizer and synchronized lyrics from `.lrc` files
-- Layout, tabs, keybinds and theme can all be changed in [RON files](/rspc/configuration/), and most changes show up right away
+- Album cover art, as an image in Kitty and Ghostty and as colored blocks in other terminals
+- Vim-like [keybinds](/rspc/configuration/keybinds/) and mouse support
 - Sort the songs in playlists, albums and Liked Songs. The order is remembered for each of them.
-- Play audio from YouTube, SoundCloud and NicoVideo through `yt-dlp`
 - GX, a 3D galaxy of songs you know and songs you do not, which can add similar songs to the queue
 - [Crossfade](/rspc/configuration/spotify/#crossfade) between local files and Spotify tracks played through `Librespot`
 - Command line interface for scripts and window manager keybinds
@@ -27,9 +25,7 @@ This is the Queue tab, which rspc opens with. The other tabs are `Artists`, `Lik
 
 Playback runs in a background daemon (`rspc daemon`) separate from the terminal interface, so you can close the window and the music keeps playing. Run `rspc` again to get the interface back.
 
-The daemon speaks the MPD protocol over a Unix socket, so other MPD clients can control it too. The socket is `$XDG_RUNTIME_DIR/rspc/mpd.sock`, or `~/.local/state/rspc/run/rspc/mpd.sock` where that variable is not set, like on macOS.
-
-If you do not want Spotify at all, [`rspc --local`](/rspc/guides/local-music/#without-spotify) connects the interface straight to your MPD server.
+The daemon speaks a part of the MPD protocol over a Unix socket, so simple MPD clients can control it too. The socket is `$XDG_RUNTIME_DIR/rspc/mpd.sock`, or `~/.local/state/rspc/run/rspc/mpd.sock` where that variable is not set, like on macOS.
 
 ## How playback, librespot, and MPD fit together
 
@@ -43,4 +39,4 @@ rspc decodes local files (`FLAC`, `MP3`, `AAC`/`MP4`, `Ogg Vorbis`, `WAV`) and H
 
 ## Credits
 
-The interface is based on [rmpc](https://github.com/mierak/rmpc) by mierak. rspc is not affiliated with Spotify, rmpc or librespot.
+The interface started as a fork of [rmpc](https://github.com/mierak/rmpc) by mierak. rspc is not affiliated with Spotify, rmpc or librespot.

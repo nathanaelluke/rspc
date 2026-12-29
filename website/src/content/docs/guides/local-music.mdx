@@ -15,8 +15,7 @@ rspc looks for the address and password of MPD in this order:
 
 1. `RSPC_MPD_ADDRESS` and `RSPC_MPD_PASSWORD`
 2. [`mpd`](/rspc/configuration/#mpd) in `~/.config/rspc/config.ron`
-3. The top-level `address` and `password` in the file you pass with `--config`, or in `~/.config/rmpc/config.ron` if you leave out `--config`
-4. `127.0.0.1:6600` without a password
+3. `127.0.0.1:6600` without a password
 
 ```ron
 mpd: (
@@ -27,9 +26,7 @@ mpd: (
 
 For a Unix socket or loopback TCP address such as `127.0.0.1:6600`, rspc asks MPD for its music directory. If MPD cannot provide it, rspc looks for a `music_directory` line in the first readable file among `$XDG_CONFIG_HOME/mpd/mpd.conf` (usually `~/.config/mpd/mpd.conf`), `~/.mpdconf`, `~/.mpd/mpd.conf` and `/etc/mpd.conf`. Both absolute paths and paths starting with `~/` work.
 
-Set `mpd.music_directory` or `RSPC_MPD_MUSIC_DIR` to override discovery. For a remote MPD server, mount its library locally and set this option to the local mount point so rspc can open the files.
-
-If you change the address, set the password for the new server alongside it. rspc never sends a password saved for a different address. Run `rspc stop` after changing the connection settings.
+Set `mpd.music_directory` if that does not work. For a remote MPD server, mount its library locally and set this option to the local mount point so rspc can open the files.
 
 ## Finding your music
 
@@ -44,16 +41,4 @@ rspc -- add https://example.org/stream
 
 ## Without Spotify
 
-With `--local`, rspc connects directly to your normal MPD queue and uses MPD for playback. It reads `~/.config/rmpc/config.ron` if you have one, and `~/.config/rspc/config.ron` otherwise. Pass `--config` to choose another file. In this mode, use the top-level `address` and `password`.
-
-`MPD_HOST` overrides the configured address. It accepts a hostname, a Unix socket path or a Linux abstract socket such as `@mpd`. For a hostname, `MPD_PORT` sets the port and defaults to `6600`. The command-line `--address` takes precedence over both.
-
-```sh
-rspc --local
-```
-
-Interface arguments go after `--`:
-
-```sh
-rspc --local -- --address localhost:6601
-```
+When rspc asks whether you want to sign in, press Enter. You can then use it for local music and streams only. Run `rspc login` if you change your mind.
