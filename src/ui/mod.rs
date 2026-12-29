@@ -225,7 +225,7 @@ const TABS: [&str; 8] = [
     "Liked Songs",
     "Albums",
     "Playlists",
-    "Directories",
+    "People",
     "Search",
 ];
 pub const ARTISTS: usize = 2;
@@ -279,7 +279,7 @@ impl App {
                 Box::new(Browser::new(Kind::Liked)),
                 Box::new(Browser::new(Kind::Albums)),
                 Box::new(Browser::new(Kind::Playlists)),
-                Box::new(Browser::new(Kind::Directories)),
+                Box::new(Browser::new(Kind::People)),
                 Box::new(search::Search::new()),
             ],
             ctx,

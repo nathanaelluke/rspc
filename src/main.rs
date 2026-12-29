@@ -48,12 +48,6 @@ enum Commands {
     },
     /// Stop the music and the part of rspc that runs in the background.
     Stop,
-    /// Add your past plays to GX from Spotify's data download. They stay on
-    /// this computer.
-    History {
-        /// The downloaded zip file, or the folder with its contents.
-        path: PathBuf,
-    },
     /// Sign in to Spotify in the browser. Opening rspc for the first time does
     /// the same.
     Login {
@@ -213,8 +207,8 @@ fn main() -> Result<()> {
                 print!("{}", run_command(&daemon.socket, &args.control)?);
             }
         }
-        Some(Commands::Login { .. } | Commands::History { .. }) if args.demo => {
-            bail!("The demo has no Spotify login and no listening history")
+        Some(Commands::Login { .. }) if args.demo => {
+            bail!("The demo has no Spotify login")
         }
         Some(Commands::Daemon) => runtime()?.block_on(rspc::run_daemon(rspc::DaemonOptions {
             config: daemon.config.unwrap_or(default_config),
@@ -240,11 +234,6 @@ fn main() -> Result<()> {
         }
         Some(Commands::Status) => print!("{}", daemon.ask("status")?),
         Some(Commands::Stop) => daemon.stop()?,
-        Some(Commands::History { path }) => {
-            let count = rspc::import_history(&path)?;
-            println!("Added {count} plays to your listening history.");
-            daemon.tell("rspc_gx_reload")?;
-        }
     }
     std::io::stdout().flush()?;
     Ok(())

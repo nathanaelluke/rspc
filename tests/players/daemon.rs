@@ -110,7 +110,7 @@ fn curator_browser_and_public_playlists() -> Result<()> {
                 .contains(expected)
         );
     }
-    let output = h.tui("7 | / | People | \r | l | l | l | 1")?;
+    let output = h.tui("7 | / | Example | \r | l | l | l | 1")?;
     assert!(output.contains("Example Curator") && output.contains("Demo Mix"));
     assert!(state_is(&h.status()?, "stop"));
     Ok(())
@@ -347,7 +347,7 @@ fn removing_a_like_keeps_the_page_open() -> Result<()> {
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     h.tui(
-        "7 | +Liked Songs | / | Liked Songs | \r | l | +File: spotify:track:demo1 | D | \
+        "4 | +File: spotify:track:demo1 | D | \
         +Remove 1 song from Spotify Liked Songs? | \r | \
         -Remove 1 song from Spotify Liked Songs? | +File: spotify:track:demo2",
     )?;
@@ -360,7 +360,7 @@ fn removing_a_like_keeps_the_page_open() -> Result<()> {
 fn selection_info_on_every_library_page() -> Result<()> {
     let h = Harness::demo()?;
     for (open, title) in [
-        ("7 | +Liked Songs | / | Liked Songs | \r", "Selection info"),
+        ("7 | +Example Curator", "Selection info"),
         ("3 | +The Example Ensemble", "Selection info"),
         ("4 | +Morning Light", "Song info"),
         ("5 | +Example Sessions", "Selection info"),

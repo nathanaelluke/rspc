@@ -251,10 +251,6 @@ fn now() -> i64 {
 pub fn plays_file() -> PathBuf {
     crate::paths::state().join("plays.jsonl")
 }
-/// Add the plays from a download of Spotify's streaming history.
-pub fn import_history(source: &Path) -> Result<usize> {
-    history::import(source, &plays_file())
-}
 
 impl Gx {
     /// Without files, it only exists in memory.
@@ -381,11 +377,10 @@ impl Gx {
             self.map_wake.notify_one();
         }
     }
-    /// Build a new map, because the listening history or the account changed.
+    /// Build a new map, because the account changed.
     pub fn reload(&self) {
         if let Some(files) = &self.files {
             let _ = std::fs::remove_file(&files.map);
-            *self.history.write() = History::load(Some(&files.plays));
         }
         {
             let map = &mut self.state().map;

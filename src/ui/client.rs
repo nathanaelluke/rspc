@@ -124,12 +124,12 @@ impl Client {
                     file: value,
                     ..Song::default()
                 })),
-                ("directory" | "playlist", _) => {
+                ("directory", _) => {
                     let name = value.rsplit('/').next().unwrap_or_default().to_owned();
                     entries.push(Entry::Folder(Folder {
                         name,
                         paths: vec![value],
-                        playlist: key == "playlist",
+                        playlist: false,
                     }));
                 }
                 (_, Some(Entry::Song(song))) => song.set(&key, value),

@@ -41,7 +41,6 @@ cpal = "0.15"
 parking_lot = "0.12.5"
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 base64 = "0.22"
-zip = { version = "9", default-features = false, features = ["deflate"] }
 bytes = "1"
 strsim = "0.11"
 fnv = "1"

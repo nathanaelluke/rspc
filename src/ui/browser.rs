@@ -24,15 +24,14 @@ use crate::{
     text::form_encoded,
 };
 
-const LIKED: &str = "Liked Songs";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Artists,
     Liked,
     Albums,
     Playlists,
-    Directories,
+    /// People that the user follows, and their public playlists.
+    People,
     /// A single folder that does not have to be in the library.
     Catalog,
 }
@@ -168,8 +167,10 @@ fn load_root(client: &mut Client, kind: Kind) -> Result<Vec<Entry>> {
             });
             playlists.collect()
         }
-        Kind::Liked => load_folder(client, &[LIKED.into()])?,
-        Kind::Directories | Kind::Catalog => load_folder(client, &[String::new()])?,
+        Kind::Liked => load_folder(client, &["Liked Songs".into()])?,
+        Kind::People => load_folder(client, &["People".into()])?,
+        // It is opened with its folder.
+        Kind::Catalog => Vec::new(),
     })
 }
 
@@ -180,20 +181,12 @@ fn load_folder(client: &mut Client, paths: &[String]) -> Result<Vec<Entry>> {
     }
     // The songs of playlists, and the releases of an artist, have an order already.
     let is_album = |path: &str| {
-        let albums = ["rspc://library/", "rspc://artist-album/", "Local Files"];
-        path.is_empty() || albums.iter().any(|album| path.starts_with(album))
+        path.starts_with("rspc://library/") || path.starts_with("rspc://artist-album/")
     };
     if paths.iter().all(|path| is_album(path)) {
-        let group = |entry: &Entry| match entry {
-            Entry::Folder(folder) => u8::from(folder.playlist) * 2,
-            Entry::Song(_) => 1,
-        };
         entries.sort_by(|a, b| match (a, b) {
             (Entry::Song(a), Entry::Song(b)) => compare_in_album(a, b),
-            (Entry::Folder(c), Entry::Folder(d)) if c.playlist == d.playlist => {
-                c.name.to_lowercase().cmp(&d.name.to_lowercase())
-            }
-            _ => group(a).cmp(&group(b)),
+            _ => std::cmp::Ordering::Equal,
         });
     }
     Ok(entries)
@@ -314,7 +307,7 @@ impl Browser {
             Kind::Liked => "liked",
             Kind::Albums => "albums",
             Kind::Playlists => "playlists",
-            Kind::Directories => "directories",
+            Kind::People => "people",
             Kind::Catalog => "catalog",
         };
         let kind = self.kind;
@@ -415,13 +408,9 @@ impl Browser {
     fn sort_context(&self, path: &[String]) -> Option<String> {
         let path: Vec<_> = path.iter().map(String::as_str).collect();
         match (self.kind, path.as_slice()) {
-            (Kind::Liked, []) | (Kind::Directories, [LIKED]) => Some("library:liked".into()),
-            (Kind::Playlists, [name]) | (Kind::Directories, ["Playlists", name]) => {
-                Some(format!("playlist:{name}"))
-            }
-            (Kind::Albums, [name]) | (Kind::Directories, ["Albums", name]) => {
-                Some(format!("album:{name}"))
-            }
+            (Kind::Liked, []) => Some("library:liked".into()),
+            (Kind::Playlists, [name]) => Some(format!("playlist:{name}")),
+            (Kind::Albums, [name]) => Some(format!("album:{name}")),
             (Kind::Artists, [artist, album]) => {
                 let level = self
                     .levels
@@ -520,12 +509,8 @@ impl Browser {
         actions::enqueue(ctx, &songs, play, selected.filter(|_| play));
     }
 
-    fn is_liked(&self) -> bool {
-        self.kind == Kind::Liked || self.kind == Kind::Directories && self.path == [LIKED]
-    }
-
     fn delete(&mut self, ctx: &mut Ctx) {
-        if self.is_liked() {
+        if self.kind == Kind::Liked {
             actions::unlike(ctx, self.chosen(false));
             return;
         }

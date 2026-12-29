@@ -354,7 +354,6 @@ pub async fn execute(engine: &Engine, command: &str) -> Result<Vec<u8>> {
             let view = *view.context("there is no such view")?;
             gx::Session::new(engine).play_from(view, region).await?;
         }
-        ["rspc_gx_reload"] => engine.gx.reload(),
         _ => bail!("rspc does not understand this command"),
     }
     Ok(reply.into_text().into_bytes())

@@ -141,7 +141,7 @@ pub const SECTIONS: &[Section] = &[
             ("4", Tab(3), "Switch to the Liked Songs tab"),
             ("5", Tab(4), "Switch to the Albums tab"),
             ("6", Tab(5), "Switch to the Playlists tab"),
-            ("7", Tab(6), "Switch to the Directories tab"),
+            ("7", Tab(6), "Switch to the People tab"),
             ("8", Tab(7), "Switch to the Search tab"),
         ],
     },

@@ -3,7 +3,6 @@ mod catalog;
 mod engine;
 mod filter;
 mod gx;
-pub use gx::import_history;
 mod local;
 pub mod options;
 mod protocol;

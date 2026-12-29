@@ -1,11 +1,11 @@
 //! The local listening history, which decides which songs count as new.
 use crate::{model::TrackInfo, paths::read_if_exists};
-use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Read, Seek, SeekFrom, Write},
+    collections::{BTreeMap, HashMap},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -147,7 +147,7 @@ impl History {
     }
     pub fn add(&mut self, play: Play) -> Result<()> {
         let written = match &self.path {
-            Some(path) => append(path, std::slice::from_ref(&play)),
+            Some(path) => append(path, &play),
             None => Ok(()),
         };
         // Count the play even if it cannot be saved.
@@ -163,7 +163,7 @@ fn parse(bytes: &[u8]) -> impl Iterator<Item = Play> {
         .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
-fn append(path: &Path, plays: &[Play]) -> Result<()> {
+fn append(path: &Path, play: &Play) -> Result<()> {
     if let Some(parent) = path.parent() {
         crate::paths::create_folder(parent)?;
     }
@@ -183,138 +183,9 @@ fn append(path: &Path, plays: &[Play]) -> Result<()> {
     if last != *b"\n" {
         text.push(b'\n');
     }
-    for play in plays {
-        serde_json::to_writer(&mut text, play)?;
-        text.push(b'\n');
-    }
+    serde_json::to_writer(&mut text, play)?;
+    text.push(b'\n');
     file.write_all(&text).context("write the listening history")
-}
-
-/// One entry of either download that Spotify offers: the full streaming
-/// history, or the last year in the account data.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Exported {
-    Full {
-        ts: DateTime<Utc>,
-        ms_played: u64,
-        #[serde(rename = "master_metadata_track_name")]
-        title: Option<String>,
-        #[serde(rename = "master_metadata_album_artist_name")]
-        artist: Option<String>,
-        #[serde(rename = "spotify_track_uri")]
-        uri: Option<String>,
-        reason_end: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Year {
-        end_time: String,
-        artist_name: String,
-        track_name: String,
-        ms_played: u64,
-    },
-    Other(serde::de::IgnoredAny),
-}
-impl Exported {
-    fn play(self) -> Option<Play> {
-        match self {
-            Self::Full {
-                ts,
-                ms_played,
-                title,
-                artist,
-                uri,
-                reason_end,
-            } => Some(Play {
-                at: ts.timestamp(),
-                uri,
-                title: title?,
-                artist: artist?,
-                ms: ms_played,
-                skipped: ms_played < HEARD_MS && reason_end.as_deref() == Some("fwdbtn"),
-            }),
-            Self::Year {
-                end_time,
-                artist_name,
-                track_name,
-                ms_played,
-            } => Some(Play {
-                at: NaiveDateTime::parse_from_str(&format!("{end_time}:00"), "%Y-%m-%d %H:%M:%S")
-                    .ok()?
-                    .and_utc()
-                    .timestamp(),
-                uri: None,
-                title: track_name,
-                artist: artist_name,
-                ms: ms_played,
-                skipped: false,
-            }),
-            Self::Other(_) => None,
-        }
-    }
-}
-
-/// The history files of a download, given as its zip file, folder or one file.
-fn export_files(source: &Path) -> Result<Vec<Vec<u8>>> {
-    let wanted = |name: &str| {
-        let name = name.rsplit('/').next().unwrap_or(name).to_lowercase();
-        let starts = ["streaming_history_audio", "streaminghistory", "endsong"];
-        name.ends_with(".json") && starts.iter().any(|start| name.starts_with(start))
-    };
-    let mut files = Vec::new();
-    if source.is_dir() {
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                files.extend(export_files(&entry.path())?);
-            } else if wanted(&entry.file_name().to_string_lossy()) {
-                files.push(std::fs::read(entry.path())?);
-            }
-        }
-        return Ok(files);
-    }
-    let bytes = std::fs::read(source).with_context(|| format!("open {}", source.display()))?;
-    if !bytes.starts_with(b"PK") {
-        return Ok(vec![bytes]);
-    }
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("open the archive")?;
-    for index in 0..archive.len() {
-        let mut file = archive.by_index(index)?;
-        if file.name().is_ok_and(|name| wanted(&name)) {
-            let mut contents = Vec::new();
-            file.read_to_end(&mut contents)?;
-            files.push(contents);
-        }
-    }
-    Ok(files)
-}
-
-/// Add Spotify's record of past plays. Importing the same file twice adds
-/// nothing. Returns the number of new plays.
-pub fn import(source: &Path, history: &Path) -> Result<usize> {
-    let files = export_files(source)?;
-    ensure!(
-        !files.is_empty(),
-        "no streaming history found in {}",
-        source.display()
-    );
-    let old = read_if_exists(history).context("read the listening history")?;
-    let old = old.unwrap_or_default();
-    // The yearly download rounds to minutes.
-    let mut known: HashSet<(i64, String)> =
-        parse(&old).map(|play| (play.at / 60, play.key())).collect();
-    let mut plays = Vec::new();
-    for file in files {
-        let entries: Vec<Exported> =
-            serde_json::from_slice(&file).context("this is not a Spotify streaming history")?;
-        let entries = entries.into_iter().filter_map(Exported::play);
-        plays.extend(entries.filter(|play| known.insert((play.at / 60, play.key()))));
-    }
-    plays.sort_by_key(|play| play.at);
-    if !plays.is_empty() {
-        append(history, &plays)?;
-    }
-    Ok(plays.len())
 }
 
 #[cfg(test)]
@@ -391,54 +262,5 @@ mod tests {
         assert!(Play::new(&track, 20_000, true).skipped);
         assert!(!Play::new(&track, 150_000, true).skipped);
         assert!(!Play::new(&track, 20_000, false).skipped);
-    }
-
-    #[test]
-    fn a_zipped_export_is_read() {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default();
-        for (name, contents) in [
-            ("export/endsong_0.json", "[1]"),
-            ("export/readme.pdf", "ignored"),
-        ] {
-            writer.start_file(name, options).unwrap();
-            writer.write_all(contents.as_bytes()).unwrap();
-        }
-        let bytes = writer.finish().unwrap().into_inner();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.zip");
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(export_files(&path).unwrap(), [b"[1]"]);
-        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(export_files(&path).is_err());
-    }
-
-    #[test]
-    fn both_spotify_downloads_can_be_imported_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let export = dir.path().join("export/Spotify Extended Streaming History");
-        std::fs::create_dir_all(&export).unwrap();
-        std::fs::write(
-            export.join("Streaming_History_Audio_2023_1.json"),
-            r#"[{"ts":"2023-06-01T10:03:20Z","ms_played":200000,"master_metadata_track_name":"A","master_metadata_album_artist_name":"Fixture","spotify_track_uri":"spotify:track:a","reason_end":"trackdone"},
-                {"ts":"2023-06-01T10:03:30Z","ms_played":9000,"master_metadata_track_name":"B","master_metadata_album_artist_name":"Fixture","spotify_track_uri":"spotify:track:b","reason_end":"fwdbtn"},
-                {"ts":"2023-06-01T10:03:40Z","ms_played":9000,"master_metadata_track_name":null,"master_metadata_album_artist_name":null,"spotify_track_uri":null,"episode_name":"Talk"}]"#,
-        )
-        .unwrap();
-        std::fs::write(
-            export.join("StreamingHistory_music_0.json"),
-            r#"[{"endTime":"2023-06-01 10:03","artistName":"Fixture","trackName":"A","msPlayed":200000},
-                {"endTime":"2023-07-01 10:03","artistName":"Fixture","trackName":"A","msPlayed":200000}]"#,
-        )
-        .unwrap();
-        std::fs::write(export.join("Userdata.json"), "{}").unwrap();
-        let path = dir.path().join("plays.jsonl");
-        assert_eq!(import(&dir.path().join("export"), &path).unwrap(), 3);
-        assert_eq!(import(&dir.path().join("export"), &path).unwrap(), 0);
-        let history = History::load(Some(&path));
-        assert_eq!(history.songs()[&key("A", "Fixture")].plays, 2);
-        assert!(!history.heard(&key("B", "Fixture")));
-        let empty = tempfile::tempdir().unwrap();
-        assert!(import(empty.path(), &dir.path().join("other")).is_err());
     }
 }

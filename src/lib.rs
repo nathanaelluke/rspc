@@ -10,7 +10,7 @@ pub mod setup;
 mod spotify;
 mod text;
 mod ui;
-pub use daemon::{DaemonOptions, import_history, lock_path, run_daemon};
+pub use daemon::{DaemonOptions, lock_path, run_daemon};
 pub use ui::{run as run_ui, run_command};
 pub fn is_signed_in() -> bool {
     spotify::login::credentials().is_some()
