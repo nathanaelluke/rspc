@@ -77,7 +77,7 @@ impl SoloistPlayback {
         let (tx, mut rx) = mpsc::channel::<WsRequest>(8);
         let transport = async move {
             while let Some(req) = rx.recv().await {
-                let result = if req.value["command"] == "play" {
+                let result = if req.value["command"] == "play" && req.value.get("uri").is_some() {
                     Ok(())
                 } else {
                     Err(anyhow::anyhow!("control rejected"))
@@ -130,4 +130,44 @@ async fn failed_controls_restore_manual_pause() {
     assert!(player.shared.state.lock().manual_pause);
     player.shutdown().await;
     player.assert_shutdown();
+}
+
+#[tokio::test]
+async fn pause_and_resume_send_soloist_wire_commands() {
+    let shared = Arc::new(Shared::default());
+    shared.update(|s| {
+        s.logged_in = true;
+        s.active = true;
+    });
+    let (tx, mut rx) = mpsc::channel::<WsRequest>(8);
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+    let sent_task = Arc::clone(&sent);
+    let transport = async move {
+        while let Some(req) = rx.recv().await {
+            sent_task.lock().push(req.value);
+            let _ = req.done.send(Ok(()));
+        }
+    };
+    let shutdown = supervisor::supervise(
+        sleeper(),
+        transport,
+        shared.clone(),
+        mpsc::unbounded_channel().0,
+    );
+    let player = SoloistPlayback {
+        tx,
+        shared,
+        configured: AtomicBool::new(true),
+        shutdown,
+    };
+    player.pause().await.unwrap();
+    player.resume().await.unwrap();
+    player.shutdown().await;
+    assert_eq!(
+        *sent.lock(),
+        vec![
+            json!({"type": "command", "command": "pause"}),
+            json!({"type": "command", "command": "play"}),
+        ]
+    );
 }

@@ -440,7 +440,7 @@ impl SoloistPlayback {
             let mut state = self.shared.state.lock();
             std::mem::replace(&mut state.manual_pause, paused)
         };
-        let command = if paused { "pause" } else { "resume" };
+        let command = if paused { "pause" } else { "play" };
         if let Err(error) = self.send(command, json!({})).await {
             self.shared.state.lock().manual_pause = previous;
             return Err(error);
