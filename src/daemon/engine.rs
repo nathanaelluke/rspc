@@ -21,7 +21,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, watch};
 
@@ -29,6 +29,8 @@ use player::Player;
 pub use player::{Phase, PlayTarget};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// The overlap can also change in Spotify's apps.
+const CHECK_OVERLAP: Duration = Duration::from_secs(15 * 60);
 /// In milliseconds.
 const RESTART_AFTER: u64 = 5000;
 
@@ -53,6 +55,8 @@ pub struct Engine {
     saved: parking_lot::Mutex<Saved>,
     audio: AudioEngine,
     requests: AtomicU64,
+    /// Whether songs overlap on the Spotify account, and when that was asked.
+    overlap: parking_lot::Mutex<Option<(bool, Instant)>>,
     /// Held while something starts, stops or edits, so that this never overlaps.
     pub(super) control: Mutex<()>,
 }
@@ -105,6 +109,7 @@ impl Engine {
             player: Mutex::new(player),
             audio,
             requests: AtomicU64::new(0),
+            overlap: parking_lot::Mutex::default(),
             control: Mutex::new(()),
         }))
     }

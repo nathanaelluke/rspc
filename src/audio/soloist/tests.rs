@@ -100,3 +100,59 @@ async fn commands_have_the_names_that_soloist_knows() {
     assert_eq!(next(), json!({"type": "command", "command": "play"}));
     player.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_song_that_was_queued_early_does_not_play_twice() {
+    let (sent, mut commands) = mpsc::unbounded_channel();
+    let name = |command: &Value| command["command"].as_str().unwrap().to_owned();
+    let (player, _updates) = SoloistPlayer::fake(move |command| Ok(sent.send(name(command))?));
+    let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+    let song = |uri| {
+        json!({
+            "type": "playback_state", "status": "playing", "item": {"uri": uri},
+            "position": {"position_ms": 0, "speed": 1.0}
+        })
+    };
+    let receive = |uri| {
+        player
+            .state
+            .send_modify(|state| drop(state.receive(&song(uri))))
+    };
+    let mut sent = || std::iter::from_fn(|| commands.try_recv().ok()).collect::<Vec<_>>();
+
+    player.load(a, 1, 0, 100).await.unwrap();
+    player.queue_next(1, b).await.unwrap();
+    assert_eq!(sent(), ["play"], "it does not play yet");
+    receive(a);
+    for (request, uri) in [(9, b), (1, a), (1, b), (1, b)] {
+        player.queue_next(request, uri).await.unwrap();
+    }
+    assert_eq!(sent(), ["add_to_queue"]);
+
+    let queue = |waiting: Value| {
+        let event = json!({"type": "queue_changed", "upcoming": waiting});
+        player
+            .state
+            .send_modify(|state| drop(state.receive(&event)));
+    };
+    queue(json!([{"source": "queue"}, {"source": "autoplay"}]));
+
+    // Soloist went on to it by itself.
+    receive(b);
+    let (loaded, ()) = tokio::join!(player.load(b, 2, 0, 100), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        receive(b);
+    });
+    loaded.unwrap();
+    assert_eq!(sent(), ["get_state"]);
+
+    player.queue_next(2, c).await.unwrap();
+    assert!(sent().is_empty(), "something else waits already");
+    queue(json!([{"source": "autoplay"}]));
+
+    // The user chose another song before the end.
+    player.queue_next(2, c).await.unwrap();
+    player.load(a, 3, 0, 100).await.unwrap();
+    assert_eq!(sent(), ["add_to_queue", "skip_next", "play"]);
+    player.shutdown().await;
+}

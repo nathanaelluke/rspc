@@ -1,6 +1,8 @@
 //! Requests to Spotify, with the login of librespot's session.
+use super::protocol::playback_settings::{GetSettingsRequest, GetSettingsResponse};
 use anyhow::{Result, bail};
 use librespot_core::session::Session;
+use protobuf::Message;
 use reqwest::{StatusCode, header};
 use serde_json::Value;
 use std::{collections::HashMap, time::Duration};
@@ -8,6 +10,10 @@ use tokio::sync::Mutex;
 
 pub const PROTOBUF: &str = "application/x-protobuf";
 pub const JSON: &str = "application/json";
+
+/// The numbers of two settings of the account.
+const CROSSFADE: i32 = 10;
+const CROSSFADE_MS: i32 = 11;
 
 /// Why Spotify did not answer a request.
 #[derive(Debug)]
@@ -88,6 +94,24 @@ impl Client {
     pub async fn read_json(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         let body = body.map(serde_json::to_vec).transpose()?;
         Ok(serde_json::from_slice(&self.read(path, JSON, body).await?)?)
+    }
+
+    /// How many milliseconds songs overlap on this account.
+    pub async fn crossfade(&self) -> Result<u64> {
+        let path =
+            "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/GetSettings";
+        let request = GetSettingsRequest {
+            requested_setting_fields: vec![CROSSFADE, CROSSFADE_MS],
+            ..Default::default()
+        };
+        let reply = self.read(path, PROTOBUF, Some(request.write_to_bytes()?));
+        let reply = GetSettingsResponse::parse_from_bytes(&reply.await?)?;
+        let setting = |id| reply.user_settings.iter().find(|field| field.id == id);
+        if !setting(CROSSFADE).is_some_and(|field| field.value.bool_value()) {
+            return Ok(0);
+        }
+        let length = setting(CROSSFADE_MS).map_or(0, |field| field.value.int_value());
+        Ok(length.max(0) as u64)
     }
 
     /// Send a request once. An edit without an answer may still have been made.

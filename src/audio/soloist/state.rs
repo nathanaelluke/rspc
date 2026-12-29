@@ -25,6 +25,9 @@ impl Status {
     }
 }
 
+/// Spotify's longest overlap is 12 seconds, and it goes on that much early.
+const LONGEST_ENDING: u64 = 14_000;
+
 /// Where our song is on its way through Soloist.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -59,7 +62,13 @@ pub struct State {
     /// Spotify restores an old volume when a device becomes active. This is the one
     /// that we want instead, and until when to insist on it.
     pub start_volume: Option<(u8, Instant)>,
-    uri: String,
+    /// The song that waits in Spotify's queue, so that this one can fade into it.
+    pub ahead: Option<String>,
+    /// Any song waits there, such as one that was added on a phone.
+    pub queued: bool,
+    /// Soloist went on to that song by itself.
+    pub arrived: bool,
+    pub uri: String,
     position: u64,
     position_at: Option<Instant>,
     speed: f64,
@@ -87,6 +96,7 @@ impl State {
         self.phase = Phase::Requested;
         self.status = Status::Loading;
         self.manual_pause = false;
+        self.arrived = false;
         self.speed = 0.0;
         self.duration = 0;
         self.set_position(0);
@@ -133,6 +143,10 @@ impl State {
                 self.received_auth = true;
                 self.logged_in = event["logged_in"] == true;
             }
+            "queue_changed" => {
+                let mut upcoming = event["upcoming"].as_array().into_iter().flatten();
+                self.queued = upcoming.any(|next| next["source"] == "queue");
+            }
             "volume_changed" => self.volume = volume(event).or(self.volume),
             "playback_state" | "playback_changed" | "track_changed" | "position_changed"
             | "device_changed" => self.playback(kind, event, &mut out),
@@ -167,8 +181,13 @@ impl State {
                 return; // still about the last song
             }
             if uri != self.uri {
+                let expected = self.ahead.as_deref() == Some(uri);
+                if expected {
+                    self.ahead = None;
+                }
                 if self.phase == Phase::Confirmed {
-                    out.push(if self.ends_within(tenth.clamp(1500, 10_000)) {
+                    self.arrived = expected;
+                    out.push(if expected || self.ends_within(LONGEST_ENDING) {
                         self.phase = Phase::Finished;
                         AudioEvent::Ended
                     } else {
@@ -288,6 +307,17 @@ mod tests {
         state.manual_pause = true;
         let events = state.receive(&json!({"type": "playback_changed", "status": "paused"}));
         assert!(!events.contains(&AudioEvent::Ended));
+    }
+
+    #[test]
+    fn the_next_song_arrives_in_an_overlap() {
+        let change = json!({"type": "track_changed", "item": {"uri": "spotify:track:b"}});
+        for (ahead, arrives) in [("spotify:track:b", true), ("spotify:track:c", false)] {
+            let mut state = playing(88_000);
+            state.ahead = Some(ahead.into());
+            assert_eq!(state.receive(&change), [AudioEvent::Ended]);
+            assert_eq!((state.arrived, state.ahead.is_none()), (arrives, arrives));
+        }
     }
 
     #[test]

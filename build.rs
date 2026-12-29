@@ -1,4 +1,8 @@
-const PROTOCOLS: [&str; 2] = ["protocol/collection.proto", "protocol/discovery.proto"];
+const PROTOCOLS: [&str; 3] = [
+    "protocol/collection.proto",
+    "protocol/discovery.proto",
+    "protocol/playback_settings.proto",
+];
 
 fn main() {
     for file in PROTOCOLS {

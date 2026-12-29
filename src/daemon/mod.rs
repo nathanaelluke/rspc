@@ -146,6 +146,9 @@ fn repeat<F: Future<Output = ()> + Send + 'static>(
 
 /// The tasks that need Spotify, MPD or the user's files.
 fn start_background_work(engine: &Arc<Engine>, tasks: &mut JoinSet<()>) {
+    repeat(tasks, engine, Duration::from_secs(1), async |engine| {
+        engine.prepare_overlap().await
+    });
     let watching = Arc::clone(engine);
     tasks.spawn(async move {
         let changed = |files| {

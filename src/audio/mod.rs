@@ -160,6 +160,14 @@ impl AudioEngine {
         soloist.load(uri, request, position, self.volume()).await
     }
 
+    /// Let the Spotify song of this request fade into another one.
+    pub async fn queue_next(&self, request: u64, uri: &str) -> Result<()> {
+        match self.active_soloist() {
+            Some(soloist) => soloist.queue_next(request, uri).await,
+            None => Ok(()),
+        }
+    }
+
     async fn soloist(&self, settings: &PlayerSettings) -> Result<Arc<SoloistPlayer>> {
         if let Some((old, player)) = &*self.soloist.lock()
             && old == settings

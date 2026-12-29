@@ -44,9 +44,9 @@ spotify: (
 
 `0` turns it off.
 
-Only local files overlap. Spotify songs play through Soloist, which has its own output, so rspc waits for the current track to finish before or after one. This setting leaves your Spotify account settings unchanged.
+This is for local files. Spotify songs play through Soloist, which follows the crossfade setting of your Spotify account. You can change that one in the Spotify app, and rspc never does. If it is on, the last Spotify song in the queue ends early by the length of the overlap, and so does one with a local file after it.
 
-Spotify has a crossfade setting of its own, which belongs to your account. Turn it off in the Spotify app. Otherwise Spotify can cut off the end of a song and play a bit of another one.
+A local file and a Spotify song never overlap.
 
 ## Player
 

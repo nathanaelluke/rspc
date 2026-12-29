@@ -1,7 +1,7 @@
 //! Starting songs, and what happens when they end. Except for `tick` and
 //! `audio_event`, the caller holds `control`.
 use super::{
-    Engine, PlayTarget, START_TIMEOUT,
+    CHECK_OVERLAP, Engine, PlayTarget, START_TIMEOUT,
     player::{LeftSong, Phase, Source},
 };
 use crate::{
@@ -9,7 +9,14 @@ use crate::{
     playback::{AudioEvent, Backend, Direction},
 };
 use anyhow::{Context, Result};
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Instant,
+};
+
+/// How many milliseconds before its end a song learns what follows. The longest
+/// overlap is 12 seconds.
+const OVERLAP_LEAD: u64 = 25_000;
 
 impl Engine {
     /// Play a song from a position in milliseconds. The last one fades out for some
@@ -282,7 +289,47 @@ impl Engine {
         }
     }
 
-    /// Only local songs can overlap, because Soloist has its own output.
+    /// The Spotify song that ends soon, and the one that follows it.
+    async fn spotify_ending(&self) -> Option<(u64, String)> {
+        let player = self.player.lock().await;
+        let source = player.source?;
+        let ends =
+            player.phase == Phase::Playing && player.position() + OVERLAP_LEAD >= player.duration();
+        let next = player.next_uri()?;
+        let both = source.backend == Backend::Spotify && next.starts_with("spotify:track:");
+        (ends && both).then_some((source.request, next))
+    }
+
+    /// If songs overlap on the Spotify account, it has to know the next one early.
+    /// Otherwise it fades into a suggestion of its own.
+    pub async fn prepare_overlap(&self) {
+        let Some(ending) = self.spotify_ending().await else {
+            return;
+        };
+        let known = *self.overlap.lock();
+        let overlaps = match known.filter(|(_, at)| at.elapsed() < CHECK_OVERLAP) {
+            Some((overlaps, _)) => overlaps,
+            None => {
+                let length = async { self.catalog.account.client().await?.crossfade().await };
+                let length = length.await.unwrap_or_else(|error| {
+                    log::warn!("could not ask Spotify whether songs overlap: {error:#}");
+                    0
+                });
+                *self.overlap.lock() = Some((length > 0, Instant::now()));
+                length > 0
+            }
+        };
+        let _control = self.control.lock().await;
+        // The queue may have changed since.
+        if overlaps && self.spotify_ending().await.as_ref() == Some(&ending) {
+            let (request, next) = ending;
+            if let Err(error) = self.audio.queue_next(request, &next).await {
+                log::warn!("songs do not overlap: {error:#}");
+            }
+        }
+    }
+
+    /// Only local songs can overlap here, because Soloist has its own output.
     pub(super) async fn should_crossfade(&self, seconds: u8) -> bool {
         let player = self.player.lock().await;
         let (duration, fade) = (player.duration(), u64::from(seconds) * 1000);

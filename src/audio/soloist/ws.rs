@@ -132,6 +132,13 @@ impl Connection {
         for event in events {
             let _ = self.updates.send((request, event));
         }
+        // This is the only reply to `get_state`.
+        let mut waiting = self.waiting.iter();
+        if kind == "playback_state"
+            && let Some(index) = waiting.position(|(command, _)| command["command"] == "get_state")
+        {
+            let _ = self.waiting.remove(index).1.send(Ok(()));
+        }
         if let Some(volume) = restore {
             self.send(command("set_volume", json!({"volume": volume})))
                 .await?;

@@ -1,0 +1,23 @@
+syntax = "proto3";
+package rspc.playback_settings;
+
+// Only the fields that rspc uses.
+message GetSettingsRequest {
+  repeated int32 requested_setting_fields = 4;
+}
+
+message GetSettingsResponse {
+  repeated Field user_settings = 3;
+}
+
+message Field {
+  int32 id = 1;
+  FieldValue value = 2;
+}
+
+message FieldValue {
+  oneof value {
+    bool bool_value = 2;
+    int32 int_value = 3;
+  }
+}

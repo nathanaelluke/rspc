@@ -26,6 +26,7 @@ type SharedState = Arc<watch::Sender<State>>;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 const VOLUME_DEFENSE: Duration = Duration::from_secs(3);
+const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Locate an installed `soloist` executable if present on this system.
 pub fn binary() -> Option<PathBuf> {
@@ -273,12 +274,55 @@ impl SoloistPlayer {
             self.state
                 .send_modify(|state| state.start_volume = Some(start));
         }
-        self.state.send_modify(|state| state.begin(uri, request));
+        let (mut arrived, mut ahead) = (false, None);
+        self.state.send_modify(|state| {
+            let sounds = !matches!(state.status, Status::Paused | Status::Idle);
+            arrived = state.arrived && state.uri == uri && sounds && position == 0;
+            ahead = state.ahead.take();
+            state.begin(uri, request);
+        });
+        if arrived {
+            // It already fades in. The reply confirms that it is ours.
+            let asked = self.send("get_state", json!({})).await;
+            let confirmed = self.wait_until(ARRIVAL_TIMEOUT, |state| !state.is_loading());
+            if asked.is_ok() && confirmed.await {
+                return Ok(());
+            }
+            log::warn!("Soloist left the song that it had faded into, so it starts again");
+        }
+        if ahead.is_some() {
+            // It would still play after this song, unless it is skipped.
+            self.send("skip_next", json!({})).await?;
+        }
         self.send("play", json!({"uri": uri})).await?;
         if position > 0 {
             self.seek(position).await?;
         }
         Ok(())
+    }
+
+    /// Tell Spotify what follows our song, so that the two can overlap. It cannot be
+    /// taken back.
+    pub async fn queue_next(&self, request: u64, uri: &str) -> Result<()> {
+        let mut wanted = false;
+        self.state.send_modify(|state| {
+            wanted = state.request == request
+                && state.phase == Phase::Confirmed
+                && state.ahead.is_none()
+                && !state.queued
+                && state.uri != uri;
+            if wanted {
+                state.ahead = Some(uri.into());
+            }
+        });
+        if !wanted {
+            return Ok(());
+        }
+        let result = self.send("add_to_queue", json!({"uri": uri})).await;
+        if result.is_err() {
+            self.state.send_modify(|state| state.ahead = None);
+        }
+        result
     }
 
     pub async fn set_paused(&self, paused: bool) -> Result<()> {
