@@ -106,8 +106,10 @@ pub fn logout() -> Result<()> {
     spotify::login::forget()
 }
 
-/// Soloist can write session data as it exits. Clean up after the daemon has stopped it.
-pub fn forget_soloist_session() -> Result<()> {
+/// Older daemons can persist a reconnect during logout, and Soloist writes
+/// session data as it exits. Remove both after the daemon reset.
+pub fn finish_logout() -> Result<()> {
+    spotify::login::forget()?;
     crate::audio::soloist::forget_session()
 }
 

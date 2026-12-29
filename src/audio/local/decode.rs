@@ -170,9 +170,9 @@ pub(super) struct DecodeState {
 }
 
 impl DecodeState {
-    fn apply_seek(&mut self, target_ms: u64, ctx: &DecodeContext<'_>) {
+    fn apply_seek(&mut self, target_ms: u64, ctx: &DecodeContext<'_>) -> bool {
         if !self.opened.seekable || ctx.fading_flag.load(Ordering::Acquire) {
-            return;
+            return true;
         }
         let _ = self.opened.format.seek(
             SeekMode::Accurate,
@@ -181,8 +181,11 @@ impl DecodeState {
                 track_id: Some(self.opened.track_id),
             },
         );
+        let Some(generation) = ctx.mixer.clear_if_current(self.generation) else {
+            return false;
+        };
         self.opened.decoder.reset();
-        self.generation = ctx.mixer.clear();
+        self.generation = generation;
         self.position_ms = target_ms;
         self.phase = 0.0;
         self.hist = [[0.0; 2]; 4];
@@ -195,6 +198,7 @@ impl DecodeState {
                 position: target_ms,
             },
         });
+        true
     }
 }
 
@@ -226,8 +230,8 @@ pub(super) fn run_decode(mut state: DecodeState, ctx: &DecodeContext<'_>) -> Res
                 return Ok(());
             }
             let seek_to = ctx.pending_seek.swap(NO_SEEK, Ordering::AcqRel);
-            if seek_to != NO_SEEK {
-                state.apply_seek(seek_to, ctx);
+            if seek_to != NO_SEEK && !state.apply_seek(seek_to, ctx) {
+                return Ok(());
             }
 
             let packet = match state.opened.format.next_packet() {
@@ -419,4 +423,48 @@ pub(in crate::audio) fn resample_to_stereo_44100(
         cursor += 1;
     }
     *phase = pos - total_frames as f64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_seek_preserves_new_track_and_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("seek.wav");
+        crate::audio::tests::write_test_wav(&wav, SAMPLE_RATE as usize, 440.0);
+        for crossfade in [false, true] {
+            let mixer = SharedMixer::new_manual();
+            let generation = mixer.begin_hard_cut();
+            let mut state = DecodeState {
+                opened: super::super::open_file(&wav).unwrap(),
+                request: 1,
+                generation,
+                position_ms: 0,
+                phase: 0.0,
+                hist: [[0.0; 2]; 4],
+                primed: false,
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = DecodeContext {
+                mixer: &mixer,
+                stop_flag: &AtomicBool::new(false),
+                fading_flag: &AtomicBool::new(false),
+                pending_seek: &AtomicU64::new(250),
+                tx: &tx,
+            };
+            let current = if crossfade {
+                mixer.begin_crossfade(1)
+            } else {
+                mixer.begin_hard_cut()
+            };
+            assert!(mixer.push_f32(current, &[0.5; 882]));
+            assert!(!state.apply_seek(250, &ctx));
+            assert_eq!(mixer.generation(), current);
+            assert_eq!(mixer.buffered_ms(), 10);
+            assert!(rx.try_recv().is_err());
+            assert!(mixer.clear_if_current(current).is_some());
+        }
+    }
 }

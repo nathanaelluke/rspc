@@ -92,6 +92,7 @@ impl SoloistState {
         self.phase = Phase::Requested;
         self.manual_pause = false;
         self.position = 0;
+        self.duration = 0;
         self.at = Some(Instant::now());
         self.speed = 0.0;
         self.status = Status::Loading;
@@ -135,13 +136,16 @@ impl SoloistState {
 
     pub(super) fn on_event(&mut self, event: &Value) -> Vec<(u64, AudioEvent)> {
         let mut out = Vec::new();
+        if let Some(active) = event["is_active"].as_bool() {
+            self.active = active;
+            if !active && self.phase == Phase::Confirmed {
+                self.relinquish(&mut out);
+            }
+        }
         match event["type"].as_str().unwrap_or("") {
             "auth_state" => {
                 self.received_auth = true;
                 self.logged_in = event["logged_in"].as_bool().unwrap_or(false);
-                if let Some(active) = event["is_active"].as_bool() {
-                    self.active = active;
-                }
             }
             "volume_changed" => {
                 if let Some(vol) = event["volume"].as_u64() {
@@ -157,13 +161,22 @@ impl SoloistState {
         out
     }
 
+    fn relinquish(&mut self, out: &mut Vec<(u64, AudioEvent)>) {
+        self.phase = Phase::Idle;
+        self.start_volume = None;
+        out.push((
+            self.request,
+            AudioEvent::State {
+                request: self.request,
+                position: self.position(),
+                playing: false,
+            },
+        ));
+    }
+
     fn playback_event(&mut self, kind: &str, event: &Value, out: &mut Vec<(u64, AudioEvent)>) {
         let snapshot = kind == "playback_state";
-        if (snapshot || kind == "device_changed")
-            && let Some(active) = event["is_active"].as_bool()
-        {
-            self.active = active;
-        }
+        let was_playing = self.status == Status::Playing;
         if snapshot && let Some(vol) = event["volume"].as_u64() {
             self.volume = Some(vol.min(100) as u8);
         }
@@ -173,9 +186,7 @@ impl SoloistState {
         };
         let uri = event["item"]["uri"].as_str().filter(|u| !u.is_empty());
         let mut new_song = false;
-        if (snapshot || kind == "track_changed")
-            && let Some(uri) = uri
-        {
+        if let Some(uri) = uri {
             // Ignore delayed events from the previous track while a new load is in flight.
             if self.phase == Phase::Requested && uri != self.requested {
                 return;
@@ -192,6 +203,8 @@ impl SoloistState {
                             request: self.request,
                         },
                     ));
+                } else {
+                    self.relinquish(out);
                 }
             }
             self.uri = uri.to_owned();
@@ -241,6 +254,7 @@ impl SoloistState {
             "playback_state" | "playback_changed" | "track_changed"
         ) && self.active
             && self.phase == Phase::Confirmed
+            && (was_playing || matches!(self.status, Status::Playing | Status::Paused))
         {
             out.push((
                 self.request,
@@ -297,6 +311,65 @@ impl SoloistState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn connect_takeover_freezes_the_owned_track_and_ignores_external_progress() {
+        for takeover in [
+            json!({"type":"track_changed", "item":{"uri":"spotify:track:other"}, "position":{"position_ms":77000}}),
+            json!({"type":"device_changed", "is_active":false}),
+            json!({"type":"auth_state", "is_active":false, "logged_in":true}),
+            json!({"type":"playback_state", "is_active":false, "status":"playing"}),
+        ] {
+            let mut s = SoloistState::default();
+            s.begin_request("spotify:track:a", 7);
+            s.on_event(&json!({
+                "type":"playback_state", "is_active":true, "status":"playing",
+                "item":{"uri":"spotify:track:a","decorations":{"playback":{"duration_ms":100000}}},
+                "position":{"position_ms":25000, "speed":0}
+            }));
+            let events = s.on_event(&takeover);
+            assert!(matches!(
+                events.as_slice(),
+                [(
+                    7,
+                    AudioEvent::State {
+                        request: 7,
+                        position: 25000,
+                        playing: false
+                    }
+                )]
+            ));
+            assert_eq!(s.phase, Phase::Idle);
+            assert!(
+                s.on_event(&json!({
+                    "type":"playback_state", "is_active":true, "status":"playing",
+                    "item":{"uri":"spotify:track:other"}, "position":{"position_ms":88000}
+                }))
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn loading_is_not_a_pause_and_near_end_autoplay_still_advances() {
+        let mut s = SoloistState::default();
+        s.begin_request("spotify:track:a", 7);
+        assert!(
+            s.on_event(&json!({
+                "type":"playback_state", "is_active":true, "status":"loading",
+                "item":{"uri":"spotify:track:a","decorations":{"playback":{"duration_ms":100000}}}
+            }))
+            .is_empty()
+        );
+        s.on_event(
+            &json!({"type":"playback_changed","status":"playing","position":{"position_ms":99500}}),
+        );
+        let events = s.on_event(&json!({"type":"track_changed","item":{"uri":"spotify:track:b"}}));
+        assert!(matches!(
+            events.as_slice(),
+            [(7, AudioEvent::Ended { request: 7 })]
+        ));
+    }
 
     #[test]
     fn soloist_state_tracks_load_confirm_and_natural_end() {

@@ -325,7 +325,7 @@ async fn run_command(mut args: Args, paths: Paths) -> Result<ExitCode> {
                 } else {
                     Ok(())
                 };
-                rspc::setup::forget_soloist_session()?;
+                rspc::setup::finish_logout()?;
                 reload?;
                 println!("Removed Spotify login.");
                 return Ok(ExitCode::SUCCESS);

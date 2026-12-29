@@ -204,7 +204,32 @@ impl SharedMixer {
 
     /// Start a new track immediately, discarding any previous audio or fade tail.
     pub fn begin_hard_cut(&self) -> u64 {
+        self.hard_cut(&mut self.state.lock())
+    }
+
+    /// Commit a seek only if its decoder still owns the main channel.
+    pub fn clear_if_current(&self, expected_generation: u64) -> Option<u64> {
         let mut state = self.state.lock();
+        (state.main.generation == expected_generation).then(|| self.hard_cut(&mut state))
+    }
+
+    /// Release a retiring writer without disturbing a newer main channel.
+    pub(super) fn retire(&self, generation: u64) {
+        let mut state = self.state.lock();
+        if state.main.generation == generation {
+            self.hard_cut(&mut state);
+        } else if state
+            .fading
+            .as_ref()
+            .is_some_and(|fade| fade.generation == generation)
+        {
+            state.fading = None;
+            state.main.fade_in_total = 0;
+            self.wake_writers();
+        }
+    }
+
+    fn hard_cut(&self, state: &mut MixerState) -> u64 {
         state.next_generation = state.next_generation.wrapping_add(1).max(1);
         let generation = state.next_generation;
         state.main.generation = generation;
@@ -213,7 +238,7 @@ impl SharedMixer {
         state.main.fade_in_total = 0;
         state.main.fade_in_started = false;
         state.fading = None;
-        self.space_avail.notify_all();
+        self.wake_writers();
         generation
     }
 
@@ -250,7 +275,7 @@ impl SharedMixer {
             },
             fade_in_started: false,
         };
-        self.space_avail.notify_all();
+        self.wake_writers();
         generation
     }
 

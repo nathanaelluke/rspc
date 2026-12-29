@@ -119,7 +119,7 @@ pub async fn current() -> Result<Arc<Client>, Unavailable> {
     if let Some(reason) = state.blocked(Instant::now()) {
         return Err(reason);
     }
-    state.publish(open_cached().await)
+    state.publish(open_cached(login::cache(), open_catalog).await)
 }
 
 /// Authenticated `librespot` session shared with the in-process audio player.
@@ -133,7 +133,7 @@ pub(crate) async fn playback_session() -> Result<Session> {
 pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
     let mut state = manager().lock().await;
     let ok = state
-        .publish(open_catalog(credentials).await.map(Some))
+        .publish(open_catalog(credentials, true).await.map(Some))
         .map(|_| ());
     // Shut down and drop the temporary CLI session so it does not linger.
     if let Some(client) = state.client.take() {
@@ -151,18 +151,22 @@ pub async fn reset() {
     state.refusal = None;
 }
 
-async fn open_cached() -> Result<Option<Client>, OpenError> {
-    let Some(credentials) = login::cache()?.credentials() else {
+async fn open_cached(
+    cache: Result<librespot_core::cache::Cache>,
+    connect: impl AsyncFnOnce(Credentials, bool) -> Result<Client, OpenError>,
+) -> Result<Option<Client>, OpenError> {
+    let Some(credentials) = cache?.credentials() else {
         return Ok(None);
     };
-    open_catalog(credentials).await.map(Some)
+    // Logout may remove the file while the daemon is authenticating.
+    connect(credentials, false).await.map(Some)
 }
 
-async fn open_catalog(credentials: Credentials) -> Result<Client, OpenError> {
-    Ok(Client::new(open_session(credentials).await?))
+async fn open_catalog(credentials: Credentials, persist: bool) -> Result<Client, OpenError> {
+    Ok(Client::new(open_session(credentials, persist).await?))
 }
 
-async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
+async fn open_session(credentials: Credentials, persist: bool) -> Result<Session, OpenError> {
     let native = Session::new(
         SessionConfig {
             proxy: login::proxy(),
@@ -174,7 +178,7 @@ async fn open_session(credentials: Credentials) -> Result<Session, OpenError> {
         .spclient()
         .set_strategy(librespot_core::spclient::RequestStrategy::TryTimes(1));
     let ready = async {
-        native.connect(credentials, true).await?;
+        native.connect(credentials, persist).await?;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Some(kind) = native.get_user_attribute("type") {
@@ -216,6 +220,24 @@ pub(crate) fn description() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_reconnect_cannot_restore_credentials_deleted_during_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = librespot_core::cache::Cache::new(Some(dir.path()), None, None, None).unwrap();
+        cache.save_credentials(&Credentials::with_access_token("test"));
+        let path = dir.path().join("credentials.json");
+        let result = open_cached(Ok(cache.clone()), async |credentials, persist| {
+            std::fs::remove_file(&path).unwrap();
+            if persist {
+                cache.save_credentials(&credentials);
+            }
+            Err(OpenError::Other(anyhow::anyhow!("offline")))
+        })
+        .await;
+        assert!(matches!(result, Err(OpenError::Other(_))));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn reconnects_back_off_unless_refused() {

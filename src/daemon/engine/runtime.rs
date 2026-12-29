@@ -73,7 +73,7 @@ impl Engine {
                 self.changed([Subsystem::Player]);
             }
             let replaced = selected && !p.is_stopped();
-            let paused = p.phase == Phase::Paused;
+            let paused = p.phase == Phase::Paused || p.pause_requested;
             let (replacement, left) = if replaced {
                 let target = p.replacement();
                 p.queue.current = target
@@ -253,12 +253,12 @@ impl Engine {
                     return Ok(());
                 }
             }
-            let loading = self.player.lock().await.phase.loading_since();
+            let loading = self.player.lock().await.startup_since();
             if loading.is_none() {
                 return Ok(());
             }
             let _control = self.control.lock().await;
-            let loading = self.player.lock().await.phase.loading_since();
+            let loading = self.player.lock().await.startup_since();
             if loading.is_some_and(|at| at.elapsed() > START_TIMEOUT) {
                 self.fail(format!(
                     "The song did not start within {} seconds. Play it again or check rspc doctor.",

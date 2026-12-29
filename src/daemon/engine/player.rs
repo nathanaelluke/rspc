@@ -66,6 +66,7 @@ pub struct Player {
     pub random: bool,
     pub single: Mode,
     pub phase: Phase,
+    pub(super) pause_requested: bool,
     pub volume: u8,
     pub position_ms: u64,
     pub last_tick: Instant,
@@ -97,14 +98,20 @@ impl Player {
         self.phase.loading_since().is_some()
     }
 
-    pub(super) fn set_playing(&mut self, playing: bool) {
+    pub(super) fn startup_since(&self) -> Option<Instant> {
+        self.phase.loading_since().filter(|_| !self.pause_requested)
+    }
+
+    pub(super) fn request_pause(&mut self, paused: bool) {
+        let resuming = self.pause_requested && !paused;
+        self.pause_requested = paused;
         self.phase = match self.phase {
             Phase::Stopped => Phase::Stopped,
             Phase::Loading { since, .. } => Phase::Loading {
-                since,
-                resumed: playing,
+                since: if resuming { Instant::now() } else { since },
+                resumed: !paused,
             },
-            _ if playing => Phase::Playing,
+            _ if !paused => Phase::Playing,
             _ => Phase::Paused,
         };
     }
@@ -116,6 +123,7 @@ impl Player {
 
     pub(super) fn release(&mut self, phase: Phase) {
         self.phase = phase;
+        self.pause_requested = false;
         self.source = Source::Nobody;
     }
 

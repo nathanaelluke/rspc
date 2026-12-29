@@ -79,6 +79,7 @@ impl EventTracker {
 
 pub struct SpotifyPlayback {
     player: Arc<Player>,
+    mixer: Arc<SharedMixer>,
     session_id: String,
     normalization: Option<Normalization>,
     generation: Arc<AtomicU64>,
@@ -130,6 +131,7 @@ impl SpotifyPlayback {
         let mut channel = player.get_player_event_channel();
         let tracker_slot = Arc::clone(&tracker);
         let gen_slot = Arc::clone(&generation);
+        let output = Arc::clone(&mixer);
         let events = tokio::spawn(async move {
             while let Some(event) = channel.recv().await {
                 match event {
@@ -274,6 +276,7 @@ impl SpotifyPlayback {
 
         Self {
             player,
+            mixer: output,
             session_id,
             normalization: settings.normalization,
             generation,
@@ -331,22 +334,61 @@ impl SpotifyPlayback {
         self.generation.store(generation, Ordering::Release);
         self.player.seek(position_ms.min(u32::MAX as u64) as u32);
     }
-
-    pub fn shutdown(&self) {
-        self.stop();
-        self.events.abort();
-    }
 }
 
 impl Drop for SpotifyPlayback {
     fn drop(&mut self) {
-        self.shutdown();
+        // Player::drop joins the sink thread. A full paused ring cannot drain
+        // on its own, so invalidate this writer before the join, even on unwind.
+        self.mixer.retire(self.generation.load(Ordering::Acquire));
+        self.stop();
+        self.events.abort();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_paused_player_supersedes_blocked_main_and_fading_writers() {
+        use crate::audio::sink::{PushOutcome, SAMPLE_RATE};
+        use std::{sync::mpsc as sync, time::Duration};
+
+        for fading in [false, true] {
+            let mixer = SharedMixer::new_manual();
+            let generation = mixer.begin_hard_cut();
+            let player = SpotifyPlayback::new(
+                Session::new(Default::default(), None),
+                &PlayerSettings::default(),
+                mixer.clone(),
+                mpsc::unbounded_channel().0,
+            );
+            mixer.set_paused(true);
+            assert!(mixer.push_f32(generation, &vec![0.5; SAMPLE_RATE as usize * 3]));
+            let current = fading.then(|| mixer.begin_crossfade(1));
+            let (entered, waiting) = sync::channel();
+            let (done, result) = sync::channel();
+            let output = mixer.clone();
+            let writer = std::thread::spawn(move || {
+                // The callback runs under the ring lock before the full-ring wait.
+                let outcome = output.push_f32_until(generation, &[0.2; 2], || {
+                    let _ = entered.send(());
+                    false
+                });
+                let _ = done.send(outcome);
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(player);
+            let outcome = result.recv_timeout(Duration::from_secs(2));
+            if let Some(current) = current {
+                assert_eq!(mixer.generation(), current);
+            }
+            mixer.shutdown();
+            writer.join().unwrap();
+            assert_eq!(outcome.unwrap(), PushOutcome::Superseded);
+        }
+    }
 
     fn uri(id: &str) -> SpotifyUri {
         SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()

@@ -129,6 +129,7 @@ impl Engine {
                 random: options.random,
                 single: options.single,
                 phase: Phase::Stopped,
+                pause_requested: false,
                 volume: initial_volume,
                 position_ms: 0,
                 last_tick: Instant::now(),
@@ -169,33 +170,18 @@ impl Engine {
         Self::new(catalog, None, queue_path, tx).await
     }
 
-    /// Lazily open the shared audio engine off the async worker pool so audio
-    /// device initialization never stalls Tokio. Caller holds `control`.
-    pub(super) async fn audio(&self, volume: u8) -> Result<Arc<AudioEngine>> {
+    /// Caller holds `control`. Only mixer-backed playback opens an audio device.
+    pub(super) fn audio(&self, volume: u8) -> Result<Arc<AudioEngine>> {
         if let Some(audio) = self.audio.lock().as_ref() {
             return Ok(Arc::clone(audio));
         }
         let device = self.catalog.settings.lock().player.audio_device.clone();
         let force_null = cfg!(test) || self.catalog.account.is_demo();
-        let tx = self.tx.clone();
-        let crossfade = self.crossfade().unwrap_or(0);
-        let audio = tokio::task::spawn_blocking(move || {
-            let audio = AudioEngine::open(device.as_deref(), force_null, tx)?;
-            audio.set_initial_volume(volume.min(100));
-            audio.set_crossfade(crossfade);
-            Ok::<_, anyhow::Error>(audio)
-        })
-        .await
-        .context("opening audio output failed")??;
-        let selected = self
-            .audio
-            .lock()
-            .get_or_insert_with(|| Arc::clone(&audio))
-            .clone();
-        if !Arc::ptr_eq(&selected, &audio) {
-            audio.shutdown().await;
-        }
-        Ok(selected)
+        let audio = AudioEngine::open(device.as_deref(), force_null, self.tx.clone())?;
+        audio.set_initial_volume(volume);
+        audio.set_crossfade(self.crossfade().unwrap_or(0));
+        *self.audio.lock() = Some(Arc::clone(&audio));
+        Ok(audio)
     }
 
     pub fn crossfade(&self) -> Option<u8> {
@@ -315,11 +301,18 @@ impl Engine {
     }
 
     async fn set_paused(&self, paused: Option<bool>) -> Result<()> {
-        let (state, index, backend, request) = {
+        let (state, index, backend, request, pause) = {
             let p = self.player.lock().await;
-            (p.playback(), p.queue.cursor(), p.backend(), p.request())
+            let pause =
+                paused.unwrap_or(p.phase.is_playing() || (p.is_loading() && !p.pause_requested));
+            (
+                p.playback(),
+                p.queue.cursor(),
+                p.backend(),
+                p.request(),
+                pause,
+            )
         };
-        let pause = paused.unwrap_or(state.playing);
         if state.stopped || backend.is_none() {
             if pause {
                 return Ok(());
@@ -331,9 +324,9 @@ impl Engine {
         let audio = self.audio.lock().clone();
         if let Some(audio) = audio {
             if pause {
-                audio.pause().await;
+                audio.pause().await?;
             } else {
-                audio.resume().await;
+                audio.resume().await?;
             }
         }
         let mut p = self.player.lock().await;
@@ -343,7 +336,7 @@ impl Engine {
         {
             let position_ms = p.playback().position_ms;
             p.set_position(position_ms);
-            p.set_playing(!pause);
+            p.request_pause(pause);
         }
         drop(p);
         self.changed([Subsystem::Player]);
@@ -448,20 +441,20 @@ impl Engine {
 
     pub async fn volume(&self, to: Change<i64>) {
         let _control = self.control.lock().await;
-        let volume = {
-            let mut p = self.player.lock().await;
-            let volume = match to {
-                Change::To(volume) => volume,
-                Change::By(step) => step.saturating_add(p.volume.into()),
-            }
-            .clamp(0, 100) as u8;
-            p.volume = volume;
-            volume
-        };
-        let audio = self.audio.lock().clone();
-        if let Some(audio) = audio {
-            audio.set_volume(volume).await;
+        let volume = match to {
+            Change::To(volume) => volume,
+            Change::By(step) => step.saturating_add(self.player.lock().await.volume.into()),
         }
+        .clamp(0, 100) as u8;
+        let audio = self.audio.lock().clone();
+        if let Some(audio) = audio
+            && let Err(error) = audio.set_volume(volume).await
+        {
+            self.player.lock().await.error = format!("{error:#}");
+            self.changed([Subsystem::Player]);
+            return;
+        }
+        self.player.lock().await.volume = volume;
         self.changed([Subsystem::Mixer]);
     }
 

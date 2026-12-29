@@ -1,5 +1,6 @@
 //! Optional Spotify Soloist playback backend controlled over localhost WebSocket.
 mod state;
+mod supervisor;
 mod ws;
 
 use crate::{
@@ -21,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    process::{Child, Command},
-    sync::{Notify, mpsc, oneshot},
+    process::Command,
+    sync::{Notify, mpsc, oneshot, watch},
     time::timeout,
 };
 use ws::ws_loop;
@@ -237,8 +238,7 @@ pub struct SoloistPlayback {
     tx: mpsc::Sender<WsRequest>,
     shared: Arc<Shared>,
     configured: AtomicBool,
-    child: Mutex<Option<Child>>,
-    task: tokio::task::JoinHandle<()>,
+    shutdown: watch::Sender<()>,
 }
 
 impl SoloistPlayback {
@@ -333,13 +333,13 @@ impl SoloistPlayback {
 
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel(32);
-        let task = tokio::spawn(ws_loop(socket, endpoint, Arc::clone(&shared), events, rx));
+        let transport = ws_loop(socket, endpoint, Arc::clone(&shared), events.clone(), rx);
+        let shutdown = supervisor::supervise(child, transport, Arc::clone(&shared), events);
         let player = Self {
             tx,
             shared,
             configured: AtomicBool::new(false),
-            child: Mutex::new(Some(child)),
-            task,
+            shutdown,
         };
         ensure!(
             player
@@ -359,6 +359,11 @@ impl SoloistPlayback {
 
     pub fn is_invalid(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn relinquished(&self, request: u64) -> bool {
+        let state = self.shared.state.lock();
+        state.phase == state::Phase::Idle && state.request == request
     }
 
     pub fn logged_in(&self) -> bool {
@@ -423,25 +428,40 @@ impl SoloistPlayback {
     }
 
     pub async fn pause(&self) -> Result<()> {
-        self.shared.state.lock().manual_pause = true;
-        self.send("pause", json!({})).await
+        self.set_paused(true).await
     }
 
     pub async fn resume(&self) -> Result<()> {
-        self.shared.state.lock().manual_pause = false;
-        self.send("resume", json!({})).await
+        self.set_paused(false).await
     }
 
-    pub async fn stop(&self) {
+    async fn set_paused(&self, paused: bool) -> Result<()> {
+        let previous = {
+            let mut state = self.shared.state.lock();
+            std::mem::replace(&mut state.manual_pause, paused)
+        };
+        let command = if paused { "pause" } else { "resume" };
+        if let Err(error) = self.send(command, json!({})).await {
+            self.shared.state.lock().manual_pause = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<()> {
         let was_active = {
             let mut s = self.shared.state.lock();
-            let active = s.active && !s.status.is_quiet();
+            if matches!(s.phase, state::Phase::Idle | state::Phase::Stopped) {
+                return Ok(());
+            }
+            let active = !s.status.is_quiet();
             s.mark_stopped();
             active
         };
         if was_active {
-            let _ = self.send("pause", json!({})).await;
+            self.send("pause", json!({})).await?;
         }
+        Ok(())
     }
 
     pub async fn seek(&self, position_ms: u64) -> Result<()> {
@@ -465,35 +485,10 @@ impl SoloistPlayback {
     }
 
     pub async fn shutdown(&self) {
-        self.task.abort();
-        self.shared.close();
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            terminate(&mut child).await;
-        }
+        let _ = self.shutdown.send(());
+        self.shutdown.closed().await;
     }
 }
 
-async fn terminate(child: &mut Child) {
-    use rustix::process::{Pid, Signal, kill_process};
-
-    if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32))
-        && kill_process(pid, Signal::TERM).is_ok()
-        && matches!(
-            timeout(Duration::from_millis(500), child.wait()).await,
-            Ok(Ok(_))
-        )
-    {
-        return;
-    }
-    // Child::kill also waits for the process to be reaped.
-    let _ = child.kill().await;
-}
-
-impl Drop for SoloistPlayback {
-    fn drop(&mut self) {
-        // Cancelled startup can bypass shutdown. The child has kill_on_drop set.
-        self.task.abort();
-        self.shared.close();
-    }
-}
+#[cfg(test)]
+mod tests;

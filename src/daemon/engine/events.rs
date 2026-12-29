@@ -38,7 +38,22 @@ impl Engine {
                 position,
                 playing,
             } if p.request() == Some(request) => {
-                self.state_reported(p, position, playing);
+                if !playing
+                    && backend == Backend::Spotify
+                    && self
+                        .audio
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|a| a.release_if_relinquished(request))
+                {
+                    // Resume must load our queue entry again, never the other Connect track.
+                    p.set_position(position);
+                    p.release(Phase::Paused);
+                    drop(p);
+                    self.changed([Subsystem::Player]);
+                } else {
+                    self.state_reported(p, position, playing);
+                }
             }
             AudioEvent::Position { request, position } if p.request() == Some(request) => {
                 p.set_position(position);
@@ -66,18 +81,29 @@ impl Engine {
     }
 
     fn state_reported(&self, mut p: MutexGuard<'_, Player>, position: u64, playing: bool) {
+        if playing && p.pause_requested {
+            // A local decoder only sends one startup event. Remember that it
+            // started so a later resume won't wait for another confirmation.
+            if p.is_loading() {
+                p.phase = Phase::Paused;
+                self.changed([Subsystem::Player]);
+            }
+            return;
+        }
         p.set_position(position);
         let mut started = None;
-        if playing && p.phase.loading_since().is_some() {
-            p.phase = Phase::Playing;
+        if playing && p.is_loading() {
             let entry = p
                 .queue
                 .cursor()
                 .and_then(|index| p.queue.entries.get(index));
             started = entry.map(|entry| entry.track.clone());
-        } else {
-            p.set_playing(playing);
         }
+        p.phase = if playing {
+            Phase::Playing
+        } else {
+            Phase::Paused
+        };
         drop(p);
         if let Some(track) = started {
             self.record_play(track);

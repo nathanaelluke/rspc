@@ -1,5 +1,5 @@
 //! Localhost WebSocket transport loop for Spotify Soloist.
-use super::{COMMAND_TIMEOUT, Shared, WsRequest, state::Phase};
+use super::{COMMAND_TIMEOUT, Shared, WsRequest};
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -51,20 +51,6 @@ pub(super) async fn ws_loop(
             if let Some(reconnected) = reconnect(&endpoint).await {
                 socket = reconnected;
                 continue;
-            }
-            shared.close();
-            let active_req = {
-                let s = shared.state.lock();
-                (s.phase == Phase::Confirmed || s.phase == Phase::Requested).then_some(s.request)
-            };
-            if let Some(req) = active_req {
-                let _ = events.send(AudioUpdate {
-                    backend: Backend::Spotify,
-                    epoch: req,
-                    event: AudioEvent::Error(
-                        "Soloist stopped. Play the song again to restart it".into(),
-                    ),
-                });
             }
             return;
         }
@@ -118,7 +104,13 @@ async fn handle_message(
                         .position(|r| r.value["command"].as_str() == cmd)
                         && let Some(req) = pending.remove(idx)
                     {
-                        let _ = req.done.send(Ok(()));
+                        let result = if value["success"] == false || value["ok"] == false {
+                            let message = value["message"].as_str().unwrap_or("command failed");
+                            Err(anyhow::anyhow!("Soloist: {message}"))
+                        } else {
+                            Ok(())
+                        };
+                        let _ = req.done.send(result);
                     }
                 }
                 Some("error") => {

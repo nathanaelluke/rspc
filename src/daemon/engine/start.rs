@@ -63,6 +63,7 @@ impl Engine {
             let resumed = position_ms > 0 && p.queue.current == Some(entry.id);
             let left = if resumed { None } else { p.leave_song() };
             p.queue.current = Some(entry.id);
+            p.pause_requested = false;
             p.phase = if silent {
                 Phase::Playing
             } else {
@@ -104,7 +105,7 @@ impl Engine {
         crossfade: Option<u8>,
         volume: u8,
     ) -> Result<()> {
-        let audio = self.audio(volume).await?;
+        let audio = self.audio(volume)?;
         match backend {
             Backend::Spotify => {
                 let settings = self.catalog.settings.lock().player.clone();
