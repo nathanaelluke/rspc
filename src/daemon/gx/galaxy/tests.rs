@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::ArtistRef;
+use crate::{daemon::gx::history::folded, model::ArtistRef};
 
 const NOW: i64 = 1_790_000_000;
 

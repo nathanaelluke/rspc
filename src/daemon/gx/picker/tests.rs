@@ -1,6 +1,6 @@
 use super::super::{
     criteria::{Inputs, read},
-    galaxy::{Collection, KnownSong, Store, tests as fixtures},
+    galaxy::{Collection, KnownSong, Origin, Store, tests as fixtures},
     history::Play,
     vibe::VibeResult,
 };
