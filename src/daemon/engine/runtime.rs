@@ -214,9 +214,21 @@ impl Engine {
         let crossfade = self.crossfade();
         let config_crossfade = self.catalog.settings.lock().crossfade;
         match self.catalog.reload_settings().await {
-            Ok(true) => self.changed([Subsystem::StoredPlaylist]),
+            Ok(changes) => {
+                if changes.rules || changes.mpd {
+                    self.changed([Subsystem::StoredPlaylist]);
+                }
+                if changes.player {
+                    let player_settings = self.catalog.settings.lock().player.clone();
+                    let audio = self.audio.lock().clone();
+                    if let Some(audio) = audio {
+                        let playing = self.playback().await.playing;
+                        audio.apply_player_settings(&player_settings, playing).await;
+                    }
+                    self.changed([Subsystem::Player, Subsystem::Output]);
+                }
+            }
             Err(error) => log::warn!("{error:#}"),
-            _ => {}
         }
         if self.catalog.settings.lock().crossfade != config_crossfade {
             self.has_crossfade_override.store(false, Ordering::Relaxed);

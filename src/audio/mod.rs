@@ -48,11 +48,12 @@ impl Drop for MixerOutput {
 
 pub struct AudioEngine {
     output: OnceCell<MixerOutput>,
-    audio_device: Option<String>,
+    audio_device: parking_lot::Mutex<Option<String>>,
     force_null: bool,
     spotify: parking_lot::Mutex<Option<SpotifyPlayback>>,
     fading_spotify: parking_lot::Mutex<Option<SpotifyPlayback>>,
     soloist: parking_lot::Mutex<Option<Arc<SoloistPlayback>>>,
+    soloist_settings: parking_lot::Mutex<Option<PlayerSettings>>,
     soloist_connect: tokio::sync::Mutex<()>,
     active_backend: parking_lot::Mutex<Option<Backend>>,
     volume: AtomicU8,
@@ -68,17 +69,47 @@ impl AudioEngine {
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             output: OnceCell::new(),
-            audio_device: audio_device.map(str::to_owned),
+            audio_device: parking_lot::Mutex::new(audio_device.map(str::to_owned)),
             force_null,
             spotify: parking_lot::Mutex::new(None),
             fading_spotify: parking_lot::Mutex::new(None),
             soloist: parking_lot::Mutex::new(None),
+            soloist_settings: parking_lot::Mutex::new(None),
             soloist_connect: tokio::sync::Mutex::new(()),
             active_backend: parking_lot::Mutex::new(None),
             volume: AtomicU8::new(100),
             crossfade_secs: AtomicU8::new(0),
             tx,
         }))
+    }
+
+    /// Apply updated `spotify.*` player settings from a live config reload.
+    pub async fn apply_player_settings(&self, settings: &PlayerSettings, playing: bool) {
+        {
+            let mut dev = self.audio_device.lock();
+            if *dev != settings.audio_device {
+                *dev = settings.audio_device.clone();
+                if let Some(output) = self.output.get() {
+                    output
+                        .mixer
+                        .set_output_device(settings.audio_device.clone());
+                }
+            }
+        }
+        let spotify_active = playing && *self.active_backend.lock() == Some(Backend::Spotify);
+        if !spotify_active {
+            let soloist_changed = self
+                .soloist_settings
+                .lock()
+                .as_ref()
+                .is_some_and(|prev| !prev.same_soloist_config(settings));
+            if soloist_changed || !Self::use_soloist(settings) {
+                self.close_soloist().await;
+            }
+            if Self::use_soloist(settings) {
+                self.drop_librespot();
+            }
+        }
     }
 
     pub fn use_soloist(settings: &PlayerSettings) -> bool {
@@ -92,7 +123,7 @@ impl AudioEngine {
     async fn mixer_output(&self) -> Result<&MixerOutput> {
         self.output
             .get_or_try_init(|| async {
-                let device = self.audio_device.clone();
+                let device = self.audio_device.lock().clone();
                 let force_null = self.force_null;
                 let tx = self.tx.clone();
                 let output = tokio::task::spawn_blocking(move || {
@@ -211,6 +242,7 @@ impl AudioEngine {
 
     async fn close_soloist(&self) {
         let old = self.soloist.lock().take();
+        *self.soloist_settings.lock() = None;
         if let Some(old) = old {
             old.shutdown().await;
         }
@@ -282,22 +314,35 @@ impl AudioEngine {
     }
 
     async fn ensure_soloist(&self, settings: &PlayerSettings) -> Result<Arc<SoloistPlayback>> {
-        if let Some(existing) = self.soloist.lock().as_ref()
+        let same_settings = self
+            .soloist_settings
+            .lock()
+            .as_ref()
+            .is_none_or(|prev| prev.same_soloist_config(settings));
+        if same_settings
+            && let Some(existing) = self.soloist.lock().as_ref()
             && !existing.is_invalid()
         {
             return Ok(Arc::clone(existing));
         }
         let _guard = self.soloist_connect.lock().await;
-        if let Some(existing) = self.soloist.lock().as_ref()
+        let same_settings = self
+            .soloist_settings
+            .lock()
+            .as_ref()
+            .is_none_or(|prev| prev.same_soloist_config(settings));
+        if same_settings
+            && let Some(existing) = self.soloist.lock().as_ref()
             && !existing.is_invalid()
         {
             return Ok(Arc::clone(existing));
         }
-        // A disconnected process may still hold the data directory lock.
+        // A disconnected or reconfigured process may still hold the data directory lock.
         self.close_soloist().await;
         let vol = self.volume.load(Ordering::Relaxed);
         let connected = Arc::new(SoloistPlayback::connect(settings, vol, self.tx.clone()).await?);
         *self.soloist.lock() = Some(Arc::clone(&connected));
+        *self.soloist_settings.lock() = Some(settings.clone());
         Ok(connected)
     }
 
@@ -439,10 +484,8 @@ impl AudioEngine {
             fields.add("audio_device", output.mixer.device_label());
         } else {
             fields.add("audio_backend", "unopened");
-            fields.add(
-                "audio_device",
-                self.audio_device.as_deref().unwrap_or("default"),
-            );
+            let dev = self.audio_device.lock().clone();
+            fields.add("audio_device", dev.as_deref().unwrap_or("default"));
         }
         fields.add("crossfade_secs", self.crossfade());
         let spotify_backend = if let Some(soloist) = self.soloist.lock().as_ref() {
@@ -513,6 +556,7 @@ mod tests {
         pub(crate) fn install_test_soloist(&self) -> Arc<SoloistPlayback> {
             let player = Arc::new(SoloistPlayback::test_player());
             *self.soloist.lock() = Some(player.clone());
+            *self.soloist_settings.lock() = None;
             player
         }
     }

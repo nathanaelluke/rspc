@@ -1,7 +1,7 @@
 //! One reply holds the results of all categories.
 use super::super::{
     client::Client,
-    endpoints::SEARCH_DESKTOP_HASHES as HASHES,
+    endpoints::search_desktop_hashes,
     reads::{Search, SearchFor},
     records::{Playlist, SearchResults},
     request::ApiError,
@@ -118,11 +118,12 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
         "includeLocalConcertsField": false,
         "includeAuthors": false,
     });
+    let hashes = search_desktop_hashes();
     let first = client.search.hash.load(Ordering::Relaxed);
-    for step in 0..HASHES.len() {
-        let index = (first + step) % HASHES.len();
+    for step in 0..hashes.len() {
+        let index = (first + step) % hashes.len();
         let mut answer = match crate::spotify::request::read(|| {
-            client.search_query("searchDesktop", HASHES[index], variables.clone())
+            client.search_query("searchDesktop", &hashes[index], variables.clone())
         })
         .await
         {
@@ -151,7 +152,9 @@ async fn response(client: &Client, key: &Key) -> anyhow::Result<Arc<Value>> {
             anyhow::bail!("Spotify's answer to the search makes no sense to rspc");
         }
     }
-    anyhow::bail!("Spotify's search query has changed; update rspc")
+    anyhow::bail!(
+        "Spotify rotated its search query hash; update rspc or set RSPC_SEARCH_HASH to the current searchDesktop hash"
+    )
 }
 fn items(section: &Value) -> impl Iterator<Item = &Value> {
     section["items"].as_array().into_iter().flatten()

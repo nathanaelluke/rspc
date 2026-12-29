@@ -150,7 +150,7 @@ impl Catalog {
         self.views.forget(resource).await;
     }
 
-    pub async fn reload_settings(&self) -> Result<bool> {
+    pub async fn reload_settings(&self) -> Result<crate::config::SettingsChanges> {
         let (changes, mpd, path) = {
             let mut settings = self.settings.lock();
             let changes = settings.refresh()?;
@@ -167,7 +167,7 @@ impl Catalog {
             *self.warming.lock().await = Default::default();
             self.views.forget_playlists().await;
         }
-        Ok(changes.any())
+        Ok(changes)
     }
     pub async fn remember(&self, tracks: Vec<TrackInfo>) -> Vec<TrackInfo> {
         self.tracks.lock().await.remember(&tracks);

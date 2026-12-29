@@ -89,6 +89,16 @@ pub struct PlayerSettings {
     pub audio_device: Option<String>,
     pub normalization: Option<Normalization>,
 }
+impl PlayerSettings {
+    /// Whether two configurations launch Soloist with identical arguments.
+    pub fn same_soloist_config(&self, other: &Self) -> bool {
+        self.device_name == other.device_name
+            && self.cache_size_mb == other.cache_size_mb
+            && self.exclusive_output == other.exclusive_output
+            && self.audio_device == other.audio_device
+            && self.normalization == other.normalization
+    }
+}
 impl Default for PlayerSettings {
     fn default() -> Self {
         Self {
@@ -175,11 +185,13 @@ enum FileStamp {
 pub struct SettingsChanges {
     pub rules: bool,
     pub mpd: bool,
+    pub player: bool,
 }
 
+#[cfg(test)]
 impl SettingsChanges {
     pub fn any(self) -> bool {
-        self.rules || self.mpd
+        self.rules || self.mpd || self.player
     }
 }
 
@@ -226,7 +238,9 @@ impl Settings {
         let text = std::fs::read_to_string(path)?;
         let config: Config =
             parse(&text).with_context(|| format!("read settings from {}", path.display()))?;
-        self.player = PlayerSettings::from(&config.spotify);
+        let next_player = PlayerSettings::from(&config.spotify);
+        let player_changed = next_player != self.player;
+        self.player = next_player;
         self.gx = config.gx;
         let mpd_changed = config.mpd != self.mpd;
         self.mpd = config.mpd;
@@ -243,6 +257,7 @@ impl Settings {
         Ok(SettingsChanges {
             rules: rules_changed,
             mpd: mpd_changed,
+            player: player_changed,
         })
     }
 }

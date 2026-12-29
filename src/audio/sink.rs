@@ -86,6 +86,8 @@ pub struct SharedMixer {
     stopped: AtomicBool,
     backend_name: &'static str,
     device_label: Mutex<String>,
+    wanted_device: Mutex<Option<String>>,
+    reopen_requested: AtomicBool,
     driver: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -103,6 +105,8 @@ impl SharedMixer {
                 stopped: AtomicBool::new(false),
                 backend_name: "null",
                 device_label: Mutex::new("null".into()),
+                wanted_device: Mutex::new(None),
+                reopen_requested: AtomicBool::new(false),
                 driver: Mutex::new(None),
             });
             let drain = Arc::clone(&mixer);
@@ -124,12 +128,14 @@ impl SharedMixer {
             stopped: AtomicBool::new(false),
             backend_name: "cpal",
             device_label: Mutex::new(wanted.clone().unwrap_or_else(|| "default".into())),
+            wanted_device: Mutex::new(wanted),
+            reopen_requested: AtomicBool::new(false),
             driver: Mutex::new(None),
         });
         let driver_mixer = Arc::clone(&mixer);
         let handle = std::thread::Builder::new()
             .name("rspc-audio-cpal".into())
-            .spawn(move || cpal_driver(driver_mixer, wanted, ready_tx))
+            .spawn(move || cpal_driver(driver_mixer, ready_tx))
             .context("spawn cpal audio driver")?;
         let label = match ready_rx
             .recv()
@@ -159,12 +165,32 @@ impl SharedMixer {
             stopped: AtomicBool::new(false),
             backend_name: "null",
             device_label: Mutex::new("null".into()),
+            wanted_device: Mutex::new(None),
+            reopen_requested: AtomicBool::new(false),
             driver: Mutex::new(None),
         })
     }
 
     pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wanted_device(&self) -> Option<String> {
+        self.wanted_device.lock().clone()
+    }
+
+    pub(super) fn take_reopen(&self) -> bool {
+        self.reopen_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Switch the CPAL output device at runtime (reopens stream on driver thread).
+    pub fn set_output_device(&self, device: Option<String>) {
+        let mut current = self.wanted_device.lock();
+        if *current != device {
+            *current = device;
+            drop(current);
+            self.reopen_requested.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn set_device_label(&self, label: String) {

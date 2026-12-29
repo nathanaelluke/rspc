@@ -1,6 +1,7 @@
 //! In-process local file and HTTP/HTTPS stream playback controller.
 mod decode;
 mod probe;
+mod stream;
 
 use super::sink::SharedMixer;
 use crate::playback::{AudioEvent, AudioUpdate, Backend};
@@ -8,19 +9,14 @@ use anyhow::{Context, Result, ensure};
 use decode::{DecodeContext, DecodeState, OpenedSource, probe_source, run_decode};
 use std::{
     fs::File,
-    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
-use symphonia::core::{
-    io::{MediaSourceStream, ReadOnlySource},
-    probe::Hint,
-};
-use tokio::sync::mpsc;
+use symphonia::core::{io::MediaSourceStream, probe::Hint};
+use tokio::{sync::mpsc, task::AbortHandle};
 
 #[cfg(test)]
 pub(in crate::audio) use decode::resample_to_stereo_44100;
@@ -28,48 +24,19 @@ pub use probe::{probe_metadata, read_embedded_artwork};
 
 pub(super) const NO_SEEK: u64 = u64::MAX;
 
-static HTTP_CLIENT: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Some(Duration::from_secs(30)))
-        .user_agent(concat!("rspc/", env!("CARGO_PKG_VERSION")));
-    if let Some(proxy_url) = crate::spotify::login::proxy()
-        && let Ok(proxy) = reqwest::Proxy::all(proxy_url.as_str())
-    {
-        builder = builder.proxy(proxy);
-    }
-    builder
-        .build()
-        .expect("default blocking HTTP client builds cleanly")
-});
-
-/// Wraps a stream reader so `stop()` aborts reads promptly instead of hanging.
-struct CancelableReader<R> {
-    inner: R,
-    stop_flag: Arc<AtomicBool>,
-}
-
-impl<R: Read> Read for CancelableReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.stop_flag.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "stream cancelled",
-            ));
-        }
-        self.inner.read(buf)
-    }
-}
-
 struct ActiveStream {
     stop_flag: Arc<AtomicBool>,
     fading_flag: Arc<AtomicBool>,
     pending_seek: Arc<AtomicU64>,
+    network_abort: Arc<parking_lot::Mutex<Option<AbortHandle>>>,
 }
 
 impl ActiveStream {
     fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        if let Some(abort) = self.network_abort.lock().take() {
+            abort.abort();
+        }
     }
 }
 
@@ -169,14 +136,18 @@ impl LocalPlayback {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let fading_flag = Arc::new(AtomicBool::new(false));
         let pending_seek = Arc::new(AtomicU64::new(NO_SEEK));
+        let network_abort = Arc::new(parking_lot::Mutex::new(None));
         let mixer = Arc::clone(&self.mixer);
         let tx = self.tx.clone();
         let format_slot = Arc::clone(&self.format);
+        let runtime = tokio::runtime::Handle::current();
+        let abort_slot = Arc::clone(&network_abort);
 
         *self.active.lock() = Some(ActiveStream {
             stop_flag: Arc::clone(&stop_flag),
             fading_flag: Arc::clone(&fading_flag),
             pending_seek: Arc::clone(&pending_seek),
+            network_abort,
         });
 
         std::thread::Builder::new()
@@ -184,29 +155,35 @@ impl LocalPlayback {
             .spawn(move || {
                 let opened = match initial {
                     DecodeInput::Opened(opened) => opened,
-                    DecodeInput::Url(url) => match open_url(&url, Arc::clone(&stop_flag)) {
-                        Ok(opened) => {
-                            if !stop_flag.load(Ordering::Acquire)
-                                && !fading_flag.load(Ordering::Acquire)
-                                && let Some(ref line) = opened.format_line
-                            {
-                                *format_slot.lock() = line.clone();
+                    DecodeInput::Url(url) => {
+                        match stream::open_url(&url, Arc::clone(&stop_flag), &runtime, None) {
+                            Ok((opened, abort)) => {
+                                if stop_flag.load(Ordering::Acquire) {
+                                    abort.abort();
+                                    return;
+                                }
+                                *abort_slot.lock() = Some(abort);
+                                if !fading_flag.load(Ordering::Acquire)
+                                    && let Some(ref line) = opened.format_line
+                                {
+                                    *format_slot.lock() = line.clone();
+                                }
+                                opened
                             }
-                            opened
-                        }
-                        Err(error) => {
-                            if !stop_flag.load(Ordering::Acquire)
-                                && !fading_flag.load(Ordering::Acquire)
-                            {
-                                let _ = tx.send(AudioUpdate {
-                                    backend: Backend::Mpd,
-                                    epoch: request,
-                                    event: AudioEvent::Error(format!("{error:#}")),
-                                });
+                            Err(error) => {
+                                if !stop_flag.load(Ordering::Acquire)
+                                    && !fading_flag.load(Ordering::Acquire)
+                                {
+                                    let _ = tx.send(AudioUpdate {
+                                        backend: Backend::Mpd,
+                                        epoch: request,
+                                        event: AudioEvent::Error(format!("{error:#}")),
+                                    });
+                                }
+                                return;
                             }
-                            return;
                         }
-                    },
+                    }
                 };
                 let ctx = DecodeContext {
                     mixer: &mixer,
@@ -224,7 +201,11 @@ impl LocalPlayback {
                     hist: [[0.0; 2]; 4],
                     primed: false,
                 };
-                if let Err(error) = run_decode(state, &ctx)
+                let outcome = run_decode(state, &ctx);
+                if let Some(abort) = abort_slot.lock().take() {
+                    abort.abort();
+                }
+                if let Err(error) = outcome
                     && !stop_flag.load(Ordering::Acquire)
                     && !fading_flag.load(Ordering::Acquire)
                 {
@@ -290,28 +271,4 @@ fn open_file(path: &Path) -> Result<OpenedSource> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     probe_source(hint, mss, true)
-}
-
-fn open_url(url: &str, stop_flag: Arc<AtomicBool>) -> Result<OpenedSource> {
-    let mut hint = Hint::new();
-    if let Ok(parsed) = url::Url::parse(url)
-        && let Some(ext) = Path::new(parsed.path())
-            .extension()
-            .and_then(|e| e.to_str())
-    {
-        hint.with_extension(ext);
-    }
-    let response = HTTP_CLIENT
-        .get(url)
-        .send()
-        .with_context(|| format!("connecting to {url}"))?
-        .error_for_status()
-        .with_context(|| format!("stream rejected request for {url}"))?;
-    let reader = CancelableReader {
-        inner: response,
-        stop_flag,
-    };
-    let source = ReadOnlySource::new(reader);
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-    probe_source(hint, mss, false)
 }

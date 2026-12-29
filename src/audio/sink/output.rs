@@ -211,13 +211,10 @@ fn open_cpal_stream(
     Ok((stream, label))
 }
 
-pub(super) fn cpal_driver(
-    mixer: Arc<SharedMixer>,
-    wanted_device: Option<String>,
-    ready: std::sync::mpsc::Sender<Result<String>>,
-) {
+pub(super) fn cpal_driver(mixer: Arc<SharedMixer>, ready: std::sync::mpsc::Sender<Result<String>>) {
     let broken = Arc::new(AtomicBool::new(false));
-    let mut active_stream = match open_cpal_stream(&mixer, wanted_device.as_deref(), &broken) {
+    let initial_device = mixer.wanted_device();
+    let mut active_stream = match open_cpal_stream(&mixer, initial_device.as_deref(), &broken) {
         Ok((stream, label)) => {
             let _ = ready.send(Ok(label));
             Some(stream)
@@ -230,13 +227,17 @@ pub(super) fn cpal_driver(
 
     let mut retry_delay = Duration::from_millis(500);
     while !mixer.is_stopped() {
-        if broken.swap(false, Ordering::AcqRel) || active_stream.is_none() {
+        let switched = mixer.take_reopen();
+        if switched || broken.swap(false, Ordering::AcqRel) || active_stream.is_none() {
             active_stream.take();
-            std::thread::sleep(retry_delay);
-            if mixer.is_stopped() {
-                break;
+            if !switched {
+                std::thread::sleep(retry_delay);
+                if mixer.is_stopped() {
+                    break;
+                }
             }
-            match open_cpal_stream(&mixer, wanted_device.as_deref(), &broken) {
+            let target = mixer.wanted_device();
+            match open_cpal_stream(&mixer, target.as_deref(), &broken) {
                 Ok((stream, label)) => {
                     mixer.set_device_label(label.clone());
                     log::info!("reopened audio output ({label})");

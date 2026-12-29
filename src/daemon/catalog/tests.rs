@@ -473,7 +473,7 @@ async fn excluded_playlists_are_part_of_the_cache_key() {
     catalog.seed_list(Playlists, &[]);
     catalog.playlist_names().await.unwrap();
     write("(spotify:(exclude_playlists:[\"Old Mix\"]),)", 10);
-    assert!(catalog.reload_settings().await.unwrap());
+    assert!(catalog.reload_settings().await.unwrap().any());
     let after = keys();
     assert_ne!(after.0, before.0);
     assert_eq!(after.1, before.1);

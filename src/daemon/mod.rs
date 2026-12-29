@@ -243,9 +243,11 @@ async fn warm_catalog(engine: Arc<Engine>) {
 }
 
 fn trim_logs() {
-    let path = crate::paths::state().join("daemon.log");
-    if let Err(error) = crate::paths::limit_log(&path, MAX_LOG_BYTES) {
-        log::debug!("trimming daemon.log: {error}");
+    for name in ["daemon.log", "soloist.log"] {
+        let path = crate::paths::state().join(name);
+        if let Err(error) = crate::paths::limit_log(&path, MAX_LOG_BYTES) {
+            log::debug!("trimming {name}: {error}");
+        }
     }
 }
 

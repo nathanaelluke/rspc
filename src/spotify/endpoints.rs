@@ -14,3 +14,23 @@ pub(super) const SEARCH_DESKTOP_HASHES: &[&str] = &[
     "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
     "fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c",
 ];
+
+/// Effective `searchDesktop` persisted hashes: any `RSPC_SEARCH_HASH` override
+/// (single hash or comma-separated list) is tried before the built-in hashes.
+pub(super) fn search_desktop_hashes() -> Vec<String> {
+    let mut hashes = Vec::new();
+    if let Ok(raw) = std::env::var("RSPC_SEARCH_HASH") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !hashes.iter().any(|h| h == trimmed) {
+                hashes.push(trimmed.to_owned());
+            }
+        }
+    }
+    for &builtin in SEARCH_DESKTOP_HASHES {
+        if !hashes.iter().any(|h| h == builtin) {
+            hashes.push(builtin.to_owned());
+        }
+    }
+    hashes
+}

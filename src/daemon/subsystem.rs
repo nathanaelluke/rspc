@@ -10,6 +10,7 @@ pub enum Subsystem {
     Playlist,
     Player,
     Mixer,
+    Output,
     Options,
     #[strum(serialize = "rspc_gx")]
     Gx,
