@@ -28,12 +28,12 @@ fn changes_of_the_forms_can_be_undone() -> Result<()> {
     let h = Harness::demo()?;
     h.raw("rspc_gx_set released 1990-2000")?;
     h.tui(
-        "2gt | +1990-2000 | i | jazz\r | +jazz | D | -jazz | -1990-2000 | u | +jazz | +1990-2000 | \
-        u | -jazz | +1990-2000 | u | +Nothing to undo | \x12 | +jazz | \x12 | -jazz | \
-        \x12 | +Nothing to redo | u | +jazz",
+        "2gt | +1990-2000 | i | rainy\r | +rainy | D | -rainy | -1990-2000 | u | +rainy | +1990-2000 | \
+        u | -rainy | +1990-2000 | u | +Nothing to undo | \x12 | +rainy | \x12 | -rainy | \
+        \x12 | +Nothing to redo | u | +rainy",
     )?;
     let gx = h.raw("rspc_gx")?;
-    assert!(gx.contains("jazz") && gx.contains("1990-2000"), "{gx}");
+    assert!(gx.contains("rainy") && gx.contains("1990-2000"), "{gx}");
     h.tui(
         "8gt | +Any Tag | i | window\r | +Found 1 matching songs | i | \x15morning\r | \
         +Morning Light | -Second Window | u | +Second Window | \x12 | \
