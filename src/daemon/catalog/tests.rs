@@ -479,6 +479,17 @@ async fn album_songs_have_the_earliest_library_date() {
 }
 
 #[tokio::test]
+async fn an_album_is_found_in_the_cache_even_if_some_songs_are_known() {
+    let catalog = offline();
+    let songs = [song(0), song(1), song(2)];
+    let ids = ["song0", "song1", "song2"].map(str::to_owned);
+    catalog.seed(&Resource::Tracks(ids.into()), 0, &songs);
+    catalog.remember(vec![song(1)]);
+    let album = album_of(&songs.each_ref());
+    assert_eq!(catalog.songs_on(vec![album]).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn playlists_can_have_a_song_twice() {
     let catalog = demo();
     let songs = catalog.playlist_tracks("Demo Mix").await.unwrap();

@@ -62,15 +62,13 @@ impl Gx {
             Row::field("released", "Released", "<Any>"),
             Row::field("plays", "Song plays", "<Any>"),
             Row::field("listeners", "Artist listeners", "<Any>"),
-            Row::rule(),
             Row::field("heard", "Song heard", "<50%>"),
             Row::field("known", "Artist heard", "<75%>"),
+            Row::button("reset", "Reset"),
             Row::rule(),
             Row::field("songs", "Songs", &songs),
-            Row::button("add", "Add to queue"),
-            Row::rule(),
             Row::choice("endless", "Endless", "Off"),
-            Row::button("reset", "Reset"),
+            Row::button("add", "Add to queue"),
         ]);
         form.focused = 2;
         Self {
@@ -141,7 +139,9 @@ impl Gx {
     }
 
     fn reset(&mut self, ctx: &mut Ctx) {
-        let names: Vec<_> = self.form.fields().map(|(name, _)| name).collect();
+        // The number of songs says nothing about which ones.
+        let names = self.form.fields().map(|(name, _)| name);
+        let names: Vec<_> = names.filter(|name| *name != "songs").collect();
         for name in names {
             self.set(name, "", ctx);
         }
@@ -356,9 +356,13 @@ impl View for Gx {
                 } else if click == Click::Double {
                 } else if let Some(region) = self.map.label_at(at).cloned() {
                     self.toggle(&region, ctx);
-                } else if let Some(region) = self.map.region_at(at) {
-                    let view = (self.map.view() as usize).to_string();
-                    ctx.send(command("rspc_gx_play", [view.as_str(), region]));
+                } else if let Some(version) = self.map.version {
+                    let stars = self.map.stars_at(at);
+                    if !stars.is_empty() {
+                        let numbers = stars.iter().map(ToString::to_string);
+                        let numbers = std::iter::once(version.to_string()).chain(numbers);
+                        ctx.send(command("rspc_gx_play", numbers));
+                    }
                 }
             }
             Click::Scroll(down) if self.form_area.contains(at) => {

@@ -39,6 +39,11 @@ pub enum Kind {
 /// The songs that were played last. This is not a playlist that can be changed.
 const RECENT: &str = "Recently Played";
 
+/// How many requests of a tab run at the same time.
+const MAX_LOADING: usize = 4;
+/// How many folders above and below the cursor are loaded in advance.
+const AHEAD: usize = 20;
+
 /// Names of folders inside each other.
 type Path = Vec<String>;
 
@@ -50,6 +55,7 @@ struct Level {
     /// Has to be loaded again.
     stale: bool,
     sort: SongSort,
+    /// The cursor stays on its entry from when it was seen there.
     entered: bool,
 }
 
@@ -71,6 +77,9 @@ impl Level {
         self.paths = paths;
         self.stale = false;
         self.sort = SongSort::default();
+        if !self.entered {
+            self.list.select(0);
+        }
     }
 
     fn sort(&mut self, sort: SongSort) {
@@ -120,9 +129,13 @@ pub struct Browser {
     levels: HashMap<Path, Level>,
     path: Path,
     pages: HashMap<String, Pages>,
-    pending: Option<(Request, Option<Pending<Reply>>)>,
+    loading: Vec<(Request, Option<Pending<Reply>>)>,
     /// Not tried again until something changes.
     failed: Option<Request>,
+    /// The same for what nobody waited for.
+    skipped: Vec<Request>,
+    /// Another tab only loads what it shows first.
+    shown: bool,
     /// An artist or album to open.
     goto: Option<String>,
     moves: Vec<Option<Pending<()>>>,
@@ -214,8 +227,10 @@ impl Browser {
             levels: HashMap::from([(Path::new(), root)]),
             path: Path::new(),
             pages: HashMap::new(),
-            pending: None,
+            loading: Vec::new(),
             failed: None,
+            skipped: Vec::new(),
+            shown: kind == Kind::Catalog,
             goto: None,
             moves: Vec::new(),
             columns: [Rect::default(); 3],
@@ -299,31 +314,66 @@ impl Browser {
         })
     }
 
-    /// Load the next thing that is missing.
+    /// What may be shown next: the first folder of the one under the cursor, and
+    /// the neighbors of that one.
+    fn ahead(&self) -> Option<Request> {
+        let is_new =
+            |request: &Request| !self.skipped.contains(request) && !self.is_loading(request);
+        let inside = self.preview_path().and_then(|mut path| {
+            let list = &self.levels.get(&path)?.list;
+            let Entry::Folder(folder) = &list.selected()?.entry else {
+                return None;
+            };
+            path.push(folder.name.clone());
+            self.missing(&path)
+        });
+        let list = &self.levels.get(&self.path)?.list;
+        let near = (1..=AHEAD).flat_map(|distance| {
+            [
+                list.cursor.checked_add(distance),
+                list.cursor.checked_sub(distance),
+            ]
+        });
+        let near = near.flatten().filter_map(|index| {
+            let Entry::Folder(folder) = &list.items.get(index)?.entry else {
+                return None;
+            };
+            let path: Path = self.path.iter().chain([&folder.name]).cloned().collect();
+            self.missing(&path)
+        });
+        inside.into_iter().chain(near).find(is_new)
+    }
+
+    fn is_loading(&self, request: &Request) -> bool {
+        self.loading.iter().any(|(other, _)| other == request)
+    }
+
+    /// Load what is missing, and then what may be needed next.
     fn fetch(&mut self, ctx: &Ctx) {
         // Older answers would undo moves that were not sent yet.
         if !self.moves.is_empty() {
             return;
         }
-        let Some(request) = self.wanted() else { return };
-        let same = self
-            .pending
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == request);
-        if same || self.failed.as_ref() == Some(&request) {
-            return;
+        if self.loading.len() < MAX_LOADING
+            && let Some(request) = self.wanted()
+            && self.failed.as_ref() != Some(&request)
+            && !self.is_loading(&request)
+        {
+            self.load(request, ctx);
         }
-        let key = match self.kind {
-            Kind::Artists => "artists",
-            Kind::Liked => "liked",
-            Kind::Albums => "albums",
-            Kind::Playlists => "playlists",
-            Kind::People => "people",
-            Kind::Catalog => "catalog",
-        };
+        // One place stays free for what is needed at once.
+        while self.shown
+            && self.loading.len() < MAX_LOADING - 1
+            && let Some(request) = self.ahead()
+        {
+            self.load(request, ctx);
+        }
+    }
+
+    fn load(&mut self, request: Request, ctx: &Ctx) {
         let kind = self.kind;
         let job = request.clone();
-        let pending = ctx.library.request(Some(key), move |client| {
+        let pending = ctx.library.request(None, move |client| {
             Ok(match job {
                 Request::Folder(path, _) if path.is_empty() => {
                     Reply::Entries(load_root(client, kind)?)
@@ -335,7 +385,7 @@ impl Browser {
                 }
             })
         });
-        self.pending = Some((request, Some(pending)));
+        self.loading.push((request, Some(pending)));
     }
 
     fn receive(&mut self, request: Request, reply: Reply, ctx: &mut Ctx) {
@@ -353,6 +403,7 @@ impl Browser {
             _ => return,
         };
         let depth = path.len();
+        let is_open = self.path.starts_with(&path);
         let level = self.levels.entry(path).or_default();
         level.load(entries, paths);
         if let Some(name) = self.goto.take_if(|_| depth == 0) {
@@ -373,7 +424,7 @@ impl Browser {
             }
         }
         // The open folder can be gone.
-        if self.path.len() > depth && self.folder(&self.path[..=depth]).is_none() {
+        if is_open && self.path.len() > depth && self.folder(&self.path[..=depth]).is_none() {
             self.path.truncate(depth);
         }
     }
@@ -501,7 +552,6 @@ impl Browser {
     fn enter(&mut self) {
         if let Some(path) = self.preview_path() {
             self.path = path;
-            self.level().entered = true;
         }
     }
 
@@ -588,9 +638,10 @@ impl Browser {
         if !moves.is_empty() {
             // The new order is already visible. It is loaded again afterwards.
             level.stale = true;
-            self.pending = None;
+            self.loading.clear();
+            // One after the other, as all changes.
             self.moves.push(Some(
-                ctx.library
+                ctx.changes
                     .request(None, move |client| client.run_list(moves)),
             ));
         }
@@ -720,6 +771,8 @@ impl View for Browser {
             self.columns[0] = level.list.render(buf, columns[0]);
         }
         self.columns[1] = self.list().render(buf, columns[1]);
+        let level = self.level();
+        level.entered |= !level.list.items.is_empty();
         if let Some(path) = self.preview_path() {
             self.sort_level(&path, ctx);
             if let Some(level) = self.levels.get(&path) {
@@ -737,21 +790,27 @@ impl View for Browser {
             }
         }
         self.moves.retain(Option::is_some);
-        if let Some((_, pending)) = &mut self.pending
-            && let Some(reply) = Pending::take(pending)
-            && let Some((request, _)) = self.pending.take()
-        {
-            match reply {
-                Ok(reply) => self.receive(request, reply, ctx),
-                Err(error) => {
+        for (request, mut pending) in std::mem::take(&mut self.loading) {
+            match Pending::take(&mut pending) {
+                Some(Ok(reply)) => self.receive(request, reply, ctx),
+                Some(Err(error)) if self.wanted().as_ref() == Some(&request) => {
                     self.failed = Some(request);
-                    ctx.warn(format!("{error:#}"));
+                    if self.shown {
+                        ctx.warn(format!("{error:#}"));
+                    }
                 }
+                Some(Err(_)) => self.skipped.push(request),
+                None => self.loading.push((request, pending)),
             }
         }
+        self.fetch(ctx);
     }
 
-    fn changed(&mut self, change: Change<'_>, _ctx: &mut Ctx) {
+    fn changed(&mut self, change: Change<'_>, ctx: &mut Ctx) {
+        if matches!(change, Change::Shown | Change::Hidden) {
+            self.shown = change == Change::Shown;
+            self.failed = None;
+        }
         match change {
             Change::Connected | Change::Library => {}
             Change::Playlists if self.kind == Kind::Playlists => {}
@@ -769,11 +828,13 @@ impl View for Browser {
             _ => return,
         }
         self.failed = None;
-        self.pending = None;
+        self.skipped.clear();
+        self.loading.clear();
         self.pages.clear();
         for (path, level) in &mut self.levels {
             level.stale = self.kind != Kind::Catalog || !path.is_empty();
         }
+        self.fetch(ctx);
     }
 
     fn input(&mut self) -> Option<&mut TextInput> {

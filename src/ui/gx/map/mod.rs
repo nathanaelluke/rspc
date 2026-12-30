@@ -32,6 +32,9 @@ const ROTATION_SPEED: f64 = 0.03;
 const PLACEHOLDER_STARS: usize = 1400;
 /// How far from a star a click still counts, in rows.
 const CLICK_RADIUS: f64 = 3.0;
+/// How far from a click its song may be, in rows, and the most stars to choose from.
+const NEARBY: f64 = 6.0;
+const MAX_NEARBY: usize = 200;
 
 #[derive(Debug)]
 pub struct Map {
@@ -44,8 +47,6 @@ pub struct Map {
     /// The stars on the screen, in the same order.
     projected: Vec<Projection>,
     polar: Vec<(f64, f64)>,
-    /// The star of every visible cell. Later ones are on top.
-    clickable: Vec<usize>,
     transition: Option<Transition>,
     /// The rotation in radians, and when it was last advanced.
     angle: f64,
@@ -98,12 +99,6 @@ pub struct Scene<'a> {
     pub now: Instant,
 }
 
-/// Picks that are visible in this frame, with their stars.
-struct Markers {
-    playing: Option<(usize, Position)>,
-    others: Vec<(usize, Position)>,
-}
-
 impl Map {
     pub fn new(view: View) -> Self {
         Self {
@@ -114,7 +109,6 @@ impl Map {
             regions: Vec::new(),
             projected: Vec::new(),
             polar: Vec::new(),
-            clickable: Vec::new(),
             transition: None,
             angle: 0.75,
             last_frame: None,
@@ -131,7 +125,6 @@ impl Map {
         self.loading = false;
         // The stars of an older map are other songs, so nothing moves between them.
         self.transition = None;
-        self.clickable.clear();
         self.place_stars();
     }
 
@@ -196,42 +189,30 @@ impl Map {
         Some(&self.regions[*index].0)
     }
 
-    pub fn view(&self) -> View {
-        self.view
-    }
-
-    /// The region of the star at this position in the last frame, or of the nearest
-    /// one if the cell is empty. Empty if this view has no regions.
-    pub fn region_at(&self, at: Position) -> Option<&str> {
-        if !self.area.contains(at) {
-            return None;
+    /// The stars around this position in the last frame, nearest first. Empty if
+    /// nothing is there.
+    pub fn stars_at(&self, at: Position) -> Vec<usize> {
+        if self.loading || !self.area.contains(at) {
+            return Vec::new();
         }
-        let mut nearest = None;
-        let mut nearest_distance = CLICK_RADIUS;
-        for &index in self.clickable.iter().rev() {
-            let place = self.projected[index].at;
-            let region = self.data.stars[index].regions[self.view as usize];
-            if cell(place, self.area) == Some(at) {
-                nearest = Some(region);
-                break;
-            }
-            let distance = distance_in_rows(place, at, self.area);
-            if distance <= nearest_distance && (region.is_some() || self.regions.is_empty()) {
-                nearest = Some(region);
-                nearest_distance = distance;
-            }
+        let mut near: Vec<_> = (self.projected.iter().enumerate())
+            .map(|(index, star)| (distance_in_rows(star.at, at, self.area), index))
+            .filter(|(distance, _)| *distance <= NEARBY)
+            .collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        if near
+            .first()
+            .is_none_or(|(nearest, _)| *nearest > CLICK_RADIUS)
+        {
+            return Vec::new();
         }
-        let region = nearest?;
-        if self.regions.is_empty() {
-            return Some("");
-        }
-        Some(&self.regions.get(region?)?.0.name)
+        let near = near.into_iter().map(|(_, index)| index);
+        near.take(MAX_NEARBY).collect()
     }
 
     /// Draw the galaxy. Returns the time until the next frame if anything moves.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, scene: &Scene<'_>) -> Option<Duration> {
         self.labels.clear();
-        self.clickable.clear();
         if area.height < 4 || area.width < 20 {
             self.area = Rect::default();
             return None;
@@ -275,16 +256,12 @@ impl Map {
         }
         self.project_stars(scene.now, rotating);
 
-        let markers = self.markers(scene);
-        let visible = StarPainter {
+        StarPainter {
             stars: &self.stars,
             projected: &self.projected,
         }
         .paint(area, buf);
-        if !self.loading {
-            self.clickable = visible;
-        }
-        self.draw_markers(buf, &markers);
+        self.draw_picks(buf, scene);
 
         let message =
             problem.map(|text| draw_centered(area, buf, area.height - 1, text, TEXT.into()));
@@ -314,39 +291,21 @@ impl Map {
         }
     }
 
-    fn markers(&self, scene: &Scene<'_>) -> Markers {
-        let mut markers = Markers {
-            playing: None,
-            others: Vec::new(),
-        };
+    /// Mark the songs of this batch.
+    fn draw_picks(&self, buf: &mut Buffer, scene: &Scene<'_>) {
         // The indices of the picks belong to the version of the session.
         if self.version != Some(scene.session.version) || self.loading {
-            return markers;
+            return;
         }
-        for pick in scene.batch {
-            let Some(index) = pick.star else { continue };
-            let star = self.projected.get(index);
-            let Some(at) = star.and_then(|star| cell(star.at, self.area)) else {
-                continue;
-            };
-            if Some(pick.id) == scene.playing {
-                markers.playing = Some((index, at));
-            } else {
-                markers.others.push((index, at));
-            }
-        }
-        markers
-    }
-
-    fn draw_markers(&mut self, buf: &mut Buffer, markers: &Markers) {
-        for (index, at) in &markers.others {
-            self.clickable.push(*index);
-            buf.set_string(at.x, at.y, "○", DIM);
+        let place = |pick: &Pick| cell(self.projected.get(pick.star?)?.at, self.area);
+        let is_playing = |pick: &&&Pick| Some(pick.id) == scene.playing;
+        for at in scene.batch.iter().filter_map(|pick| place(pick)) {
+            buf.set_string(at.x, at.y, "◦", DIM);
         }
         // The current song is above all others.
-        if let Some((index, at)) = markers.playing {
-            self.clickable.push(index);
-            buf.set_string(at.x, at.y, "●", STRONG);
+        let playing = scene.batch.iter().find(is_playing);
+        if let Some(at) = playing.and_then(|pick| place(pick)) {
+            buf.set_string(at.x, at.y, "•", STRONG);
         }
     }
 

@@ -8,14 +8,13 @@ use super::{
     galaxy::{Galaxy, Star},
     now,
     picker::{self, Batch, BatchRequest},
-    vibe,
 };
 use crate::{
     daemon::{
         Subsystem,
         engine::{Engine, Phase, PlayTarget},
     },
-    gx::{MAX_SONGS, View},
+    gx::MAX_SONGS,
 };
 use anyhow::{Context, Result, ensure};
 use rand::seq::IteratorRandom;
@@ -24,6 +23,9 @@ use std::{
     sync::Arc,
 };
 
+/// A click on the map plays one of this many songs next to it, so that another click
+/// plays another song.
+const NEAREST_STARS: usize = 6;
 /// Played songs to keep visible in endless mode.
 const KEEP_PLAYED: usize = 50;
 pub(super) const MAX_FAILURES: u32 = 3;
@@ -118,11 +120,15 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Replace the current song with a random pick from the selected region.
-    /// Only the heard filter applies. An empty region includes the whole map.
-    pub async fn play_from(&self, view: View, region: &str) -> Result<()> {
+    /// Replace the current song with one of these stars, which are sorted by their
+    /// distance from where the user clicked. Only the heard filter applies.
+    pub async fn play_star(&self, version: u64, stars: &[usize]) -> Result<()> {
         let (galaxy, heard) = {
             let state = self.gx.state();
+            ensure!(
+                state.map.version == version,
+                "The map has just changed. Please click again."
+            );
             let heard = Gx::criteria(&state.saved.inputs).heard;
             (state.map.galaxy.clone(), heard)
         };
@@ -131,12 +137,15 @@ impl<'a> Session<'a> {
             let queue = &self.engine.player.lock().await.queue;
             queue.entry().and_then(|entry| entry.track.uri.clone())
         };
-        let star = random_star(&galaxy, view, region, |star| {
+        let usable = |star: &&Star| {
             star.track.uri.is_some()
                 && star.track.uri != current
                 && criteria::wants(heard, star.heard.is_some())
-        })
-        .with_context(|| format!("no songs are in {region}"))?;
+        };
+        let stars = stars.iter().filter_map(|index| galaxy.stars.get(*index));
+        let star = (stars.filter(usable).take(NEAREST_STARS))
+            .choose(&mut rand::rng())
+            .context("No songs here fit your choice of Song heard")?;
         let track = star.track.as_ref().clone();
         let track = self.engine.catalog.remember(vec![track]);
         let track = track.into_iter().next().context("missing song")?;
@@ -444,34 +453,4 @@ impl<'a> Session<'a> {
             }
         }
     }
-}
-
-/// A random star from the region, or from the whole map if the region is empty.
-fn random_star<'a>(
-    galaxy: &'a Galaxy,
-    view: View,
-    region: &str,
-    usable: impl Fn(&Star) -> bool,
-) -> Option<&'a Star> {
-    let (regions, region_of) = busy(|| galaxy.division(view));
-    let wanted = regions.iter().position(|other| other.name == region);
-    if wanted.is_none() && !region.is_empty() {
-        return None;
-    }
-    let candidates = || {
-        (galaxy.stars.iter().zip(region_of))
-            .filter(|(star, of)| usable(star) && (wanted.is_none() || **of == wanted))
-            .map(|(star, _)| star)
-    };
-    // Some stars are in a region only because of their position. Prefer songs
-    // that have the clicked genre.
-    let has_genre = |star: &&Star| {
-        let mut tags = star.tags.iter();
-        tags.any(|(tag, _)| vibe::contains_words(tag, region))
-    };
-    let by_genre = view == View::Genre && !region.is_empty();
-    by_genre
-        .then(|| candidates().filter(has_genre).choose(&mut rand::rng()))
-        .flatten()
-        .or_else(|| candidates().choose(&mut rand::rng()))
 }

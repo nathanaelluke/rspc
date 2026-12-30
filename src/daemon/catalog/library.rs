@@ -94,19 +94,23 @@ impl Catalog {
             let known = |uri: &String| Some((uri.clone(), known.get(uri)?.clone()));
             uris.iter().filter_map(known).collect()
         };
-        let mut requested = HashSet::new();
-        let missing: Vec<_> = uris
-            .iter()
-            .filter(|uri| !songs.contains_key(*uri) && requested.insert(*uri))
-            .filter_map(|uri| Some(uri.strip_prefix("spotify:track:")?.to_owned()))
-            .collect();
-        let found: Vec<Vec<_>> = stream::iter(missing.chunks(PAGE_SIZE).map(<[_]>::to_vec))
-            .map(|ids| async move { self.read(&Resource::Tracks(ids), 0).await })
-            .buffered(4)
-            .try_collect()
-            .await?;
-        let found = self.remember(found.concat()).into_iter();
-        songs.extend(found.filter_map(|song| Some((song.uri.clone()?, song))));
+        if uris.iter().any(|uri| !songs.contains_key(uri)) {
+            // Asking for all of them, and not only for the missing ones, finds the
+            // same reply in the cache again.
+            let mut requested = HashSet::new();
+            let ids: Vec<_> = uris
+                .iter()
+                .filter(|uri| requested.insert(*uri))
+                .filter_map(|uri| Some(uri.strip_prefix("spotify:track:")?.to_owned()))
+                .collect();
+            let found: Vec<Vec<_>> = stream::iter(ids.chunks(PAGE_SIZE).map(<[_]>::to_vec))
+                .map(|ids| async move { self.read(&Resource::Tracks(ids), 0).await })
+                .buffered(4)
+                .try_collect()
+                .await?;
+            let found = self.remember(found.concat()).into_iter();
+            songs.extend(found.filter_map(|song| Some((song.uri.clone()?, song))));
+        }
         // The dates of known songs can be from a playlist, which does not count.
         let added = self.added.lock();
         let with_date = |uri: &String| {

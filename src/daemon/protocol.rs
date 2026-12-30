@@ -8,7 +8,6 @@ use super::{
     queue::Entry,
     ytdlp,
 };
-use crate::gx::View;
 use crate::{
     fields::{Fields, on_one_line},
     model::TrackInfo,
@@ -334,10 +333,10 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
             gx::Session::new(engine).add(count).await?;
         }
         ["rspc_gx_endless", on] => gx::Session::new(engine).set_endless(*on == "1").await,
-        ["rspc_gx_play", view, region] => {
-            let view = View::ALL.get(view.parse::<usize>()?);
-            let view = *view.context("there is no such view")?;
-            gx::Session::new(engine).play_from(view, region).await?;
+        ["rspc_gx_play", version, stars @ ..] => {
+            let stars: Result<Vec<_>, _> = stars.iter().map(|star| star.parse()).collect();
+            let session = gx::Session::new(engine);
+            session.play_star(version.parse()?, &stars?).await?;
         }
         _ => bail!("rspc does not understand this command"),
     }

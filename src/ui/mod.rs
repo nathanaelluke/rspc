@@ -124,6 +124,7 @@ pub struct Ctx {
     pub sorts: sort::Sorts,
     /// For changes, which must not wait for a slow search.
     changes: Worker,
+    /// Several at a time, so that nothing waits for a playlist that takes long.
     pub library: Worker,
     /// For covers and GX.
     pub slow: Worker,
@@ -253,14 +254,14 @@ struct App {
 
 impl App {
     fn new(socket: &Path, settings: UiSettings, events: &Sender<Event>) -> Self {
-        let worker = || Worker::start(socket.to_owned(), events.clone());
+        let worker = |connections| Worker::start(socket, events.clone(), connections);
         let ctx = Ctx {
             status: Status::default(),
             queue: Vec::new(),
             sorts: sort::Sorts::load(),
-            changes: worker(),
-            library: worker(),
-            slow: worker(),
+            changes: worker(1),
+            library: worker(8),
+            slow: worker(1),
             events: events.clone(),
             waiting: Vec::new(),
             message: None,
@@ -286,7 +287,7 @@ impl App {
             tab: 0,
             modals: Vec::new(),
             keys: Keys::new(),
-            state: worker(),
+            state: worker(1),
             status: None,
             queue: None,
             next_status: Instant::now(),

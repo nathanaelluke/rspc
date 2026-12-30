@@ -201,9 +201,19 @@ async fn add_queues_the_requested_number_of_songs() {
     }
 }
 
-/// Play a song from the galaxy. Returns its ID.
-async fn click(f: &Fixture, region: &str) -> u32 {
-    f.send(&["rspc_gx_play", "0", region]).await;
+/// Play one of these stars. Returns the ID of the song.
+async fn click(f: &Fixture, stars: impl Iterator<Item = usize>) -> u32 {
+    f.until("a map", async |f: &Fixture| {
+        f.engine.gx.state().map.galaxy.is_some()
+    })
+    .await;
+    let version = f.engine.gx.map().version;
+    let stars = std::iter::once(version.to_string()).chain(stars.map(|star| star.to_string()));
+    let command: Vec<_> = std::iter::once("rspc_gx_play".to_owned())
+        .chain(stars)
+        .collect();
+    let command: Vec<_> = command.iter().map(String::as_str).collect();
+    f.send(&command).await;
     let id = f.current().await.unwrap();
     assert!(f.engine.playback().await.playing);
     assert!(f.planned().iter().any(|song| song.id == id));
@@ -282,7 +292,7 @@ async fn orders_are_partly_filled_during_a_search() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn playing_a_region_replaces_the_current_song() {
+async fn a_click_on_the_map_replaces_the_current_song() {
     let f = Fixture::new().await;
     f.send(&["rspc_gx"]).await;
     f.until("a map", async |f: &Fixture| {
@@ -297,31 +307,34 @@ async fn playing_a_region_replaces_the_current_song() {
     let mut last = 0;
     for option in ["random", "single", "consume", "repeat"].repeat(3) {
         f.send(&[option, "1"]).await;
-        last = click(&f, "jazz").await;
+        last = click(&f, 100..200).await;
         assert_eq!(f.queue().await, [own[0], (last, true), own[2]]);
         songs.insert(f.planned().pop().unwrap().uri);
         f.send(&[option, "0"]).await;
     }
-    assert!(songs.len() > 3);
+    // It is one of the nearest, but not always the same one.
+    assert!((3..=7).contains(&songs.len()), "{}", songs.len());
+    let galaxy = f.engine.gx.state().map.galaxy.clone().unwrap();
+    let near = |uri: &String| {
+        let mut near = galaxy.stars[100..107].iter();
+        near.any(|star| star.track.uri.as_ref() == Some(uri))
+    };
+    assert!(songs.iter().all(near));
     // The song before it was heard once.
     let key = history::key(&track.name, &track.artists[0]);
     assert_eq!(f.engine.gx.history.read().songs()[&key].plays, 1);
-    // Nothing happens if there is no such place.
-    for (view, region) in [("genre", "no such region"), ("no such view", "")] {
-        assert!(f.try_send(&["rspc_gx_play", view, region]).await.is_err());
+    // Nothing happens if the map is another one, or without a star.
+    let version = f.engine.gx.map().version;
+    for command in [(version + 1, "1"), (version, "999999")] {
+        let (version, star) = (command.0.to_string(), command.1);
+        assert!(f.try_send(&["rspc_gx_play", &version, star]).await.is_err());
     }
     assert_eq!(f.current().await, Some(last));
-    // Other views have other regions.
-    f.send(&["rspc_gx_play", "1", "80s"]).await;
-    last = f.current().await.unwrap();
-    let track = f.engine.playback().await.entry.unwrap().track;
-    assert!(track.release_date.unwrap().starts_with("198"));
     // Songs that were heard before can be left out, on the map as well.
     for (share, heard) in [("0", false), ("100", true)] {
         f.send(&["rspc_gx_set", "heard", share]).await;
         for _ in 0..5 {
-            f.send(&["rspc_gx_play", "0", ""]).await;
-            last = f.current().await.unwrap();
+            last = click(&f, 0..galaxy.stars.len()).await;
             let right = |song: &Planned| song.id == last && f.heard(song) == heard;
             assert!(f.planned().iter().any(right));
         }
@@ -336,24 +349,24 @@ async fn playing_a_region_replaces_the_current_song() {
 
     // A paused song is replaced as well.
     f.send(&["pause", "1"]).await;
-    let paused = click(&f, "").await;
+    let paused = click(&f, 0..10).await;
     assert_eq!(f.queue().await, [own[0], (last, true), (paused, true)]);
     // While nothing plays, no song has to go.
     f.send(&["play", "0"]).await;
     f.send(&["stop"]).await;
-    let id = click(&f, "jazz").await;
+    let id = click(&f, 100..200).await;
     let all = [own[0], (id, true), (last, true), (paused, true)];
     assert_eq!(f.queue().await, all);
     f.send(&["clear"]).await;
-    let id = click(&f, "jazz").await;
+    let id = click(&f, 100..200).await;
     assert_eq!(f.queue().await, [(id, true)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn failed_song_from_a_region_is_skipped() {
+async fn failed_song_from_the_map_is_skipped() {
     let f = Fixture::started().await;
     let next = f.queue().await[1].0;
-    let id = click(&f, "jazz").await;
+    let id = click(&f, 100..200).await;
     f.engine.gx.song_failed(Some(id));
     f.until("the next song", async |f: &Fixture| {
         f.current().await == Some(next)

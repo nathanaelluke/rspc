@@ -13,13 +13,13 @@ GX represents songs as vectors in a 132-dimensional space, both the ones from yo
 
 The galaxy is on the right if your terminal is wide enough. It turns while music plays. When it stands still you can see the names of its regions.
 
-Click a region name to add it to the active view's box (`Vibe`, `Released`, `Song plays` or `Artist listeners`), and click it again to clear it. Click a star to play a random song from that part of the galaxy. It replaces the song that is playing, the rest of your queue stays as it is.
+Click a region name to add it to the active view's box (`Vibe`, `Released`, `Song plays` or `Artist listeners`), and click it again to clear it. Click a star to play one of the songs right there. It replaces the song that is playing, the rest of your queue stays as it is.
 
 Press `m` or `d` to arrange the galaxy by something else, and `M` to go back. It can be arranged by `Genre`, `Released`, `Song plays` or `Artist listeners`. This is the `Map` row on the left.
 
 How it is arranged at first and how fast it turns can be set with `view` and `rotation_speed` in [`gx`](/rspc/configuration/#gx).
 
-The song that is playing is marked on the map. It is a solid dot with a halo, and the other songs that were added with it have dim rings.
+The song that is playing is marked on the map. It is a small solid dot, and the other songs that were added with it have dim rings.
 
 ### The space behind it
 
@@ -43,7 +43,7 @@ Fill in what you care about on the left and leave the rest empty, then select `A
 | `Artist heard` | `<75%>` | `0`, `50%`, `100`. How many of the songs are by artists you have heard before. |
 | `Songs` | `<5>` | `1` to `500`. The default can be changed with [`gx.songs`](/rspc/configuration/#gx). |
 
-`Reset` empties all of them. Your queue, the map and `Endless` stay as they are. You can also press `D` outside of a text box.
+`Reset` empties the boxes above it. `Songs`, `Endless`, the map and your queue stay as they are. You can also press `D` outside of a text box.
 
 ### Writing in `Vibe`
 

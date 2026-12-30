@@ -55,8 +55,7 @@ pub struct StarPainter<'a> {
 }
 
 impl StarPainter<'_> {
-    /// Returns the visible stars.
-    pub fn paint(&self, area: Rect, buf: &mut Buffer) -> Vec<usize> {
+    pub fn paint(&self, area: Rect, buf: &mut Buffer) {
         let size = (usize::from(area.width), usize::from(area.height));
         let matching = (self.stars.iter().zip(self.projected))
             .filter(|(star, _)| star.matches)
@@ -68,9 +67,7 @@ impl StarPainter<'_> {
                 buf[at].set_bg(*color);
             }
         }
-        let dots = self.dots(area, &background, &density);
-        dots.render(buf);
-        dots.visible_stars().collect()
+        self.dots(area, &background, &density).render(buf);
     }
 
     fn background(&self, area: Rect, density: &Density) -> Vec<Color> {
@@ -111,7 +108,7 @@ impl StarPainter<'_> {
             let Projection { at, nearness } = *projected;
             if !star.matches {
                 let color = faint_color(at, area, background);
-                dots.draw(index, at, color, nearness * DEPTH_TIEBREAKER);
+                dots.draw(at, color, nearness * DEPTH_TIEBREAKER);
                 continue;
             }
             // Stars in the distance are darker.
@@ -119,7 +116,7 @@ impl StarPainter<'_> {
             let color = star_color(star, quantize(light, STAR_SHADES), boost);
             // Known songs win over new ones in the same cell.
             let priority = if star.heard { 2.0 } else { 1.0 };
-            dots.draw(index, at, color, priority + nearness * DEPTH_TIEBREAKER);
+            dots.draw(at, color, priority + nearness * DEPTH_TIEBREAKER);
         }
         dots
     }

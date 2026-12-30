@@ -64,8 +64,6 @@ pub fn cell(point: Point, area: Rect) -> Option<Position> {
 
 #[derive(Debug, Clone, Copy)]
 struct Cell {
-    /// The star that gave the cell its color.
-    star: usize,
     bits: u8,
     priority: f64,
     color: Color,
@@ -79,7 +77,6 @@ pub struct Dots {
 impl Dots {
     pub fn new(area: Rect) -> Self {
         let empty = Cell {
-            star: 0,
             bits: 0,
             priority: f64::MIN,
             color: Color::Reset,
@@ -92,7 +89,7 @@ impl Dots {
     }
 
     /// Draw a star as a single dot.
-    pub fn draw(&mut self, star: usize, at: Point, color: Color, priority: f64) {
+    pub fn draw(&mut self, at: Point, color: Color, priority: f64) {
         let at = to_fraction(at);
         if !is_visible(at) || self.area.is_empty() {
             return;
@@ -106,18 +103,9 @@ impl Dots {
         };
         cell.bits |= BRAILLE_BITS[y % 4][x % 2];
         if priority >= cell.priority {
-            cell.star = star;
             cell.priority = priority;
             cell.color = color;
         }
-    }
-
-    /// The star that gave each visible cell its color.
-    pub fn visible_stars(&self) -> impl Iterator<Item = usize> + '_ {
-        self.cells
-            .iter()
-            .filter(|cell| cell.bits != 0)
-            .map(|cell| cell.star)
     }
 
     pub fn render(&self, buf: &mut Buffer) {

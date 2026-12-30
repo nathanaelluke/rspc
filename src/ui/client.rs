@@ -388,7 +388,7 @@ pub fn in_background<T: Send + 'static>(
 type Job = Box<dyn FnOnce(&mut Client) -> bool + Send>;
 type Jobs = VecDeque<(Option<&'static str>, Job)>;
 
-/// Runs requests in order on a connection of its own.
+/// Runs requests on connections of its own, in order if there is only one.
 #[derive(Clone)]
 pub struct Worker {
     jobs: Arc<(Mutex<Jobs>, Condvar)>,
@@ -396,35 +396,38 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(socket: PathBuf, events: Sender<Event>) -> Self {
+    pub fn start(socket: &Path, events: Sender<Event>, connections: usize) -> Self {
         let jobs = Arc::new((Mutex::new(Jobs::new()), Condvar::new()));
         let worker = Self {
             jobs: jobs.clone(),
             events,
         };
-        std::thread::spawn(move || {
-            let mut connection = None;
-            loop {
-                let queue = jobs
-                    .0
-                    .lock()
-                    .expect("no job panics while it holds the lock");
-                let mut queue = (jobs.1)
-                    .wait_while(queue, |jobs| jobs.is_empty())
-                    .expect("no job panics while it holds the lock");
-                let (_, job) = queue.pop_front().expect("waited for it");
-                drop(queue);
-                if !connection.as_mut().is_some_and(Client::is_open) {
-                    connection = Client::connect(&socket, None).ok();
+        for _ in 0..connections {
+            let (jobs, socket) = (jobs.clone(), socket.to_owned());
+            std::thread::spawn(move || {
+                let mut connection = None;
+                loop {
+                    let queue = jobs
+                        .0
+                        .lock()
+                        .expect("no job panics while it holds the lock");
+                    let mut queue = (jobs.1)
+                        .wait_while(queue, |jobs| jobs.is_empty())
+                        .expect("no job panics while it holds the lock");
+                    let (_, job) = queue.pop_front().expect("waited for it");
+                    drop(queue);
+                    if !connection.as_mut().is_some_and(Client::is_open) {
+                        connection = Client::connect(&socket, None).ok();
+                    }
+                    // Dropping a job without a connection reports its failure.
+                    if let Some(client) = &mut connection
+                        && !job(client)
+                    {
+                        connection = None;
+                    }
                 }
-                // Dropping a job without a connection reports its failure.
-                if let Some(client) = &mut connection
-                    && !job(client)
-                {
-                    connection = None;
-                }
-            }
-        });
+            });
+        }
         worker
     }
 

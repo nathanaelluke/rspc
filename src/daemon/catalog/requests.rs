@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// The time between two requests that nobody waits for.
-const BACKGROUND_INTERVAL: Duration = Duration::from_millis(500);
+const BACKGROUND_INTERVAL: Duration = Duration::from_millis(200);
 /// More items than this are a broken reply, not a library.
 const MAX_ITEMS: usize = 100_000;
 /// Age in seconds at which a reply is refreshed.
@@ -49,9 +49,9 @@ pub(super) async fn in_background<T>(work: impl Future<Output = T>) -> T {
     BACKGROUND.scope(background, work).await
 }
 /// Prepare what the user may need. The first visit refreshes it anyway.
-pub(super) async fn in_advance<T>(work: impl Future<Output = T>) -> T {
+pub(super) async fn in_advance<T>(max_age: u64, work: impl Future<Output = T>) -> T {
     let background = Background {
-        max_age: DAY,
+        max_age,
         spaced: true,
     };
     BACKGROUND.scope(background, work).await

@@ -212,7 +212,7 @@ impl Catalog {
     }
 
     /// Everyone the user follows, and the owners of the playlists they saved.
-    async fn people(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
+    pub(super) async fn people(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
         let (following, playlists) = tokio::join!(
             self.read::<Vec<Profile>>(&Resource::FollowedPeople, 0),
             self.all::<Playlist>(&Resource::Playlists)

@@ -11,16 +11,14 @@ fn capital_d_clears_gx_without_clearing_the_queue() -> Result<()> {
     h.raw("rspc_gx_set sound \"hip hop\"")?;
     h.raw("rspc_gx_set released 1990-2000")?;
     h.raw("rspc_gx_set songs 12")?;
-    h.tui("\t | +1990-2000 | D | -1990-2000 | +<5>")?;
+    h.tui("\t | +1990-2000 | D | -1990-2000")?;
     let session = h.raw("rspc_gx")?;
     let gx: Value = serde_json::from_str(session.trim().strip_prefix("gx: ").unwrap())?;
-    assert!(
-        gx["inputs"]
-            .as_object()
-            .unwrap()
-            .values()
-            .all(|input| input == "")
-    );
+    // How many songs to add is not about which ones.
+    let inputs = gx["inputs"].as_object().unwrap();
+    for (name, input) in inputs {
+        assert_eq!(input, if name == "songs" { "12" } else { "" }, "{name}");
+    }
     assert_eq!(before, h.raw("playlistinfo")?);
     Ok(())
 }
