@@ -15,30 +15,21 @@ use unicode_width::UnicodeWidthStr;
 
 use self::{
     dots::{cell, distance_in_rows, nearest_cell},
-    light::{Pulse, StarPainter},
+    light::StarPainter,
     spiral::{Camera, GalaxyPosition, Projection, Section, Star, to_polar},
 };
 use super::super::widgets::{DIM, STRONG, TEXT, draw_text, fit_width};
 use crate::gx::{self, Pick, Region, Session, View};
 
-/// Time between two frames while the galaxy rotates, and while more moves.
+/// Time between two frames while the galaxy rotates, and between two views.
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
-const FAST_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+const TRANSITION_INTERVAL: Duration = Duration::from_millis(50);
 /// Duration of the animation between two views.
 const TRANSITION: Duration = Duration::from_millis(700);
 /// Rotation in radians per second.
-const ROTATION_SPEED: f64 = 0.12;
-/// How much faster the galaxy rotates during a search.
-const SEARCH_SPEED: f64 = 2.0;
-/// Speed changes are gradual. After this many seconds, 63% of a change is done.
-const SPEED_EASING: f64 = 0.5;
-/// During a search, a ring of light starts in the center once per interval. In
-/// seconds.
-const PULSE_INTERVAL: f64 = 1.7;
-/// Placeholder stars to show while the first map is prepared, and the seconds
-/// after which 63% of the distance to their positions is left behind.
+const ROTATION_SPEED: f64 = 0.03;
+/// Faint stars to show until the first map is ready.
 const PLACEHOLDER_STARS: usize = 1400;
-const LOADING_TIME: f64 = 2.2;
 /// How far from a star a click still counts, in rows.
 const CLICK_RADIUS: f64 = 3.0;
 
@@ -56,9 +47,11 @@ pub struct Map {
     /// The star of every visible cell. Later ones are on top.
     clickable: Vec<usize>,
     transition: Option<Transition>,
-    motion: Motion,
-    /// Set while there are only placeholder stars.
-    loading_since: Option<Instant>,
+    /// The rotation in radians, and when it was last advanced.
+    angle: f64,
+    last_frame: Option<Instant>,
+    /// There are only placeholder stars.
+    loading: bool,
     /// Names on the screen, with the indices of their regions.
     labels: Vec<(Rect, usize)>,
     area: Rect,
@@ -86,54 +79,6 @@ impl Transition {
             to.nearness = between(from.nearness, to.nearness);
         }
         true
-    }
-}
-
-/// The rotation of the galaxy.
-#[derive(Debug)]
-struct Motion {
-    angle: f64,
-    /// 1 while music plays, more during a search, and 0 at rest.
-    speed: f64,
-    last_frame: Option<Instant>,
-    /// When it became faster than usual, for the pulses.
-    fast_since: Option<Instant>,
-}
-
-impl Motion {
-    fn advance(&mut self, scene: &Scene<'_>, busy: bool) {
-        // Do not jump after a pause between two frames.
-        const MAX_FRAME: f64 = 0.5;
-        let elapsed = self.last_frame.map_or(0.0, |last| {
-            let elapsed = scene.now.duration_since(last).as_secs_f64();
-            elapsed.min(MAX_FRAME)
-        });
-        self.last_frame = Some(scene.now);
-        let usual = if scene.rotating { 1.0 } else { 0.0 };
-        let target = if busy { SEARCH_SPEED } else { usual };
-        self.speed += (target - self.speed) * (1.0 - (-elapsed / SPEED_EASING).exp());
-        // Skip the slow end of the easing.
-        if !busy && self.speed < 1.2 {
-            self.speed = usual;
-        }
-        if !self.is_fast() {
-            self.fast_since = None;
-        } else if self.fast_since.is_none() {
-            self.fast_since = Some(scene.now);
-        }
-        let turned = elapsed * ROTATION_SPEED * scene.speed * self.speed;
-        self.angle = (self.angle + turned) % std::f64::consts::TAU;
-    }
-
-    /// Whether a search is running or has just ended.
-    fn is_fast(&self) -> bool {
-        self.speed > 1.0
-    }
-
-    fn pulse(&self, now: Instant) -> Option<Pulse> {
-        let elapsed = now.duration_since(self.fast_since?).as_secs_f64();
-        let strength = (self.speed - 1.0) / (SEARCH_SPEED - 1.0);
-        Some(Pulse::new((elapsed / PULSE_INTERVAL).fract(), strength))
     }
 }
 
@@ -171,13 +116,9 @@ impl Map {
             polar: Vec::new(),
             clickable: Vec::new(),
             transition: None,
-            motion: Motion {
-                angle: 0.75,
-                speed: 0.0,
-                last_frame: None,
-                fast_since: None,
-            },
-            loading_since: None,
+            angle: 0.75,
+            last_frame: None,
+            loading: false,
             labels: Vec::new(),
             area: Rect::default(),
         }
@@ -187,25 +128,16 @@ impl Map {
         self.version = Some(map.version);
         self.polar = to_polar(map.stars.iter().map(|star| (star.x, star.y)));
         self.data = map;
-        // Placeholders turn into the real stars. The stars of an older map are other
-        // songs, so there is no transition from them.
-        let was_loading = self.loading_since.take().is_some();
-        self.transition = (self.motion.last_frame)
-            .filter(|_| was_loading && !self.projected.is_empty())
-            .map(|start| {
-                let from = self.projected.iter().copied().cycle();
-                Transition {
-                    start,
-                    from: from.take(self.data.stars.len()).collect(),
-                }
-            });
+        self.loading = false;
+        // The stars of an older map are other songs, so nothing moves between them.
+        self.transition = None;
         self.clickable.clear();
         self.place_stars();
     }
 
     /// Fill the galaxy with evenly distributed stars that stand for no songs.
-    fn start_loading(&mut self, now: Instant) {
-        self.loading_since = Some(now);
+    fn start_loading(&mut self) {
+        self.loading = true;
         self.stars = (0..PLACEHOLDER_STARS)
             .map(|index| {
                 let angle = scatter(index, 0.618_034);
@@ -213,8 +145,8 @@ impl Map {
                 let height = scatter(index, 0.754_878) * 2.0 - 1.0;
                 Star {
                     position: GalaxyPosition::new((angle, distance), height, None),
-                    heard: index % 9 == 0,
-                    matches: true,
+                    heard: false,
+                    matches: false,
                 }
             })
             .collect();
@@ -308,19 +240,19 @@ impl Map {
         let session = scene.session;
         // The animation already shows that a search is running.
         let problem = session.problem.as_ref().filter(|_| !session.busy);
-        let empty = self.stars.is_empty() || self.loading_since.is_some();
+        let empty = self.stars.is_empty() || self.loading;
         let busy = session.busy || empty && session.problem.is_none();
         if empty && !busy {
             let text = problem.map_or("", String::as_str);
             draw_centered(area, buf, area.height / 2, text, DIM.into());
             self.stars.clear();
-            self.loading_since = None;
+            self.loading = false;
             return None;
         }
         if self.stars.is_empty() {
-            self.start_loading(scene.now);
+            self.start_loading();
         }
-        if self.view != scene.view && self.loading_since.is_none() {
+        if self.view != scene.view && !self.loading {
             self.view = scene.view;
             if !self.projected.is_empty() {
                 self.transition = Some(Transition {
@@ -330,29 +262,36 @@ impl Map {
             }
             self.place_stars();
         }
-        self.motion.advance(scene, busy);
-        self.project_stars(scene.now);
+        let rotating = (scene.rotating || busy) && scene.speed > 0.0;
+        // Do not jump after a pause between two frames.
+        let elapsed = self.last_frame.map_or(0.0, |last| {
+            let elapsed = scene.now.duration_since(last);
+            elapsed.min(2 * FRAME_INTERVAL).as_secs_f64()
+        });
+        self.last_frame = Some(scene.now);
+        if rotating {
+            let turned = elapsed * ROTATION_SPEED * scene.speed;
+            self.angle = (self.angle + turned) % std::f64::consts::TAU;
+        }
+        self.project_stars(scene.now, rotating);
 
         let markers = self.markers(scene);
         let visible = StarPainter {
             stars: &self.stars,
             projected: &self.projected,
-            playing: markers.playing.map(|(_, at)| at),
-            pulse: self.motion.pulse(scene.now),
-            brightness: 1.0 - self.loading_remaining(scene.now),
         }
         .paint(area, buf);
-        if self.loading_since.is_none() {
+        if !self.loading {
             self.clickable = visible;
         }
         self.draw_markers(buf, &markers);
 
         let message =
             problem.map(|text| draw_centered(area, buf, area.height - 1, text, TEXT.into()));
-        if busy || self.transition.is_some() || self.motion.is_fast() {
-            return Some(FAST_FRAME_INTERVAL);
+        if self.transition.is_some() {
+            return Some(TRANSITION_INTERVAL);
         }
-        if scene.rotating {
+        if rotating {
             return Some(FRAME_INTERVAL);
         }
         // Names are only readable while nothing moves.
@@ -361,11 +300,10 @@ impl Map {
     }
 
     /// Update the places on the screen if anything has moved.
-    fn project_stars(&mut self, now: Instant) {
-        if self.motion.speed > 0.0 || self.projected.is_empty() || self.transition.is_some() {
-            let camera = Camera::new(self.motion.angle);
-            let remaining = self.loading_remaining(now);
-            let position = |star: &Star| star.position.while_loading(remaining).project(&camera);
+    fn project_stars(&mut self, now: Instant, rotating: bool) {
+        if rotating || self.projected.is_empty() || self.transition.is_some() {
+            let camera = Camera::new(self.angle);
+            let position = |star: &Star| star.position.project(&camera);
             self.projected.clear();
             self.projected.extend(self.stars.iter().map(position));
         }
@@ -376,21 +314,13 @@ impl Map {
         }
     }
 
-    /// The part of their way that placeholder stars still have to go.
-    fn loading_remaining(&self, now: Instant) -> f64 {
-        self.loading_since.map_or(0.0, |since| {
-            let elapsed = now.duration_since(since).as_secs_f64();
-            (-elapsed / LOADING_TIME).exp()
-        })
-    }
-
     fn markers(&self, scene: &Scene<'_>) -> Markers {
         let mut markers = Markers {
             playing: None,
             others: Vec::new(),
         };
         // The indices of the picks belong to the version of the session.
-        if self.version != Some(scene.session.version) || self.loading_since.is_some() {
+        if self.version != Some(scene.session.version) || self.loading {
             return markers;
         }
         for pick in scene.batch {
@@ -429,7 +359,7 @@ impl Map {
         scene: &Scene<'_>,
         message: Option<Rect>,
     ) {
-        let camera = Camera::new(self.motion.angle);
+        let camera = Camera::new(self.angle);
         let mut taken: Vec<Rect> = message.into_iter().collect();
         for (index, (region, position)) in self.regions.iter().enumerate() {
             let width = region.name.width() as u16;

@@ -27,26 +27,52 @@ const FRESH_FOR: u64 = 300;
 pub(super) const DAY: u64 = 24 * 60 * 60;
 
 tokio::task_local! {
-    /// Set for work that nobody waits for: how old its replies may be.
-    static BACKGROUND: u64;
+    /// Set for work that lets the user's requests go first.
+    static BACKGROUND: Background;
+}
+#[derive(Clone, Copy)]
+struct Background {
+    /// How old its replies may be, in seconds.
+    max_age: u64,
+    /// Nobody waits for it, so its requests are spread out.
+    spaced: bool,
 }
 pub(super) fn is_background() -> bool {
     BACKGROUND.try_with(|_| ()).is_ok()
 }
 /// Do something that lets the user's requests go first.
-pub(crate) async fn in_background<T>(work: impl Future<Output = T>) -> T {
-    BACKGROUND.scope(FRESH_FOR, work).await
+pub(super) async fn in_background<T>(work: impl Future<Output = T>) -> T {
+    let background = Background {
+        max_age: FRESH_FOR,
+        spaced: true,
+    };
+    BACKGROUND.scope(background, work).await
 }
 /// Prepare what the user may need. The first visit refreshes it anyway.
 pub(super) async fn in_advance<T>(work: impl Future<Output = T>) -> T {
-    BACKGROUND.scope(DAY, work).await
+    let background = Background {
+        max_age: DAY,
+        spaced: true,
+    };
+    BACKGROUND.scope(background, work).await
+}
+/// Read what GX needs for its map. The user may be waiting for songs, so this does
+/// not queue up behind the covers and albums that are prepared in advance.
+pub(crate) async fn for_gx<T>(work: impl Future<Output = T>) -> T {
+    let background = Background {
+        max_age: DAY,
+        spaced: false,
+    };
+    BACKGROUND.scope(background, work).await
 }
 fn max_age(resource: &Resource) -> u64 {
     // The lists of the library show what is new, and they are only a few pages.
     if resource.is_library() {
         return FRESH_FOR;
     }
-    BACKGROUND.try_with(|age| *age).unwrap_or(FRESH_FOR)
+    BACKGROUND
+        .try_with(|background| background.max_age)
+        .unwrap_or(FRESH_FOR)
 }
 
 /// Spreads requests out and lets those go first that the user waits for.
@@ -124,13 +150,21 @@ impl Pace {
                 _foreground: Some(foreground),
             });
         }
+        let spaced = BACKGROUND.with(|background| background.spaced);
         // Whoever comes first keeps this lock until it is their turn.
-        let mut next = self.next_background.lock().await;
-        tokio::time::sleep_until((*next).into()).await;
+        let mut next = if spaced {
+            let next = self.next_background.lock().await;
+            tokio::time::sleep_until((*next).into()).await;
+            Some(next)
+        } else {
+            None
+        };
         self.wait_for_foreground().await;
         let background = self.background.acquire().await?;
         let slot = self.slots.acquire().await?;
-        *next = Instant::now() + BACKGROUND_INTERVAL;
+        if let Some(next) = &mut next {
+            **next = Instant::now() + BACKGROUND_INTERVAL;
+        }
         Ok(Permit {
             _slot: slot,
             _background: Some(background),

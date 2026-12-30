@@ -15,7 +15,7 @@ mod warm;
 pub use folder::{Contents, Folder};
 pub use gx::{GxLibrary, Played};
 pub use playlists::PlaylistEdit;
-pub(crate) use requests::in_background;
+pub(crate) use requests::for_gx;
 
 use super::filter;
 use crate::{

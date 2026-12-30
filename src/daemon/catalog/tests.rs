@@ -1,6 +1,11 @@
 //! Tests of the catalog as a whole. Its replies come from the cache, because
 //! nothing here is signed in.
-use super::{find::prefer_local, store::Key, *};
+use super::{
+    find::prefer_local,
+    requests::{for_gx, in_background},
+    store::Key,
+    *,
+};
 use crate::{
     model::ArtistRef,
     spotify::{
@@ -575,6 +580,23 @@ async fn the_user_goes_before_background_work() {
     assert!(blocked.await.is_err(), "the user waits for something");
     drop(user);
     in_background(pace.permit()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn gx_does_not_queue_up_behind_covers() {
+    let pace = Arc::new(Pace::default());
+    for _ in 0..100 {
+        let pace = Arc::clone(&pace);
+        tokio::spawn(in_background(async move {
+            pace.permit().await.unwrap();
+        }));
+    }
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for _ in 0..20 {
+        for_gx(pace.permit()).await.unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

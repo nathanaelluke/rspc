@@ -155,25 +155,6 @@ impl GalaxyPosition {
         }
     }
 
-    pub fn radius(self) -> f64 {
-        self.on_disk.0.hypot(self.on_disk.1)
-    }
-
-    /// The position during the loading animation, in which the stars spiral in
-    /// from outside. `remaining` goes from 1 to 0.
-    pub fn while_loading(self, remaining: f64) -> Self {
-        if remaining == 0.0 {
-            return self;
-        }
-        let (sin, cos) = (remaining * (2.6 - self.radius())).sin_cos();
-        let (x, y) = self.on_disk;
-        let scale = 1.0 + remaining * 1.5;
-        Self {
-            on_disk: ((x * cos - y * sin) * scale, (x * sin + y * cos) * scale),
-            height: self.height * (1.0 + remaining * 6.0),
-        }
-    }
-
     /// A position just outside the rim, in the average direction of these ones.
     pub fn outside(positions: impl Iterator<Item = Self>) -> Self {
         let (x, y) = positions.fold((0.0, 0.0), |(x, y), position| {

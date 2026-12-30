@@ -184,9 +184,8 @@ impl<'a> Mapper<'a> {
             let files = self.gx.files.as_ref();
             let bytes = files.and_then(|files| std::fs::read(&files.map).ok());
             let saved = busy(|| serde_json::from_slice::<SavedMap>(&bytes?).ok());
-            if let Some(saved) = saved
-                && now() - saved.explored <= EXPLORE_AFTER
-            {
+            // An old map is better than none while a new search runs.
+            if let Some(saved) = saved {
                 let last_search = (saved.explored, &saved.searched);
                 let due = self.needs_search(last_search, &saved.galaxy, criteria, retry);
                 self.gx.state().search.last = Some((saved.explored, saved.searched));
@@ -362,7 +361,7 @@ impl<'a> Mapper<'a> {
     ) -> Result<bool> {
         let found_before = store.found.len();
         let (playlists, lookup_error) = tokio::select! {
-            result = Box::pin(crate::daemon::catalog::in_background(
+            result = Box::pin(crate::daemon::catalog::for_gx(
                 explore::look_up(self.catalog, criteria, store, now())
             )) => result,
             () = self.search_replaced(search) => return Ok(false),

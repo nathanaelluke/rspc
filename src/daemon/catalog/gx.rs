@@ -1,5 +1,5 @@
 //! The library as GX sees it, and access to its Spotify requests.
-use super::{Catalog, TrackInfo, in_background, requests::in_advance};
+use super::{Catalog, TrackInfo, for_gx};
 use crate::{
     daemon::gx::song_key,
     spotify::{
@@ -8,6 +8,7 @@ use crate::{
     },
 };
 use anyhow::Result;
+use futures::{StreamExt, stream};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -93,12 +94,12 @@ impl Catalog {
     }
 
     /// Publish familiar songs before fetching every saved album and playlist.
-    /// Keep the remaining requests at background priority.
+    /// The user's own requests still go first.
     pub async fn gx_library(
         self: &Arc<Self>,
         initial: impl FnOnce(&GxLibrary),
     ) -> Result<GxLibrary> {
-        let (liked, local) = tokio::join!(in_background(self.liked()), self.local.all());
+        let (liked, local) = tokio::join!(for_gx(self.liked()), self.local.all());
         let mut library = GxLibrary {
             saved: self.recent(),
             ..Default::default()
@@ -114,7 +115,7 @@ impl Catalog {
         library.saved.extend(local.iter().cloned());
         library.retain_playable();
         initial(&library);
-        in_background(self.complete_library(&mut library)).await;
+        for_gx(self.complete_library(&mut library)).await;
         library.retain_playable();
         match problem {
             Some(error) if library.liked.is_empty() && library.saved.is_empty() => Err(error),
@@ -127,7 +128,7 @@ impl Catalog {
         let (albums, playlists, played) = tokio::join!(
             albums,
             self.all::<Playlist>(&Resource::Playlists),
-            in_advance(self.played())
+            self.played()
         );
         library.played = played;
         library.add_saved_albums(unwrap_or_log("saved albums", albums));
@@ -136,10 +137,14 @@ impl Catalog {
             .map(|client| Some(client.username.clone()))
             .map_err(Into::into);
         let user = unwrap_or_log("user name", user);
-        for playlist in unwrap_or_log("playlists", playlists) {
+        let mut playlists = stream::iter(unwrap_or_log("playlists", playlists))
+            .map(|playlist| async {
+                let tracks = self.songs(SongList::Playlist(playlist.id.clone())).await;
+                (playlist, unwrap_or_log("playlist", tracks))
+            })
+            .buffered(4);
+        while let Some((playlist, tracks)) = playlists.next().await {
             let own = playlist.collaborative || user.as_ref() == Some(&playlist.owner);
-            let tracks = self.songs(SongList::Playlist(playlist.id.clone())).await;
-            let tracks = unwrap_or_log("playlist", tracks);
             if tracks.is_empty() {
                 continue;
             }

@@ -118,6 +118,11 @@ pub fn songs(inputs: &Inputs, usual: usize) -> (usize, Option<String>) {
 }
 
 fn share(text: &str) -> Option<f32> {
+    match text {
+        "none" => return Some(0.0),
+        "all" => return Some(1.0),
+        _ => {}
+    }
     let percent: f32 = text.trim_end_matches('%').trim().parse().ok()?;
     (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
 }

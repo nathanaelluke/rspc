@@ -32,6 +32,8 @@ pub struct Gx {
     unconfirmed: HashMap<&'static str, String>,
     form_area: Rect,
     visible: bool,
+    /// The last pick before the user asked for more, until they are in the queue.
+    adding_after: Option<u32>,
     new_session: Option<Pending<Session>>,
     new_map: Option<Pending<gx::Map>>,
 }
@@ -79,6 +81,7 @@ impl Gx {
             unconfirmed: HashMap::new(),
             form_area: Rect::default(),
             visible: false,
+            adding_after: None,
             new_session: None,
             new_map: None,
         }
@@ -151,10 +154,14 @@ impl Gx {
         }
         match self.form.focused().id {
             "add" => {
+                self.adding_after = Some(self.last_pick());
                 ctx.send("rspc_gx_add");
                 ctx.info("Adding songs to the queue");
             }
             "endless" => {
+                if !self.session.endless {
+                    ctx.info("GX adds songs whenever the queue is about to end");
+                }
                 ctx.send(format!(
                     "rspc_gx_endless {}",
                     u8::from(!self.session.endless)
@@ -191,6 +198,26 @@ impl Gx {
         self.update_form();
     }
 
+    fn last_pick(&self) -> u32 {
+        let picks = self.session.picks.iter();
+        picks.map(|pick| pick.id).max().unwrap_or(0)
+    }
+
+    /// Say that the songs are there, because the queue is on another tab.
+    fn report_added(&mut self, ctx: &mut Ctx) {
+        let Some(before) = self.adding_after else {
+            return;
+        };
+        let picks = self.session.picks.iter();
+        match picks.filter(|pick| pick.id > before).count() {
+            0 => return,
+            1 => ctx.info("Added 1 song to the end of the queue"),
+            count => ctx.info(format!("Added {count} songs to the end of the queue")),
+        }
+        // The rest may come with the results of a search.
+        self.adding_after = self.session.busy.then(|| self.last_pick());
+    }
+
     fn receive(&mut self, mut session: Session, ctx: &mut Ctx) {
         let mut confirmed = Vec::new();
         self.unconfirmed.retain(|&name, expected| {
@@ -204,6 +231,7 @@ impl Gx {
             }
         });
         self.session = session;
+        self.report_added(ctx);
         self.update_form();
         for name in confirmed {
             if let Some(problem) = self.session.problems.get(name) {

@@ -56,6 +56,8 @@ fn ranges_and_shares_are_read() {
         assert_eq!(counts(text), expected, "{text}");
     }
     for (text, expected) in [
+        ("none", Some(0.0)),
+        ("all", Some(1.0)),
         ("70", Some(0.7)),
         ("70 %", Some(0.7)),
         ("0", Some(0.0)),
