@@ -21,9 +21,8 @@ const LIBRARY_ARTIST: &str = "rspc://library/artist/";
 const RELEASE: &str = "rspc://catalog/release/";
 const PERSON: &str = "People/profile/";
 const PUBLIC_PLAYLIST: &str = "People/playlist/";
-const TOP: [&str; 8] = [
+const TOP: [&str; 7] = [
     "Liked Songs",
-    "Recently Played",
     "Playlists",
     "Albums",
     "Artists",
@@ -36,7 +35,6 @@ const TOP: [&str; 8] = [
 pub enum Folder<'a> {
     Top,
     Liked,
-    Recent,
     Playlists,
     Albums,
     Artists,
@@ -83,7 +81,6 @@ impl<'a> Folder<'a> {
         Ok(Some(match path {
             "" | "/" => Self::Top,
             "Liked Songs" => Self::Liked,
-            "Recently Played" => Self::Recent,
             "Playlists" => Self::Playlists,
             "Albums" => Self::Albums,
             "Artists" => Self::Artists,
@@ -195,7 +192,6 @@ impl Catalog {
         };
         let songs = match folder {
             Folder::Liked => self.liked().await?,
-            Folder::Recent => self.recent(),
             Folder::Playlist(name) => self.playlist_tracks(name).await?,
             Folder::Album(name) => self.find_tag("album", name).await?,
             Folder::Artist(name) => self.find_tag("artist", name).await?,

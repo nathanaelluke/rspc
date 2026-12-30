@@ -37,9 +37,6 @@ pub enum Kind {
     Catalog,
 }
 
-/// The songs that were played last. This is not a playlist that can be changed.
-const RECENT: &str = "Recently Played";
-
 /// How many requests of a tab run at the same time.
 const MAX_LOADING: usize = 4;
 /// How many folders above and below the cursor are loaded in advance.
@@ -176,15 +173,8 @@ fn load_root(client: &mut Client, kind: Kind) -> Result<Vec<Entry>> {
             names.map(|name| library_folder("album", name)).collect()
         }
         Kind::Playlists => {
-            let names = names("listplaylists")?;
-            let recent = (!names.iter().any(|name| name == RECENT)).then(|| {
-                Entry::Folder(Folder {
-                    name: RECENT.into(),
-                    paths: vec![RECENT.into()],
-                    playlist: false,
-                })
-            });
-            let playlists = names.into_iter().map(|name| {
+            let names = names("listplaylists")?.into_iter();
+            let playlists = names.map(|name| {
                 let local = name.starts_with("Local Playlists/");
                 let path = if local {
                     name.clone()
@@ -197,7 +187,7 @@ fn load_root(client: &mut Client, kind: Kind) -> Result<Vec<Entry>> {
                     playlist: true,
                 })
             });
-            recent.into_iter().chain(playlists).collect()
+            playlists.collect()
         }
         Kind::Liked => load_folder(client, &["Liked Songs".into()])?,
         Kind::People => load_folder(client, &["People".into()])?,
@@ -913,13 +903,6 @@ impl View for Browser {
         match change {
             Change::Connected | Change::Library => {}
             Change::Playlists if self.kind == Kind::Playlists => {}
-            // Not while it is open, where songs would move away from the cursor.
-            Change::Shown if self.kind == Kind::Playlists => {
-                if let Some(recent) = self.levels.get_mut([RECENT.to_owned()].as_slice()) {
-                    recent.stale = true;
-                }
-                return;
-            }
             Change::Open(name) => {
                 self.goto = Some(name.to_owned());
                 self.path.clear();

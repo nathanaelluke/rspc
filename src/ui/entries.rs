@@ -52,17 +52,6 @@ impl Row for Placed {
     }
 }
 
-impl Placed {
-    fn line(&self) -> Line<'static> {
-        let symbol = match &self.entry {
-            Entry::Song(_) => "S ",
-            Entry::Folder(folder) if folder.playlist => "P ",
-            Entry::Folder(_) => "D ",
-        };
-        Line::from(vec![Span::from(symbol), Span::from(self.text())])
-    }
-}
-
 impl List<Placed> {
     /// The chosen entries, see [`List::chosen`].
     pub fn entries(&self, all: bool) -> Vec<Entry> {
@@ -88,7 +77,7 @@ impl List<Placed> {
         self.set_height(area.height);
         let matches = self.visible_matches();
         for ((index, (matches, number)), row) in self.visible().zip(matches).zip(area.rows()) {
-            let mut line = self.items[index].line();
+            let mut line = Line::from(self.items[index].text());
             line.extend(number.map(Span::from));
             let text = if open {
                 self.render_number(buf, row, index)
@@ -112,7 +101,7 @@ impl List<Placed> {
 /// Draw the first rows of a list without a cursor.
 pub fn preview_list(buf: &mut Buffer, area: Rect, items: &[Placed]) {
     for (item, row) in items.iter().zip(area.rows()) {
-        item.line().render(row, buf);
+        Line::from(item.text()).render(row, buf);
     }
 }
 
