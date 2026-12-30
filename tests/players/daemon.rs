@@ -558,6 +558,23 @@ fn consume_once_and_single_once_advance_at_natural_end() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn undo_leaves_songs_from_elsewhere_alone() -> Result<()> {
+    let h = Harness::demo()?;
+    h.cli(&["save", "Copy"])?;
+    h.raw("playlistadd Copy spotify:track:demo1")?;
+    h.raw("rspc_undo playlists")?;
+    h.raw("rspc_redo playlists")?;
+    // Saving does not go through the history, like a change on another device.
+    h.raw("rm Copy")?;
+    h.raw("move 0 2")?;
+    h.raw("rspc_playlist_create Copy spotify:track:demo1 spotify:track:demo2 spotify:track:demo3 spotify:track:demo3")?;
+    let before = h.raw("listplaylist Copy")?;
+    assert!(h.raw("rspc_undo playlists").is_err());
+    assert_eq!(h.raw("listplaylist Copy")?, before);
+    Ok(())
+}
+
 /// Press keys with a new queue of the songs 1, 2 and 3, and compare what is in it then.
 fn check_queue_after(cases: &[(&str, &str)]) -> Result<()> {
     let h = Harness::demo()?;
@@ -603,7 +620,6 @@ fn vim_keys_repeat_and_move() -> Result<()> {
         ("jyip | P", "123123"),
         ("ddd\x1b", "23"),
         ("dd | .", "3"),
-        ("X | u", "123"),
         ("2J", "231"),
         ("2J | u", "123"),
     ])
@@ -618,7 +634,7 @@ fn colon_commands_change_the_queue() -> Result<()> {
         (":1t.\r", "1123"),
         (":g/Window/d\r", "13"),
         (":v/Window/d\r", "2"),
-        (":sort! title\r", "213"),
+        (":sort title\r | u", "123"),
         (":norm jdd\r", "13"),
         (":delete 0\r", "23"),
     ])
@@ -676,7 +692,7 @@ fn the_cursor_moves_as_in_vim() -> Result<()> {
     h.tui(
         ":set nu ru\r | +  1 | +1/3 | 3G | +3/3 | H | +1/3 | 2j | +3/3 | \x0f | +1/3 | '' | \
         +3/3 | :mark a\r | gg | 3gt | +The Example Ensemble | 'a | +3/3 | :1\r | +1/3 | \
-        50% | +2/3 | \x07 | +row 2 of 3 --66%-- | 4gt | g\t | +Morning Light | \x1b[6;5~ | \x1b[5;5~ | 2gT | gt | gt | +Morning Light | :tabs\r | +Number | +8 | \x1b | \
+        50% | +2/3 | \x07 | +row 2 of 3 --66%-- | 4gt | g\t | +Morning Light | \x1b[6;5~ | \x1b[5;5~ | 2gT | gt | gt | +Morning Light | \
         :set nonu rnu\r | :set nu?\r | +nonumber | :b sea\r | +Any Tag | :tabfir\r | \
         :set noru\r | +3 tracks | :reg\r | +nothing to show | yy | +Copied 1 item | :reg\r | \
         +Registers | +Second Window | \x1b | :h undo\r | +Keybinds /undo | \x1b | :fly\r | \

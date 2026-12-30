@@ -62,24 +62,26 @@ impl Catalog {
             .await
     }
 
-    /// What undoes an edit that is about to be made. Nothing brings back a deleted
-    /// playlist.
+    /// What undoes an edit that is about to be made, and which songs a
+    /// removal has to find. Nothing brings back a deleted playlist.
     pub async fn inverse(
         self: &Arc<Self>,
         name: &str,
         edit: &PlaylistEdit,
-    ) -> Result<Vec<(String, PlaylistEdit)>> {
+    ) -> Result<Vec<(String, PlaylistEdit, Vec<String>)>> {
         let songs = match edit {
             PlaylistEdit::Rename(new) => {
                 let old = PlaylistEdit::Rename(name.to_owned());
-                return Ok(vec![(new.clone(), old)]);
+                return Ok(vec![(new.clone(), old, Vec::new())]);
             }
             PlaylistEdit::Delete => return Ok(Vec::new()),
             _ => self.playlist_tracks(name).await?,
         };
         let mut edits = Vec::new();
+        let mut added = Vec::new();
         match edit {
             PlaylistEdit::Add(uris) => {
+                added.clone_from(uris);
                 edits.push(PlaylistEdit::Remove(songs.len()..songs.len() + uris.len()));
             }
             PlaylistEdit::Remove(range) => {
@@ -107,7 +109,7 @@ impl Catalog {
         }
         Ok(edits
             .into_iter()
-            .map(|edit| (name.to_owned(), edit))
+            .map(|edit| (name.to_owned(), edit, added.clone()))
             .collect())
     }
 

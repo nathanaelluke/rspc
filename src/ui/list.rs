@@ -344,7 +344,7 @@ impl<T: Row> List<T> {
     /// Where a group of rows with the same album or artist ends or begins.
     fn group_edge(&self, from: usize, forward: bool, key: fn(&T) -> Option<String>) -> usize {
         let Some(item) = self.items.get(from) else {
-            return 0;
+            return from;
         };
         let wanted = key(item);
         let same = |item: &&T| key(item) == wanted;
@@ -794,6 +794,7 @@ mod tests {
             (Action::Bottom, None, Some(3..=5)),
             (Action::NextAlbum, None, Some(3..=4)),
             (Action::NextAlbum, Some(2), Some(3..=5)),
+            (Action::NextAlbum, Some(9), Some(3..=5)),
             (Action::PreviousAlbum, None, Some(2..=2)),
             (Action::PreviousAlbum, Some(2), Some(0..=2)),
             (Action::WholeAlbum, None, Some(2..=4)),

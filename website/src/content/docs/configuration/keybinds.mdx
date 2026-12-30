@@ -44,8 +44,8 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `q` / `ZZ` / `ZQ` | `Quit` | Close the interface, the music keeps playing |
-| `?` / `<F1>` | `ShowHelp` | Show the keybinds |
+| `q` / `ZZ` | `Quit` | Close the interface, the music keeps playing |
+| `?` | `ShowHelp` | Show the keybinds |
 | `:` | `CommandMode` | Enter a command, see [command mode](/rspc/reference/cli/#command-mode) |
 | `@:` / `@@` | `RepeatCommand` | Run the last command again |
 | `<Space>` | `TogglePause` | Pause or continue playback |
@@ -72,7 +72,7 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `j` / `k` / `h` / `l`, the arrow keys, `<C-n>` / `<C-p>`, `gj` / `gk` and `<BS>` | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
+| `j` / `k` / `h` / `l`, the arrow keys and `<C-n>` / `<C-p>` | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
 | `gg` / `G`, `<Home>` / `<End>` | `Top` / `Bottom` | Jump to the top or bottom, or to a row with a number |
 | `%` | `Percent` | `50%` jumps to the middle of the list |
 | `H` / `M` / `L` | `ScreenTop` / `ScreenMiddle` / `ScreenBottom` | Jump to the top, middle or bottom of the screen |
@@ -81,7 +81,7 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `<C-u>` / `<C-d>` | `UpHalf` / `DownHalf` | Jump half a screen |
 | `<C-b>` / `<C-f>`, `<PageUp>` / `<PageDown>` | `PageUp` / `PageDown` | Jump one screen |
 | `<C-e>` / `<C-y>` | `ScrollDown` / `ScrollUp` | Scroll by a row |
-| `zt` / `zz` / `zb`, `z<CR>` / `z.` / `z-` | `CursorToTop` / `CursorToMiddle` / `CursorToBottom` | Scroll until the cursor is at the top, in the middle or at the bottom |
+| `zt` / `zz` / `zb` | `CursorToTop` / `CursorToMiddle` / `CursorToBottom` | Scroll until the cursor is at the top, in the middle or at the bottom |
 | `/` | `Search` / `NextResult` / `PreviousResult` | Search the list. `n` and `N` go to the next and previous match, in other lists as well. |
 | `*` / `#` | `SearchArtist` / `SearchArtistBack` | Search for the artist under the cursor |
 | `<C-g>` | `ShowPosition` | Show where in the list you are |
@@ -110,7 +110,7 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `<C-Space>` | `InvertSelection` | Mark what is not marked, and the other way around |
 | `D` | `Delete` | Delete the item or playlist, or remove it from Liked Songs |
 | `R` | `Rename` | Rename a playlist |
-| `oi` / `ga` | `ShowInfo` | Show info about the item. For a song that includes `Song plays`, by everyone on Spotify, and `Your plays`, counted by rspc. |
+| `oi` | `ShowInfo` | Show info about the item. For a song that includes `Song plays`, by everyone on Spotify, and `Your plays`, counted by rspc. |
 | `gf` / `gd` | `OpenAlbum` / `OpenArtist` | Open the album or artist of the song |
 | `gx` | `OpenLink` | Open the song in the browser |
 | `<C-z>` | `ContextMenu` | Open the menu, which can also save albums, follow artists and create playlists |

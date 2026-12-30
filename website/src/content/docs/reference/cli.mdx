@@ -97,19 +97,19 @@ Press `:` in the interface to run a player command without leaving it:
 | `:d`, `:y`, `:pu` | Remove, copy or put songs. All three take a register, such as `:y a`. |
 | `:m 0`, `:t $` | Move or copy songs to below this row |
 | `:g/live/d`, `:v/live/d` | Remove all songs that contain a text, or all others. Without a command at the end, it marks them. |
-| `:sort title` | Sort by `artist`, `title`, `album`, `duration`, `recent` or `original`. `:sort!` reverses it. |
-| `:u`, `:red`, `:earlier 3`, `:later 3` | Undo and redo |
+| `:sort title` | Sort by `artist`, `title`, `album`, `duration`, `recent` or `original`. `:sort!` reverses the order. |
+| `:u`, `:red` | Undo and redo |
 | `:w NAME` | Save the queue as a playlist |
 | `:r NAME` | Put the songs of a playlist below the cursor |
 | `:e NAME` | Open a playlist |
-| `:mark a`, `:marks`, `:delm a`, `:ju` | Set, show or remove marks, or show where you jumped from |
-| `:reg`, `:his` | Show the registers, or the commands from before |
+| `:mark a`, `:marks`, `:delm a` | Set, show or remove marks |
+| `:reg` | Show the registers |
 | `:set`, `:noh` | Change [options](/rspc/configuration/#vim), or remove the highlights of a search |
 | `:map w TogglePause`, `:unmap w` | Change what a key does until you close rspc |
 | `:norm 3dd` | Press these keys |
-| `:tabn`, `:tabn 3`, `:tabp`, `:tabfir`, `:tabl`, `:b albums` | Go to another tab. `:tabs` lists them. |
+| `:tabn`, `:tabn 3`, `:tabp`, `:tabfir`, `:tabl`, `:b albums` | Go to another tab |
 | `:h undo` | Search the keybinds |
-| `:n`, `:prev`, `:f`, `:ve`, `:q`, `:wq NAME` | Next song, previous song, position in the list, version, quit |
+| `:q`, `:wq NAME` | Quit, or save the queue first |
 
 A range in front says which rows a command is for, as in `:2,5d`, `:%y`, `:.,$d` or `:.,+3m0`. With a selection, `:` starts with `'<,'>`.
 

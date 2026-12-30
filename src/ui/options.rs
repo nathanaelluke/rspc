@@ -70,7 +70,7 @@ pub fn list() -> Vec<[String; 2]> {
     rows
 }
 
-/// Change an option as in `:set`, such as `rnu`, `nornu`, `rnu!`, `so=5` or `so&`.
+/// Change an option as in `:set`, such as `rnu`, `nornu`, `rnu!` or `so=5`.
 /// Returns its value if that is all that was asked for.
 pub fn set(text: &str) -> Result<Option<String>, String> {
     let unknown = || format!("Unknown option: {text}");
@@ -81,43 +81,28 @@ pub fn set(text: &str) -> Result<Option<String>, String> {
         let mut switches = SWITCHES.iter();
         switches.find(|(long, short, _)| name == *long || name == *short)
     };
-    let without = |prefix| name.strip_prefix(prefix).and_then(find);
-    if text == "all&" {
-        options = VimSettings::default();
-    } else if let Some((long, _, field)) = find(name) {
+    let without_no = name.strip_prefix("no").and_then(find);
+    if let Some((long, _, field)) = find(name) {
         let value = field(&mut options);
         match rest {
             "" => *value = true,
             "!" => *value = !*value,
-            "&" => *value = *field(&mut VimSettings::default()),
             "?" => return Ok(Some(format!("{}{long}", if *value { "" } else { "no" }))),
-            // As in `clipboard=unnamedplus`.
-            _ if *long == "clipboard" && rest.starts_with(['=', '+', '^']) => {
-                *value = rest.contains("unnamed");
-            }
             _ => return Err(unknown()),
         }
-    } else if let Some((.., field)) = without("no").filter(|_| rest.is_empty()) {
+    } else if let Some((.., field)) = without_no.filter(|_| rest.is_empty()) {
         *field(&mut options) = false;
-    } else if let Some((.., field)) = without("inv").filter(|_| rest.is_empty()) {
-        let value = field(&mut options);
-        *value = !*value;
     } else {
         let mut numbers = NUMBERS.iter();
         let found = numbers.find(|(long, short)| name == *long || name == *short);
         let (long, _) = found.ok_or_else(unknown)?;
         let old = number(&options, long);
-        let parse = |text: &str| text.parse::<u64>().map_err(|_| unknown());
-        let new = match rest {
-            "" | "?" => return Ok(Some(format!("{long}={old}"))),
-            "&" => number(&VimSettings::default(), long),
-            _ => match rest.split_once('=').ok_or_else(unknown)? {
-                ("", value) => parse(value)?,
-                ("+", value) => old.saturating_add(parse(value)?),
-                ("-", value) => old.saturating_sub(parse(value)?),
-                _ => return Err(unknown()),
-            },
-        };
+        if matches!(rest, "" | "?") {
+            return Ok(Some(format!("{long}={old}")));
+        }
+        let new: u64 = (rest.strip_prefix('='))
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unknown)?;
         match *long {
             "scrolloff" => options.scroll_off = new as usize,
             _ => options.timeout = new,
@@ -134,14 +119,7 @@ mod tests {
     #[test]
     fn options_are_set_as_in_vim() {
         change(VimSettings::default());
-        for text in [
-            "nu",
-            "rnu!",
-            "nowrapscan",
-            "so=5",
-            "so+=2",
-            "clipboard=unnamedplus",
-        ] {
+        for text in ["nu", "rnu!", "nowrapscan", "so=7", "cb"] {
             assert_eq!(set(text), Ok(None), "{text}");
         }
         let options = get();
@@ -154,8 +132,5 @@ mod tests {
         for text in ["fly", "nonsense", "nu=3", "so=x", "noso", ""] {
             assert!(set(text).is_err(), "{text}");
         }
-        assert_eq!(set("invnu"), Ok(None));
-        assert_eq!(set("all&"), Ok(None));
-        assert_eq!(get(), VimSettings::default());
     }
 }

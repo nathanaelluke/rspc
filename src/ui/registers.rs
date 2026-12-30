@@ -21,7 +21,7 @@ pub struct Registers {
 
 /// Whether there is such a register.
 pub fn exists(name: char) -> bool {
-    name.is_ascii_alphanumeric() || matches!(name, '"' | '_' | '+' | '*' | '-')
+    name.is_ascii_alphanumeric() || matches!(name, '"' | '_' | '+' | '*')
 }
 
 impl Registers {
@@ -53,7 +53,7 @@ impl Registers {
 
     pub fn get(&self, name: Option<char>) -> &[Entry] {
         let name = match name.unwrap_or('"').to_ascii_lowercase() {
-            '"' | '+' | '*' | '-' => self.last,
+            '"' | '+' | '*' => self.last,
             name => Some(name),
         };
         let found = match name {

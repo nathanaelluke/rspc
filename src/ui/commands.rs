@@ -491,7 +491,6 @@ impl App {
                 let range = if self.is_selecting() { "'<,'>" } else { "" };
                 let range = match self.ctx.count {
                     Some(count @ 2..) => format!(".,.+{}", count - 1),
-                    Some(1) => ".".into(),
                     _ => range.into(),
                 };
                 self.typing.line = Some(CommandLine::new(&range));
@@ -651,9 +650,9 @@ impl App {
                     self.typing.jumped = true;
                 }
             }
-            "quit" | "quitall" | "qall" | "exit" | "xit" | "xall" => self.quit = true,
-            "wq" | "wqall" if args.is_empty() => self.quit = true,
-            "write" | "wq" | "wqall" => {
+            "quit" | "qall" | "xit" => self.quit = true,
+            "wq" if args.is_empty() => self.quit = true,
+            "write" | "wq" => {
                 if args.is_empty() {
                     return Err("Name the playlist to save the queue as, such as :w Mix".into());
                 }
@@ -713,10 +712,9 @@ impl App {
                     rows.unmark();
                 }
             }
-            "undo" | "earlier" => _ = self.perform(numbered(Action::Undo)),
-            "redo" | "later" => _ = self.perform(numbered(Action::Redo)),
-            "next" => _ = self.perform(numbered(Action::NextTrack)),
-            "previous" => _ = self.perform(numbered(Action::PreviousTrack)),
+            "undo" => _ = self.perform(numbered(Action::Undo)),
+            "redo" => _ = self.perform(numbered(Action::Redo)),
+            "sort" if bang => _ = self.perform(step(Action::ReverseSort)),
             "sort" => {
                 let by = match args.to_lowercase().as_str() {
                     "" | "artist" => SortKey::Artist,
@@ -728,9 +726,6 @@ impl App {
                     _ => return Err(format!("Songs cannot be sorted by {args}")),
                 };
                 self.perform(step(Action::Sort(by)));
-                if bang {
-                    self.perform(step(Action::ReverseSort));
-                }
             }
             "global" | "vglobal" => {
                 self.global_command(args, bang != (ex.name == "vglobal"))?;
@@ -751,7 +746,7 @@ impl App {
                 }
             }
             "set" => self.set(args)?,
-            "registers" | "display" => {
+            "registers" => {
                 let rows = self.ctx.registers.list();
                 self.show("Registers", ["Name", "Songs"], rows);
             }
@@ -777,21 +772,6 @@ impl App {
                 let rows = rows.collect();
                 self.show("Marks", ["Name", "Place"], rows);
             }
-            "jumps" => {
-                let jumps = self.typing.jumps.iter().enumerate();
-                let rows = jumps.map(|(index, place)| {
-                    let distance = self.typing.jump.abs_diff(index);
-                    [distance.to_string(), place.describe()]
-                });
-                let rows = rows.collect();
-                self.show("Jumps", ["Distance", "Place"], rows);
-            }
-            "history" => {
-                let lines = self.typing.history.iter().enumerate();
-                let rows = lines.map(|(index, line)| [(index + 1).to_string(), format!(":{line}")]);
-                let rows = rows.collect();
-                self.show("Commands", ["Number", "Command"], rows);
-            }
             "map" | "unmap" if !args.is_empty() => {
                 let (keys, action) = args.split_once(' ').unwrap_or((args, "[]"));
                 if ex.name == "map" && action == "[]" {
@@ -807,20 +787,8 @@ impl App {
                 self.ctx.open(help.about(args));
             }
             "tabnext" => self.global_with(Action::NextTab, number),
-            "bnext" => self.global_with(Action::NextTab, None),
-            "tabprevious" | "tabNext" | "bprevious" | "bNext" => {
-                self.global_with(Action::PreviousTab, number);
-            }
-            "tabs" => {
-                let mark = |index| if index == self.tab { " >" } else { "" };
-                let tabs = TABS.iter().enumerate();
-                let rows = tabs.map(|(index, name)| {
-                    [format!("{}{}", index + 1, mark(index)), (*name).to_owned()]
-                });
-                let rows = rows.collect();
-                self.show("Tabs", ["Number", "Name"], rows);
-            }
-            "tabfirst" | "tabrewind" => self.change_tab(0),
+            "tabprevious" => self.global_with(Action::PreviousTab, number),
+            "tabfirst" => self.change_tab(0),
             "tablast" => self.change_tab(TABS.len() - 1),
             "buffer" => {
                 let name = args.to_lowercase();
@@ -831,9 +799,6 @@ impl App {
                 let tab = found.filter(|_| !args.is_empty());
                 self.change_tab(tab.ok_or_else(|| format!("There is no tab {args}"))?);
             }
-            "file" => _ = self.perform(step(Action::ShowPosition)),
-            "version" => self.ctx.info(concat!("rspc ", env!("CARGO_PKG_VERSION"))),
-            "redraw" => self.clear = true,
             name => return Err(format!("Not a command: {name}")),
         }
         Ok(())
@@ -880,16 +845,12 @@ impl App {
         if found == 0 {
             return Err(format!("Nothing found: {text}"));
         }
-        let name = command.split([' ', '$', '0']).next().unwrap_or_default();
-        match name {
-            "" | "p" | "print" => {
-                self.ctx.info(format!("Marked {}", counted(found, "row")));
-                Ok(())
-            }
-            // These work with marked rows.
-            _ if !command.starts_with(['g', 'v']) => self.try_execute(&command),
-            _ => Err(format!("This cannot be done for several rows: {command}")),
+        if command.is_empty() {
+            self.ctx.info(format!("Marked {}", counted(found, "row")));
+            return Ok(());
         }
+        // Commands without a range work with marked rows.
+        self.try_execute(&command)
     }
 
     fn set(&mut self, args: &str) -> Result<(), String> {
