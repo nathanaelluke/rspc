@@ -548,18 +548,19 @@ impl Browser {
         if all {
             return self.path.last().cloned().unwrap_or_default();
         }
-        let marked = self
+        let picked = self
             .levels
             .get(&self.path)
-            .is_some_and(|level| !level.list.marked.is_empty());
+            .is_some_and(|level| !level.list.picked.is_empty());
         match self.selected() {
-            Some(Entry::Folder(folder)) if !marked => folder.name.clone(),
+            Some(Entry::Folder(folder)) if !picked => folder.name.clone(),
             _ => String::new(),
         }
     }
 
     fn enter(&mut self) {
         if let Some(path) = self.preview_path() {
+            self.list().unpick();
             self.path = path;
         }
     }
@@ -603,7 +604,6 @@ impl Browser {
         self.queued = false;
         let level = self.level();
         level.follow = Some(level.list.row_after_removal());
-        level.list.unmark();
     }
 
     /// Put songs into the open playlist, in front of this row.
@@ -618,7 +618,6 @@ impl Browser {
         }
         let row = row.min(level.list.items.len());
         level.follow = Some(row);
-        level.list.unmark();
         self.queued = false;
         let playlist = self.path[0].clone();
         ctx.change(move |client| {
@@ -699,7 +698,6 @@ impl Browser {
             });
         });
         ctx.open(confirm.size(50, 6));
-        self.list().unmark();
         true
     }
 
@@ -964,10 +962,13 @@ impl View for Browser {
         self.failed = None;
         match action {
             Action::Right => self.open(false, ctx),
-            Action::Confirm if self.list().marked.is_empty() => self.open(true, ctx),
+            Action::Confirm if self.list().picked.is_empty() => self.open(true, ctx),
             Action::Confirm => {}
             Action::Left if self.kind == Kind::Catalog && self.path.len() <= 1 => ctx.close(),
-            Action::Left => _ = self.path.pop(),
+            Action::Left => {
+                self.list().unpick();
+                self.path.pop();
+            }
             Action::MoveDown | Action::MoveUp => self.move_songs(action, ctx),
             Action::MoveTo(_) if self.in_playlist() => self.move_songs(action, ctx),
             Action::CopyTo(row) if self.in_playlist() => {
@@ -1035,9 +1036,9 @@ impl View for Browser {
                     if let Some(row) = row {
                         self.list().select(row);
                         if click == Click::Middle {
-                            let marked = std::mem::take(&mut self.list().marked);
+                            let picked = std::mem::take(&mut self.list().picked);
                             actions::enqueue(ctx, &self.chosen(false), false, None);
-                            self.list().marked = marked;
+                            self.list().picked = picked;
                         }
                     }
                 }

@@ -2,10 +2,9 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Position, Rect},
-    text::{Line, Span},
+    text::Line,
     widgets::Widget,
 };
-use unicode_width::UnicodeWidthStr;
 
 use super::{
     Change, Click, Ctx, View, actions,
@@ -17,7 +16,7 @@ use super::{
     modal::{Info, Item, Menu},
     plays::around,
     sort::{SongSort, SortKey},
-    widgets::{HIGHLIGHTED, SELECTED, clock, count, draw_column_line, shorten},
+    widgets::{HIGHLIGHTED, PICKED, SELECTED, clock, count, draw_column_line, shorten},
 };
 
 const COLUMNS: [(&str, u16); 4] = [("Artist", 24), ("Title", 36), ("Album", 32), ("Time", 8)];
@@ -89,7 +88,7 @@ impl Queue {
         songs.map(|(_, song)| Entry::Song(song.clone())).collect()
     }
 
-    /// Run a command for each group of marked songs, from last to first.
+    /// Run a command for each group of chosen songs, from last to first.
     fn change_ranges(&self, name: &str, ctx: &mut Ctx) {
         let ranges = self.list.ranges().into_iter().rev();
         ctx.send_all(ranges.map(|range| format!("{name} {}:{}", range.start(), range.end() + 1)));
@@ -104,12 +103,11 @@ impl Queue {
         }
         let number = songs.len();
         ctx.removed(songs);
-        if self.list.marked.is_empty() {
-            self.list.marked.insert(self.list.cursor);
+        if self.list.picked.is_empty() {
+            self.list.picked.insert(self.list.cursor);
         }
         self.change_ranges("delete", ctx);
         self.follow = Some(Follow::Row(self.list.row_after_removal()));
-        self.list.unmark();
         ctx.info(format!("Removed {}", count(number, "song")));
     }
 
@@ -268,14 +266,13 @@ impl View for Queue {
         let matches = self.list.visible_matches();
         for ((index, (matches, _)), row) in self.list.visible().zip(matches).zip(rows.rows()) {
             let song = &self.list.items[index];
-            let marked = self.list.marked.contains(&index);
             let cells = self.list.render_number(buf, row, index);
             for (column, area) in table_columns(cells).into_iter().enumerate() {
-                let marker = if marked && column == 0 { "M " } else { "" };
-                let width = usize::from(area.width).saturating_sub(marker.width());
-                let text = Span::from(shorten(&cell(song, column), width));
-                let line = Line::from(vec![Span::styled(marker, HIGHLIGHTED), text]);
-                draw_cell(buf, area, column, line);
+                let text = shorten(&cell(song, column), area.width.into());
+                draw_cell(buf, area, column, text.into());
+            }
+            if self.list.picked.contains(&index) {
+                buf.set_style(row, PICKED);
             }
             if index == self.list.cursor {
                 buf.set_style(row, SELECTED);
@@ -307,7 +304,6 @@ impl View for Queue {
                     self.list.select(row);
                 }
             }
-            Change::Library => self.list.unmark(),
             Change::Song => {
                 let song = ctx.song().map(|(_, song)| song.file.clone());
                 self.art.load(song, ctx);
@@ -329,7 +325,7 @@ impl View for Queue {
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
-        let marked = !self.list.marked.is_empty();
+        let picked = !self.list.picked.is_empty();
         match action {
             Action::Cut => self.cut(ctx),
             Action::QueuePlay => match self.list.selected() {
@@ -339,14 +335,11 @@ impl View for Queue {
             Action::QueueClear => self.clear(ctx),
             Action::Put | Action::PutBefore => {
                 let entries = ctx.songs_to_put();
-                let first = self.list.marked.first().copied();
+                let first = self.list.picked.first().copied();
                 let below = usize::from(action == Action::Put);
                 let row = first.unwrap_or(self.list.cursor + below);
                 let row = row.min(self.list.items.len());
-                self.put(&entries, row, marked, ctx);
-                if !entries.is_empty() {
-                    self.list.unmark();
-                }
+                self.put(&entries, row, picked, ctx);
             }
             Action::CopyTo(row) => self.put(&self.entries(false), row, false, ctx),
             Action::Undo | Action::Redo => {
@@ -371,7 +364,7 @@ impl View for Queue {
                     ctx.info("No song is currently playing");
                 }
             }
-            Action::QueueShuffle if marked => {
+            Action::QueueShuffle if picked => {
                 self.change_ranges("shuffle", ctx);
                 ctx.info("Shuffled selected songs");
             }
@@ -383,12 +376,8 @@ impl View for Queue {
             Action::ContextMenu => self.open_menu(ctx),
             _ => {
                 let name = |_| String::new();
-                let done = self.list.navigate(action, ctx.count)
+                return self.list.navigate(action, ctx.count)
                     || actions::act(ctx, action, |all| self.entries(all), name);
-                if matches!(action, Action::Add | Action::AddAll) {
-                    self.list.unmark();
-                }
-                return done;
             }
         }
         true

@@ -37,6 +37,7 @@ pub enum Action {
     Tab(usize),
     JumpBack,
     JumpForward,
+    SetMark,
     GoToMark,
     RepeatCommand,
     RepeatChange,
@@ -82,9 +83,7 @@ pub enum Action {
 
     MoveDown,
     MoveUp,
-    Select,
     SelectRange,
-    InvertSelection,
     SelectAgain,
     OtherEnd,
     WholeAlbum,
@@ -140,7 +139,7 @@ pub enum Scope {
     Everywhere,
     Queue,
     Gx,
-    /// While a range is being marked.
+    /// While a range is selected.
     Visual,
     /// After a key like `d` that waits for a motion.
     Object,
@@ -237,14 +236,19 @@ pub const SECTIONS: &[Section] = &[
             ("<C-o>", JumpBack, "Go back to where you were"),
             ("<C-i>", JumpForward, "Go forward again after <C-o>"),
             (
+                "m",
+                SetMark,
+                "Mark this row with a letter, as in ma, to come back with 'a",
+            ),
+            (
                 "'",
                 GoToMark,
-                "Go to a mark from :mark, to the last change with ., or back with '",
+                "Go to a mark such as 'a, to the last change with ., or back with '",
             ),
             (
                 "`",
                 GoToMark,
-                "Go to a mark from :mark, to the last change with ., or back with `",
+                "Go to a mark such as `a, to the last change with ., or back with `",
             ),
             ("<C-l>", Redraw, "Draw the screen again"),
             ("ZZ", Quit, "Exit rspc"),
@@ -367,30 +371,20 @@ pub const SECTIONS: &[Section] = &[
                 "Move the item up, for example a song in the queue",
             ),
             (
-                "m",
-                Select,
-                "Mark the item, for example to add several songs to a playlist",
-            ),
-            (
                 "V",
                 SelectRange,
-                "Start or finish marking a range; move the cursor to extend it",
+                "Select rows by moving the cursor, or stop selecting",
             ),
             (
                 "<C-v>",
                 SelectRange,
-                "Start or finish marking a range; move the cursor to extend it",
+                "Select rows by moving the cursor, or stop selecting",
             ),
-            ("gv", SelectAgain, "Mark the last range again"),
-            (
-                "<C-Space>",
-                InvertSelection,
-                "Mark what is not marked, and the other way around",
-            ),
+            ("gv", SelectAgain, "Select the last range again"),
             (
                 "D",
                 Delete,
-                "Delete marked items, or remove them from Spotify Liked Songs",
+                "Delete the item, or remove them from Spotify Liked Songs",
             ),
             ("R", Rename, "Rename a playlist"),
             ("oi", ShowInfo, "Show info about the item"),
@@ -440,7 +434,7 @@ pub const SECTIONS: &[Section] = &[
             (
                 "<C-s>s",
                 Save,
-                "Add the song under the cursor or marked songs to a playlist",
+                "Add the song under the cursor or the selected songs to a playlist",
             ),
         ],
     },
@@ -469,13 +463,13 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        name: "While marking a range",
+        name: "While selecting",
         scope: Scope::Visual,
         keys: &[
             ("o", OtherEnd, "Go to the other end of the range"),
-            ("x", Cut, "Remove the marked items"),
-            ("ip", WholeAlbum, "Mark the whole album"),
-            ("is", WholeArtist, "Mark all songs of the artist in a row"),
+            ("x", Cut, "Remove the selected items"),
+            ("ip", WholeAlbum, "Select the whole album"),
+            ("is", WholeArtist, "Select all songs of the artist in a row"),
         ],
     },
     Section {

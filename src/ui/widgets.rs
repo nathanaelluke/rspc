@@ -20,6 +20,8 @@ pub const WHITE: Color = Color::from_u32(0x00ff_ffff);
 
 /// The item under the cursor.
 pub const SELECTED: Style = Style::new().fg(WHITE).bg(LINE).bold();
+/// The other selected items.
+pub const PICKED: Style = Style::new().bg(Color::from_u32(0x0026_2626));
 /// Items that stand out for another reason.
 pub const HIGHLIGHTED: Style = Style::new().fg(SOFT).bold();
 pub const STRONG: Style = Style::new().fg(WHITE).bold();

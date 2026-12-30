@@ -251,10 +251,10 @@ fn changing_likes_keeps_the_search() -> Result<()> {
 }
 
 #[test]
-fn liked_song_toggle_inverts_each_marked_track() -> Result<()> {
+fn liked_song_toggle_inverts_each_selected_track() -> Result<()> {
     let h = Harness::demo()?;
     h.raw("rspc_library remove spotify:track:demo2")?;
-    h.tui("mjm | \x13l | +Liked 1 and unliked 1 in Liked Songs")?;
+    h.tui("Vj | \x13l | +Liked 1 and unliked 1 in Liked Songs")?;
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert!(!liked.contains("spotify:track:demo1"));
     assert!(liked.contains("spotify:track:demo2"));
@@ -269,9 +269,9 @@ fn like_menus_follow_the_library() -> Result<()> {
     assert!(!liked_menu.contains("Add to Liked Songs"));
     h.raw("rspc_library remove spotify:track:demo1")?;
     let mixed_menu = h.tui(
-        "\x1a | +Add to Liked Songs | -Remove from Liked Songs | \x1b | mjmj | \x1a | \
+        "\x1a | +Add to Liked Songs | -Remove from Liked Songs | \x1b | Vj | \x1a | \
         +Add to Liked Songs | +Remove from Liked Songs | / | Add to Liked Songs | \r | \r | \
-        -Add to Liked Songs | +Added 1 song to Liked Songs | ggmjmj | \x1a | \
+        -Add to Liked Songs | +Added 1 song to Liked Songs | ggVj | \x1a | \
         +Remove from Liked Songs | -Add to Liked Songs | / | Remove from Liked Songs | \r | \
         \r | +Remove 2 songs from Spotify Liked Songs? | \r | \
         -Remove 2 songs from Spotify Liked Songs? | +Removed 2 songs from Liked Songs",
@@ -325,34 +325,33 @@ fn album_and_artist_menus_follow_saved_state() -> Result<()> {
 }
 
 #[test]
-fn marking_with_m_keeps_the_cursor_on_the_marked_song() -> Result<()> {
+fn selections_end_once_they_are_used() -> Result<()> {
     let h = Harness::demo()?;
     for tab in [1, 4] {
-        let output = h.tui(&format!(
-            "{tab}gt | +Morning Light | mm | oi | +Song info | +spotify:track:demo1 | \x1b | \
-        -Song info | mjm | \x1a | +Remove from Liked Songs | / | Remove from Liked Songs | \
-        \r\r | +Remove 2 songs from Spotify Liked Songs? | \x1b"
+        h.tui(&format!(
+            "{tab}gt | +Morning Light | V | +Visual | j | \x1a | +Remove from Liked Songs | / | \
+        Remove from Liked Songs | \r\r | +Remove 2 songs from Spotify Liked Songs? | \x1b | \
+        +Normal | gg | Vjy | +Copied 2 items | +Normal | V | +Visual | \x1b | +Normal"
         ))?;
-        assert!(output.contains("M "));
     }
     assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     Ok(())
 }
 
 #[test]
-fn removing_likes_supports_marks_and_menus() -> Result<()> {
+fn removing_likes_supports_selections_and_menus() -> Result<()> {
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     let queue = h.raw("playlistinfo")?;
     let playlist = h.raw("listplaylistinfo \"Demo Mix\"")?;
     h.tui(
-        "4gt | +File: spotify:track:demo1 | sr | gg | mjmj | D | \
+        "4gt | +File: spotify:track:demo1 | sr | gg | Vj | D | \
         +Remove 2 songs from Spotify Liked Songs? | \x1b | \
         -Remove 2 songs from Spotify Liked Songs?",
     )?;
     assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     h.tui(
-        "4gt | +File: spotify:track:demo3 | mjmj | D | \
+        "4gt | +File: spotify:track:demo3 | Vj | D | \
         +Remove 2 songs from Spotify Liked Songs? | \r | \
         -Remove 2 songs from Spotify Liked Songs? | +File: spotify:track:demo1",
     )?;
@@ -610,6 +609,8 @@ fn vim_keys_remove_and_put_songs() -> Result<()> {
         ("\"ayyjdd\"ap", "131"),
         ("\"ayyjdd\"ap | .", "1311"),
         ("yyjVp", "113"),
+        ("Vjydd", "23"),
+        ("\"ayyG\"Ayygg\"ap", "11323"),
     ])
 }
 
@@ -621,6 +622,9 @@ fn vim_keys_repeat_and_move() -> Result<()> {
         ("ddd\x1b", "23"),
         ("dd | .", "3"),
         ("2J", "231"),
+        ("VjJ | K", "123"),
+        ("VjJd", "3"),
+        ("majd'a", "3"),
         ("2J | u", "123"),
     ])
 }
@@ -691,7 +695,7 @@ fn the_cursor_moves_as_in_vim() -> Result<()> {
     let h = Harness::demo()?;
     h.tui(
         ":set nu ru\r | +  1 | +1/3 | 3G | +3/3 | H | +1/3 | 2j | +3/3 | \x0f | +1/3 | '' | \
-        +3/3 | :mark a\r | gg | 3gt | +The Example Ensemble | 'a | +3/3 | :1\r | +1/3 | \
+        +3/3 | ma | gg | 3gt | +The Example Ensemble | 'a | +3/3 | :1\r | +1/3 | \
         50% | +2/3 | \x07 | +row 2 of 3 --66%-- | 4gt | g\t | +Morning Light | \x1b[6;5~ | \x1b[5;5~ | 2gT | gt | gt | +Morning Light | \
         :set nonu rnu\r | :set nu?\r | +nonumber | :b sea\r | +Any Tag | :tabfir\r | \
         :set noru\r | +3 tracks | :reg\r | +nothing to show | yy | +Copied 1 item | :reg\r | \

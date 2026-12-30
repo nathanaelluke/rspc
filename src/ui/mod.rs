@@ -387,6 +387,9 @@ impl App {
 
     fn change_tab(&mut self, tab: usize) {
         if tab != self.tab {
+            if let Some(rows) = self.tabs[self.tab].rows() {
+                rows.unpick();
+            }
             self.tabs[self.tab].changed(Change::Hidden, &mut self.ctx);
             self.typing.last_tab = std::mem::replace(&mut self.tab, tab);
             self.tabs[self.tab].changed(Change::Shown, &mut self.ctx);
@@ -426,6 +429,12 @@ impl App {
         // Popups that were opened or closed meanwhile.
         if std::mem::take(&mut self.ctx.closed) {
             self.modals.pop();
+            // A menu was about the selection.
+            if self.modals.is_empty()
+                && let Some(rows) = self.tabs[self.tab].rows()
+            {
+                rows.unpick();
+            }
         }
         self.modals.append(&mut self.ctx.opened);
         if let Some((tab, name)) = self.ctx.goto.take() {

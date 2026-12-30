@@ -10,7 +10,7 @@ use super::{
     client::{Entry, Song},
     list::{List, Row},
     plays::{PlayCounts, around},
-    widgets::{HIGHLIGHTED, SELECTED, STRONG, WHITE},
+    widgets::{HIGHLIGHTED, PICKED, SELECTED, STRONG, WHITE},
 };
 
 #[derive(Clone)]
@@ -89,9 +89,6 @@ impl List<Placed> {
         let matches = self.visible_matches();
         for ((index, (matches, number)), row) in self.visible().zip(matches).zip(area.rows()) {
             let mut line = self.items[index].line();
-            if self.marked.contains(&index) {
-                line.spans.insert(0, Span::styled("M ", HIGHLIGHTED));
-            }
             line.extend(number.map(Span::from));
             let text = if open {
                 self.render_number(buf, row, index)
@@ -99,6 +96,9 @@ impl List<Placed> {
                 row
             };
             line.render(text, buf);
+            if self.picked.contains(&index) {
+                buf.set_style(row, PICKED);
+            }
             if index == self.cursor {
                 buf.set_style(row, SELECTED);
             } else if matches {

@@ -14,7 +14,6 @@ use super::{
     options,
     registers::exists,
     sort::SortKey,
-    widgets::count as counted,
 };
 
 const MAX_JUMPS: usize = 100;
@@ -109,6 +108,16 @@ fn takes_rows(action: Action) -> bool {
     matches!(action, Cut | Copy | Add | ToggleLiked | Save | ShowInfo)
 }
 
+/// Actions that use the selection and end it.
+fn ends_selection(action: Action) -> bool {
+    use Action::*;
+    takes_rows(action)
+        || matches!(
+            action,
+            Put | PutBefore | Delete | AddAll | SaveAll | QueueShuffle | QueuePlay | CommandMode
+        )
+}
+
 impl App {
     fn rows(&mut self) -> Option<&mut dyn Rows> {
         self.tabs[self.tab].rows()
@@ -151,6 +160,7 @@ impl App {
             text.push(match step.action {
                 Action::CutMotion => 'd',
                 Action::CopyMotion => 'y',
+                Action::SetMark => 'm',
                 Action::GoToMark => '\'',
                 Action::Register => '"',
                 _ => '@',
@@ -234,21 +244,25 @@ impl App {
         if !self.modals.is_empty() {
             self.ctx.count = count;
             let (view, ctx) = self.top();
-            return view.action(action, ctx);
+            let handled = view.action(action, ctx);
+            if let Some(rows) = view.rows().filter(|_| ends_selection(action)) {
+                rows.unpick();
+            }
+            return handled;
         }
         match action {
             Action::CutMotion | Action::CopyMotion => {
                 let Some(rows) = self.rows() else {
                     return false;
                 };
-                if rows.marked() == 0 {
+                if rows.picked() == 0 {
                     self.typing.operator = (rows.count() > 0).then_some(step);
                     return true;
                 }
                 let action = immediate(action);
                 return self.perform(Step { action, ..step });
             }
-            Action::Register | Action::GoToMark | Action::RepeatCommand => {
+            Action::Register | Action::SetMark | Action::GoToMark | Action::RepeatCommand => {
                 self.typing.letter = Some(step);
                 return true;
             }
@@ -266,19 +280,17 @@ impl App {
         }
         let mut done = step;
         let times = count.unwrap_or(1).max(1);
-        let mut unmark = matches!(action, Action::Cut | Action::Copy);
         if let Some(rows) = self.rows().filter(|_| takes_rows(action)) {
-            if rows.marked() == 0 && times > 1 {
-                rows.mark(rows.cursor()..=rows.cursor() + times - 1);
-                unmark = true;
+            if rows.picked() == 0 && times > 1 {
+                rows.pick(rows.cursor()..=rows.cursor() + times - 1);
             } else if rows.is_selecting()
                 && let Some(range) = rows.selection()
-                && unmark
+                && matches!(action, Action::Cut | Action::Copy)
             {
-                rows.mark(range.clone());
+                rows.pick(range.clone());
                 rows.select(*range.start());
             }
-            done.count = Some(rows.marked()).filter(|count| *count > 1);
+            done.count = Some(rows.picked()).filter(|count| *count > 1);
         }
         let place = is_change(action).then(|| self.here());
         self.ctx.count = count;
@@ -291,8 +303,8 @@ impl App {
                 self.typing.last_change = Some(done);
                 self.typing.marks.insert('.', place);
             }
-            if let Some(rows) = self.rows().filter(|_| unmark) {
-                rows.unmark();
+            if let Some(rows) = self.rows().filter(|_| ends_selection(action)) {
+                rows.unpick();
             }
         }
         handled
@@ -350,7 +362,7 @@ impl App {
 
     fn cover(&mut self, operator: Step, range: RangeInclusive<usize>) {
         if let Some(rows) = self.rows() {
-            rows.mark(range.clone());
+            rows.pick(range.clone());
             rows.select(*range.start());
             self.perform(Step {
                 action: immediate(operator.action),
@@ -365,6 +377,11 @@ impl App {
         match step.action {
             Action::Register if exists(letter) => self.typing.register = Some(letter),
             Action::Register => {}
+            Action::SetMark => {
+                if let Err(problem) = self.set_mark(letter) {
+                    self.ctx.warn(problem);
+                }
+            }
             Action::RepeatCommand => {
                 if let Some(line) = self.typing.history.last().cloned()
                     && matches!(letter, ':' | '@')
@@ -394,6 +411,15 @@ impl App {
                 self.cover(operator, from..=to);
             }
         }
+    }
+
+    fn set_mark(&mut self, name: char) -> Result<(), String> {
+        if !name.is_ascii_alphabetic() {
+            return Err("Marks have letters as names".into());
+        }
+        let here = self.here();
+        self.typing.marks.insert(name, here);
+        Ok(())
     }
 
     /// The place with this mark. Some of them are set by themselves.
@@ -593,6 +619,12 @@ impl App {
         if let Err(problem) = self.try_execute(line) {
             self.ctx.warn(problem);
         }
+        // What a command was about is not a selection.
+        if !self.is_selecting()
+            && let Some(rows) = self.rows()
+        {
+            rows.unpick();
+        }
     }
 
     fn try_execute(&mut self, line: &str) -> Result<(), String> {
@@ -645,7 +677,6 @@ impl App {
             "" => {
                 let row = range.map_or(0, |range| range.end().saturating_sub(1));
                 if let Some(rows) = self.rows() {
-                    rows.unmark();
                     rows.select(row);
                     self.typing.jumped = true;
                 }
@@ -680,7 +711,7 @@ impl App {
             }
             "delete" | "yank" => {
                 let register = args.chars().next().filter(|name| exists(*name));
-                self.mark(range);
+                self.pick(range);
                 let action = if ex.name == "delete" {
                     Action::Cut
                 } else {
@@ -701,16 +732,13 @@ impl App {
                 });
             }
             "move" | "t" | "copy" => {
-                self.mark(range);
+                self.pick(range);
                 let row = target.unwrap_or(0);
                 self.perform(step(if ex.name == "move" {
                     Action::MoveTo(row)
                 } else {
                     Action::CopyTo(row)
                 }));
-                if let Some(rows) = self.rows() {
-                    rows.unmark();
-                }
             }
             "undo" => _ = self.perform(numbered(Action::Undo)),
             "redo" => _ = self.perform(numbered(Action::Redo)),
@@ -755,12 +783,8 @@ impl App {
                 let (Some(name), None) = (letters.next(), letters.next()) else {
                     return Err("Name the mark with one letter, such as :mark a".into());
                 };
-                if !name.is_ascii_alphabetic() {
-                    return Err("Marks have letters as names".into());
-                }
                 self.select_end(range);
-                let here = self.here();
-                self.typing.marks.insert(name, here);
+                self.set_mark(name)?;
             }
             "delmarks" => {
                 let marks = &mut self.typing.marks;
@@ -809,19 +833,19 @@ impl App {
         self.global(action, count.unwrap_or(1));
     }
 
-    /// Mark the rows of a command, which are counted from 1.
-    fn mark(&mut self, range: Option<RangeInclusive<usize>>) {
+    /// Choose the rows of a command, which are counted from 1.
+    fn pick(&mut self, range: Option<RangeInclusive<usize>>) {
         if let (Some(range), Some(rows)) = (range, self.rows()) {
             let first = range.start().saturating_sub(1);
             let last = range.end().saturating_sub(1);
-            rows.mark(first..=last);
+            rows.pick(first..=last);
             rows.select(first);
         }
     }
 
     fn select_end(&mut self, range: Option<RangeInclusive<usize>>) {
         if let (Some(range), Some(rows)) = (range, self.rows()) {
-            rows.unmark();
+            rows.unpick();
             rows.select(range.end().saturating_sub(1));
         }
     }
@@ -840,16 +864,15 @@ impl App {
             text.to_owned()
         };
         let command = command.trim().to_owned();
+        if command.is_empty() {
+            return Err("Say what to do with the rows, as in :g/text/d".into());
+        }
         let rows = self.rows().ok_or("There is no list here")?;
-        let found = rows.mark_matching(&text, others);
+        let found = rows.pick_matching(&text, others);
         if found == 0 {
             return Err(format!("Nothing found: {text}"));
         }
-        if command.is_empty() {
-            self.ctx.info(format!("Marked {}", counted(found, "row")));
-            return Ok(());
-        }
-        // Commands without a range work with marked rows.
+        // Commands without a range work with these rows.
         self.try_execute(&command)
     }
 
@@ -885,7 +908,7 @@ impl Place {
     }
 }
 
-/// What an action does with marked rows, for which it does not wait for a motion.
+/// What an action does with chosen rows, for which it does not wait for a motion.
 fn immediate(action: Action) -> Action {
     if action == Action::CopyMotion {
         Action::Copy

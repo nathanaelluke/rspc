@@ -253,7 +253,7 @@ impl View for Menu {
             Action::Up if self.items.cursor == 0 => self.items.select(last),
             Action::Confirm => self.run(ctx),
             Action::Close => ctx.close(),
-            Action::Select | Action::SelectRange | Action::InvertSelection => {}
+            Action::SelectRange => {}
             _ => return self.items.navigate(action, ctx.count),
         }
         true
@@ -794,7 +794,7 @@ impl View for Info {
         match action {
             Action::Close => ctx.close(),
             Action::Confirm | Action::Right => self.follow(ctx),
-            Action::Search | Action::Select | Action::SelectRange | Action::InvertSelection => {}
+            Action::Search | Action::SelectRange => {}
             _ => return self.table.rows.navigate(action, ctx.count),
         }
         true
@@ -875,7 +875,7 @@ impl View for Help {
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
         match action {
             Action::Close => ctx.close(),
-            Action::Select | Action::SelectRange | Action::InvertSelection => {}
+            Action::SelectRange => {}
             _ => return self.0.rows.navigate(action, ctx.count),
         }
         true

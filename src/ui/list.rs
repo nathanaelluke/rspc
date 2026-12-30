@@ -1,4 +1,4 @@
-//! A list with a cursor, marks and a filter.
+//! A list with a cursor, a selection and a filter.
 use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line, widgets::Widget};
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
@@ -31,14 +31,15 @@ pub trait Rows {
     /// The rows between the cursor and where this motion goes. In front of the target
     /// of some motions, the range ends already.
     fn span(&mut self, action: Action, count: Option<usize>) -> Option<RangeInclusive<usize>>;
-    fn mark(&mut self, range: RangeInclusive<usize>);
-    fn unmark(&mut self);
-    fn marked(&self) -> usize;
+    /// Choose rows for one command.
+    fn pick(&mut self, range: RangeInclusive<usize>);
+    fn unpick(&mut self);
+    fn picked(&self) -> usize;
     fn is_selecting(&self) -> bool;
-    /// The range that is being marked, or else the last one.
+    /// The selected range, or else the last one.
     fn selection(&self) -> Option<RangeInclusive<usize>>;
-    /// Mark all rows that contain a text, or all others. Returns how many there are.
-    fn mark_matching(&mut self, text: &str, others: bool) -> usize;
+    /// Choose all rows that contain a text, or all others. Returns how many there are.
+    fn pick_matching(&mut self, text: &str, others: bool) -> usize;
     /// Search for a text from outside of the list.
     fn search(&mut self, text: &str, forward: bool);
     fn forget_search(&mut self);
@@ -50,10 +51,11 @@ pub struct List<T> {
     pub cursor: usize,
     pub offset: usize,
     height: usize,
-    pub marked: BTreeSet<usize>,
-    /// Where a range began that still follows the cursor.
+    /// The rows that the next command is about, if not only the one under the cursor.
+    pub picked: BTreeSet<usize>,
+    /// Where the selection began. It follows the cursor.
     anchor: Option<usize>,
-    /// The ends of the last range. The cursor was on the second one.
+    /// The ends of the last selection. The cursor was on the second one.
     last_range: Option<(usize, usize)>,
     /// Where the cursor was before a search.
     origin: usize,
@@ -73,7 +75,7 @@ impl<T> List<T> {
             cursor: 0,
             offset: 0,
             height: 0,
-            marked: BTreeSet::new(),
+            picked: BTreeSet::new(),
             anchor: None,
             last_range: None,
             origin: 0,
@@ -123,7 +125,7 @@ impl<T> List<T> {
         if let Some(anchor) = self.anchor
             && !self.items.is_empty()
         {
-            self.marked = (anchor.min(self.cursor)..=anchor.max(self.cursor)).collect();
+            self.picked = (anchor.min(self.cursor)..=anchor.max(self.cursor)).collect();
         }
     }
 
@@ -158,18 +160,11 @@ impl<T> List<T> {
         self.offset..(self.offset + self.height).min(self.items.len())
     }
 
-    /// Stop extending a range. Returns whether there was one.
-    pub fn finish_range(&mut self) -> bool {
-        let anchor = self.anchor.take();
-        self.last_range = anchor
-            .map(|anchor| (anchor, self.cursor))
-            .or(self.last_range);
-        anchor.is_some()
-    }
-
-    pub fn unmark(&mut self) {
-        self.finish_range();
-        self.marked.clear();
+    pub fn unpick(&mut self) {
+        if let Some(anchor) = self.anchor.take() {
+            self.last_range = Some((anchor, self.cursor));
+        }
+        self.picked.clear();
     }
 
     /// How wide the numbers of the rows are, with the space after them.
@@ -203,14 +198,14 @@ impl<T> List<T> {
         }
     }
 
-    /// Everything, or what is marked, or else what is under the cursor.
+    /// Everything, or what is picked, or else what is under the cursor.
     pub fn chosen(&self, all: bool) -> Vec<(usize, &T)> {
         let indices: Vec<_> = if all {
             (0..self.items.len()).collect()
-        } else if self.marked.is_empty() {
+        } else if self.picked.is_empty() {
             vec![self.cursor]
         } else {
-            self.marked.iter().copied().collect()
+            self.picked.iter().copied().collect()
         };
         let items = indices.into_iter();
         items
@@ -218,10 +213,10 @@ impl<T> List<T> {
             .collect()
     }
 
-    /// Marked items that follow each other.
+    /// Picked items that follow each other.
     pub fn ranges(&self) -> Vec<RangeInclusive<usize>> {
         let mut ranges: Vec<RangeInclusive<usize>> = Vec::new();
-        for &index in &self.marked {
+        for &index in &self.picked {
             match ranges.last_mut() {
                 Some(range) if range.end() + 1 == index => *range = *range.start()..=index,
                 _ => ranges.push(index..=index),
@@ -230,13 +225,11 @@ impl<T> List<T> {
         ranges
     }
 
-    /// Move the marked items, or the one under the cursor, by one. Returns what
+    /// Move the picked items, or the one under the cursor, by one. Returns what
     /// moved and to which position, in the order in which to do it.
     pub fn move_chosen(&mut self, down: bool) -> Vec<(RangeInclusive<usize>, usize)> {
-        self.finish_range();
-        let single = self.marked.is_empty();
         let mut ranges = self.ranges();
-        if single {
+        if ranges.is_empty() {
             ranges.push(self.cursor..=self.cursor);
         }
         let last = ranges
@@ -245,7 +238,13 @@ impl<T> List<T> {
         if if down { last } else { *ranges[0].start() == 0 } {
             return Vec::new();
         }
-        let shift = |index: usize| if down { index + 1 } else { index - 1 };
+        let shift = |index: usize| {
+            if down {
+                index + 1
+            } else {
+                index.saturating_sub(1)
+            }
+        };
         for range in &ranges {
             let (first, last) = (*range.start(), *range.end());
             if down {
@@ -257,18 +256,9 @@ impl<T> List<T> {
         if down {
             ranges.reverse();
         }
-        self.marked = self.marked.iter().copied().map(shift).collect();
-        let cursor = if single {
-            shift(self.cursor)
-        } else {
-            let edge = if down {
-                self.marked.last()
-            } else {
-                self.marked.first()
-            };
-            edge.copied().unwrap_or(self.cursor)
-        };
-        self.select(cursor);
+        self.picked = self.picked.iter().copied().map(shift).collect();
+        self.anchor = self.anchor.map(shift);
+        self.select(shift(self.cursor));
         let moves = ranges.into_iter().map(|range| {
             let to = shift(*range.start());
             (range, to)
@@ -276,7 +266,7 @@ impl<T> List<T> {
         moves.collect()
     }
 
-    /// How to move the marked items, or the one under the cursor, in front of what is
+    /// How to move the picked items, or the one under the cursor, in front of what is
     /// at this place now. It has the same form as in [`List::move_chosen`], and the
     /// items are moved here as well.
     pub fn move_to(&mut self, to: usize) -> Vec<(RangeInclusive<usize>, usize)> {
@@ -305,17 +295,17 @@ impl<T> List<T> {
             let moved: Vec<_> = self.items.drain(range.clone()).collect();
             self.items.splice(to..to, moved);
         }
-        self.unmark();
+        self.unpick();
         self.select(first);
         moves
     }
 
-    /// The row of the cursor once all marked items are gone.
+    /// The row of the cursor once all picked items are gone.
     pub fn row_after_removal(&self) -> usize {
-        self.cursor - self.marked.range(..self.cursor).count()
+        self.cursor - self.picked.range(..self.cursor).count()
     }
 
-    /// Exchange the items, and keep the cursor and marks on the same ones.
+    /// Exchange the items, and keep the cursor and the selection on the same ones.
     pub fn replace(&mut self, items: Vec<T>, same: impl Fn(&T, &T) -> bool) {
         let find = |index: usize| {
             let old = self.items.get(index)?;
@@ -328,15 +318,13 @@ impl<T> List<T> {
             found.nth(before).map(|(index, _)| index)
         };
         let cursor = find(self.cursor).unwrap_or(self.cursor);
-        self.marked = self
-            .marked
-            .iter()
-            .filter_map(|index| find(*index))
-            .collect();
-        self.finish_range();
+        let anchor = self.anchor.and_then(find);
+        if anchor.is_none() {
+            self.unpick();
+        }
+        self.anchor = anchor;
         self.items = items;
-        self.cursor = cursor;
-        self.show_cursor();
+        self.select(cursor);
     }
 }
 
@@ -433,7 +421,7 @@ impl<T: Row> List<T> {
         (first < end).then(|| first..=end - 1)
     }
 
-    /// Mark a range that follows the cursor to its end.
+    /// Select a range that follows the cursor to its end.
     fn select_range(&mut self, from: usize, to: usize) {
         if !self.items.is_empty() {
             self.anchor = Some(from.min(self.items.len() - 1));
@@ -448,16 +436,10 @@ impl<T: Row> List<T> {
                 self.origin = self.cursor;
                 self.filter = Some(TextInput::typing());
             }
-            Action::Select => {
-                if !self.finish_range()
-                    && !self.marked.remove(&self.cursor)
-                    && !self.items.is_empty()
-                {
-                    self.marked.insert(self.cursor);
-                }
-            }
             Action::SelectRange => {
-                if !self.finish_range() {
+                if self.anchor.is_some() {
+                    self.unpick();
+                } else {
                     let more = count.unwrap_or(1).saturating_sub(1);
                     self.select_range(self.cursor, self.cursor + more);
                 }
@@ -477,12 +459,6 @@ impl<T: Row> List<T> {
                     self.select_range(*range.start(), *range.end());
                 }
             }
-            Action::InvertSelection => {
-                self.finish_range();
-                let marked = &self.marked;
-                let all = 0..self.items.len();
-                self.marked = all.filter(|index| !marked.contains(index)).collect();
-            }
             Action::ScrollDown | Action::ScrollUp => {
                 self.scroll_by(action == Action::ScrollDown, count.unwrap_or(1));
             }
@@ -497,7 +473,7 @@ impl<T: Row> List<T> {
                 }
                 self.show_cursor();
             }
-            Action::Close if !self.marked.is_empty() => self.unmark(),
+            Action::Close if self.anchor.is_some() => self.unpick(),
             _ => match self.target(action, count) {
                 Some((target, _)) => self.select(target),
                 // There is no match, or no percentage.
@@ -655,16 +631,16 @@ impl<T: Row> Rows for List<T> {
         let last = if exclusive { end.checked_sub(1)? } else { end };
         (first <= last && last < self.items.len()).then_some(first..=last)
     }
-    fn mark(&mut self, range: RangeInclusive<usize>) {
-        self.unmark();
+    fn pick(&mut self, range: RangeInclusive<usize>) {
+        self.unpick();
         let end = self.items.len();
-        self.marked = range.filter(|index| *index < end).collect();
+        self.picked = range.filter(|index| *index < end).collect();
     }
-    fn unmark(&mut self) {
-        List::unmark(self);
+    fn unpick(&mut self) {
+        List::unpick(self);
     }
-    fn marked(&self) -> usize {
-        self.marked.len()
+    fn picked(&self) -> usize {
+        self.picked.len()
     }
     fn is_selecting(&self) -> bool {
         self.anchor.is_some()
@@ -674,13 +650,13 @@ impl<T: Row> Rows for List<T> {
         let (from, to) = now.or(self.last_range)?;
         Some(from.min(to)..=from.max(to))
     }
-    fn mark_matching(&mut self, text: &str, others: bool) -> usize {
-        self.unmark();
+    fn pick_matching(&mut self, text: &str, others: bool) -> usize {
+        self.unpick();
         let found = finder(text);
         let items = self.items.iter().enumerate();
         let items = items.filter(|(_, item)| found(&item.text()) != others);
-        self.marked = items.map(|(index, _)| index).collect();
-        self.marked.len()
+        self.picked = items.map(|(index, _)| index).collect();
+        self.picked.len()
     }
     fn search(&mut self, text: &str, forward: bool) {
         options::remember_search(text);
@@ -744,7 +720,7 @@ mod tests {
             empty.navigate(action, Some(3));
             assert_eq!(empty.span(action, Some(3)), None);
         }
-        assert!(empty.selected().is_none() && empty.marked.is_empty());
+        assert!(empty.selected().is_none() && empty.picked.is_empty());
     }
 
     #[test]
@@ -811,28 +787,39 @@ mod tests {
     }
 
     #[test]
-    fn marks_and_ranges() {
+    fn the_selection_stays_on_its_items() {
         let mut list = list(8);
         list.select(2);
         list.navigate(Action::SelectRange, None);
         list.navigate(Action::Down, None);
-        list.navigate(Action::SelectRange, None);
-        list.navigate(Action::Bottom, None);
-        list.navigate(Action::Select, None);
-        assert_eq!(list.ranges(), [2..=3, 7..=7]);
+        assert_eq!(list.move_chosen(false), [(2..=3, 1)]);
+        assert_eq!(list.items.concat(), "acdbefgh");
+        assert_eq!((list.selection(), list.cursor), (Some(1..=2), 2));
+        list.replace(vec!["x", "a", "c", "d"], |a, b| a == b);
+        assert_eq!((list.selection(), list.cursor), (Some(2..=3), 3));
         assert!(list.move_chosen(true).is_empty());
-        assert_eq!(list.move_chosen(false), [(2..=3, 1), (7..=7, 6)]);
-        assert_eq!(list.items, ["a", "c", "d", "b", "e", "f", "h", "g"]);
-        assert_eq!(list.ranges(), [1..=2, 6..=6]);
-        list.replace(vec!["h", "c", "x"], |a, b| a == b);
-        assert_eq!(list.marked, [0, 1].into());
-        assert_eq!(list.cursor, 1);
+        list.navigate(Action::Up, None);
+        assert_eq!(list.selection(), Some(2..=2));
+        // It ends when the item where it began is gone.
+        list.replace(vec!["x", "a"], |a, b| a == b);
+        assert!(list.picked.is_empty() && !list.is_selecting());
+        list.navigate(Action::SelectRange, None);
         assert!(list.navigate(Action::Close, None) && !list.navigate(Action::Close, None));
+        assert!(list.picked.is_empty());
     }
 
     #[test]
-    fn marked_items_move_to_any_place() {
-        for (marked, to, expected, cursor) in [
+    fn scattered_items_move_together() {
+        let mut list = list(8);
+        list.picked = [2, 3, 7].into();
+        assert!(list.move_chosen(true).is_empty());
+        assert_eq!(list.move_chosen(false), [(2..=3, 1), (7..=7, 6)]);
+        assert_eq!(list.items.concat(), "acdbefhg");
+    }
+
+    #[test]
+    fn picked_items_move_to_any_place() {
+        for (picked, to, expected, cursor) in [
             (vec![1, 2], 0, "bcadefgh", 0),
             (vec![1, 2], 8, "adefghbc", 6),
             (vec![0, 3, 6], 5, "bceadgfh", 3),
@@ -840,7 +827,7 @@ mod tests {
             (vec![], 3, "bcadefgh", 2),
         ] {
             let mut list = list(8);
-            list.marked = marked.into_iter().collect();
+            list.picked = picked.into_iter().collect();
             list.move_to(to);
             assert_eq!(
                 (list.items.concat(), list.cursor),
@@ -850,17 +837,17 @@ mod tests {
     }
 
     #[test]
-    fn a_range_can_be_marked_again_from_both_ends() {
+    fn a_range_can_be_selected_again_from_both_ends() {
         let mut list = list(8);
         list.navigate(Action::SelectRange, Some(3));
         assert_eq!(list.selection(), Some(0..=2));
         list.navigate(Action::OtherEnd, None);
-        assert_eq!((list.cursor, list.marked.len()), (0, 3));
+        assert_eq!((list.cursor, list.picked.len()), (0, 3));
         list.navigate(Action::Close, None);
         list.navigate(Action::Bottom, None);
         list.navigate(Action::SelectAgain, None);
-        assert_eq!((list.cursor, list.marked.len()), (0, 3));
-        assert_eq!(list.mark_matching("c", true), 7);
+        assert_eq!((list.cursor, list.picked.len()), (0, 3));
+        assert_eq!(list.pick_matching("c", true), 7);
     }
 
     #[test]

@@ -11,7 +11,10 @@ The keys are those of Vim wherever a music player has something like them. Press
 
 A number in front of a key repeats it or says how far to go: `5j` goes down five rows, `42G` to row 42, `3>` skips three songs and `3gt` opens the third tab. [Line numbers](/rspc/configuration/#vim) can help with that.
 
-`d` and `y` wait for a motion. `dd` removes a song and `3dd` three of them, `dG` all from here to the bottom, `d}` the rest of the album and `yip` copies a whole album. `p` and `P` put the songs below or above the cursor, in the queue, a playlist or Liked Songs. With a selection, `d` and `y` do not wait.
+`d` and `y` wait for a motion. `dd` removes a song and `3dd` three of them, `dG` all from here to the bottom, `d}` the rest of the album and `yip` copies a whole album. `p` and `P` put the songs below or above the cursor, in the queue, a playlist or Liked Songs. 
+`V` selects rows as in Vim: move to extend the selection, and the next command is about all of it and ends it. With a selection, `d` and `y` do not wait for a motion. To collect songs from different places, copy the first with `"ayy` and add others with `"Ayy`, then put them with `"ap`.
+
+`ma` marks a row and `'a` goes back to it, also from another tab.
 
 `"a` in front of `d`, `y` or `p` uses the register `a`. The other registers are also like in Vim: `"0` has what you copied last, `"1` to `"9` what you removed, `"A` appends to `"a`, `"_` keeps nothing and `"+` also copies links to the clipboard. `:reg` shows what is in them.
 
@@ -63,7 +66,8 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `g<Tab>` / `<C-^>` | `LastTab` | The tab you were on before |
 | | `SwitchToTab("Queue")` | Go to a tab. This has no key unless you give it one. |
 | `<C-o>` / `<C-i>` | `JumpBack` / `JumpForward` | Go back to where you were, also in another tab, and forward again. Many terminals cannot tell `<C-i>` from `<Tab>`. |
-| `'` or `` ` `` | `GoToMark` | Go to a mark: `'a` after `:mark a`, `''` where you jumped from, `'.` the last change, `'<` and `'>` the ends of the selection |
+| `m` | `SetMark` | Mark the row with a letter, as in `ma`. On the GX tab, use `:mark a`. |
+| `'` or `` ` `` | `GoToMark` | Go to a mark: `'a` after `ma`, `''` where you jumped from, `'.` the last change, `'<` and `'>` the ends of the selection |
 | `<C-l>` | `Redraw` | Draw the screen again |
 | `oI` | `ShowCurrentSongInfo` | Show info about the current song |
 | `<C-u>` / `<C-U>` | `Update` / `Rescan` | Look for new music, or let MPD read all files again. In a list `<C-u>` jumps half a screen up instead, use `:update` there. |
@@ -102,12 +106,10 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `"` | `Register` | Choose a register |
 | `a` / `A` | `Add` / `AddAll` | Add the item, or all items, to the end of the queue |
 | `J` / `K` | `MoveDown` / `MoveUp` | Move the item in the queue or a playlist |
-| `m` | `Select` | Mark the item |
-| `V` / `<C-v>` | `SelectRange` | Start or finish marking a range |
-| `gv` | `SelectAgain` | Mark the last range again |
-| `o` | `OtherEnd` | Go to the other end while marking a range. `x` is `Cut` there. |
-| `ip` / `is` | `WholeAlbum` / `WholeArtist` | The whole album, or all songs of an artist in a row. Works after `d` and `y`, where `ap` and `as` are the same, and while marking a range. |
-| `<C-Space>` | `InvertSelection` | Mark what is not marked, and the other way around |
+| `V` / `<C-v>` | `SelectRange` | Start or stop selecting |
+| `gv` | `SelectAgain` | Select the last range again |
+| `o` | `OtherEnd` | Go to the other end of the selection. `x` is `Cut` while selecting. |
+| `ip` / `is` | `WholeAlbum` / `WholeArtist` | The whole album, or all songs of an artist in a row. Works after `d` and `y`, where `ap` and `as` are the same, and while selecting. |
 | `D` | `Delete` | Delete the item or playlist, or remove it from Liked Songs |
 | `R` | `Rename` | Rename a playlist |
 | `oi` | `ShowInfo` | Show info about the item. For a song that includes `Song plays`, by everyone on Spotify, and `Your plays`, counted by rspc. |
@@ -132,7 +134,7 @@ Sorting works in playlists, albums and Liked Songs. There it only changes what y
 | --- | --- | --- |
 | `<C-s>l` / `~` | `ToggleLiked` | Add songs to your Liked Songs, or remove them |
 | `<C-s>L` | `LikeCurrentSong` | Add the current song to your Liked Songs |
-| `<C-s>s` / `<C-s>a` | `Save` / `SaveAll` | Add the marked songs, or all of them, to a playlist |
+| `<C-s>s` / `<C-s>a` | `Save` / `SaveAll` | Add the selected songs, or all of them, to a playlist |
 
 ## Queue
 
@@ -141,7 +143,7 @@ Sorting works in playlists, albums and Liked Songs. There it only changes what y
 | `<CR>` | `QueuePlay` | Play the song under the cursor |
 | `D` | `QueueClear` | Clear the queue. `u` brings it back. |
 | `C` | `QueueJumpToCurrent` | Jump to the current song |
-| `X` | `QueueShuffle` | Shuffle the queue, or only the marked songs |
+| `X` | `QueueShuffle` | Shuffle the queue, or only the selected songs |
 
 ## GX
 

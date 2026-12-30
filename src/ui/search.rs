@@ -314,7 +314,7 @@ impl View for Search {
                 let entry = self.results.selected().map(|item| item.entry.clone());
                 actions::enqueue(ctx, entry.as_slice(), false, None);
             }
-            Action::Confirm if self.results.marked.is_empty() => {
+            Action::Confirm if self.results.picked.is_empty() => {
                 let play = Some(self.results.cursor);
                 actions::enqueue(ctx, &self.results.entries(true), true, play);
             }
