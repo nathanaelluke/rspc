@@ -15,9 +15,10 @@ use super::{
     form::{Form, Kind, Row},
     input::{TextInput, Typed},
     keys::Action,
+    undo::History,
     widgets::draw_column_line,
 };
-use crate::gx::{self, MAX_SONGS, Region, Session, View as MapView};
+use crate::gx::{self, Inputs, MAX_SONGS, Region, Session, View as MapView};
 
 /// Columns of the form next to the map.
 const FORM_WIDTH: u16 = 36;
@@ -30,6 +31,7 @@ pub struct Gx {
     form: Form,
     /// Texts that the player has not confirmed, so older replies do not revert them.
     unconfirmed: HashMap<&'static str, String>,
+    history: History<Choices>,
     form_area: Rect,
     visible: bool,
     /// The last pick before the user asked for more, until they are in the queue.
@@ -37,6 +39,9 @@ pub struct Gx {
     new_session: Option<Pending<Session>>,
     new_map: Option<Pending<gx::Map>>,
 }
+
+/// What the user can undo: the view, the text boxes and endless mode.
+type Choices = (MapView, Inputs, bool);
 
 /// The names between commas. Quoted names can contain commas.
 fn vibe_terms(text: &str) -> impl Iterator<Item = &str> {
@@ -76,6 +81,7 @@ impl Gx {
             view,
             form,
             unconfirmed: HashMap::new(),
+            history: History::new((view, Inputs::default(), false)),
             form_area: Rect::default(),
             visible: false,
             adding_after: None,
@@ -131,6 +137,36 @@ impl Gx {
         }
     }
 
+    fn choices(&self) -> Choices {
+        let session = &self.session;
+        (self.view, session.inputs.clone(), session.endless)
+    }
+
+    fn set_endless(&mut self, on: bool, ctx: &mut Ctx) {
+        if on != self.session.endless {
+            self.session.endless = on;
+            ctx.send(format!("rspc_gx_endless {}", u8::from(on)));
+        }
+    }
+
+    fn step(&mut self, back: bool, ctx: &mut Ctx) {
+        let Some((view, inputs, endless)) = self.history.step(back) else {
+            ctx.info(if back {
+                "Nothing to undo"
+            } else {
+                "Nothing to redo"
+            });
+            return;
+        };
+        self.change_view(view);
+        let names: Vec<_> = self.form.fields().map(|(name, _)| name).collect();
+        for name in names {
+            self.set(name, inputs.get(name), ctx);
+        }
+        self.set_endless(endless, ctx);
+        self.update_form();
+    }
+
     fn stop_typing(&mut self, ctx: &mut Ctx) {
         if self.form.stop_typing() {
             self.commit(ctx);
@@ -161,10 +197,8 @@ impl Gx {
                 if !self.session.endless {
                     ctx.info("GX adds songs whenever the queue is about to end");
                 }
-                ctx.send(format!(
-                    "rspc_gx_endless {}",
-                    u8::from(!self.session.endless)
-                ));
+                self.set_endless(!self.session.endless, ctx);
+                self.update_form();
             }
             _ => self.change_view(self.view.next()),
         }
@@ -228,7 +262,10 @@ impl Gx {
                 true
             }
         });
+        // Changes of the user are recorded with the frame after them.
+        self.history.record(self.choices());
         self.session = session;
+        self.history.follow(self.choices());
         self.report_added(ctx);
         self.update_form();
         for name in confirmed {
@@ -245,6 +282,7 @@ impl Gx {
 
 impl View for Gx {
     fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
+        self.history.record(self.choices());
         let mut map = Rect::default();
         self.form_area = area;
         if area.width >= MIN_WIDTH_WITH_MAP {
@@ -323,9 +361,12 @@ impl View for Gx {
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
+        // Several keys can come before the next frame.
+        self.history.record(self.choices());
         let on_view = self.form.focused == 0;
         match action {
             Action::GxReset => self.reset(ctx),
+            Action::Undo | Action::Redo => self.step(action == Action::Undo, ctx),
             Action::GxNextView => self.change_view(self.view.next()),
             Action::GxPreviousView => self.change_view(self.view.previous()),
             Action::Right if on_view => self.change_view(self.view.next()),

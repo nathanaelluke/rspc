@@ -9,7 +9,7 @@ use super::{
 };
 
 /// The strongest light behind crowded parts of the galaxy.
-const GLOW_STRENGTH: f64 = 0.19;
+const GLOW_STRENGTH: f64 = 0.13;
 /// The most dots to fill, as a share of all dots. More would hide the shape of
 /// the galaxy, so the remaining stars only add to the light.
 const MAX_FILLED: f64 = 0.13;
@@ -20,7 +20,7 @@ const STAR_SHADES: u8 = 8;
 /// Plastic-constant stride for deterministic star subsampling, uncorrelated with Z-height.
 const SUBSAMPLE_STRIDE: f64 = 0.754_877_666;
 /// Brightness curves for the glow and the depth of the stars.
-const GLOW_GAMMA: f64 = 0.7;
+const GLOW_GAMMA: f64 = 0.9;
 const SPARSE_BOOST: f64 = 0.3;
 const FAINT_BASE: f64 = 0.12;
 const DEPTH_BASE: f64 = 0.45;

@@ -777,9 +777,12 @@ impl View for Browser {
             self.sort_level(&path, ctx);
             if let Some(level) = self.levels.get(&path) {
                 preview_list(buf, columns[2], &level.list.items);
+                ctx.load_plays(level.list.songs_around_cursor());
             }
         } else if let Some(Entry::Song(song)) = self.selected() {
-            preview_song(buf, columns[2], song);
+            let songs = self.levels.get(&self.path).into_iter();
+            ctx.load_plays(songs.flat_map(|level| level.list.songs_around_cursor()));
+            preview_song(buf, columns[2], song, &ctx.plays);
         }
     }
 

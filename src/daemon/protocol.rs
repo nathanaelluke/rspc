@@ -10,12 +10,12 @@ use super::{
 };
 use crate::{
     fields::{Fields, on_one_line},
-    model::TrackInfo,
+    model::{Plays, TrackInfo},
     playback::Direction,
     spotify::is_signed_out,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -308,6 +308,19 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
         }
         ["rspc_selection_info", path] => {
             reply.add_json("selection_info", &catalog.selection_info(path).await?)?;
+        }
+        ["rspc_plays", uris @ ..] => {
+            let total = catalog.total_plays(uris).await;
+            let plays = |uri: &&str| {
+                let song = catalog.known(uri);
+                let plays = Plays {
+                    total: total.get(*uri).copied(),
+                    own: song.map_or(0, |song| engine.gx.plays(&song)),
+                };
+                ((*uri).to_owned(), plays)
+            };
+            let plays: HashMap<_, _> = uris.iter().map(plays).collect();
+            reply.add_json("plays", &plays)?;
         }
         ["rspc_library_items", path] => {
             reply.add_json("library_items", &catalog.library_items(path).await?)?;

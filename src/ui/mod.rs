@@ -10,9 +10,11 @@ mod input;
 mod keys;
 mod list;
 mod modal;
+mod plays;
 mod queue;
 mod search;
 mod sort;
+mod undo;
 mod widgets;
 
 use anyhow::Result;
@@ -122,6 +124,7 @@ pub struct Ctx {
     pub queue: Vec<Song>,
     pub settings: UiSettings,
     pub sorts: sort::Sorts,
+    pub plays: plays::PlayCounts,
     /// For changes, which must not wait for a slow search.
     changes: Worker,
     /// Several at a time, so that nothing waits for a playlist that takes long.
@@ -157,6 +160,11 @@ impl Ctx {
     }
     pub fn warn(&mut self, text: impl Into<String>) {
         self.show(Level::Problem, text.into());
+    }
+
+    /// Load how often these songs were played, for the info about them.
+    pub fn load_plays<'a>(&mut self, songs: impl IntoIterator<Item = &'a Song>) {
+        self.plays.load(songs, &self.library);
     }
 
     /// Continue with a result once it is there.
@@ -259,6 +267,7 @@ impl App {
             status: Status::default(),
             queue: Vec::new(),
             sorts: sort::Sorts::load(),
+            plays: plays::PlayCounts::default(),
             changes: worker(1),
             library: worker(8),
             slow: worker(1),

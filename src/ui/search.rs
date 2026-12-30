@@ -13,6 +13,7 @@ use super::{
     keys::Action,
     list::List,
     modal::{Item, Menu},
+    undo::History,
 };
 
 /// The search modes with their operators in the protocol.
@@ -31,27 +32,30 @@ pub struct Search {
     pending: Option<Pending<Vec<Song>>>,
     /// The results have the focus instead of the form.
     browsing: bool,
+    history: History<Vec<String>>,
     columns: [Rect; 3],
 }
 
 impl Search {
     pub fn new() -> Self {
         let field = |id, label| Row::field(id, label, "<None>");
+        let form = Form::new(vec![
+            field("any", "Any Tag"),
+            field("artist", "Artist"),
+            field("album", "Album"),
+            field("albumartist", "Album Artist"),
+            field("title", "Title"),
+            field("file", "Filename"),
+            field("genre", "Genre"),
+            Row::rule(),
+            Row::choice("mode", "Search mode", MODES[0].0),
+            Row::choice("case", "Case sensitive", "No"),
+            Row::rule(),
+            Row::button("reset", "Reset"),
+        ]);
         Self {
-            form: Form::new(vec![
-                field("any", "Any Tag"),
-                field("artist", "Artist"),
-                field("album", "Album"),
-                field("albumartist", "Album Artist"),
-                field("title", "Title"),
-                field("file", "Filename"),
-                field("genre", "Genre"),
-                Row::rule(),
-                Row::choice("mode", "Search mode", MODES[0].0),
-                Row::choice("case", "Case sensitive", "No"),
-                Row::rule(),
-                Row::button("reset", "Reset"),
-            ]),
+            history: History::new(form.texts()),
+            form,
             results: List::default(),
             pending: None,
             browsing: false,
@@ -118,6 +122,7 @@ impl Search {
                 *self = Self {
                     columns: self.columns,
                     form: self.form_with_focus(),
+                    history: std::mem::take(&mut self.history),
                     ..Self::new()
                 }
             }
@@ -130,6 +135,28 @@ impl Search {
         let mut form = Self::new().form;
         form.focused = self.form.focused;
         form
+    }
+
+    /// Undo or redo a change of the form, and search again.
+    fn step(&mut self, back: bool, ctx: &mut Ctx) {
+        let Some(texts) = self.history.step(back) else {
+            ctx.info(if back {
+                "Nothing to undo"
+            } else {
+                "Nothing to redo"
+            });
+            return;
+        };
+        self.form.set_texts(&texts);
+        self.search(ctx);
+        self.browsing &= self.pending.is_some();
+    }
+
+    /// Remember what the user has changed, but not every letter.
+    fn record(&mut self) {
+        if self.form.input().is_none() {
+            self.history.record(self.form.texts());
+        }
     }
 
     fn open_menu(&self, ctx: &mut Ctx) {
@@ -195,7 +222,9 @@ impl Search {
 }
 
 impl View for Search {
-    fn render(&mut self, buf: &mut Buffer, area: Rect, _ctx: &mut Ctx) {
+    fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
+        self.record();
+        ctx.load_plays(self.results.songs_around_cursor());
         self.columns = browser::columns(buf, area, true);
         let [left, middle, right] = self.columns;
         let margin = Margin::new(1, 0);
@@ -203,7 +232,7 @@ impl View for Search {
             self.form.render(buf, left.inner(margin));
             self.columns[1] = self.results.render(buf, middle);
             if let Some(Entry::Song(song)) = self.results.selected().map(|item| &item.entry) {
-                preview_song(buf, right, song);
+                preview_song(buf, right, song, &ctx.plays);
             }
         } else {
             self.form.render(buf, middle.inner(margin));
@@ -256,6 +285,11 @@ impl View for Search {
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
+        self.record();
+        if matches!(action, Action::Undo | Action::Redo) {
+            self.step(action == Action::Undo, ctx);
+            return true;
+        }
         if !self.browsing {
             return self.act_on_form(action, ctx);
         }

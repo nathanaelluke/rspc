@@ -1,9 +1,9 @@
 //! The user's songs, albums and artists, and the songs of any album.
-use super::{Catalog, Folder, TrackInfo, check_id};
+use super::{Catalog, Folder, TrackInfo, check_id, requests::DAY};
 use crate::{
     model::LibraryItem,
     spotify::{
-        CollectionEdit,
+        CollectionEdit, discovery,
         reads::{PAGE_SIZE, Resource, SongList},
         records::{Album, Profile},
     },
@@ -14,6 +14,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
+    time::Instant,
 };
 
 impl Catalog {
@@ -121,6 +122,32 @@ impl Catalog {
             Some(song)
         };
         Ok(uris.iter().filter_map(with_date).collect())
+    }
+
+    /// How often everyone on Spotify played these songs, as far as that is known.
+    pub async fn total_plays(&self, uris: &[&str]) -> HashMap<String, u64> {
+        let is_fresh = |(_, at): &(u64, Instant)| at.elapsed().as_secs() < DAY;
+        let missing: Vec<_> = {
+            let known = self.plays.lock();
+            let is_missing = |uri: &&&str| {
+                uri.starts_with("spotify:track:") && !known.get(**uri).is_some_and(is_fresh)
+            };
+            let missing = uris.iter().filter(is_missing);
+            missing.map(|uri| (*uri).to_owned()).collect()
+        };
+        for uris in missing.chunks(PAGE_SIZE).map(<[_]>::to_vec) {
+            match self.discover(|client| discovery::plays(client, uris)).await {
+                Ok(found) => {
+                    let found = found.into_iter();
+                    let found = found.map(|(uri, plays)| (uri, (plays, Instant::now())));
+                    self.plays.lock().extend(found);
+                }
+                Err(error) => log::debug!("loading play counts: {error:#}"),
+            }
+        }
+        let known = self.plays.lock();
+        let plays = |uri: &&str| Some(((*uri).to_owned(), known.get(*uri)?.0));
+        uris.iter().filter_map(plays).collect()
     }
 
     /// Like songs, save albums or follow artists, or undo it. Returns how many were

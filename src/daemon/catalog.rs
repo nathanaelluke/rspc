@@ -51,6 +51,8 @@ pub struct Catalog {
     tracks: Mutex<HashMap<String, TrackInfo>>,
     /// By ID.
     albums: Mutex<HashMap<String, Album>>,
+    /// The total plays of songs and when they were loaded, by URI.
+    plays: Mutex<HashMap<String, (u64, std::time::Instant)>>,
     /// When the user added songs and albums, by URI.
     added: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Counts changes that the interface has to show.
@@ -80,6 +82,7 @@ impl Catalog {
             refreshing: Default::default(),
             tracks: Default::default(),
             albums: Default::default(),
+            plays: Default::default(),
             added: Default::default(),
             changes: Default::default(),
             notice: Default::default(),
@@ -161,7 +164,7 @@ impl Catalog {
         self.account.introduce(&songs);
         songs
     }
-    fn known(&self, uri: &str) -> Option<TrackInfo> {
+    pub fn known(&self, uri: &str) -> Option<TrackInfo> {
         self.tracks.lock().get(uri).cloned()
     }
     fn keep_albums(&self, albums: &[Album]) {

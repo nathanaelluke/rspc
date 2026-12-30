@@ -82,6 +82,17 @@ pub async fn facts(client: Arc<Client>, uris: Vec<String>) -> Result<HashMap<Str
         .collect())
 }
 
+/// The total plays of each song.
+pub async fn plays(client: Arc<Client>, uris: Vec<String>) -> Result<HashMap<String, u64>> {
+    let found = extensions(&client, &uris, &[REPUTATION]).await?.into_iter();
+    Ok(found
+        .filter_map(|(_, uri, data)| {
+            let plays = Reputation::parse_from_bytes(&data).ok()?.total_plays;
+            Some((uri, u64::try_from(plays).ok()?))
+        })
+        .collect())
+}
+
 fn descriptors(found: TrackDescriptors) -> Vec<(String, f32)> {
     let mut found: Vec<_> = found
         .descriptors

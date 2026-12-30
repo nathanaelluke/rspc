@@ -140,7 +140,10 @@ impl History {
     }
     /// Whether the song was played long enough to count as known.
     pub fn heard(&self, key: &str) -> bool {
-        self.songs.get(key).is_some_and(|song| song.plays > 0)
+        self.plays(key) > 0
+    }
+    pub fn plays(&self, key: &str) -> u32 {
+        self.songs.get(key).map_or(0, |song| song.plays)
     }
     fn count(&mut self, play: Play) {
         self.songs.entry(play.key()).or_default().add(play);

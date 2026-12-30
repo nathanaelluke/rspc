@@ -94,6 +94,24 @@ impl Form {
         })
     }
 
+    /// What is in the text boxes and choices, to restore it later.
+    pub fn texts(&self) -> Vec<String> {
+        let text = |row: &Row| match &row.kind {
+            Kind::Field(input) => input.text().to_owned(),
+            _ => row.value.clone(),
+        };
+        self.rows.iter().map(text).collect()
+    }
+
+    pub fn set_texts(&mut self, texts: &[String]) {
+        for (row, text) in self.rows.iter_mut().zip(texts) {
+            match &mut row.kind {
+                Kind::Field(input) => input.set(text),
+                _ => row.value.clone_from(text),
+            }
+        }
+    }
+
     /// The text box that is being edited.
     pub fn input(&mut self) -> Option<&mut TextInput> {
         self.fields()

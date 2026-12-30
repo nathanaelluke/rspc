@@ -270,17 +270,14 @@ async fn profiles_list_public_playlists() {
     catalog.settings.lock().rules.exclude_playlists = vec!["Hidden".into()];
     let alice = vec![profile("alice", "Alice")];
     catalog.seed(&Resource::FollowedPeople, 0, &alice);
-    assert_eq!(
-        open(&catalog, "People").await.directories,
-        ["People/profile/alice/Alice"]
-    );
     let saved = Playlist {
         owner: "bob".into(),
         ..playlist("saved", "Workout")
     };
     catalog.seed_list(&Resource::Playlists, &[saved]);
+    // Whoever made a saved playlist is not followed.
     let people = open(&catalog, "People").await.directories;
-    assert_eq!(people[1], "People/profile/bob/Curator of Workout");
+    assert_eq!(people, ["People/profile/alice/Alice"]);
     let public = vec![
         playlist("public1", "Public Mix"),
         playlist("hidden1", "Hidden"),

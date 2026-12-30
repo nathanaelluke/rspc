@@ -52,6 +52,8 @@ pub enum Action {
     Close,
     Confirm,
     FocusInput,
+    Undo,
+    Redo,
 
     MoveDown,
     MoveUp,
@@ -203,6 +205,8 @@ pub const SECTIONS: &[Section] = &[
                 "Open a folder, or replace the queue with the songs in the list and play the one under the cursor",
             ),
             ("i", FocusInput, "Type into the text box under the cursor"),
+            ("u", Undo, "Undo a change on the GX or Search tab"),
+            ("<C-r>", Redo, "Redo a change on the GX or Search tab"),
         ],
     },
     Section {

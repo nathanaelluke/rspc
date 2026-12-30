@@ -349,6 +349,13 @@ impl Gx {
         }
     }
 
+    /// How often the user played this song, or another version of it.
+    pub fn plays(&self, track: &TrackInfo) -> u32 {
+        let artist = track.artists.first().map_or("", String::as_str);
+        let key = song_key(&track.name, artist);
+        self.history.read().plays(&key)
+    }
+
     pub fn listened(&self, track: &TrackInfo, ms: u64, skipped: bool) {
         if ms < 1000 && !skipped || track.name.is_empty() {
             return;

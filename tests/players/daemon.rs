@@ -24,6 +24,37 @@ fn capital_d_clears_gx_without_clearing_the_queue() -> Result<()> {
 }
 
 #[test]
+fn changes_of_the_forms_can_be_undone() -> Result<()> {
+    let h = Harness::demo()?;
+    h.raw("rspc_gx_set released 1990-2000")?;
+    h.tui(
+        "2 | +1990-2000 | i | jazz\r | +jazz | D | -jazz | -1990-2000 | u | +jazz | +1990-2000 | \
+        u | -jazz | +1990-2000 | u | +Nothing to undo | \x12 | +jazz | \x12 | -jazz | \
+        \x12 | +Nothing to redo | u | +jazz",
+    )?;
+    let gx = h.raw("rspc_gx")?;
+    assert!(gx.contains("jazz") && gx.contains("1990-2000"), "{gx}");
+    h.tui(
+        "8 | +Any Tag | i | window\r | +Found 1 matching songs | i | \x15morning\r | \
+        +Morning Light | -Second Window | u | +Second Window | \x12 | \
+        +morning | u | +window | u | -window | u | +Nothing to undo",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn info_about_a_song_has_its_plays() -> Result<()> {
+    let h = Harness::demo()?;
+    let plays = h.raw("rspc_plays spotify:track:demo1 spotify:track:unknown")?;
+    assert!(
+        plays.contains(r#""spotify:track:demo1":{"total":null,"own":0}"#),
+        "{plays}"
+    );
+    h.tui("oi | +Song info | +Song plays | +Your plays | \x1b | 4 | +Your plays: 0")?;
+    Ok(())
+}
+
+#[test]
 fn popups_survive_terminal_resizes() -> Result<()> {
     let h = Harness::demo()?;
     h.tui(

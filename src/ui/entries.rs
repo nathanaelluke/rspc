@@ -9,6 +9,7 @@ use ratatui::{
 use super::{
     client::{Entry, Song},
     list::{List, Row},
+    plays::{PlayCounts, around},
     widgets::{HIGHLIGHTED, SELECTED, STRONG, WHITE},
 };
 
@@ -65,6 +66,10 @@ impl List<Placed> {
             .collect()
     }
 
+    pub fn songs_around_cursor(&self) -> impl Iterator<Item = &Song> {
+        around(&self.items, self.cursor).filter_map(|item| item.entry.song())
+    }
+
     /// Draw the list next to a border on its right. Returns where the rows are.
     pub fn render(&mut self, buf: &mut Buffer, area: Rect) -> Rect {
         let area = self.render_filter(buf, area);
@@ -100,13 +105,13 @@ pub fn preview_list(buf: &mut Buffer, area: Rect, items: &[Placed]) {
 }
 
 /// Draw everything about a song.
-pub fn preview_song(buf: &mut Buffer, area: Rect, song: &Song) {
+pub fn preview_song(buf: &mut Buffer, area: Rect, song: &Song, plays: &PlayCounts) {
     let row = |[name, value]: [String; 2]| {
         let name = Span::styled(format!(" {name}"), WHITE);
         Line::from(vec![name, format!(": {value}").into()])
     };
     let heading = |text| Line::styled(text, STRONG);
-    let [main, others] = song.details();
+    let [main, others] = song.details(plays.rows(song));
     let times = [("Last Modified", song.modified), ("Added", song.added)];
     let times = times
         .into_iter()

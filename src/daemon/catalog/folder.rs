@@ -211,30 +211,12 @@ impl Catalog {
         Ok(Contents { directories, songs })
     }
 
-    /// Everyone the user follows, and the owners of the playlists they saved.
+    /// The IDs of everyone the user follows, by name.
     pub(super) async fn people(self: &Arc<Self>) -> Result<BTreeMap<String, String>> {
-        let (following, playlists) = tokio::join!(
-            self.read::<Vec<Profile>>(&Resource::FollowedPeople, 0),
-            self.all::<Playlist>(&Resource::Playlists)
-        );
-        let playlists = match (&following, playlists) {
-            (Ok(following), Err(_)) if !following.is_empty() => Vec::new(),
-            (_, playlists) => playlists?,
-        };
-        let following = following.unwrap_or_default().into_iter();
-        let mut names: BTreeMap<_, _> = following.map(|person| (person.id, person.name)).collect();
-        for playlist in playlists
-            .into_iter()
-            .filter(|playlist| !playlist.owner.is_empty())
-        {
-            // Spotify only gives the user names of owners, which are often random
-            // letters.
-            let name = || format!("Curator of {}", playlist.name);
-            names.entry(playlist.owner).or_insert_with(name);
-        }
+        let following: Vec<Profile> = self.read(&Resource::FollowedPeople, 0).await?;
         let mut people = BTreeMap::new();
-        for (id, name) in names {
-            insert_named(&mut people, name, id);
+        for person in following {
+            insert_named(&mut people, person.name, person.id);
         }
         Ok(people)
     }

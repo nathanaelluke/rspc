@@ -644,16 +644,15 @@ impl Table {
 /// Everything about a song, or a summary of several.
 pub struct Info {
     table: Table,
-    /// The file, if it is one song.
-    song: Option<String>,
+    song: Option<Song>,
     pending: Option<Pending<Vec<[String; 2]>>>,
 }
 
 impl Info {
     pub fn song(song: &Song) -> Self {
         Self {
-            table: Table::new(song.details().concat(), [30, 70]),
-            song: Some(song.file.clone()),
+            table: Table::new(Vec::new(), [30, 70]),
+            song: Some(song.clone()),
             pending: None,
         }
     }
@@ -730,7 +729,7 @@ impl Info {
             return;
         }
         ctx.close();
-        let file = self.song.as_deref().unwrap_or_default();
+        let file = self.song.as_ref().map_or("", |song| &song.file);
         if let Some(id) = file.strip_prefix("spotify:track:") {
             let path = if album {
                 format!("rspc://catalog/album/{id}")
@@ -745,7 +744,11 @@ impl Info {
 }
 
 impl View for Info {
-    fn render(&mut self, buf: &mut Buffer, area: Rect, _ctx: &mut Ctx) {
+    fn render(&mut self, buf: &mut Buffer, area: Rect, ctx: &mut Ctx) {
+        if let Some(song) = &self.song {
+            ctx.load_plays([song]);
+            self.table.entries = song.details(ctx.plays.rows(song)).concat();
+        }
         let (width, height) = self.size(area);
         let area = area.centered(Constraint::Length(width), Constraint::Length(height));
         let title = if self.song.is_some() {

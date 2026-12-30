@@ -238,8 +238,9 @@ impl Song {
         }
     }
 
-    /// What there is to tell about the song: the main things, and all other tags.
-    pub fn details(&self) -> [Vec<[String; 2]>; 2] {
+    /// What there is to tell about the song: the main things with these rows about its
+    /// plays, and all other tags.
+    pub fn details(&self, plays: Vec<[String; 2]>) -> [Vec<[String; 2]>; 2] {
         const MAIN: [(&str, &str); 3] =
             [("title", "Title"), ("artist", "Artist"), ("album", "Album")];
         let row = |name: &str, value: &str| [name.to_owned(), value.to_owned()];
@@ -250,6 +251,7 @@ impl Song {
         }
         let duration = self.duration.map(super::widgets::clock);
         main.extend(duration.map(|duration| row("Duration", &duration)));
+        main.extend(plays);
         let mut others = Vec::new();
         for (tag, values) in &self.tags {
             if !MAIN.iter().any(|(main, _)| main == tag) {

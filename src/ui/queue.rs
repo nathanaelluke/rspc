@@ -15,6 +15,7 @@ use super::{
     keys::Action,
     list::{List, Row},
     modal::{Confirm, Info, Item, Menu},
+    plays::around,
     widgets::{HIGHLIGHTED, SELECTED, clock, draw_column_line, shorten},
 };
 
@@ -144,6 +145,13 @@ impl View for Queue {
         ])
         .areas(area);
         self.art.render(buf, art, ctx);
+        // For the info about a song, which opens with them.
+        let current = ctx.song().map(|(_, song)| song.clone());
+        ctx.load_plays(
+            current
+                .iter()
+                .chain(around(&self.list.items, self.list.cursor)),
+        );
         draw_column_line(buf, line.x + 1, line);
         let [header, rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table);
