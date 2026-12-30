@@ -6,7 +6,7 @@ rustPlatform.buildRustPackage {
     root = ../..;
     fileset = lib.fileset.unions [
       ../../Cargo.toml ../../Cargo.lock ../../build.rs ../../src ../../protocol ../../tests
-      ../../config ../../assets ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
+      ../../config ../../docs/src/content/docs/assets/queue.png ../../scripts/install.sh ../../README.md ../../NOTICE ../../LICENSE-MIT
       ../../LICENSE-BSD-3-Clause ../../LICENSE-librespot
     ];
   };

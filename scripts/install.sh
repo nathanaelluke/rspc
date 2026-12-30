@@ -35,8 +35,10 @@ temp=""
 for doc in README.md NOTICE; do
   install -m644 "$root/$doc" "$dest/share/doc/rspc/$doc"
 done
-install -d "$dest/share/doc/rspc/assets"
-install -m644 "$root/assets/screenshot.png" "$dest/share/doc/rspc/assets/screenshot.png"
+# The README shows this picture.
+picture=docs/src/content/docs/assets/queue.png
+install -d "$dest/share/doc/rspc/${picture%/*}"
+install -m644 "$root/$picture" "$dest/share/doc/rspc/$picture"
 for license in LICENSE-MIT LICENSE-BSD-3-Clause LICENSE-librespot; do
   install -m644 "$root/$license" "$dest/share/licenses/rspc/$license"
 done
