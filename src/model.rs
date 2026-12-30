@@ -59,6 +59,16 @@ impl TrackInfo {
         }
     }
 }
+
+/// How often a song was played.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plays {
+    /// By everyone on Spotify, or 0 if there were fewer than 1,000.
+    pub total: Option<u64>,
+    /// By the user in rspc.
+    pub own: u32,
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -71,13 +81,4 @@ mod tests {
         let decoded: super::TrackInfo = serde_json::from_value(encoded).unwrap();
         assert_eq!(track, decoded);
     }
-}
-
-/// How often a song was played.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plays {
-    /// By everyone on Spotify, or 0 if there were fewer than 1,000.
-    pub total: Option<u64>,
-    /// By the user in rspc.
-    pub own: u32,
 }
