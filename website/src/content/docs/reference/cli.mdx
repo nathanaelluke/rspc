@@ -62,7 +62,7 @@ rspc -- volume +5
 | Command | Description |
 | --- | --- |
 | `playlistinfo` | Print the queue |
-| `add <URI>` | Add a file, a stream, a `spotify:` URI, or a folder such as `"Playlists/Chill Mix"` |
+| `add <URI> [POSITION]` | Add a file, a stream, a `spotify:` URI, or a folder such as `"Playlists/Chill Mix"`, at the end or at this position |
 | `addyt <URL or search>` | Download a song from [YouTube](/rspc/guides/youtube/) or another website and add it |
 | `delete <RANGE>` | Remove songs. `2` is one song, `2:5` are three, and `2:` are all songs from there. |
 | `move <RANGE> <POSITION>` | Move songs |
@@ -88,3 +88,29 @@ Press `:` in the interface to run a player command without leaving it:
 :volume +10
 :add "Playlists/Chill Mix"
 ```
+
+`<Tab>` completes the command, and `<Up>` and `<Down>` go through the ones from before. These commands from Vim work as well, also in their short forms:
+
+| Command | Description |
+| --- | --- |
+| `:42`, `:$` | Go to a row |
+| `:d`, `:y`, `:pu` | Remove, copy or put songs. All three take a register, such as `:y a`. |
+| `:m 0`, `:t $` | Move or copy songs to below this row |
+| `:g/live/d`, `:v/live/d` | Remove all songs that contain a text, or all others. Without a command at the end, it marks them. |
+| `:sort title` | Sort by `artist`, `title`, `album`, `duration`, `recent` or `original`. `:sort!` reverses it. |
+| `:u`, `:red`, `:earlier 3`, `:later 3` | Undo and redo |
+| `:w NAME` | Save the queue as a playlist |
+| `:r NAME` | Put the songs of a playlist below the cursor |
+| `:e NAME` | Open a playlist |
+| `:mark a`, `:marks`, `:delm a`, `:ju` | Set, show or remove marks, or show where you jumped from |
+| `:reg`, `:his` | Show the registers, or the commands from before |
+| `:set`, `:noh` | Change [options](/rspc/configuration/#vim), or remove the highlights of a search |
+| `:map w TogglePause`, `:unmap w` | Change what a key does until you close rspc |
+| `:norm 3dd` | Press these keys |
+| `:tabn`, `:tabn 3`, `:tabp`, `:tabfir`, `:tabl`, `:b albums` | Go to another tab. `:tabs` lists them. |
+| `:h undo` | Search the keybinds |
+| `:n`, `:prev`, `:f`, `:ve`, `:q`, `:wq NAME` | Next song, previous song, position in the list, version, quit |
+
+A range in front says which rows a command is for, as in `:2,5d`, `:%y`, `:.,$d` or `:.,+3m0`. With a selection, `:` starts with `'<,'>`.
+
+`:delete 2:5` and `:move 1 4` are still the commands of the player from above, which count from `0`.

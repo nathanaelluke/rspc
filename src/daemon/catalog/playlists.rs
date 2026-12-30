@@ -15,9 +15,13 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 /// the playlist.
 #[derive(Clone, Debug)]
 pub enum PlaylistEdit {
-    Add(String),
+    /// Add songs to the end.
+    Add(Vec<String>),
     Remove(Range<usize>),
-    Move { songs: Range<usize>, to: usize },
+    Move {
+        songs: Range<usize>,
+        to: usize,
+    },
     Rename(String),
     Delete,
 }
@@ -58,6 +62,55 @@ impl Catalog {
             .await
     }
 
+    /// What undoes an edit that is about to be made. Nothing brings back a deleted
+    /// playlist.
+    pub async fn inverse(
+        self: &Arc<Self>,
+        name: &str,
+        edit: &PlaylistEdit,
+    ) -> Result<Vec<(String, PlaylistEdit)>> {
+        let songs = match edit {
+            PlaylistEdit::Rename(new) => {
+                let old = PlaylistEdit::Rename(name.to_owned());
+                return Ok(vec![(new.clone(), old)]);
+            }
+            PlaylistEdit::Delete => return Ok(Vec::new()),
+            _ => self.playlist_tracks(name).await?,
+        };
+        let mut edits = Vec::new();
+        match edit {
+            PlaylistEdit::Add(uris) => {
+                edits.push(PlaylistEdit::Remove(songs.len()..songs.len() + uris.len()));
+            }
+            PlaylistEdit::Remove(range) => {
+                let range = within(range.clone(), songs.len())?;
+                let uris = songs[range.clone()].iter();
+                edits.push(PlaylistEdit::Add(
+                    uris.filter_map(|song| song.uri.clone()).collect(),
+                ));
+                let left = songs.len() - range.len();
+                if range.start < left {
+                    edits.push(PlaylistEdit::Move {
+                        songs: left..songs.len(),
+                        to: range.start,
+                    });
+                }
+            }
+            PlaylistEdit::Move { songs: range, to } => {
+                let range = within(range.clone(), songs.len())?;
+                edits.push(PlaylistEdit::Move {
+                    songs: *to..to + range.len(),
+                    to: range.start,
+                });
+            }
+            PlaylistEdit::Rename(_) | PlaylistEdit::Delete => {}
+        }
+        Ok(edits
+            .into_iter()
+            .map(|edit| (name.to_owned(), edit))
+            .collect())
+    }
+
     pub async fn edit_playlist(self: &Arc<Self>, name: &str, edit: PlaylistEdit) -> Result<()> {
         if let PlaylistEdit::Rename(new) = &edit {
             ensure!(!new.is_empty(), "empty playlist name");
@@ -67,12 +120,12 @@ impl Catalog {
         }
         let id = self.playlist_id(name).await?;
         let change = match edit {
-            PlaylistEdit::Add(uri) => {
+            PlaylistEdit::Add(uris) => {
                 ensure!(
-                    uri.starts_with("spotify:track:"),
+                    uris.iter().all(|uri| uri.starts_with("spotify:track:")),
                     "Spotify playlists can only contain songs from Spotify"
                 );
-                PlaylistChange::Add(vec![uri])
+                PlaylistChange::Add(uris)
             }
             PlaylistEdit::Remove(songs) => {
                 let mut rows = self.rows(&id).await?;

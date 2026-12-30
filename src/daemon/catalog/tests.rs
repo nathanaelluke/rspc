@@ -503,7 +503,7 @@ async fn playlists_can_have_a_song_twice() {
             .map(|song| song.name[..1].to_owned())
             .collect::<String>()
     };
-    edit(PlaylistEdit::Add("spotify:track:demo1".into()))
+    edit(PlaylistEdit::Add(vec!["spotify:track:demo1".into()]))
         .await
         .unwrap();
     assert_eq!(names().await, "MSAM");
@@ -517,7 +517,7 @@ async fn playlists_can_have_a_song_twice() {
         .unwrap();
     assert_eq!(names().await, "MSA");
     assert!(
-        edit(PlaylistEdit::Add("mpd:file.flac".into()))
+        edit(PlaylistEdit::Add(vec!["mpd:file.flac".into()]))
             .await
             .is_err()
     );

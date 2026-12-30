@@ -11,7 +11,7 @@ use super::{
     form::{Form, Row},
     input::{TextInput, Typed},
     keys::Action,
-    list::List,
+    list::{List, Rows},
     modal::{Item, Menu},
     undo::History,
 };
@@ -197,7 +197,7 @@ impl Search {
             Action::Right if !self.results.items.is_empty() => self.browsing = true,
             Action::Confirm => self.activate(ctx),
             Action::FocusInput => _ = self.form.edit(),
-            Action::Delete => {
+            Action::Delete | Action::Cut => {
                 let empty = Self::new().form.rows.swap_remove(self.form.focused);
                 *self.form.focused() = empty;
                 self.pending = None;
@@ -208,7 +208,7 @@ impl Search {
             }
             Action::Add | Action::Save => {}
             _ => {
-                return self.form.navigate(action)
+                return self.form.navigate(action, ctx.times())
                     || actions::act(
                         ctx,
                         action,
@@ -230,7 +230,7 @@ impl View for Search {
         let margin = Margin::new(1, 0);
         if self.browsing {
             self.form.render(buf, left.inner(margin));
-            self.columns[1] = self.results.render(buf, middle);
+            self.columns[1] = self.results.render(buf, middle, true);
             if let Some(Entry::Song(song)) = self.results.selected().map(|item| &item.entry) {
                 preview_song(buf, right, song, &ctx.plays);
             }
@@ -284,10 +284,25 @@ impl View for Search {
         }
     }
 
+    fn rows(&mut self) -> Option<&mut dyn Rows> {
+        self.browsing.then_some(&mut self.results as _)
+    }
+
+    fn path(&self) -> Vec<String> {
+        let results = self.browsing.then(|| "Results".to_owned());
+        results.into_iter().collect()
+    }
+
+    fn open_path(&mut self, path: &[String]) {
+        self.browsing = !path.is_empty() && !self.results.items.is_empty();
+    }
+
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
         self.record();
         if matches!(action, Action::Undo | Action::Redo) {
-            self.step(action == Action::Undo, ctx);
+            for _ in 0..ctx.times().min(100) {
+                self.step(action == Action::Undo, ctx);
+            }
             return true;
         }
         if !self.browsing {
@@ -306,7 +321,7 @@ impl View for Search {
             Action::Confirm => {}
             Action::ContextMenu => self.open_menu(ctx),
             _ => {
-                return self.results.navigate(action)
+                return self.results.navigate(action, ctx.count)
                     || actions::act(
                         ctx,
                         action,

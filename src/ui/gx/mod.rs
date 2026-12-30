@@ -56,6 +56,21 @@ fn vibe_terms(text: &str) -> impl Iterator<Item = &str> {
     .filter(|term| !term.is_empty())
 }
 
+/// The text with its first number raised or lowered, if there is one.
+fn with_other_number(text: &str, up: bool, by: u64) -> Option<String> {
+    let start = text.find(|ch: char| ch.is_ascii_digit())?;
+    let (before, rest) = text.split_at(start);
+    let end = rest.find(|ch: char| !ch.is_ascii_digit());
+    let (number, after) = rest.split_at(end.unwrap_or(rest.len()));
+    let number: u64 = number.parse().ok()?;
+    let number = if up {
+        number.saturating_add(by)
+    } else {
+        number.saturating_sub(by)
+    };
+    Some(format!("{before}{number}{after}"))
+}
+
 impl Gx {
     pub fn new(ctx: &Ctx) -> Self {
         let songs = format!("<{}>", ctx.settings.gx.songs.clamp(1, MAX_SONGS));
@@ -171,6 +186,26 @@ impl Gx {
         if self.form.stop_typing() {
             self.commit(ctx);
         }
+    }
+
+    /// Raise or lower the first number in the focused box.
+    fn change_number(&mut self, up: bool, ctx: &mut Ctx) -> bool {
+        let by = ctx.times() as u64;
+        let row = self.form.focused();
+        let Kind::Field(input) = &mut row.kind else {
+            return false;
+        };
+        let text = if input.text().is_empty() {
+            row.value.trim_matches(['<', '>'])
+        } else {
+            input.text()
+        };
+        let Some(text) = with_other_number(text, up, by) else {
+            return false;
+        };
+        input.set(&text);
+        self.commit(ctx);
+        true
     }
 
     fn reset(&mut self, ctx: &mut Ctx) {
@@ -366,20 +401,28 @@ impl View for Gx {
         let on_view = self.form.focused == 0;
         match action {
             Action::GxReset => self.reset(ctx),
-            Action::Undo | Action::Redo => self.step(action == Action::Undo, ctx),
+            Action::Undo | Action::Redo => {
+                for _ in 0..ctx.times().min(100) {
+                    self.step(action == Action::Undo, ctx);
+                }
+            }
+            Action::Increase | Action::Decrease => {
+                let up = action == Action::Increase;
+                return self.change_number(up, ctx);
+            }
             Action::GxNextView => self.change_view(self.view.next()),
             Action::GxPreviousView => self.change_view(self.view.previous()),
             Action::Right if on_view => self.change_view(self.view.next()),
             Action::Left if on_view => self.change_view(self.view.previous()),
             Action::Confirm => self.activate(ctx),
             Action::FocusInput => _ = self.form.edit(),
-            Action::Delete => {
+            Action::Delete | Action::Cut => {
                 if let Kind::Field(input) = &mut self.form.focused().kind {
                     input.set("");
                     self.commit(ctx);
                 }
             }
-            _ => return self.form.navigate(action),
+            _ => return self.form.navigate(action, ctx.times()),
         }
         true
     }

@@ -145,18 +145,19 @@ impl Form {
     }
 
     pub fn scroll(&mut self, down: bool) {
-        self.navigate(if down { Action::Down } else { Action::Up });
+        self.navigate(if down { Action::Down } else { Action::Up }, 1);
     }
 
-    pub fn navigate(&mut self, action: Action) -> bool {
-        let mut others: Box<dyn Iterator<Item = usize>> = match action {
+    pub fn navigate(&mut self, action: Action, times: usize) -> bool {
+        let others: Box<dyn Iterator<Item = usize>> = match action {
             Action::Down => Box::new(self.focused + 1..self.rows.len()),
             Action::Up => Box::new((0..self.focused).rev()),
             Action::Top => Box::new(0..self.rows.len()),
             Action::Bottom => Box::new((0..self.rows.len()).rev()),
             _ => return false,
         };
-        if let Some(index) = others.find(|index| !self.rows[*index].is_rule()) {
+        let rows = others.filter(|index| !self.rows[*index].is_rule());
+        if let Some(index) = rows.take(times).last() {
             self.focused = index;
         }
         true

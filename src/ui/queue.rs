@@ -13,13 +13,20 @@ use super::{
     client::{Entry, Song, command},
     input::{TextInput, Typed},
     keys::Action,
-    list::{List, Row},
-    modal::{Confirm, Info, Item, Menu},
+    list::{List, Row, Rows},
+    modal::{Info, Item, Menu},
     plays::around,
-    widgets::{HIGHLIGHTED, SELECTED, clock, draw_column_line, shorten},
+    sort::{SongSort, SortKey},
+    widgets::{HIGHLIGHTED, SELECTED, clock, count, draw_column_line, shorten},
 };
 
 const COLUMNS: [(&str, u16); 4] = [("Artist", 24), ("Title", 36), ("Album", 32), ("Time", 8)];
+const COLUMN_KEYS: [SortKey; 4] = [
+    SortKey::Artist,
+    SortKey::Title,
+    SortKey::Album,
+    SortKey::Duration,
+];
 
 fn cell(song: &Song, column: usize) -> String {
     match column {
@@ -34,6 +41,19 @@ impl Row for Song {
     fn text(&self) -> String {
         [0, 1, 2, 3].map(|column| cell(self, column)).join("\n")
     }
+    fn album(&self) -> Option<String> {
+        self.tag("album")
+    }
+    fn artist(&self) -> Option<String> {
+        self.tag("artist")
+    }
+}
+
+/// Where the cursor goes with the next change of the queue.
+enum Follow {
+    Row(usize),
+    /// To what an undone change was about.
+    Change,
 }
 
 #[derive(Default)]
@@ -44,6 +64,9 @@ pub struct Queue {
     rows: Rect,
     /// Show the current song in the middle as soon as there is a queue.
     started: bool,
+    follow: Option<Follow>,
+    /// What the songs were sorted by last.
+    sorted: SongSort,
 }
 
 fn table_columns(area: Rect) -> [Rect; 4] {
@@ -72,6 +95,52 @@ impl Queue {
         ctx.send_all(ranges.map(|range| format!("{name} {}:{}", range.start(), range.end() + 1)));
     }
 
+    /// Remove the chosen songs. They can be put somewhere else.
+    fn cut(&mut self, ctx: &mut Ctx) {
+        let songs = self.entries(false);
+        if songs.is_empty() {
+            ctx.warn("No song selected");
+            return;
+        }
+        let number = songs.len();
+        ctx.removed(songs);
+        if self.list.marked.is_empty() {
+            self.list.marked.insert(self.list.cursor);
+        }
+        self.change_ranges("delete", ctx);
+        self.follow = Some(Follow::Row(self.list.row_after_removal()));
+        self.list.unmark();
+        ctx.info(format!("Removed {}", count(number, "song")));
+    }
+
+    fn clear(&self, ctx: &mut Ctx) {
+        ctx.removed(self.entries(true));
+        ctx.send("clear");
+        ctx.info("Cleared the queue");
+    }
+
+    /// Put songs in front of what is in this row now.
+    fn put(&mut self, entries: &[Entry], row: usize, replace: bool, ctx: &mut Ctx) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut commands = Vec::new();
+        if replace {
+            let ranges = self.list.ranges().into_iter().rev();
+            commands.extend(
+                ranges.map(|range| format!("delete {}:{}", range.start(), range.end() + 1)),
+            );
+        }
+        let paths = entries.iter().flat_map(Entry::paths).rev();
+        commands.extend(paths.map(|path| command("add", [path, &row.to_string()])));
+        ctx.send_all(commands);
+        self.follow = Some(Follow::Row(row));
+        ctx.info(format!(
+            "Put {} into the queue",
+            count(entries.len(), "item")
+        ));
+    }
+
     fn show_current(&mut self, ctx: &Ctx) -> bool {
         let Some((index, _)) = ctx.song() else {
             return false;
@@ -85,25 +154,44 @@ impl Queue {
     }
 
     /// Sort by a column, or the other way around if it is sorted already.
-    fn sort(&self, column: usize, ctx: &mut Ctx) {
-        let key = |song: &Song| cell(song, column).to_lowercase();
-        let mut songs: Vec<_> = self
-            .list
-            .items
-            .iter()
-            .map(|song| (key(song), song.id))
-            .collect();
-        let sorted = songs.is_sorted_by(|a, b| a.0 <= b.0);
-        songs.sort_by(|a, b| if sorted { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+    fn sort_by_column(&mut self, column: usize, ctx: &mut Ctx) {
+        let mut sort = SongSort::new(COLUMN_KEYS[column]);
+        let songs = &self.list.items;
+        sort.reverse = songs.is_sorted_by(|a, b| sort.compare(a, b).is_le());
+        self.sort(sort, ctx);
+    }
+
+    fn sort(&mut self, sort: SongSort, ctx: &mut Ctx) {
+        self.sorted = sort;
+        let mut songs: Vec<_> = self.list.items.iter().collect();
+        songs.sort_by(|a, b| sort.compare(a, b));
         let songs = songs.into_iter().enumerate();
-        ctx.send_all(songs.map(|(place, (_, id))| format!("moveid {id} {place}")));
+        ctx.send_all(songs.map(|(place, song)| format!("moveid {} {place}", song.id)));
+    }
+
+    fn move_songs(&mut self, action: Action, ctx: &mut Ctx) {
+        let mut moves = Vec::new();
+        match action {
+            Action::MoveTo(row) => moves = self.list.move_to(row),
+            _ => {
+                for _ in 0..ctx.times().min(self.list.items.len()) {
+                    moves.extend(self.list.move_chosen(action == Action::MoveDown));
+                }
+            }
+        }
+        let moves = moves.into_iter();
+        ctx.send_all(
+            moves.map(|(range, to)| format!("move {}:{} {to}", range.start(), range.end() + 1)),
+        );
     }
 
     fn open_menu(&self, ctx: &mut Ctx) {
         let entries = self.entries(false);
         let all = self.entries(true);
-        let ids = self.list.chosen(false).into_iter().map(|(_, song)| song.id);
-        let remove: Vec<_> = ids.map(|id| format!("deleteid {id}")).collect();
+        let chosen = self.list.chosen(false).into_iter();
+        let (ids, removed): (Vec<_>, Vec<_>) = chosen
+            .map(|(_, song)| (song.id, Entry::Song(song.clone())))
+            .unzip();
         let mut song = Vec::new();
         if let Some(selected) = self.list.selected().cloned() {
             let id = selected.id;
@@ -114,6 +202,7 @@ impl Queue {
                 ctx.open(Info::song(&selected))
             }));
         }
+        let cleared = all.clone();
         let save = vec![
             actions::save_item(entries.clone()),
             Item::new("Add queue to playlist", |ctx| actions::save(ctx, all, "")),
@@ -125,9 +214,13 @@ impl Queue {
         ];
         let edit = vec![
             Item::new("Remove", |ctx| {
-                ctx.send_all(remove);
+                ctx.removed(removed);
+                ctx.send_all(ids.into_iter().map(|id| format!("deleteid {id}")));
             }),
-            Item::new("Clear queue", |ctx| ctx.send("clear")),
+            Item::new("Clear queue", |ctx| {
+                ctx.removed(cleared);
+                ctx.send("clear");
+            }),
         ];
         let library_at = song.len() + 1;
         let library = actions::Library::new(ctx, entries);
@@ -155,7 +248,11 @@ impl View for Queue {
         draw_column_line(buf, line.x + 1, line);
         let [header, rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table);
-        self.header = table_columns(header);
+        self.header = table_columns(Rect {
+            x: header.x + self.list.number_width().min(header.width),
+            width: header.width.saturating_sub(self.list.number_width()),
+            ..header
+        });
         for (column, (name, _)) in COLUMNS.iter().enumerate() {
             let name = shorten(name, self.header[column].width.into());
             draw_cell(buf, self.header[column], column, name.into());
@@ -172,7 +269,8 @@ impl View for Queue {
         for ((index, (matches, _)), row) in self.list.visible().zip(matches).zip(rows.rows()) {
             let song = &self.list.items[index];
             let marked = self.list.marked.contains(&index);
-            for (column, area) in table_columns(row).into_iter().enumerate() {
+            let cells = self.list.render_number(buf, row, index);
+            for (column, area) in table_columns(cells).into_iter().enumerate() {
                 let marker = if marked && column == 0 { "M " } else { "" };
                 let width = usize::from(area.width).saturating_sub(marker.width());
                 let text = Span::from(shorten(&cell(song, column), width));
@@ -194,7 +292,20 @@ impl View for Queue {
     fn changed(&mut self, change: Change<'_>, ctx: &mut Ctx) {
         match change {
             Change::Queue => {
+                let row = match self.follow.take() {
+                    Some(Follow::Row(row)) => Some(row),
+                    Some(Follow::Change) => {
+                        let songs = self.list.items.iter().zip(&ctx.queue);
+                        let same = songs.take_while(|(a, b)| a.id == b.id).count();
+                        (ctx.queue.len() != self.list.items.len() || same < ctx.queue.len())
+                            .then_some(same)
+                    }
+                    None => None,
+                };
                 self.list.replace(ctx.queue.clone(), |a, b| a.id == b.id);
+                if let Some(row) = row {
+                    self.list.select(row);
+                }
             }
             Change::Library => self.list.unmark(),
             Change::Song => {
@@ -213,30 +324,47 @@ impl View for Queue {
         self.list.typed(typed);
     }
 
+    fn rows(&mut self) -> Option<&mut dyn Rows> {
+        Some(&mut self.list)
+    }
+
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
         let marked = !self.list.marked.is_empty();
         match action {
-            Action::QueueDelete if marked => {
-                self.change_ranges("delete", ctx);
-                self.list.unmark();
-                ctx.info("Marked songs removed from queue");
-            }
-            Action::QueueDelete | Action::QueuePlay => {
-                let name = if action == Action::QueuePlay {
-                    "playid"
-                } else {
-                    "deleteid"
-                };
-                match self.list.selected() {
-                    Some(song) => ctx.send(format!("{name} {}", song.id)),
-                    None => ctx.warn("No song selected"),
+            Action::Cut => self.cut(ctx),
+            Action::QueuePlay => match self.list.selected() {
+                Some(song) => ctx.send(format!("playid {}", song.id)),
+                None => ctx.warn("No song selected"),
+            },
+            Action::QueueClear => self.clear(ctx),
+            Action::Put | Action::PutBefore => {
+                let entries = ctx.songs_to_put();
+                let first = self.list.marked.first().copied();
+                let below = usize::from(action == Action::Put);
+                let row = first.unwrap_or(self.list.cursor + below);
+                let row = row.min(self.list.items.len());
+                self.put(&entries, row, marked, ctx);
+                if !entries.is_empty() {
+                    self.list.unmark();
                 }
             }
-            Action::QueueClear => {
-                let question =
-                    "Are you sure you want to clear the queue?\nThis action cannot be undone.";
-                let confirm = Confirm::ask(question, "Clear", |ctx| ctx.send("clear"));
-                ctx.open(confirm.size(45, 6));
+            Action::CopyTo(row) => self.put(&self.entries(false), row, false, ctx),
+            Action::Undo | Action::Redo => {
+                self.follow = Some(Follow::Change);
+                actions::undo(ctx, "queue", action == Action::Undo);
+            }
+            Action::Sort(SortKey::Original | SortKey::Recent) => {
+                ctx.warn("The queue can be sorted by title, artist, album or duration");
+            }
+            Action::Sort(by) => self.sort(SongSort::new(by), ctx),
+            Action::ReverseSort => {
+                let mut sort = self.sorted;
+                if sort.by == SortKey::Original {
+                    ctx.warn("Sort the queue by something first");
+                    return true;
+                }
+                sort.reverse = !sort.reverse;
+                self.sort(sort, ctx);
             }
             Action::QueueJumpToCurrent => {
                 if !self.show_current(ctx) {
@@ -251,21 +379,11 @@ impl View for Queue {
                 ctx.send("shuffle");
                 ctx.info("Shuffled the queue");
             }
-            Action::MoveDown | Action::MoveUp => {
-                let moves = self
-                    .list
-                    .move_chosen(action == Action::MoveDown)
-                    .into_iter();
-                ctx.send_all(
-                    moves.map(|(range, to)| {
-                        format!("move {}:{} {to}", range.start(), range.end() + 1)
-                    }),
-                );
-            }
+            Action::MoveDown | Action::MoveUp | Action::MoveTo(_) => self.move_songs(action, ctx),
             Action::ContextMenu => self.open_menu(ctx),
             _ => {
                 let name = |_| String::new();
-                let done = self.list.navigate(action)
+                let done = self.list.navigate(action, ctx.count)
                     || actions::act(ctx, action, |all| self.entries(all), name);
                 if matches!(action, Action::Add | Action::AddAll) {
                     self.list.unmark();
@@ -280,7 +398,7 @@ impl View for Queue {
         if matches!(click, Click::Left | Click::Double)
             && let Some(column) = self.header.iter().position(|area| area.contains(at))
         {
-            self.sort(column, ctx);
+            self.sort_by_column(column, ctx);
         }
         if !self.rows.contains(at) {
             return;

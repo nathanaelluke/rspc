@@ -5,7 +5,17 @@ sidebar:
     order: 3
 ---
 
-The keys are vim-like. Press `?` in rspc to see all of them, and `/` there to filter the list.
+The keys are those of Vim wherever a music player has something like them. Press `?` in rspc to see all of them, and `/` there to filter the list.
+
+## Counts, motions and registers
+
+A number in front of a key repeats it or says how far to go: `5j` goes down five rows, `42G` to row 42, `3>` skips three songs and `3gt` opens the third tab. [Line numbers](/rspc/configuration/#vim) can help with that.
+
+`d` and `y` wait for a motion. `dd` removes a song and `3dd` three of them, `dG` all from here to the bottom, `d}` the rest of the album and `yip` copies a whole album. `p` and `P` put the songs below or above the cursor, in the queue, a playlist or Liked Songs. With a selection, `d` and `y` do not wait.
+
+`"a` in front of `d`, `y` or `p` uses the register `a`. The other registers are also like in Vim: `"0` has what you copied last, `"1` to `"9` what you removed, `"A` appends to `"a`, `"_` keeps nothing and `"+` also copies links to the clipboard. `:reg` shows what is in them.
+
+`u` and `<C-r>` undo and redo changes to the queue and to the songs of a playlist. In the Playlists tab they are about playlists, unless you just added songs to the queue from there. A deleted playlist and songs removed from Liked Songs do not come back, so rspc asks before it removes those.
 
 ## Changing keys
 
@@ -13,14 +23,15 @@ Write your own keys under `keybinds` in `~/.config/rspc/config.ron`, each with o
 
 ```ron
 keybinds: {
-    "<Space>": TogglePause,
+    "w": TogglePause,
+    "1": SwitchToTab("Queue"),
     "<A-l>": SwitchToTab("Liked Songs"),
-    "<Del>": [QueueDelete, Delete],
+    "<Del>": [QueueClear, Delete],
     "q": [],
 },
 ```
 
-Your keys replace whatever was on the same key. The usual keys of an action stay, so turn them off with `[]` if you do not want them. A list does the first thing that makes sense where you are. Open rspc again after a change. If rspc does not understand a key, it tells you and the others still work.
+Your keys replace whatever was on the same key. The usual keys of an action stay, so turn them off with `[]` if you do not want them. A list does the first thing that makes sense where you are. Open rspc again after a change, or try a key with `:map w TogglePause` first. If rspc does not understand a key, it tells you and the others still work.
 
 | Key | Written as |
 | --- | --- |
@@ -33,21 +44,27 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `q` | `Quit` | Close the interface, the music keeps playing |
-| `?` | `ShowHelp` | Show the keybinds |
+| `q` / `ZZ` / `ZQ` | `Quit` | Close the interface, the music keeps playing |
+| `?` / `<F1>` | `ShowHelp` | Show the keybinds |
 | `:` | `CommandMode` | Enter a command, see [command mode](/rspc/reference/cli/#command-mode) |
-| `p` | `TogglePause` | Pause or continue playback |
+| `@:` / `@@` | `RepeatCommand` | Run the last command again |
+| `<Space>` | `TogglePause` | Pause or continue playback |
 | `S` | `Stop` | Stop playback |
 | `>` / `<` | `NextTrack` / `PreviousTrack` | Next or previous song in the queue. `<` goes to the start of the song first if more than 5 seconds have played. |
 | `f` / `b` | `SeekForward` / `SeekBack` | Seek 5 seconds |
-| `.` / `,` | `VolumeUp` / `VolumeDown` | Change the volume by [`volume_step`](/rspc/configuration/#volume_step) |
+| `+` or `=` / `-` | `VolumeUp` / `VolumeDown` | Change the volume by [`volume_step`](/rspc/configuration/#volume_step) |
+| `<C-a>` / `<C-x>` | `Increase` / `Decrease` | Change the volume by one, or the number in a text box on the GX tab |
 | `z` | `ToggleRepeat` | Repeat: start again after the last song |
 | `x` | `ToggleRandom` | Random: play in random order |
 | `c` | `ToggleConsume` | Consume: remove songs from the queue after they have played. Goes through oneshot, on and off. |
 | `v` | `ToggleSingle` | Single: stop after the current song, or repeat it if repeat is on. Goes through oneshot, on and off. |
-| `<Tab>` / `gt` | `NextTab` | Next tab |
-| `<S-Tab>` / `gT` | `PreviousTab` | Previous tab |
-| `1` to `8` | `SwitchToTab("Queue")` | Go to a tab |
+| `<Tab>` / `gt` / `<C-PageDown>` | `NextTab` | Next tab, or `3gt` for the third |
+| `<S-Tab>` / `gT` / `<C-PageUp>` | `PreviousTab` | Previous tab |
+| `g<Tab>` / `<C-^>` | `LastTab` | The tab you were on before |
+| | `SwitchToTab("Queue")` | Go to a tab. This has no key unless you give it one. |
+| `<C-o>` / `<C-i>` | `JumpBack` / `JumpForward` | Go back to where you were, also in another tab, and forward again. Many terminals cannot tell `<C-i>` from `<Tab>`. |
+| `'` or `` ` `` | `GoToMark` | Go to a mark: `'a` after `:mark a`, `''` where you jumped from, `'.` the last change, `'<` and `'>` the ends of the selection |
+| `<C-l>` | `Redraw` | Draw the screen again |
 | `oI` | `ShowCurrentSongInfo` | Show info about the current song |
 | `<C-u>` / `<C-U>` | `Update` / `Rescan` | Look for new music, or let MPD read all files again. In a list `<C-u>` jumps half a screen up instead, use `:update` there. |
 
@@ -55,28 +72,47 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `j` / `k` / `h` / `l` and the arrow keys | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
-| `gg` / `G` | `Top` / `Bottom` | Jump to the top or bottom |
+| `j` / `k` / `h` / `l`, the arrow keys, `<C-n>` / `<C-p>`, `gj` / `gk` and `<BS>` | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
+| `gg` / `G`, `<Home>` / `<End>` | `Top` / `Bottom` | Jump to the top or bottom, or to a row with a number |
+| `%` | `Percent` | `50%` jumps to the middle of the list |
+| `H` / `M` / `L` | `ScreenTop` / `ScreenMiddle` / `ScreenBottom` | Jump to the top, middle or bottom of the screen |
+| `{` / `}` | `PreviousAlbum` / `NextAlbum` | Jump to where another album starts |
+| `(` / `)` | `PreviousArtist` / `NextArtist` | Jump to where another artist starts |
 | `<C-u>` / `<C-d>` | `UpHalf` / `DownHalf` | Jump half a screen |
 | `<C-b>` / `<C-f>`, `<PageUp>` / `<PageDown>` | `PageUp` / `PageDown` | Jump one screen |
-| `/` | `Search` / `NextResult` / `PreviousResult` | Filter the list, `n` and `N` go to the next and previous match |
+| `<C-e>` / `<C-y>` | `ScrollDown` / `ScrollUp` | Scroll by a row |
+| `zt` / `zz` / `zb`, `z<CR>` / `z.` / `z-` | `CursorToTop` / `CursorToMiddle` / `CursorToBottom` | Scroll until the cursor is at the top, in the middle or at the bottom |
+| `/` | `Search` / `NextResult` / `PreviousResult` | Search the list. `n` and `N` go to the next and previous match, in other lists as well. |
+| `*` / `#` | `SearchArtist` / `SearchArtistBack` | Search for the artist under the cursor |
+| `<C-g>` | `ShowPosition` | Show where in the list you are |
 | `<CR>` | `Confirm` | Open a folder, or replace the queue with the songs in the list and play from this one |
-| `<Esc>` / `<C-c>` | `Close` | Close a popup, or clear the selection |
+| `<Esc>` / `<C-c>` / `<C-[>` | `Close` | Close a popup, or clear the selection |
 | `i` | `FocusInput` | Type into the text box under the cursor |
-| `u` / `<C-r>` | `Undo` / `Redo` | Undo or redo a change on the GX or Search tab |
+| `u` / `<C-r>` | `Undo` / `Redo` | Undo or redo a change to the queue, a playlist, or the boxes on the GX and Search tabs |
+| `.` | `RepeatChange` | Repeat the last change |
 
 ## Selection
 
 | Key | Action | Info |
 | --- | --- | --- |
+| `d` | `CutMotion` | Remove songs from the queue, a playlist or Liked Songs, or delete a playlist |
+| `y` | `CopyMotion` | Copy songs, playlists, albums or artists |
+| `<Del>` / `Y` | `Cut` / `Copy` | The same without waiting for a motion |
+| `p` / `P` | `Put` / `PutBefore` | Put them below or above the cursor. In the queue, a selection is replaced. On a playlist it adds them to it. |
+| `"` | `Register` | Choose a register |
 | `a` / `A` | `Add` / `AddAll` | Add the item, or all items, to the end of the queue |
 | `J` / `K` | `MoveDown` / `MoveUp` | Move the item in the queue or a playlist |
 | `m` | `Select` | Mark the item |
-| `V` | `SelectRange` | Start or finish marking a range |
+| `V` / `<C-v>` | `SelectRange` | Start or finish marking a range |
+| `gv` | `SelectAgain` | Mark the last range again |
+| `o` | `OtherEnd` | Go to the other end while marking a range. `x` is `Cut` there. |
+| `ip` / `is` | `WholeAlbum` / `WholeArtist` | The whole album, or all songs of an artist in a row. Works after `d` and `y`, where `ap` and `as` are the same, and while marking a range. |
 | `<C-Space>` | `InvertSelection` | Mark what is not marked, and the other way around |
 | `D` | `Delete` | Delete the item or playlist, or remove it from Liked Songs |
-| `<C-r>` | `Rename` | Rename a playlist |
-| `oi` | `ShowInfo` | Show info about the item. For a song that includes `Song plays`, by everyone on Spotify, and `Your plays`, counted by rspc. |
+| `R` | `Rename` | Rename a playlist |
+| `oi` / `ga` | `ShowInfo` | Show info about the item. For a song that includes `Song plays`, by everyone on Spotify, and `Your plays`, counted by rspc. |
+| `gf` / `gd` | `OpenAlbum` / `OpenArtist` | Open the album or artist of the song |
+| `gx` | `OpenLink` | Open the song in the browser |
 | `<C-z>` | `ContextMenu` | Open the menu, which can also save albums, follow artists and create playlists |
 
 ## Sorting
@@ -88,13 +124,13 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `so` | `Sort(Original)` | Back to the original order |
 | `ss` | `ReverseSort` | Reverse the order |
 
-Sorting works in playlists, albums and Liked Songs. It only changes what you see and is remembered for each of them.
+Sorting works in playlists, albums and Liked Songs. There it only changes what you see and is remembered for each of them. In the queue, it moves the songs.
 
 ## Library
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `<C-s>l` | `ToggleLiked` | Add songs to your Liked Songs, or remove them |
+| `<C-s>l` / `~` | `ToggleLiked` | Add songs to your Liked Songs, or remove them |
 | `<C-s>L` | `LikeCurrentSong` | Add the current song to your Liked Songs |
 | `<C-s>s` / `<C-s>a` | `Save` / `SaveAll` | Add the marked songs, or all of them, to a playlist |
 
@@ -103,7 +139,7 @@ Sorting works in playlists, albums and Liked Songs. It only changes what you see
 | Key | Action | Info |
 | --- | --- | --- |
 | `<CR>` | `QueuePlay` | Play the song under the cursor |
-| `d` / `D` | `QueueDelete` / `QueueClear` | Remove the song, or clear the queue |
+| `D` | `QueueClear` | Clear the queue. `u` brings it back. |
 | `C` | `QueueJumpToCurrent` | Jump to the current song |
 | `X` | `QueueShuffle` | Shuffle the queue, or only the marked songs |
 

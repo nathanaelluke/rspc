@@ -103,6 +103,13 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
 
 /// Run commands until one fails.
 async fn run(engine: &Arc<Engine>, commands: &[String], separate: bool) -> Vec<u8> {
+    let before = engine.before_edits(commands).await;
+    let reply = run_all(engine, commands, separate).await;
+    engine.after_edits(before).await;
+    reply
+}
+
+async fn run_all(engine: &Arc<Engine>, commands: &[String], separate: bool) -> Vec<u8> {
     let mut replies = Vec::new();
     for (index, command) in commands.iter().enumerate() {
         match execute(engine, command).await {
@@ -164,9 +171,13 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
                 add_place(&mut reply, index, entry);
             }
         }
-        ["add", uri] => {
+        ["add", uri, position @ ..] => {
+            let position = position.first().map(|position| position.parse());
+            let position = position.transpose()?;
             let tracks = catalog.resolve(uri).await?;
-            let add = |queue: &mut super::queue::Queue| queue.add(tracks, queue.entries.len());
+            let add = |queue: &mut super::queue::Queue| {
+                queue.add(tracks, position.unwrap_or(queue.entries.len()))
+            };
             engine.edit_queue(add).await?;
         }
         ["addyt", query @ ..] => {
@@ -265,24 +276,58 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
             add_songs(&mut reply, &catalog.playlist_tracks(name).await?);
         }
         ["playlistadd", name, uri] => {
-            edit_playlist(engine, name, PlaylistEdit::Add((*uri).to_owned())).await?;
+            engine
+                .edit_playlist(name, vec![PlaylistEdit::Add(vec![(*uri).to_owned()])])
+                .await?;
         }
         ["playlistdelete", name, songs] => {
-            edit_playlist(engine, name, PlaylistEdit::Remove(range(songs)?)).await?;
+            engine
+                .edit_playlist(name, vec![PlaylistEdit::Remove(range(songs)?)])
+                .await?;
         }
         ["playlistmove", name, songs, to] => {
             let (songs, to) = (range(songs)?, to.parse()?);
-            edit_playlist(engine, name, PlaylistEdit::Move { songs, to }).await?;
+            engine
+                .edit_playlist(name, vec![PlaylistEdit::Move { songs, to }])
+                .await?;
         }
         ["rename", name, new] => {
-            edit_playlist(engine, name, PlaylistEdit::Rename((*new).to_owned())).await?;
+            engine
+                .edit_playlist(name, vec![PlaylistEdit::Rename((*new).to_owned())])
+                .await?;
         }
-        ["rm", name] => edit_playlist(engine, name, PlaylistEdit::Delete).await?,
+        ["rm", name] => {
+            engine
+                .edit_playlist(name, vec![PlaylistEdit::Delete])
+                .await?
+        }
         ["save", name] => {
             let entries = engine.player.lock().await.queue.entries.clone();
             let songs = entries.into_iter().map(|entry| entry.track).collect();
             catalog.create_playlist(name, songs).await?;
             engine.changed([Subsystem::StoredPlaylist]);
+        }
+        ["rspc_playlist_insert", name, position, uris @ ..] => {
+            let to: usize = position.parse()?;
+            let length = catalog.playlist_tracks(name).await?.len();
+            ensure!(
+                to <= length && !uris.is_empty(),
+                "there is no such position"
+            );
+            let uris: Vec<_> = uris.iter().map(|uri| (*uri).to_owned()).collect();
+            let songs = length..length + uris.len();
+            let mut edits = vec![PlaylistEdit::Add(uris)];
+            if to < length {
+                edits.push(PlaylistEdit::Move { songs, to });
+            }
+            engine.edit_playlist(name, edits).await?;
+        }
+        [name @ ("rspc_undo" | "rspc_redo"), what] => {
+            let back = *name == "rspc_undo";
+            match *what {
+                "queue" => engine.step_queue(back).await?,
+                _ => engine.step_playlists(back).await?,
+            }
         }
         ["rspc_playlist_create", name, uris @ ..] => {
             ensure!(!uris.is_empty(), "expected songs");
@@ -371,12 +416,6 @@ async fn open(engine: &Engine, path: &str) -> Result<Contents> {
         Err(error) if folder == Folder::Liked && is_signed_out(&error) => Ok(Contents::default()),
         contents => contents,
     }
-}
-
-async fn edit_playlist(engine: &Engine, name: &str, edit: PlaylistEdit) -> Result<()> {
-    engine.catalog.edit_playlist(name, edit).await?;
-    engine.changed([Subsystem::StoredPlaylist]);
-    Ok(())
 }
 
 async fn status(engine: &Engine, reply: &mut Fields) {

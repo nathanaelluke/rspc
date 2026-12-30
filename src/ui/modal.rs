@@ -156,7 +156,7 @@ impl View for Menu {
         let height = heights.sum::<u16>() + sections.len() as u16 + 1;
         let area = area.centered(Constraint::Length(width), Constraint::Length(height));
         let title = self.items.filter.as_ref();
-        let title = title.map(|filter| format!(" [FILTER]: {} ", filter.text()));
+        let title = title.map(|filter| format!(" /{} ", filter.text()));
         let inner = popup(buf, area, title.as_deref().unwrap_or_default());
         let inner = inner.inner(Margin::new(1, 0));
         self.items.set_height(u16::MAX);
@@ -254,7 +254,7 @@ impl View for Menu {
             Action::Confirm => self.run(ctx),
             Action::Close => ctx.close(),
             Action::Select | Action::SelectRange | Action::InvertSelection => {}
-            _ => return self.items.navigate(action),
+            _ => return self.items.navigate(action, ctx.count),
         }
         true
     }
@@ -644,6 +644,8 @@ impl Table {
 /// Everything about a song, or a summary of several.
 pub struct Info {
     table: Table,
+    title: &'static str,
+    header: [&'static str; 2],
     song: Option<Song>,
     pending: Option<Pending<Vec<[String; 2]>>>,
 }
@@ -651,26 +653,43 @@ pub struct Info {
 impl Info {
     pub fn song(song: &Song) -> Self {
         Self {
-            table: Table::new(Vec::new(), [30, 70]),
             song: Some(song.clone()),
-            pending: None,
+            ..Self::new("Song info", ["Tag", "Value"], [30, 70], Vec::new())
         }
     }
 
     pub fn songs(songs: &[Song]) -> Self {
-        Self {
-            table: Table::new(Self::summary(songs), [50, 50]),
-            song: None,
-            pending: None,
-        }
+        Self::selection(Self::summary(songs))
     }
 
     pub fn loading(pending: Pending<Vec<[String; 2]>>) -> Self {
         let status = vec![["Status".into(), "Loading selection…".into()]];
         Self {
-            table: Table::new(status, [50, 50]),
-            song: None,
             pending: Some(pending),
+            ..Self::selection(status)
+        }
+    }
+
+    fn selection(rows: Vec<[String; 2]>) -> Self {
+        Self::new("Selection info", ["Tag", "Value"], [50, 50], rows)
+    }
+
+    pub fn table(title: &'static str, header: [&'static str; 2], rows: Vec<[String; 2]>) -> Self {
+        Self::new(title, header, [30, 70], rows)
+    }
+
+    fn new(
+        title: &'static str,
+        header: [&'static str; 2],
+        widths: [u16; 2],
+        rows: Vec<[String; 2]>,
+    ) -> Self {
+        Self {
+            table: Table::new(rows, widths),
+            title,
+            header,
+            song: None,
+            pending: None,
         }
     }
 
@@ -723,23 +742,30 @@ impl Info {
         let Some(row) = self.table.rows.selected() else {
             return;
         };
+        let Some(song) = &self.song else { return };
         let [name, value] = &self.table.entries[row.entry];
-        let album = name == "Album";
-        if !album && name != "Artist" && name != "albumartist" {
-            return;
-        }
+        let action = match name.as_str() {
+            "Album" => Action::OpenAlbum,
+            "Artist" | "albumartist" => Action::OpenArtist,
+            _ => return,
+        };
         ctx.close();
-        let file = self.song.as_ref().map_or("", |song| &song.file);
-        if let Some(id) = file.strip_prefix("spotify:track:") {
-            let path = if album {
-                format!("rspc://catalog/album/{id}")
-            } else {
-                format!("rspc://catalog/artist/{id}/{}", form_encoded(value))
-            };
-            ctx.open(Browser::catalog(path, value));
+        open_folder(ctx, action, &song.file, value);
+    }
+}
+
+/// Go to an artist or album of a song. For songs from Spotify, it opens in a popup.
+pub fn open_folder(ctx: &mut Ctx, action: Action, file: &str, name: &str) {
+    let album = action == Action::OpenAlbum;
+    if let Some(id) = file.strip_prefix("spotify:track:") {
+        let path = if album {
+            format!("rspc://catalog/album/{id}")
         } else {
-            ctx.goto(if album { ALBUMS } else { ARTISTS }, value);
-        }
+            format!("rspc://catalog/artist/{id}/{}", form_encoded(name))
+        };
+        ctx.open(Browser::catalog(path, name));
+    } else {
+        ctx.goto(if album { ALBUMS } else { ARTISTS }, name);
     }
 }
 
@@ -751,14 +777,9 @@ impl View for Info {
         }
         let (width, height) = self.size(area);
         let area = area.centered(Constraint::Length(width), Constraint::Length(height));
-        let title = if self.song.is_some() {
-            "Song info"
-        } else {
-            "Selection info"
-        };
-        let inner = popup(buf, area, title);
+        let inner = popup(buf, area, self.title);
         self.table.wrap(width);
-        self.table.render(buf, inner, ["Tag", "Value"]);
+        self.table.render(buf, inner, self.header);
     }
 
     fn poll(&mut self, _ctx: &mut Ctx) {
@@ -774,7 +795,7 @@ impl View for Info {
             Action::Close => ctx.close(),
             Action::Confirm | Action::Right => self.follow(ctx),
             Action::Search | Action::Select | Action::SelectRange | Action::InvertSelection => {}
-            _ => return self.table.rows.navigate(action),
+            _ => return self.table.rows.navigate(action, ctx.count),
         }
         true
     }
@@ -795,6 +816,14 @@ impl Help {
     }
 }
 
+impl Help {
+    /// Only show shortcuts with this text.
+    pub fn about(mut self, text: &str) -> Self {
+        self.0.rows.filter = (!text.is_empty()).then(|| TextInput::new(text));
+        self
+    }
+}
+
 impl View for Help {
     fn render(&mut self, buf: &mut Buffer, area: Rect, _ctx: &mut Ctx) {
         let area = area.centered(Constraint::Percentage(90), Constraint::Percentage(90));
@@ -807,7 +836,7 @@ impl View for Help {
             .as_ref()
             .map(|filter| filter.text().to_lowercase());
         let title = match &self.0.rows.filter {
-            Some(filter) => format!("Keybinds | [FILTER]: {}", filter.text()),
+            Some(filter) => format!("Keybinds /{}", filter.text()),
             None => "Keybinds".into(),
         };
         self.0.entries.clear();
@@ -847,7 +876,7 @@ impl View for Help {
         match action {
             Action::Close => ctx.close(),
             Action::Select | Action::SelectRange | Action::InvertSelection => {}
-            _ => return self.0.rows.navigate(action),
+            _ => return self.0.rows.navigate(action, ctx.count),
         }
         true
     }

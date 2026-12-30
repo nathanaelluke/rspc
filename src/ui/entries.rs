@@ -44,6 +44,12 @@ impl Row for Placed {
             }
         }
     }
+    fn album(&self) -> Option<String> {
+        self.entry.song()?.tag("album")
+    }
+    fn artist(&self) -> Option<String> {
+        self.entry.song()?.tag("artist")
+    }
 }
 
 impl Placed {
@@ -70,8 +76,9 @@ impl List<Placed> {
         around(&self.items, self.cursor).filter_map(|item| item.entry.song())
     }
 
-    /// Draw the list next to a border on its right. Returns where the rows are.
-    pub fn render(&mut self, buf: &mut Buffer, area: Rect) -> Rect {
+    /// Draw the list next to a border on its right. Returns where the rows are. Only the
+    /// open list has numbers.
+    pub fn render(&mut self, buf: &mut Buffer, area: Rect, open: bool) -> Rect {
         let area = self.render_filter(buf, area);
         let area = Rect {
             x: area.x + 1,
@@ -86,7 +93,12 @@ impl List<Placed> {
                 line.spans.insert(0, Span::styled("M ", HIGHLIGHTED));
             }
             line.extend(number.map(Span::from));
-            line.render(row, buf);
+            let text = if open {
+                self.render_number(buf, row, index)
+            } else {
+                row
+            };
+            line.render(text, buf);
             if index == self.cursor {
                 buf.set_style(row, SELECTED);
             } else if matches {

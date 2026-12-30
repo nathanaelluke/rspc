@@ -76,7 +76,7 @@ pub fn sign_out() -> Result<()> {
 }
 
 /// Returns false if there is no browser on this screen.
-fn open_browser(url: &str) -> bool {
+pub fn open_browser(url: &str) -> bool {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let desktop = cfg!(target_os = "macos") || set("DISPLAY") || set("WAYLAND_DISPLAY");
     if !desktop || set("SSH_CONNECTION") || !std::io::stdout().is_terminal() {

@@ -22,6 +22,9 @@ You only need to write down what you want to change. Everything you leave out ke
     gx: (
         songs: 10,
     ),
+    vim: (
+        relative_number: true,
+    ),
 )
 ```
 
@@ -29,15 +32,43 @@ An upgrade never changes your config file.
 
 ## Applying changes
 
-The daemon watches the file and applies changes to `spotify`, `mpd`, `gx.songs` and `gx.listening_history` right away. If it cannot parse the file, it keeps the previous settings until you fix it. `volume_step`, `keybinds`, `gx.view` and `gx.rotation_speed` belong to the interface, so open rspc again after you change them.
+The daemon watches the file and applies changes to `spotify`, `mpd`, `gx.songs` and `gx.listening_history` right away. If it cannot parse the file, it keeps the previous settings until you fix it. `volume_step`, `keybinds`, `vim`, `gx.view` and `gx.rotation_speed` belong to the interface, so open rspc again after you change them.
 
 ## `volume_step`
 
-How much `.` and `,` change the volume. `5` by default.
+How much `+` and `-` change the volume. `5` by default.
 
 ## `keybinds`
 
 Your own keys, see [Keybinds and mouse](/rspc/configuration/keybinds/#changing-keys).
+
+## `vim`
+
+Options from Vim, for lists and searches.
+
+```ron
+vim: (
+    number: true,
+    relative_number: true,
+    scroll_off: 3,
+),
+```
+
+| Option | Default | In `:set` | Info |
+| --- | --- | --- | --- |
+| `number` | `false` | `nu` | Show the number of each row |
+| `relative_number` | `false` | `rnu` | Show how far each row is from the cursor. With `number`, the row of the cursor has its own number. |
+| `scroll_off` | `0` | `so` | How many rows stay visible above and below the cursor |
+| `wrap_scan` | `true` | `ws` | Whether `n` starts again at the top after the last match |
+| `ignore_case` | `true` | `ic` | Upper and lower case do not matter to `/` |
+| `smart_case` | `false` | `scs` | They do matter if you search for something with an uppercase letter |
+| `incremental_search` | `true` | `is` | Go to the first match while you type |
+| `highlight_search` | `true` | `hls` | Highlight the matches |
+| `timeout` | `500` | `tm` | How many milliseconds `z` waits for another key, as in `zz` |
+| `clipboard` | `false` | `cb` | Also copy links to the clipboard with `y` and `d`. Your terminal has to support OSC 52. |
+| `ruler` | `false` | `ru` | Show the row of the cursor in the corner instead of the number of tracks |
+
+`:set` changes them until you close rspc, for example `:set rnu`, `:set nornu`, `:set rnu!` or `:set so=5`. `:set` alone shows all of them.
 
 ## `spotify`
 

@@ -41,7 +41,11 @@ impl Library {
     pub async fn edit_playlist(&self, name: &str, edit: PlaylistEdit) -> Result<()> {
         let name = quote(name)?;
         let command = match edit {
-            PlaylistEdit::Add(uri) => format!("playlistadd {name} {}", quoted_file(&uri)?),
+            PlaylistEdit::Add(uris) => {
+                let add = |uri: &String| Ok(format!("playlistadd {name} {}", quoted_file(uri)?));
+                let commands = uris.iter().map(add).collect::<Result<Vec<_>>>()?;
+                return self.write(&commands).await;
+            }
             PlaylistEdit::Remove(songs) => format!("playlistdelete {name} {}", positions(&songs)),
             PlaylistEdit::Move { songs, to } => {
                 format!("playlistmove {name} {} {to}", positions(&songs))

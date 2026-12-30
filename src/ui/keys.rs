@@ -32,8 +32,17 @@ pub enum Action {
     CommandMode,
     NextTab,
     PreviousTab,
+    LastTab,
     #[serde(rename = "SwitchToTab", deserialize_with = "tab_with_name")]
     Tab(usize),
+    JumpBack,
+    JumpForward,
+    GoToMark,
+    RepeatCommand,
+    RepeatChange,
+    Redraw,
+    Increase,
+    Decrease,
     LikeCurrentSong,
 
     Down,
@@ -46,9 +55,25 @@ pub enum Action {
     PageDown,
     Top,
     Bottom,
+    Percent,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    NextAlbum,
+    PreviousAlbum,
+    NextArtist,
+    PreviousArtist,
+    ScrollDown,
+    ScrollUp,
+    CursorToTop,
+    CursorToMiddle,
+    CursorToBottom,
+    ShowPosition,
     Search,
     NextResult,
     PreviousResult,
+    SearchArtist,
+    SearchArtistBack,
     Close,
     Confirm,
     FocusInput,
@@ -60,11 +85,26 @@ pub enum Action {
     Select,
     SelectRange,
     InvertSelection,
+    SelectAgain,
+    OtherEnd,
+    WholeAlbum,
+    WholeArtist,
+    Register,
+    Copy,
+    CopyMotion,
+    #[serde(alias = "QueueDelete")]
+    Cut,
+    CutMotion,
+    Put,
+    PutBefore,
     Add,
     AddAll,
     Delete,
     Rename,
     ShowInfo,
+    OpenAlbum,
+    OpenArtist,
+    OpenLink,
     ContextMenu,
     Sort(SortKey),
     ReverseSort,
@@ -72,7 +112,6 @@ pub enum Action {
     Save,
     SaveAll,
 
-    QueueDelete,
     QueueClear,
     QueuePlay,
     QueueJumpToCurrent,
@@ -81,6 +120,12 @@ pub enum Action {
     GxNextView,
     GxPreviousView,
     GxReset,
+
+    /// Move or copy songs to this place, for `:move` and `:copy`.
+    #[serde(skip)]
+    MoveTo(usize),
+    #[serde(skip)]
+    CopyTo(usize),
 }
 
 fn tab_with_name<'de, D: Deserializer<'de>>(from: D) -> Result<usize, D::Error> {
@@ -89,12 +134,16 @@ fn tab_with_name<'de, D: Deserializer<'de>>(from: D) -> Result<usize, D::Error> 
     tab.ok_or_else(|| D::Error::custom(format!("there is no tab {name:?}")))
 }
 
-/// Keys with a meaning of their own in one tab.
+/// Where keys have a meaning of their own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Everywhere,
     Queue,
     Gx,
+    /// While a range is being marked.
+    Visual,
+    /// After a key like `d` that waits for a motion.
+    Object,
 }
 
 pub struct Section {
@@ -144,9 +193,20 @@ pub const SECTIONS: &[Section] = &[
                 ToggleConsume,
                 "Remove songs from the queue after playing",
             ),
-            ("p", TogglePause, "Pause or continue playback"),
-            (".", VolumeUp, "Raise volume"),
-            (",", VolumeDown, "Lower volume"),
+            ("<Space>", TogglePause, "Pause or continue playback"),
+            ("+", VolumeUp, "Raise volume"),
+            ("=", VolumeUp, "Raise volume"),
+            ("-", VolumeDown, "Lower volume"),
+            (
+                "<C-a>",
+                Increase,
+                "Raise the volume by one, or the number in a GX box",
+            ),
+            (
+                "<C-x>",
+                Decrease,
+                "Lower the volume by one, or the number in a GX box",
+            ),
             ("f", SeekForward, "Seek the current song forwards"),
             ("b", SeekBack, "Seek the current song backwards"),
             ("<C-u>", Update, "Update the music library"),
@@ -156,18 +216,40 @@ pub const SECTIONS: &[Section] = &[
                 "Rescan the music library, including unmodified files",
             ),
             (":", CommandMode, "Enter a command"),
+            (
+                "@",
+                RepeatCommand,
+                "Repeat the last command, with : or @ after it",
+            ),
             ("<Tab>", NextTab, "Switch to the next tab"),
-            ("gt", NextTab, "Switch to the next tab"),
+            ("<C-PageDown>", NextTab, "Switch to the next tab"),
+            (
+                "gt",
+                NextTab,
+                "Switch to the next tab, or to the third one with 3gt",
+            ),
             ("<S-Tab>", PreviousTab, "Switch to the previous tab"),
+            ("<C-PageUp>", PreviousTab, "Switch to the previous tab"),
             ("gT", PreviousTab, "Switch to the previous tab"),
-            ("1", Tab(0), "Switch to the Queue tab"),
-            ("2", Tab(1), "Switch to the GX tab"),
-            ("3", Tab(2), "Switch to the Artists tab"),
-            ("4", Tab(3), "Switch to the Liked Songs tab"),
-            ("5", Tab(4), "Switch to the Albums tab"),
-            ("6", Tab(5), "Switch to the Playlists tab"),
-            ("7", Tab(6), "Switch to the People tab"),
-            ("8", Tab(7), "Switch to the Search tab"),
+            ("g<Tab>", LastTab, "Switch to the tab from before"),
+            ("<C-^>", LastTab, "Switch to the tab from before"),
+            ("<C-6>", LastTab, "Switch to the tab from before"),
+            ("<C-o>", JumpBack, "Go back to where you were"),
+            ("<C-i>", JumpForward, "Go forward again after <C-o>"),
+            (
+                "'",
+                GoToMark,
+                "Go to a mark from :mark, to the last change with ., or back with '",
+            ),
+            (
+                "`",
+                GoToMark,
+                "Go to a mark from :mark, to the last change with ., or back with `",
+            ),
+            ("<C-l>", Redraw, "Draw the screen again"),
+            ("<F1>", ShowHelp, "Show keybinds"),
+            ("ZZ", Quit, "Exit rspc"),
+            ("ZQ", Quit, "Exit rspc"),
         ],
     },
     Section {
@@ -176,20 +258,52 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             ("<Down>", Down, "Go down"),
             ("j", Down, "Go down"),
+            ("<C-n>", Down, "Go down"),
+            ("gj", Down, "Go down"),
             ("<Up>", Up, "Go up"),
             ("k", Up, "Go up"),
+            ("<C-p>", Up, "Go up"),
+            ("gk", Up, "Go up"),
             ("<Right>", Right, "Go right"),
             ("l", Right, "Go right"),
             ("<Left>", Left, "Go left"),
             ("h", Left, "Go left"),
+            ("<BS>", Left, "Go left"),
             ("<C-d>", DownHalf, "Jump half a screen down"),
             ("<C-u>", UpHalf, "Jump half a screen up"),
             ("<C-b>", PageUp, "Jump a screen up"),
             ("<PageUp>", PageUp, "Jump a screen up"),
             ("<C-f>", PageDown, "Jump a screen down"),
             ("<PageDown>", PageDown, "Jump a screen down"),
-            ("gg", Top, "Jump all the way to the top"),
-            ("G", Bottom, "Jump all the way to the bottom"),
+            ("gg", Top, "Jump to the top, or to the row with this number"),
+            ("<Home>", Top, "Jump to the top"),
+            (
+                "G",
+                Bottom,
+                "Jump to the bottom, or to the row with this number",
+            ),
+            ("<End>", Bottom, "Jump to the bottom"),
+            ("%", Percent, "Jump to this percentage of the list"),
+            ("H", ScreenTop, "Jump to the first visible row"),
+            ("M", ScreenMiddle, "Jump to the middle of the screen"),
+            ("L", ScreenBottom, "Jump to the last visible row"),
+            ("}", NextAlbum, "Jump to the next album"),
+            ("{", PreviousAlbum, "Jump to the previous album"),
+            (")", NextArtist, "Jump to the next artist"),
+            ("(", PreviousArtist, "Jump to the previous artist"),
+            ("<C-e>", ScrollDown, "Scroll down by a row"),
+            ("<C-y>", ScrollUp, "Scroll up by a row"),
+            ("zt", CursorToTop, "Scroll the cursor to the top"),
+            ("z<CR>", CursorToTop, "Scroll the cursor to the top"),
+            ("zz", CursorToMiddle, "Scroll the cursor to the middle"),
+            ("z.", CursorToMiddle, "Scroll the cursor to the middle"),
+            ("zb", CursorToBottom, "Scroll the cursor to the bottom"),
+            ("z-", CursorToBottom, "Scroll the cursor to the bottom"),
+            (
+                "<C-g>",
+                ShowPosition,
+                "Show where in the list the cursor is",
+            ),
             ("/", Search, "Filter the list"),
             ("n", NextResult, "Jump to the next match of the filter"),
             (
@@ -197,6 +311,13 @@ pub const SECTIONS: &[Section] = &[
                 PreviousResult,
                 "Jump to the previous match of the filter",
             ),
+            ("*", SearchArtist, "Search for the artist under the cursor"),
+            (
+                "#",
+                SearchArtistBack,
+                "Search backwards for the artist under the cursor",
+            ),
+            ("<C-[>", Close, "Close a popup, or clear the selection"),
             ("<C-c>", Close, "Close a popup, or clear the selection"),
             ("<Esc>", Close, "Close a popup, or clear the selection"),
             (
@@ -205,14 +326,42 @@ pub const SECTIONS: &[Section] = &[
                 "Open a folder, or replace the queue with the songs in the list and play the one under the cursor",
             ),
             ("i", FocusInput, "Type into the text box under the cursor"),
-            ("u", Undo, "Undo a change on the GX or Search tab"),
-            ("<C-r>", Redo, "Redo a change on the GX or Search tab"),
+            (
+                "u",
+                Undo,
+                "Undo a change to the queue, a playlist, or the boxes on the GX and Search tabs",
+            ),
+            ("<C-r>", Redo, "Redo what was undone"),
+            (".", RepeatChange, "Repeat the last change"),
         ],
     },
     Section {
         name: "Selection",
         scope: Scope::Everywhere,
         keys: &[
+            (
+                "d",
+                CutMotion,
+                "Remove what the next motion covers: dd a row, dG all from here, dip an album",
+            ),
+            ("<Del>", Cut, "Remove the item"),
+            (
+                "y",
+                CopyMotion,
+                "Copy what the next motion covers: yy a row, yG all from here, yip an album",
+            ),
+            ("Y", Copy, "Copy the item"),
+            ("p", Put, "Put copied or removed songs below the cursor"),
+            (
+                "P",
+                PutBefore,
+                "Put copied or removed songs above the cursor",
+            ),
+            (
+                "\"",
+                Register,
+                "Use the register with this letter for the next d, y or p",
+            ),
             ("a", Add, "Add the item to the end of the queue"),
             ("A", AddAll, "Add all items to the end of the queue"),
             (
@@ -236,6 +385,12 @@ pub const SECTIONS: &[Section] = &[
                 "Start or finish marking a range; move the cursor to extend it",
             ),
             (
+                "<C-v>",
+                SelectRange,
+                "Start or finish marking a range; move the cursor to extend it",
+            ),
+            ("gv", SelectAgain, "Mark the last range again"),
+            (
                 "<C-Space>",
                 InvertSelection,
                 "Mark what is not marked, and the other way around",
@@ -245,8 +400,12 @@ pub const SECTIONS: &[Section] = &[
                 Delete,
                 "Delete marked items, or remove them from Spotify Liked Songs",
             ),
-            ("<C-r>", Rename, "Rename a playlist"),
+            ("R", Rename, "Rename a playlist"),
             ("oi", ShowInfo, "Show info about the item"),
+            ("ga", ShowInfo, "Show info about the item"),
+            ("gf", OpenAlbum, "Open the album of the song"),
+            ("gd", OpenArtist, "Open the artist of the song"),
+            ("gx", OpenLink, "Open the song in the browser"),
             ("<C-z>", ContextMenu, "Show the menu"),
         ],
     },
@@ -277,6 +436,11 @@ pub const SECTIONS: &[Section] = &[
                 "Add songs to Spotify Liked Songs, or remove them",
             ),
             (
+                "~",
+                ToggleLiked,
+                "Add songs to Spotify Liked Songs, or remove them",
+            ),
+            (
                 "<C-s>L",
                 LikeCurrentSong,
                 "Add the current song to Spotify Liked Songs",
@@ -293,7 +457,6 @@ pub const SECTIONS: &[Section] = &[
         name: "Queue",
         scope: Scope::Queue,
         keys: &[
-            ("d", QueueDelete, "Remove the song from the queue"),
             ("D", QueueClear, "Clear the queue"),
             ("<CR>", QueuePlay, "Play the song"),
             ("C", QueueJumpToCurrent, "Jump to the current song"),
@@ -312,6 +475,26 @@ pub const SECTIONS: &[Section] = &[
                 "Arrange the galaxy by the previous thing",
             ),
             ("D", GxReset, "Clear all GX boxes"),
+        ],
+    },
+    Section {
+        name: "While marking a range",
+        scope: Scope::Visual,
+        keys: &[
+            ("o", OtherEnd, "Go to the other end of the range"),
+            ("x", Cut, "Remove the marked items"),
+            ("ip", WholeAlbum, "Mark the whole album"),
+            ("is", WholeArtist, "Mark all songs of the artist in a row"),
+        ],
+    },
+    Section {
+        name: "After d or y",
+        scope: Scope::Object,
+        keys: &[
+            ("ip", WholeAlbum, "The whole album"),
+            ("ap", WholeAlbum, "The whole album"),
+            ("is", WholeArtist, "All songs of the artist in a row"),
+            ("as", WholeArtist, "All songs of the artist in a row"),
         ],
     },
 ];
@@ -373,7 +556,7 @@ fn parse(text: &str) -> Option<Vec<Key>> {
 }
 
 /// Terminals differ in whether they report Shift next to an uppercase letter.
-fn normalize(event: KeyEvent) -> Key {
+pub fn normalize(event: KeyEvent) -> Key {
     let mut modifiers = event.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
     let code = match event.code {
         KeyCode::Char(ch) if event.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -393,10 +576,23 @@ fn normalize(event: KeyEvent) -> Key {
 pub struct Keys {
     /// In the order of the sections.
     pub shortcuts: Vec<Shortcut>,
+    /// The number in front of a shortcut.
+    count: Option<usize>,
     pending: Vec<Key>,
     /// When to stop waiting for another key.
     pub deadline: Option<Instant>,
 }
+
+/// What a shortcut means, most specific meaning first. There is nothing if no
+/// shortcut has these keys.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Press {
+    pub actions: Vec<Action>,
+    pub count: Option<usize>,
+}
+
+/// The largest number that can be typed in front of a shortcut.
+const MAX_COUNT: usize = 99_999;
 
 impl Keys {
     pub fn new() -> Self {
@@ -412,6 +608,7 @@ impl Keys {
         }
         Self {
             shortcuts,
+            count: None,
             pending: Vec::new(),
             deadline: None,
         }
@@ -436,12 +633,14 @@ impl Keys {
                 continue;
             };
             self.shortcuts.retain(|shortcut| shortcut.keys != keys);
-            for action in actions {
+            // The one that was added last is asked first.
+            for action in actions.into_iter().rev() {
                 let usual = SECTIONS.iter().enumerate().find_map(|(section, of)| {
                     let found = of.keys.iter().find(|(_, other, _)| *other == action)?;
                     Some((section, found.2))
                 });
-                let (section, description) = usual.expect("every action has a key");
+                // Only the tabs have no keys of their own.
+                let (section, description) = usual.unwrap_or((0, "Switch to a certain tab"));
                 self.shortcuts.push(Shortcut {
                     section,
                     text: text.clone(),
@@ -455,77 +654,167 @@ impl Keys {
         result
     }
 
-    fn matches(&self, scope: Scope) -> Vec<Action> {
-        let shortcuts = self.shortcuts.iter().rev();
-        let found = shortcuts.filter(|shortcut| {
+    fn active<'a>(&'a self, scopes: &'a [Scope]) -> impl DoubleEndedIterator<Item = &'a Shortcut> {
+        self.shortcuts.iter().filter(move |shortcut| {
             let of = SECTIONS[shortcut.section].scope;
-            shortcut.keys == self.pending && (of == Scope::Everywhere || of == scope)
-        });
+            of == Scope::Everywhere || scopes.contains(&of)
+        })
+    }
+
+    fn meanings(&self, keys: &[Key], scopes: &[Scope]) -> Vec<Action> {
+        let found = self.active(scopes).rev();
+        let found = found.filter(|shortcut| shortcut.keys == keys);
         found.map(|shortcut| shortcut.action).collect()
     }
 
-    /// What this key means, most specific meaning first.
-    pub fn press(&mut self, event: KeyEvent, scope: Scope) -> Vec<Action> {
+    /// Returns nothing while more keys may follow.
+    pub fn press(&mut self, event: KeyEvent, scopes: &[Scope]) -> Vec<Press> {
+        self.enter(normalize(event), scopes)
+    }
+
+    fn enter(&mut self, key: Key, scopes: &[Scope]) -> Vec<Press> {
         self.deadline = None;
-        self.pending.push(normalize(event));
-        let longer = self
-            .shortcuts
-            .iter()
-            .map(|shortcut| &shortcut.keys)
-            .any(|keys| keys.len() > self.pending.len() && keys.starts_with(&self.pending));
-        if longer {
-            self.deadline = Some(Instant::now() + Duration::from_secs(1));
+        if let (KeyCode::Char(ch), KeyModifiers::NONE) = key
+            && let Some(digit) = ch.to_digit(10)
+            && self.pending.is_empty()
+            && (self.count.is_some()
+                || digit > 0 && !self.active(scopes).any(|shortcut| shortcut.keys[0] == key))
+        {
+            let count = self.count.unwrap_or(0) * 10 + digit as usize;
+            self.count = Some(count.min(MAX_COUNT));
             return Vec::new();
         }
-        self.finish(scope)
+        self.pending.push(key);
+        // In visual mode, `o` and `x` do not wait for a longer shortcut.
+        let at_once = self.shortcuts.iter().any(|shortcut| {
+            SECTIONS[shortcut.section].scope == Scope::Visual
+                && scopes.contains(&Scope::Visual)
+                && shortcut.keys == self.pending
+        });
+        let longer = self
+            .active(scopes)
+            .map(|shortcut| &shortcut.keys)
+            .any(|keys| keys.len() > self.pending.len() && keys.starts_with(&self.pending));
+        if !longer || at_once {
+            return self.finish(scopes);
+        }
+        // Without a meaning of its own, it can only be the start of something longer.
+        if !scopes.contains(&Scope::Object) && !self.meanings(&self.pending, scopes).is_empty() {
+            let timeout = super::options::get().timeout;
+            self.deadline = Some(Instant::now() + Duration::from_millis(timeout));
+        }
+        Vec::new()
     }
 
-    /// No other key follows.
-    pub fn finish(&mut self, scope: Scope) -> Vec<Action> {
-        let actions = self.matches(scope);
-        self.pending.clear();
+    /// No other key follows. If all keys together mean nothing, the first ones can still
+    /// be a shortcut, and the rest another one.
+    pub fn finish(&mut self, scopes: &[Scope]) -> Vec<Press> {
         self.deadline = None;
-        actions
+        let keys = std::mem::take(&mut self.pending);
+        let count = self.count.take();
+        if count.is_some() && matches!(keys[..], [key] if is_cancel(key)) {
+            return Vec::new();
+        }
+        for length in (1..=keys.len()).rev() {
+            let actions = self.meanings(&keys[..length], scopes);
+            if !actions.is_empty() {
+                let mut presses = vec![Press { actions, count }];
+                for key in &keys[length..] {
+                    presses.extend(self.enter(*key, scopes));
+                }
+                return presses;
+            }
+        }
+        vec![Press::default()]
     }
 
+    /// The keys that were typed so far.
     pub fn pending(&self) -> String {
+        let count = self.count.map(|count| count.to_string());
         let keys = self.pending.iter().map(|(code, modifiers)| {
             let control = modifiers.contains(KeyModifiers::CONTROL);
             match code {
-                KeyCode::Char(ch) if control => format!("<C-{ch}>"),
+                KeyCode::Char(ch) if control => format!("^{ch}"),
                 KeyCode::Char(ch) => ch.to_string(),
                 _ => String::new(),
             }
         });
-        keys.collect()
+        count.into_iter().chain(keys).collect()
     }
+}
+
+/// Whether this key cancels what was started.
+pub fn is_cancel(key: Key) -> bool {
+    let (code, modifiers) = key;
+    let control = modifiers.contains(KeyModifiers::CONTROL);
+    code == KeyCode::Esc || control && matches!(code, KeyCode::Char('c' | '['))
+}
+
+/// The key presses that such a text stands for.
+pub fn events(text: &str) -> Vec<KeyEvent> {
+    let keys = parse(text).unwrap_or_default().into_iter();
+    keys.map(|(code, modifiers)| KeyEvent::new(code, modifiers))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The actions and counts of all shortcuts in a text.
+    fn typed(keys: &mut Keys, text: &str, scopes: &[Scope]) -> Vec<(Vec<Action>, Option<usize>)> {
+        let presses = events(text)
+            .into_iter()
+            .flat_map(|event| keys.press(event, scopes));
+        presses
+            .map(|press| (press.actions, press.count))
+            .collect::<Vec<_>>()
+    }
+
+    fn actions(keys: &mut Keys, text: &str, scopes: &[Scope]) -> Vec<Action> {
+        let mut found = typed(keys, text, scopes);
+        found.extend((keys.finish(scopes).into_iter()).map(|press| (press.actions, press.count)));
+        found.into_iter().flat_map(|(actions, _)| actions).collect()
+    }
+
     #[test]
     fn keys_mean_what_the_help_says() {
         let mut keys = Keys::new();
         for section in SECTIONS {
             for (text, action, _) in section.keys {
-                let mut found = Vec::new();
-                for (code, modifiers) in parse(text).unwrap() {
-                    found = keys.press(KeyEvent::new(code, modifiers), section.scope);
-                }
+                let found = actions(&mut keys, text, &[section.scope]);
                 assert!(found.contains(action), "{text}: {found:?}");
             }
         }
         let shifted = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::SHIFT);
-        assert_eq!(keys.press(shifted, Scope::Everywhere), [Bottom]);
-        let mut press =
-            |ch, scope| keys.press(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), scope);
-        assert_eq!(press('D', Scope::Queue), [QueueClear, Delete]);
-        assert_eq!(press('D', Scope::Everywhere), [Delete]);
-        assert_eq!(press('g', Scope::Everywhere), []);
-        assert_eq!(press('x', Scope::Everywhere), []);
-        assert_eq!(press('x', Scope::Everywhere), [ToggleRandom]);
+        assert_eq!(keys.press(shifted, &[])[0].actions, [Bottom]);
+        assert_eq!(
+            actions(&mut keys, "D", &[Scope::Queue]),
+            [QueueClear, Delete]
+        );
+        assert_eq!(actions(&mut keys, "D", &[]), [Delete]);
+        assert_eq!(actions(&mut keys, "gQx", &[]), [ToggleRandom]);
+    }
+
+    #[test]
+    fn numbers_and_longer_shortcuts_work_as_in_vim() {
+        let mut keys = Keys::new();
+        let mut keys = |text: &str, scopes: &[Scope]| typed(&mut keys, text, scopes);
+        assert_eq!(keys("10j", &[]), [(vec![Down], Some(10))]);
+        assert_eq!(keys("3gt", &[]), [(vec![NextTab], Some(3))]);
+        assert_eq!(keys("5<Esc>G", &[]), [(vec![Bottom], None)]);
+        assert_eq!(keys("999999G", &[]), [(vec![Bottom], Some(MAX_COUNT))]);
+        // `z` alone would be complete, but `zz` is as well.
+        assert_eq!(keys("z", &[]), []);
+        assert_eq!(keys("z", &[]), [(vec![CursorToMiddle], None)]);
+        assert_eq!(
+            keys("zx", &[]),
+            [(vec![ToggleRepeat], None), (vec![ToggleRandom], None)]
+        );
+        assert_eq!(keys("gQ", &[]), [(vec![], None)]);
+        assert_eq!(keys("o", &[Scope::Visual]), [(vec![OtherEnd], None)]);
+        assert_eq!(keys("ap", &[Scope::Object]), [(vec![WholeAlbum], None)]);
+        assert_eq!(keys("ap", &[]), [(vec![Add], None), (vec![Put], None)]);
     }
 
     #[test]
@@ -535,51 +824,33 @@ mod tests {
             let result = keys.customize(RawValue::from_ron(config).unwrap());
             (keys, result)
         };
-        let press = |keys: &mut Keys, code, modifiers, scope| {
-            keys.press(KeyEvent::new(code, modifiers), scope)
-        };
-        let none = KeyModifiers::NONE;
         let (mut keys, result) = customized(
-            r#"{"<Space>": TogglePause, "D": QueueShuffle, "<Del>": [QueueDelete, Delete],
-                "q": [], "<A-l>": SwitchToTab("Liked Songs"), "<F5>": Sort(Title)}"#,
+            r#"{"w": TogglePause, "D": QueueShuffle, "<Del>": [QueueDelete, Delete],
+                "q": [], "<A-l>": SwitchToTab("Liked Songs"), "<F5>": Sort(Title),
+                "2": SwitchToTab("GX")}"#,
         );
         assert_eq!(result, Ok(()));
-        let space = KeyCode::Char(' ');
-        assert_eq!(press(&mut keys, space, none, Scope::Gx), [TogglePause]);
-        let (shuffle, quit) = (KeyCode::Char('D'), KeyCode::Char('q'));
-        assert_eq!(
-            press(&mut keys, shuffle, none, Scope::Queue),
-            [QueueShuffle]
-        );
-        assert_eq!(press(&mut keys, shuffle, none, Scope::Gx), []);
-        assert_eq!(press(&mut keys, quit, none, Scope::Queue), []);
-        let delete = press(&mut keys, KeyCode::Delete, none, Scope::Queue);
-        assert_eq!(delete, [QueueDelete, Delete]);
-        let letter = KeyCode::Char('l');
-        let liked = press(&mut keys, letter, KeyModifiers::ALT, Scope::Queue);
-        assert_eq!(liked, [Tab(3)]);
-        let sort = press(&mut keys, KeyCode::F(5), none, Scope::Queue);
-        assert_eq!(sort, [Sort(SortKey::Title)]);
-        assert_eq!(
-            press(&mut keys, KeyCode::Char('p'), none, Scope::Gx),
-            [TogglePause]
-        );
+        let queue = &[Scope::Queue];
+        assert_eq!(actions(&mut keys, "w", &[Scope::Gx]), [TogglePause]);
+        assert_eq!(actions(&mut keys, "<Space>", queue), [TogglePause]);
+        assert_eq!(actions(&mut keys, "D", queue), [QueueShuffle]);
+        assert_eq!(actions(&mut keys, "D", &[Scope::Gx]), []);
+        assert_eq!(actions(&mut keys, "q", queue), []);
+        assert_eq!(actions(&mut keys, "<Del>", queue), [Cut, Delete]);
+        assert_eq!(actions(&mut keys, "<A-l>", queue), [Tab(3)]);
+        assert_eq!(actions(&mut keys, "<F5>", queue), [Sort(SortKey::Title)]);
+        // A number can be a shortcut, but also a part of a larger number.
+        assert_eq!(actions(&mut keys, "2", queue), [Tab(1)]);
+        assert_eq!(typed(&mut keys, "12j", queue), [(vec![Down], Some(12))]);
 
         // One mistake leaves the other keys alone.
         for wrong in ["\"<Foo>\": Quit", "\"y\": Fly", "\"\": Quit"] {
             let (mut keys, result) = customized(&format!("{{{wrong}, \"w\": Quit}}"));
             assert!(result.is_err(), "{wrong}");
-            assert_eq!(
-                press(&mut keys, KeyCode::Char('w'), none, Scope::Gx),
-                [Quit]
-            );
+            assert_eq!(actions(&mut keys, "w", &[]), [Quit]);
         }
         // This is how versions before 0.3.0 had it.
-        assert!(
-            customized("(global: {\"q\": Quit})")
-                .1
-                .unwrap_err()
-                .contains("0.2")
-        );
+        let old = customized("(global: {\"q\": Quit})").1;
+        assert!(old.unwrap_err().contains("0.2"));
     }
 }

@@ -126,6 +126,49 @@ impl Default for GxSettings {
     }
 }
 
+/// Options with the names and meanings that Vim has for them.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VimSettings {
+    /// Show the number of each row.
+    pub number: bool,
+    /// Show how far away each row is from the cursor.
+    pub relative_number: bool,
+    /// Rows to keep visible above and below the cursor.
+    pub scroll_off: usize,
+    /// Go on at the other end when a search reaches one.
+    pub wrap_scan: bool,
+    pub ignore_case: bool,
+    /// Uppercase letters in a search make it case-sensitive.
+    pub smart_case: bool,
+    /// Go to the first match while typing.
+    pub incremental_search: bool,
+    pub highlight_search: bool,
+    /// Milliseconds to wait for another key if there is a longer shortcut.
+    pub timeout: u64,
+    /// Whether copied songs also go to the clipboard, as links.
+    pub clipboard: bool,
+    /// Show the row of the cursor in the corner.
+    pub ruler: bool,
+}
+impl Default for VimSettings {
+    fn default() -> Self {
+        Self {
+            number: false,
+            relative_number: false,
+            scroll_off: 0,
+            wrap_scan: true,
+            ignore_case: true,
+            smart_case: false,
+            incremental_search: true,
+            highlight_search: true,
+            timeout: 500,
+            clipboard: false,
+            ruler: false,
+        }
+    }
+}
+
 /// The options of the interface in the same file.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -134,6 +177,7 @@ pub struct UiSettings {
     /// Read separately, so that a mistake in it does not matter to the rest.
     pub keybinds: Option<Box<ron::value::RawValue>>,
     pub gx: GxSettings,
+    pub vim: VimSettings,
 }
 impl Default for UiSettings {
     fn default() -> Self {
@@ -141,6 +185,7 @@ impl Default for UiSettings {
             volume_step: 5,
             keybinds: None,
             gx: GxSettings::default(),
+            vim: VimSettings::default(),
         }
     }
 }

@@ -28,14 +28,14 @@ fn changes_of_the_forms_can_be_undone() -> Result<()> {
     let h = Harness::demo()?;
     h.raw("rspc_gx_set released 1990-2000")?;
     h.tui(
-        "2 | +1990-2000 | i | jazz\r | +jazz | D | -jazz | -1990-2000 | u | +jazz | +1990-2000 | \
+        "2gt | +1990-2000 | i | jazz\r | +jazz | D | -jazz | -1990-2000 | u | +jazz | +1990-2000 | \
         u | -jazz | +1990-2000 | u | +Nothing to undo | \x12 | +jazz | \x12 | -jazz | \
         \x12 | +Nothing to redo | u | +jazz",
     )?;
     let gx = h.raw("rspc_gx")?;
     assert!(gx.contains("jazz") && gx.contains("1990-2000"), "{gx}");
     h.tui(
-        "8 | +Any Tag | i | window\r | +Found 1 matching songs | i | \x15morning\r | \
+        "8gt | +Any Tag | i | window\r | +Found 1 matching songs | i | \x15morning\r | \
         +Morning Light | -Second Window | u | +Second Window | \x12 | \
         +morning | u | +window | u | -window | u | +Nothing to undo",
     )?;
@@ -50,7 +50,7 @@ fn info_about_a_song_has_its_plays() -> Result<()> {
         plays.contains(r#""spotify:track:demo1":{"total":null,"own":0}"#),
         "{plays}"
     );
-    h.tui("oi | +Song info | +Song plays | +Your plays | \x1b | 4 | +Your plays: 0")?;
+    h.tui("oi | +Song info | +Song plays | +Your plays | \x1b | 4gt | +Your plays: 0")?;
     Ok(())
 }
 
@@ -139,7 +139,7 @@ fn curator_browser_and_public_playlists() -> Result<()> {
                 .contains(expected)
         );
     }
-    let output = h.tui("7 | / | Example | \r | l | l | l | 1")?;
+    let output = h.tui("7gt | / | Example | \r | l | l | l | 1gt")?;
     assert!(output.contains("Example Curator") && output.contains("Demo Mix"));
     assert!(state_is(&h.status()?, "stop"));
     Ok(())
@@ -192,7 +192,7 @@ fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
     h.raw("clear")?;
     h.raw(&format!("add {}", quote(uri)))?;
     assert_eq!(h.count("playlistinfo")?, 3);
-    let output = h.tui("3 | l | l | oi | \x1b")?;
+    let output = h.tui("3gt | l | l | oi | \x1b")?;
     assert!(!output.contains("timed out"));
     assert!(output.contains("Morning Light"));
     assert_eq!(h.count("playlistinfo")?, 3);
@@ -215,15 +215,15 @@ fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
     h.cli(&["play", "0"])?;
     let before = h.status()?["songid"].clone();
     h.tui(
-        "+Selected fixture | j | \x13l | +1 song to Liked Songs | 4 | \
+        "+Selected fixture | j | \x13l | +1 song to Liked Songs | 4gt | \
         +File: spotify:track:selected-fixture",
     )?;
     let liked = h.raw("listallinfo \"Liked Songs\"")?;
     assert!(liked.contains("spotify:track:selected-fixture"));
     assert!(!liked.contains("spotify:track:current-fixture"));
     h.tui(
-        "+Selected fixture | j | 3 | +The Example Ensemble | \x13L | \
-        +1 song to Liked Songs | 4 | +File: spotify:track:current-fixture",
+        "+Selected fixture | j | 3gt | +The Example Ensemble | \x13L | \
+        +1 song to Liked Songs | 4gt | +File: spotify:track:current-fixture",
     )?;
     let liked = h.raw("listallinfo \"Liked Songs\"")?;
     assert!(liked.contains("spotify:track:current-fixture"));
@@ -237,12 +237,12 @@ fn like_shortcuts_tell_selection_from_playback() -> Result<()> {
 fn changing_likes_keeps_the_search() -> Result<()> {
     let h = Harness::demo()?;
     h.tui(
-        "8 | +Any Tag | i | wInDoW\r | +Found 1 matching songs | l | \x1a | \
+        "8gt | +Any Tag | i | wInDoW\r | +Found 1 matching songs | l | \x1a | \
         +Remove from Liked Songs | / | Remove from Liked Songs | \r | \r | \
         +Remove 1 song from Spotify Liked Songs? | \r | +Removed 1 song from Liked Songs | \
-        4 | +Morning Light | -Second Window | 8 | +wInDoW | +Second Window | \x1a | \
+        4gt | +Morning Light | -Second Window | 8gt | +wInDoW | +Second Window | \x1a | \
         +Add to Liked Songs | / | Add to Liked Songs | \r | \r | \
-        +Added 1 song to Liked Songs | 4 | +Second Window | 8 | +wInDoW | +Second Window | \
+        +Added 1 song to Liked Songs | 4gt | +Second Window | 8gt | +wInDoW | +Second Window | \
         \x13l | +Removed 1 song from Liked Songs | +wInDoW | +Second Window | \x13l | \
         +Added 1 song to Liked Songs",
     )?;
@@ -314,8 +314,8 @@ fn album_and_artist_menus_follow_saved_state() -> Result<()> {
         / | Unfollow artist | \r\r | +Unfollow artist \"The Example Ensemble\"? | \r | \
         +Unfollowed artist: The Example Ensemble | \x1a | \
         +Follow artist: The Example Ensemble | -Unfollow artist: The Example Ensemble | / | \
-        Follow artist | \r\r | +Following artist: The Example Ensemble | 5 | \
-        +Example Sessions | \x1a | +Remove album: Example Sessions | \x1b | 3 | \
+        Follow artist | \r\r | +Following artist: The Example Ensemble | 5gt | \
+        +Example Sessions | \x1a | +Remove album: Example Sessions | \x1b | 3gt | \
         +The Example Ensemble | \x1a | +Unfollow artist: The Example Ensemble | \x1b",
     )?;
     assert!(!output.contains("music database has been updated"));
@@ -329,7 +329,7 @@ fn marking_with_m_keeps_the_cursor_on_the_marked_song() -> Result<()> {
     let h = Harness::demo()?;
     for tab in [1, 4] {
         let output = h.tui(&format!(
-            "{tab} | +Morning Light | mm | oi | +Song info | +spotify:track:demo1 | \x1b | \
+            "{tab}gt | +Morning Light | mm | oi | +Song info | +spotify:track:demo1 | \x1b | \
         -Song info | mjm | \x1a | +Remove from Liked Songs | / | Remove from Liked Songs | \
         \r\r | +Remove 2 songs from Spotify Liked Songs? | \x1b"
         ))?;
@@ -346,13 +346,13 @@ fn removing_likes_supports_marks_and_menus() -> Result<()> {
     let queue = h.raw("playlistinfo")?;
     let playlist = h.raw("listplaylistinfo \"Demo Mix\"")?;
     h.tui(
-        "4 | +File: spotify:track:demo1 | sr | gg | mjmj | D | \
+        "4gt | +File: spotify:track:demo1 | sr | gg | mjmj | D | \
         +Remove 2 songs from Spotify Liked Songs? | \x1b | \
         -Remove 2 songs from Spotify Liked Songs?",
     )?;
     assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     h.tui(
-        "4 | +File: spotify:track:demo3 | mjmj | D | \
+        "4gt | +File: spotify:track:demo3 | mjmj | D | \
         +Remove 2 songs from Spotify Liked Songs? | \r | \
         -Remove 2 songs from Spotify Liked Songs? | +File: spotify:track:demo1",
     )?;
@@ -376,7 +376,7 @@ fn removing_a_like_keeps_the_page_open() -> Result<()> {
     let h = Harness::demo()?;
     h.cli(&["play", "0"])?;
     h.tui(
-        "4 | +File: spotify:track:demo1 | D | \
+        "4gt | +File: spotify:track:demo1 | D | \
         +Remove 1 song from Spotify Liked Songs? | \r | \
         -Remove 1 song from Spotify Liked Songs? | +File: spotify:track:demo2",
     )?;
@@ -389,11 +389,11 @@ fn removing_a_like_keeps_the_page_open() -> Result<()> {
 fn selection_info_on_every_library_page() -> Result<()> {
     let h = Harness::demo()?;
     for (open, title) in [
-        ("7 | +Example Curator", "Selection info"),
-        ("3 | +The Example Ensemble", "Selection info"),
-        ("4 | +Morning Light", "Song info"),
-        ("5 | +Example Sessions", "Selection info"),
-        ("6 | +Demo Mix", "Selection info"),
+        ("7gt | +Example Curator", "Selection info"),
+        ("3gt | +The Example Ensemble", "Selection info"),
+        ("4gt | +Morning Light", "Song info"),
+        ("5gt | +Example Sessions", "Selection info"),
+        ("6gt | +Demo Mix", "Selection info"),
     ] {
         h.tui(&format!("{open} | oi | +{title} | \x1b | -{title}"))?;
     }
@@ -555,5 +555,132 @@ fn consume_once_and_single_once_advance_at_natural_end() -> Result<()> {
     h.cli(&["seek", "210"])?;
     wait(|| Ok(state_is(&h.status()?, "stop")))?;
     assert_eq!(h.status()?["single"], 0);
+    Ok(())
+}
+
+/// Press keys with a new queue of the songs 1, 2 and 3, and compare what is in it then.
+fn check_queue_after(cases: &[(&str, &str)]) -> Result<()> {
+    let h = Harness::demo()?;
+    for (keys, expected) in cases {
+        h.raw("clear")?;
+        for song in ["demo1", "demo2", "demo3"] {
+            h.raw(&format!("add spotify:track:{song}"))?;
+        }
+        h.tui(keys)?;
+        let queue = h.queue()?;
+        let files = queue.iter().map(|song| song["file"].as_str().unwrap());
+        let files: String = files.map(|file| &file[file.len() - 1..]).collect();
+        assert_eq!(files, *expected, "{keys}");
+    }
+    Ok(())
+}
+
+#[test]
+fn vim_keys_remove_and_put_songs() -> Result<()> {
+    check_queue_after(&[
+        ("dd", "23"),
+        ("ddp", "213"),
+        ("ddpuu", "123"),
+        ("2dd | -Morning | P", "123"),
+        ("jdG", "1"),
+        ("yyG3p", "123111"),
+        ("yyG3pu", "123"),
+        ("jddu | \x12", "13"),
+        ("D | +Cleared the queue", ""),
+        ("D | +Cleared the queue | u", "123"),
+        ("Vjx | +Removed 2 songs", "3"),
+        ("Vjx | +Removed 2 songs | \"1P", "123"),
+        ("\"ayyjdd\"ap", "131"),
+        ("\"ayyjdd\"ap | .", "1311"),
+        ("yyjVp", "113"),
+    ])
+}
+
+#[test]
+fn vim_keys_repeat_and_move() -> Result<()> {
+    check_queue_after(&[
+        ("d5j", ""),
+        ("jyip | P", "123123"),
+        ("ddd\x1b", "23"),
+        ("dd | .", "3"),
+        ("X | u", "123"),
+        ("2J", "231"),
+        ("2J | u", "123"),
+    ])
+}
+
+#[test]
+fn colon_commands_change_the_queue() -> Result<()> {
+    check_queue_after(&[
+        (":2,3d\r", "1"),
+        (":2,3d\r | :u\r", "123"),
+        (":1m$\r", "231"),
+        (":1t.\r", "1123"),
+        (":g/Window/d\r", "13"),
+        (":v/Window/d\r", "2"),
+        (":sort! title\r", "213"),
+        (":norm jdd\r", "13"),
+        (":delete 0\r", "23"),
+    ])
+}
+
+#[test]
+fn songs_are_put_into_playlists_and_removed_again() -> Result<()> {
+    let h = Harness::demo()?;
+    h.cli(&["save", "Copy"])?;
+    let files = || -> Result<String> {
+        let songs = h.raw("listplaylist Copy")?;
+        let songs = songs.lines().map(|line| &line[line.len() - 1..]);
+        Ok(songs.collect())
+    };
+    let open = "6gt | +Copy | gg | /Copy\r | l | +Your plays";
+    for (keys, expected) in [
+        ("dd | +Removed 1 song", "23"),
+        ("u | +Undid", "123"),
+        ("yyjp | +Put 1 song", "1213"),
+        ("u | +Undid", "123"),
+        ("Vjd | +Removed 2 songs", "3"),
+    ] {
+        h.tui(&format!("{open} | {keys}"))?;
+        assert_eq!(files()?, expected, "{keys}");
+    }
+    h.raw("rspc_undo playlists")?;
+    h.tui("yy | 6gt | +Copy | gg | /Copy\r | p | +already in the playlist | \r | +Added 1 song")?;
+    assert_eq!(files()?, "1231");
+    // Without a change of the playlist from there, it is about the queue.
+    h.tui(&format!(
+        "{open} | a | +Added 1 item | u | +Undid a change to the queue"
+    ))?;
+    assert_eq!(h.queue()?.len(), 3);
+    assert_eq!(files()?, "1231");
+    Ok(())
+}
+
+#[test]
+fn numbers_on_the_gx_tab_and_the_volume_can_be_raised() -> Result<()> {
+    let h = Harness::demo()?;
+    h.cli(&["volume", "40"])?;
+    h.tui(
+        "5\x01 | 2- | +VOL 35% | 2gt | Gkk | \x01 | 10\x01 | 3\x18 | :w Saved\r | +Saved the queue",
+    )?;
+    let gx = h.raw("rspc_gx")?;
+    assert!(gx.contains(r#""songs":"13""#), "{gx}");
+    assert!(h.raw("listplaylists")?.contains("Saved"));
+    assert_eq!(h.status()?["volume"], 35);
+    Ok(())
+}
+
+#[test]
+fn the_cursor_moves_as_in_vim() -> Result<()> {
+    let h = Harness::demo()?;
+    h.tui(
+        ":set nu ru\r | +  1 | +1/3 | 3G | +3/3 | H | +1/3 | 2j | +3/3 | \x0f | +1/3 | '' | \
+        +3/3 | :mark a\r | gg | 3gt | +The Example Ensemble | 'a | +3/3 | :1\r | +1/3 | \
+        50% | +2/3 | \x07 | +row 2 of 3 --66%-- | 4gt | g\t | +Morning Light | \x1b[6;5~ | \x1b[5;5~ | 2gT | gt | gt | +Morning Light | :tabs\r | +Number | +8 | \x1b | \
+        :set nonu rnu\r | :set nu?\r | +nonumber | :b sea\r | +Any Tag | :tabfir\r | \
+        :set noru\r | +3 tracks | :reg\r | +nothing to show | yy | +Copied 1 item | :reg\r | \
+        +Registers | +Second Window | \x1b | :h undo\r | +Keybinds /undo | \x1b | :fly\r | \
+        +does not understand | /after\r | gg | n | :set ru\r | \x07 | +After Hours",
+    )?;
     Ok(())
 }

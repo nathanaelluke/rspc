@@ -57,7 +57,7 @@ async fn reads_are_repeated_but_changes_are_not() {
     ]);
     library.read("ping").await.unwrap();
     assert_eq!(library.files_in("a").await.unwrap().len(), 1);
-    let add = || library.edit_playlist("mix", PlaylistEdit::Add("mpd:a.flac".into()));
+    let add = || library.edit_playlist("mix", PlaylistEdit::Add(vec!["mpd:a.flac".into()]));
     add().await.unwrap();
     let error = add().await.unwrap_err();
     assert!(error.to_string().contains("Check whether it was made"));

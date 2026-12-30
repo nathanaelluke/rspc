@@ -9,6 +9,7 @@ use super::{
     gx::{self, Gx},
     options::{self, Mode, Options},
     queue::Queue,
+    undo::Undo,
 };
 use crate::{
     audio::AudioEngine,
@@ -50,6 +51,7 @@ pub struct Engine {
     /// The number of interfaces and other clients.
     pub clients: watch::Sender<usize>,
     pub gx: Gx,
+    pub(super) undo: parking_lot::Mutex<Undo>,
     announced_notice: parking_lot::Mutex<Option<String>>,
     pub(super) queue_path: PathBuf,
     saved: parking_lot::Mutex<Saved>,
@@ -97,6 +99,7 @@ impl Engine {
         Ok(Arc::new(Self {
             catalog: Arc::new(catalog),
             gx: Gx::new(gx_files, events.clone()),
+            undo: parking_lot::Mutex::default(),
             events,
             shutdown: watch::Sender::new(false),
             clients: watch::Sender::new(0),

@@ -3,7 +3,11 @@ use crate::model::TrackInfo;
 use anyhow::{Context, Result, ensure};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
-use std::{ops::Range, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::Path,
+};
 
 const NO_SUCH_POSITION: &str = "there is no such position";
 
@@ -190,6 +194,33 @@ impl Queue {
         }
         Ok(())
     }
+    /// Turn the change between these two lists of IDs around. Songs that came or went
+    /// for another reason meanwhile are left alone. Returns what it takes out.
+    pub fn restore(
+        &mut self,
+        from: &[u32],
+        to: &[u32],
+        gone: &HashMap<u32, Entry>,
+        current: Option<u32>,
+    ) -> Vec<Entry> {
+        let ids = |ids: &[u32]| ids.iter().copied().collect::<HashSet<u32>>();
+        let (before, after) = (ids(from), ids(to));
+        let (known, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|entry| before.contains(&entry.id) || after.contains(&entry.id));
+        let mut known: HashMap<u32, Entry> =
+            known.into_iter().map(|entry| (entry.id, entry)).collect();
+        for id in to {
+            let entry = known.remove(id);
+            let removed = || gone.get(id).filter(|_| !before.contains(id)).cloned();
+            self.entries.extend(entry.or_else(removed));
+        }
+        self.entries.extend(others);
+        self.current = self.current.or(current);
+        self.current = self.current.filter(|id| self.index(*id).is_ok());
+        self.changed();
+        known.into_values().collect()
+    }
     pub fn shuffle(&mut self, songs: Range<usize>) -> Result<()> {
         if !self.entries.is_empty() {
             let songs = within(songs, self.entries.len())?;
@@ -233,6 +264,24 @@ mod tests {
             vec![ids[1], ids[2]]
         );
         assert!(q.next_id > 0);
+    }
+    #[test]
+    fn undoing_a_change_leaves_other_changes_alone() {
+        let mut q = Queue::default();
+        let ids = q.add(vec![track(), track(), track()], 0).unwrap();
+        let gone: HashMap<_, _> = q.entries.iter().map(|e| (e.id, e.clone())).collect();
+        q.delete(0..1).unwrap();
+        let after = [ids[1], ids[2]];
+        // Meanwhile one song was consumed and another one was added.
+        q.delete(0..1).unwrap();
+        let new = q.add(vec![track()], 1).unwrap()[0];
+        let now = |q: &Queue| q.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert!(q.restore(&after, &ids, &gone, Some(ids[0])).is_empty());
+        assert_eq!(now(&q), [ids[0], ids[2], new]);
+        assert_eq!(q.current, Some(ids[0]));
+        let removed = q.restore(&ids, &after, &gone, None);
+        assert_eq!((removed[0].id, q.current), (ids[0], None));
+        assert_eq!(now(&q), [ids[2], new]);
     }
     #[test]
     fn delete_current_track_advances_or_clears() {

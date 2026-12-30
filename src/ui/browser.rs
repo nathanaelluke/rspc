@@ -14,13 +14,14 @@ use super::{
     entries::{Placed, placed, preview_list, preview_song},
     input::{TextInput, Typed},
     keys::Action,
-    list::List,
+    list::{List, Rows},
     modal::{Confirm, Item, Menu, Prompt},
     sort::{SongSort, SortKey, compare_in_album},
     widgets::{LINE, count, draw_column_line, popup, shorten},
 };
 use crate::{
     model::{ArtistAlbum, ArtistAlbumPage},
+    spotify::CollectionEdit,
     text::form_encoded,
 };
 
@@ -57,6 +58,8 @@ struct Level {
     sort: SongSort,
     /// The cursor stays on its entry from when it was seen there.
     entered: bool,
+    /// Where the cursor goes when changes that were just made are loaded.
+    follow: Option<usize>,
 }
 
 impl Level {
@@ -79,6 +82,9 @@ impl Level {
         self.sort = SongSort::default();
         if !self.entered {
             self.list.select(0);
+        }
+        if let Some(row) = self.follow.take() {
+            self.list.select(row);
         }
     }
 
@@ -139,6 +145,8 @@ pub struct Browser {
     /// An artist or album to open.
     goto: Option<String>,
     moves: Vec<Option<Pending<()>>>,
+    /// The last thing that was changed from here is the queue, for undoing it.
+    queued: bool,
     columns: [Rect; 3],
 }
 
@@ -233,6 +241,7 @@ impl Browser {
             shown: kind == Kind::Catalog,
             goto: None,
             moves: Vec::new(),
+            queued: kind != Kind::Playlists,
             columns: [Rect::default(); 3],
         }
     }
@@ -415,10 +424,10 @@ impl Browser {
                 level.list.select(index);
                 self.enter();
             } else {
-                let kind = if self.kind == Kind::Artists {
-                    "Artist"
-                } else {
-                    "Album"
+                let kind = match self.kind {
+                    Kind::Artists => "Artist",
+                    Kind::Albums => "Album",
+                    _ => "Playlist",
                 };
                 ctx.warn(format!("{kind} is not in your library: {name}"));
             }
@@ -562,6 +571,7 @@ impl Browser {
             self.enter();
             return;
         }
+        self.queued = true;
         let list = &self.list();
         let songs = list.items.iter().enumerate();
         let songs = songs.filter(|(_, item)| item.entry.song().is_some());
@@ -570,51 +580,130 @@ impl Browser {
         actions::enqueue(ctx, &songs, play, selected.filter(|_| play));
     }
 
-    fn delete(&mut self, ctx: &mut Ctx) {
+    /// Remove songs from the open playlist. They can be put somewhere else.
+    fn cut(&mut self, playlist: &str, ctx: &mut Ctx) {
+        let list = &self.level().list;
+        let mut places: Vec<_> = (list.chosen(false).into_iter())
+            .map(|(_, item)| item.place)
+            .collect();
+        if places.is_empty() {
+            return;
+        }
+        let number = places.len();
+        ctx.removed(list.entries(false));
+        places.sort_unstable();
+        // From last to first, so the other places stay the same.
+        let ranges = places.chunk_by(|a, b| a + 1 == *b).rev();
+        let commands = ranges.map(|places| {
+            let range = format!("{}:{}", places[0], places[0] + places.len());
+            command("playlistdelete", [playlist, &range])
+        });
+        ctx.send_all(commands);
+        ctx.info(format!("Removed {}", count(number, "song")));
+        self.queued = false;
+        let level = self.level();
+        level.follow = Some(level.list.row_after_removal());
+        level.list.unmark();
+    }
+
+    /// Put songs into the open playlist, in front of this row.
+    fn insert(&mut self, entries: Vec<Entry>, row: usize, ctx: &mut Ctx) {
+        let level = self.level();
+        if level.sort != SongSort::default() {
+            ctx.warn("Restore the playlist's original order before putting songs into it");
+            return;
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let row = row.min(level.list.items.len());
+        level.follow = Some(row);
+        level.list.unmark();
+        self.queued = false;
+        let playlist = self.path[0].clone();
+        ctx.change(move |client| {
+            let files = actions::files_of(client, &entries)?;
+            let number = count(files.len(), "song");
+            let args = [playlist.clone(), row.to_string()].into_iter().chain(files);
+            client.run(&command("rspc_playlist_insert", args))?;
+            Ok(format!("Put {number} into playlist {playlist}"))
+        });
+    }
+
+    /// Returns false if nothing can be put here.
+    fn put(&mut self, before: bool, ctx: &mut Ctx) -> bool {
         if self.kind == Kind::Liked {
-            actions::unlike(ctx, self.chosen(false));
-            return;
+            let entries = ctx.songs_to_put();
+            if !entries.is_empty() {
+                actions::edit_liked(ctx, CollectionEdit::Add, entries);
+            }
+        } else if self.in_playlist() {
+            let entries = ctx.songs_to_put();
+            let row = self.list().cursor + usize::from(!before);
+            self.insert(entries, row, ctx);
+        } else if self.kind == Kind::Playlists
+            && let Some(playlist) = self.playlist()
+        {
+            let entries = ctx.songs_to_put();
+            if entries.is_empty() {
+                return true;
+            }
+            self.queued = false;
+            let request = (ctx.library).request(None, move |client| {
+                let songs = actions::songs_of(client, &entries)?;
+                Ok(songs.into_iter().map(Entry::Song).collect::<Vec<_>>())
+            });
+            ctx.then(request, move |ctx, songs| {
+                actions::add_to_playlist(ctx, playlist, &songs);
+            });
+        } else {
+            return false;
         }
-        if self.kind != Kind::Playlists {
-            return;
+        true
+    }
+
+    /// Returns false if nothing can be removed here.
+    fn delete(&mut self, ctx: &mut Ctx) -> bool {
+        if self.kind == Kind::Liked {
+            let songs = self.chosen(false);
+            ctx.removed(songs.clone());
+            actions::unlike(ctx, songs);
+            return true;
         }
-        let playlist = self.path.first().cloned();
-        if playlist.is_some() && !self.in_playlist() {
-            return;
+        if self.in_playlist() {
+            let playlist = self.path[0].clone();
+            self.cut(&playlist, ctx);
+            return true;
+        }
+        if self.kind != Kind::Playlists || !self.path.is_empty() {
+            return false;
         }
         let chosen = self.list().chosen(false).into_iter();
-        let mut chosen: Vec<_> = chosen
-            .map(|(_, item)| item)
-            .filter(|item| !matches!(&item.entry, Entry::Folder(folder) if !folder.playlist))
-            .collect();
-        // From last to first, so the other places stay the same.
-        chosen.sort_by_key(|item| std::cmp::Reverse(item.place));
-        let commands = chosen
-            .into_iter()
-            .map(|item| match (&playlist, &item.entry) {
-                (Some(name), _) => command("playlistdelete", [name, &item.place.to_string()]),
-                (None, Entry::Folder(folder)) => command("rm", [&folder.name]),
-                (None, Entry::Song(song)) => command("rm", [&song.file]),
-            });
+        let commands = chosen.filter_map(|(_, item)| match &item.entry {
+            Entry::Folder(folder) if folder.playlist => Some(command("rm", [&folder.name])),
+            _ => None,
+        });
         let commands: Vec<_> = commands.collect();
         if commands.is_empty() {
-            return;
+            return false;
         }
         let number = commands.len();
         let question = format!(
-            "Are you sure you want to delete {number} items?\nThis action cannot be undone."
+            "Are you sure you want to delete {}?\nThis action cannot be undone.",
+            count(number, "playlist")
         );
         let confirm = Confirm::ask(&question, "Delete", move |ctx| {
             ctx.change(move |client| {
                 client.run_list(commands)?;
-                Ok(format!("Deleted {}", count(number, "item")))
+                Ok(format!("Deleted {}", count(number, "playlist")))
             });
         });
-        ctx.open(confirm.size(45, 6));
+        ctx.open(confirm.size(50, 6));
         self.list().unmark();
+        true
     }
 
-    fn move_songs(&mut self, down: bool, ctx: &mut Ctx) {
+    fn move_songs(&mut self, action: Action, ctx: &mut Ctx) {
         let (Kind::Playlists, [playlist]) = (self.kind, self.path.as_slice()) else {
             return;
         };
@@ -627,7 +716,15 @@ impl Browser {
             ctx.warn("Restore the playlist's original order before moving songs");
             return;
         }
-        let moves = level.list.move_chosen(down).into_iter().map(|(range, to)| {
+        let mut moves = Vec::new();
+        if let Action::MoveTo(row) = action {
+            moves = level.list.move_to(row);
+        } else {
+            for _ in 0..ctx.times().min(level.list.items.len()) {
+                moves.extend(level.list.move_chosen(action == Action::MoveDown));
+            }
+        }
+        let moves = moves.into_iter().map(|(range, to)| {
             let range = format!("{}:{}", range.start(), range.end() + 1);
             command("playlistmove", [&playlist, &range, &to.to_string()])
         });
@@ -638,6 +735,7 @@ impl Browser {
         if !moves.is_empty() {
             // The new order is already visible. It is loaded again afterwards.
             level.stale = true;
+            self.queued = false;
             self.loading.clear();
             // One after the other, as all changes.
             self.moves.push(Some(
@@ -768,9 +866,9 @@ impl View for Browser {
         if let Some((_, parent)) = self.path.split_last()
             && let Some(level) = self.levels.get_mut(parent)
         {
-            self.columns[0] = level.list.render(buf, columns[0]);
+            self.columns[0] = level.list.render(buf, columns[0], false);
         }
-        self.columns[1] = self.list().render(buf, columns[1]);
+        self.columns[1] = self.list().render(buf, columns[1], true);
         let level = self.level();
         level.entered |= !level.list.items.is_empty();
         if let Some(path) = self.preview_path() {
@@ -848,6 +946,20 @@ impl View for Browser {
         self.list().typed(typed);
     }
 
+    fn rows(&mut self) -> Option<&mut dyn Rows> {
+        Some(self.list())
+    }
+
+    fn path(&self) -> Vec<String> {
+        self.path.clone()
+    }
+
+    fn open_path(&mut self, path: &[String]) {
+        let mut parents = (0..=path.len()).rev().map(|depth| &path[..depth]);
+        let known = parents.find(|path| self.levels.contains_key(*path));
+        self.path = known.unwrap_or_default().to_vec();
+    }
+
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
         self.failed = None;
         match action {
@@ -856,8 +968,22 @@ impl View for Browser {
             Action::Confirm => {}
             Action::Left if self.kind == Kind::Catalog && self.path.len() <= 1 => ctx.close(),
             Action::Left => _ = self.path.pop(),
-            Action::MoveDown | Action::MoveUp => self.move_songs(action == Action::MoveDown, ctx),
-            Action::Delete => self.delete(ctx),
+            Action::MoveDown | Action::MoveUp => self.move_songs(action, ctx),
+            Action::MoveTo(_) if self.in_playlist() => self.move_songs(action, ctx),
+            Action::CopyTo(row) if self.in_playlist() => {
+                let entries = self.list().entries(false);
+                self.insert(entries, row, ctx);
+            }
+            Action::Delete | Action::Cut => {
+                if !self.delete(ctx) {
+                    ctx.warn("Nothing can be removed here");
+                }
+            }
+            Action::Put | Action::PutBefore => return self.put(action == Action::PutBefore, ctx),
+            Action::Undo | Action::Redo => {
+                let what = if self.queued { "queue" } else { "playlists" };
+                actions::undo(ctx, what, action == Action::Undo);
+            }
             Action::Rename => {
                 if let Some(playlist) = self.playlist() {
                     rename(playlist, ctx);
@@ -871,7 +997,8 @@ impl View for Browser {
                 return actions::act(ctx, action, |_| entries.clone(), |_| String::new());
             }
             _ => {
-                let done = self.list().navigate(action)
+                self.queued |= matches!(action, Action::Add | Action::AddAll);
+                let done = self.list().navigate(action, ctx.count)
                     || actions::act(ctx, action, |all| self.chosen(all), |all| self.name(all));
                 if !done && action == Action::Close && self.kind == Kind::Catalog {
                     ctx.close();

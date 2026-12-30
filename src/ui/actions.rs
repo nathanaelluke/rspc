@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use super::{
     Ctx,
-    client::{Client, Entry, Pending, Refused, command},
+    client::{Client, Entry, Pending, Refused, Song, command},
     keys::Action,
-    modal::{Confirm, Info, Item, Menu, Prompt},
+    modal::{Confirm, Info, Item, Menu, Prompt, open_folder},
     widgets::count,
 };
 
@@ -26,12 +26,67 @@ pub fn act(
         Action::Save => save(ctx, chosen(false), &name(false)),
         Action::SaveAll => save(ctx, chosen(true), &name(true)),
         Action::ShowInfo => show_info(ctx, chosen(false)),
+        Action::Copy => {
+            let entries = chosen(false);
+            if !entries.is_empty() {
+                ctx.copied(entries);
+            }
+        }
+        Action::OpenAlbum | Action::OpenArtist | Action::OpenLink => {
+            match chosen(false).into_iter().next() {
+                Some(Entry::Song(song)) => open(ctx, action, &song),
+                _ => ctx.warn("Go to a song first"),
+            }
+        }
         Action::Sort(_) | Action::ReverseSort => {
             ctx.warn("Open a playlist or album to sort its songs");
         }
         _ => return false,
     }
     true
+}
+
+/// Open the album or artist of a song, or its page in the browser.
+pub fn open(ctx: &mut Ctx, action: Action, song: &Song) {
+    if action == Action::OpenLink {
+        match super::registers::link(song) {
+            Some(link) if crate::setup::open_browser(&link) => {}
+            Some(link) => ctx.info(link),
+            None => ctx.warn("Only songs from Spotify have a page"),
+        }
+        return;
+    }
+    let tag = if action == Action::OpenAlbum {
+        "album"
+    } else {
+        "artist"
+    };
+    match song.tags.get(tag).and_then(|names| names.first()) {
+        Some(name) => open_folder(ctx, action, &song.file, name),
+        None => ctx.warn(format!("The song has no {tag}")),
+    }
+}
+
+/// Undo or redo changes of the queue or of playlists.
+pub fn undo(ctx: &mut Ctx, what: &'static str, back: bool) {
+    let name = if back { "rspc_undo" } else { "rspc_redo" };
+    let lines = vec![command(name, [what]); ctx.times().min(200)];
+    ctx.change(move |client| {
+        for (index, line) in lines.iter().enumerate() {
+            match client.run(line) {
+                // There were not that many changes.
+                Err(error) if index > 0 && error.is::<Refused>() => break,
+                result => _ = result?,
+            }
+        }
+        let done = if back { "Undid" } else { "Redid" };
+        let place = if what == "queue" {
+            "the queue"
+        } else {
+            "a playlist"
+        };
+        Ok(format!("{done} a change to {place}"))
+    });
 }
 
 /// Menu items for a playlist and Liked Songs. The latter are loaded later.
@@ -51,7 +106,7 @@ pub fn name_prompt(name: &str, run: impl FnOnce(&mut Ctx, String) + 'static) -> 
     Prompt::new("Create new playlist", "Playlist name:", "Save", name, run)
 }
 
-fn songs_of(client: &mut Client, entries: &[Entry]) -> Result<Vec<super::client::Song>> {
+pub fn songs_of(client: &mut Client, entries: &[Entry]) -> Result<Vec<Song>> {
     let mut songs = Vec::new();
     for entry in entries {
         match entry {
@@ -66,7 +121,7 @@ fn songs_of(client: &mut Client, entries: &[Entry]) -> Result<Vec<super::client:
     Ok(songs)
 }
 
-fn files_of(client: &mut Client, entries: &[Entry]) -> Result<Vec<String>> {
+pub fn files_of(client: &mut Client, entries: &[Entry]) -> Result<Vec<String>> {
     let songs = songs_of(client, entries)?;
     Ok(songs.into_iter().map(|song| song.file).collect())
 }
@@ -203,7 +258,7 @@ pub fn save(ctx: &mut Ctx, entries: Vec<Entry>, new_name: &str) {
     });
 }
 
-fn add_to_playlist(ctx: &mut Ctx, playlist: String, songs: &[Entry]) {
+pub fn add_to_playlist(ctx: &mut Ctx, playlist: String, songs: &[Entry]) {
     let files: Vec<_> = songs.iter().flat_map(Entry::paths).cloned().collect();
     let line = command("listplaylist", [&playlist]);
     let request = ctx
@@ -378,17 +433,4 @@ fn saved_item(item: LibraryItem) -> Item {
             update(ctx);
         }
     })
-}
-
-pub fn open_command_prompt(ctx: &mut Ctx) {
-    ctx.open(Prompt::new(
-        "Execute a command",
-        "",
-        "Run",
-        "",
-        |ctx, line| match shell_words::split(&line) {
-            Ok(words) => ctx.change(move |client| super::execute_words(client, &words)),
-            Err(error) => ctx.warn(error.to_string()),
-        },
-    ));
 }
