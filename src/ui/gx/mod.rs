@@ -64,7 +64,6 @@ impl Gx {
             Row::field("listeners", "Artist listeners", "<Any>"),
             Row::field("heard", "Song heard", "<50%>"),
             Row::field("known", "Artist heard", "<75%>"),
-            Row::button("reset", "Reset"),
             Row::rule(),
             Row::field("songs", "Songs", &songs),
             Row::choice("endless", "Endless", "Off"),
@@ -167,7 +166,6 @@ impl Gx {
                     u8::from(!self.session.endless)
                 ));
             }
-            "reset" => self.reset(ctx),
             _ => self.change_view(self.view.next()),
         }
     }
