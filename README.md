@@ -5,7 +5,7 @@ interface and adds Spotify alongside local files and streams, all in one queue.
 Full documentation lives at
 [nathanaelluke.github.io/rspc](https://nathanaelluke.github.io/rspc/).
 
-![rspc showing the queue](docs/src/content/docs/assets/queue.png)
+![rspc showing the GX tab](docs/src/content/docs/assets/gx.png)
 
 ## install
 

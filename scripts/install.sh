@@ -36,7 +36,7 @@ for doc in README.md NOTICE; do
   install -m644 "$root/$doc" "$dest/share/doc/rspc/$doc"
 done
 # The README shows this picture.
-picture=docs/src/content/docs/assets/queue.png
+picture=docs/src/content/docs/assets/gx.png
 install -d "$dest/share/doc/rspc/${picture%/*}"
 install -m644 "$root/$picture" "$dest/share/doc/rspc/$picture"
 for license in LICENSE-MIT LICENSE-BSD-3-Clause LICENSE-librespot; do
