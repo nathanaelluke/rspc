@@ -187,9 +187,19 @@ impl Harness {
     /// between them: `+text` and `-text` wait until a text is there or gone,
     /// `=20x64` changes the size, and anything else is typed.
     pub fn tui(&self, script: &str) -> Result<String> {
+        self.run_tui(script, true)
+    }
+
+    /// Play a script whose own command exits the interface (e.g. `:wq`).
+    pub fn tui_until_exit(&self, script: &str) -> Result<String> {
+        self.run_tui(script, false)
+    }
+
+    fn run_tui(&self, script: &str, quit: bool) -> Result<String> {
         let mut terminal = Terminal::open(self.command())?;
         let steps = script.split('|').map(|step| step.trim_matches(' '));
-        for step in steps.chain(["q"]) {
+        let trailing = quit.then_some("q");
+        for step in steps.chain(trailing) {
             let pause = loop {
                 if let Some(pause) = terminal.perform(step)? {
                     break pause;
@@ -202,6 +212,9 @@ impl Harness {
             };
             let next = Instant::now() + pause;
             while Instant::now() < next && terminal.update()? {}
+        }
+        if !quit {
+            while Instant::now() < terminal.deadline && terminal.update()? {}
         }
         let (status, frames) = terminal.close()?;
         ensure!(status.success(), "The interface failed: {status}");

@@ -75,6 +75,8 @@ pub struct Menu {
     library: Option<(Library, std::ops::Range<usize>)>,
     /// The item in every row of the popup.
     rows: Vec<(Rect, usize)>,
+    /// Whether the active text input belongs to the `/` filter rather than an `Item::Input`.
+    filtering: bool,
 }
 
 impl Menu {
@@ -86,6 +88,7 @@ impl Menu {
             width: 40,
             library: None,
             rows: Vec::new(),
+            filtering: false,
         };
         for section in sections.into_iter().filter(|section| !section.is_empty()) {
             menu.items.items.extend(section);
@@ -226,8 +229,10 @@ impl View for Menu {
 
     fn input(&mut self) -> Option<&mut TextInput> {
         if self.items.input().is_some() {
+            self.filtering = true;
             return self.items.input();
         }
+        self.filtering = false;
         match self.items.items.get_mut(self.items.cursor) {
             Some(Item::Input(_, input, _)) if input.typing => Some(input),
             _ => None,
@@ -235,16 +240,19 @@ impl View for Menu {
     }
 
     fn typed(&mut self, typed: Typed, ctx: &mut Ctx) {
-        if self.items.input().is_none()
-            && let Some(Item::Input(_, input, _)) = self.items.items.get_mut(self.items.cursor)
-        {
-            if typed == Typed::Confirm {
-                input.typing = true;
-                self.run(ctx);
+        if self.filtering {
+            if matches!(typed, Typed::Confirm | Typed::Cancel) {
+                self.filtering = false;
             }
+            self.items.typed(typed);
             return;
         }
-        self.items.typed(typed);
+        if let Some(Item::Input(_, input, _)) = self.items.items.get_mut(self.items.cursor)
+            && typed == Typed::Confirm
+        {
+            input.typing = true;
+            self.run(ctx);
+        }
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {

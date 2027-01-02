@@ -528,10 +528,22 @@ fn parse(text: &str) -> Option<Vec<Key>> {
             "Tab" => KeyCode::Tab,
             "Esc" => KeyCode::Esc,
             "CR" | "Enter" => KeyCode::Enter,
-            "Space" => KeyCode::Char(' '),
-            "lt" => KeyCode::Char('<'),
-            "gt" => KeyCode::Char('>'),
-            "Bar" | "bar" => KeyCode::Char('|'),
+            "Space" => {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::Char(' ')
+            }
+            "lt" => {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::Char('<')
+            }
+            "gt" => {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::Char('>')
+            }
+            "Bar" | "bar" => {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::Char('|')
+            }
             "BS" => KeyCode::Backspace,
             "Del" => KeyCode::Delete,
             "Insert" => KeyCode::Insert,
@@ -656,8 +668,10 @@ impl Keys {
                     let found = of.keys.iter().find(|(_, other, _)| *other == action)?;
                     Some((section, found.2))
                 });
-                // Only the tabs have no keys of their own.
-                let (section, description) = usual.unwrap_or((0, "Switch to a certain tab"));
+                let (section, description) = usual.unwrap_or(match action {
+                    Update => (0, "Update the music library"),
+                    _ => (0, "Switch to a certain tab"),
+                });
                 self.shortcuts.push(Shortcut {
                     section,
                     text: text.clone(),
@@ -667,8 +681,6 @@ impl Keys {
                 });
             }
         }
-        self.shortcuts
-            .sort_by_key(|shortcut| SECTIONS[shortcut.section].scope != Scope::Everywhere);
         result
     }
 
@@ -681,7 +693,10 @@ impl Keys {
                 let found = of.keys.iter().find(|(_, other, _)| *other == action)?;
                 Some((section, found.2))
             });
-            let (section, description) = usual.unwrap_or((0, "Switch to a certain tab"));
+            let (section, description) = usual.unwrap_or(match action {
+                Update => (0, "Update the music library"),
+                _ => (0, "Switch to a certain tab"),
+            });
             self.shortcuts.push(Shortcut {
                 section,
                 text: text.to_owned(),
@@ -690,8 +705,6 @@ impl Keys {
                 description,
             });
         }
-        self.shortcuts
-            .sort_by_key(|shortcut| SECTIONS[shortcut.section].scope != Scope::Everywhere);
         Ok(())
     }
 

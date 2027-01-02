@@ -699,6 +699,9 @@ fn numbers_on_the_gx_tab_and_the_volume_can_be_raised() -> Result<()> {
     assert!(gx.contains(r#""songs":"13""#), "{gx}");
     assert!(h.raw("listplaylists")?.contains("Saved"));
     assert_eq!(h.status()?["volume"], 35);
+    // :norm z flushes timeout-disambiguated keys at the end of :normal.
+    h.tui(":norm z\r")?;
+    assert_eq!(h.status()?["repeat"], 1);
     Ok(())
 }
 
@@ -723,8 +726,9 @@ fn the_cursor_moves_as_in_vim() -> Result<()> {
 fn catalog_popup_supports_visual_mode_yank_and_closing() -> Result<()> {
     let h = Harness::demo()?;
     h.tui(
-        "gf | +Example Sessions · Spotify catalog | V | +Visual | j | y | +Copied 2 items | \
-        +Normal | V | +Visual | \x1a | +Add to queue | \x1b | +Normal | \x1b | \
+        "gf | +Example Sessions · Spotify catalog | \x07 | +row 1 of 3 | \
+        V | +Visual | j | y | +Copied 2 items | +Normal | \
+        V | +Visual | \x1a | +Add to queue | \x1b | +Normal | \x1b | \
         -Example Sessions · Spotify catalog | G | p | +Put 2 items",
     )?;
     assert_eq!(h.count("playlistinfo")?, 5);
@@ -734,9 +738,11 @@ fn catalog_popup_supports_visual_mode_yank_and_closing() -> Result<()> {
 #[test]
 fn menu_new_playlist_input_works_after_search() -> Result<()> {
     let h = Harness::demo()?;
+    // Searching for a nonexistent term on row 0 ("New playlist") and canceling with Esc
+    // must not trigger New playlist or leave the filter stuck.
     h.tui(
-        "\x13s | +New playlist | / | Demo | \r | gg | \r | AfterSearch\r | \
-        +Created playlist AfterSearch",
+        "\x13s | +New playlist | / | nonexistent\r | +New playlist | / | Demo | \x1b | \
+        -/Demo | / | Demo | \r | gg | \r | AfterSearch\r | +Created playlist AfterSearch",
     )?;
     assert!(h.raw("listplaylists")?.contains("playlist: AfterSearch"));
     Ok(())
@@ -762,7 +768,7 @@ fn sorted_playlist_delete_keeps_cursor_and_r_e_wq_work() -> Result<()> {
     assert_eq!(queue.len(), 4);
     assert_eq!(queue[3]["file"], "spotify:track:demo1");
     // :r on Queue inserts the playlist's songs below cursor; :wq saves and quits.
-    h.tui("gg | :r SortTest\r | +Put 1 item | :wq SavedOnQuit\r")?;
+    h.tui_until_exit("gg | :r SortTest\r | +Put 1 item | :wq SavedOnQuit\r")?;
     assert_eq!(h.count("playlistinfo")?, 6);
     assert!(h.raw("listplaylists")?.contains("playlist: SavedOnQuit"));
     Ok(())
@@ -822,24 +828,39 @@ fn concurrent_playlist_deletes_and_reads_keep_atomic_undo() -> Result<()> {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let done = Arc::clone(&stop);
+    struct StopGuard(Arc<AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = StopGuard(Arc::new(AtomicBool::new(false)));
+    let started = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&stop.0);
+    let ready = Arc::clone(&started);
     let socket = h.socket.clone();
     let reader = thread::spawn(move || -> Result<()> {
         let mut client = Protocol::connect(&socket)?;
+        ready.store(true, Ordering::Release);
         while !done.load(Ordering::Relaxed) {
-            let _ = client.command("listplaylistinfo Atomic");
+            if client.command("listplaylistinfo Atomic").is_err() {
+                break;
+            }
         }
         Ok(())
     });
+    while !started.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
 
     // Send a multi-delete command list while another connection reads constantly.
     let mut writer = Protocol::connect(&h.socket)?;
-    writer.command(
+    let write_res = writer.command(
         "command_list_begin\nplaylistdelete Atomic 3:4\nplaylistdelete Atomic 1:2\ncommand_list_end",
-    )?;
-    stop.store(true, Ordering::Relaxed);
+    );
+    drop(stop);
     reader.join().unwrap()?;
+    write_res?;
 
     assert_eq!(h.raw("listplaylist Atomic")?.lines().count(), 2);
     // One undo must restore both deleted songs atomically.

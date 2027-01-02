@@ -128,7 +128,11 @@ impl Catalog {
     pub async fn total_plays(&self, uris: &[&str]) -> HashMap<String, u64> {
         let is_fresh = |(_, at): &(Option<u64>, Instant)| at.elapsed().as_secs() < DAY;
         let missing: Vec<_> = {
-            let known = self.plays.lock();
+            let mut known = self.plays.lock();
+            if known.len() > super::MAX_KNOWN_SONGS {
+                let keep: HashSet<&str> = uris.iter().copied().collect();
+                known.retain(|uri, _| keep.contains(uri.as_str()));
+            }
             let mut seen = HashSet::new();
             uris.iter()
                 .filter(|uri| {
@@ -148,9 +152,6 @@ impl Catalog {
                 Ok(found) => {
                     let now = Instant::now();
                     let mut known = self.plays.lock();
-                    if known.len() > super::MAX_KNOWN_SONGS {
-                        known.clear();
-                    }
                     for uri in requested {
                         let count = found.get(&uri).copied();
                         known.insert(uri, (count, now));

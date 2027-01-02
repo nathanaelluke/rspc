@@ -119,6 +119,9 @@ pub fn draw_moving_line(buf: &mut Buffer, area: Rect, line: &Line<'_>, elapsed: 
         let width = grapheme.symbol.width();
         if skipped < offset {
             skipped += width;
+            if skipped > offset {
+                x += (skipped - offset) as u16;
+            }
         } else if x + width as u16 > area.right() {
             break;
         } else if width > 0 {

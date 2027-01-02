@@ -211,8 +211,9 @@ pub fn unlike(ctx: &mut Ctx, songs: Vec<Entry>) {
         "Remove {} from Spotify Liked Songs?",
         count(songs.len(), "song")
     );
-    let confirm = Confirm::ask(&question, "Remove", |ctx| {
-        ctx.removed(songs.clone());
+    let register = ctx.register;
+    let confirm = Confirm::ask(&question, "Remove", move |ctx| {
+        ctx.registers.store(register, songs.clone(), true);
         edit_liked(ctx, CollectionEdit::Remove, songs)
     });
     ctx.open(confirm.size(60, 6));

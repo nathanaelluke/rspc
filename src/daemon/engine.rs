@@ -380,7 +380,7 @@ impl Engine {
             return;
         }
         let _control = self.control.lock().await;
-        self.clear_playlist_undo();
+        self.clear_playlist_undo().await;
         if self.player.lock().await.backend() == Some(Backend::Spotify) {
             self.stop_playing().await;
         }

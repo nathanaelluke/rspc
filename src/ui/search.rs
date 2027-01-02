@@ -205,9 +205,12 @@ impl Search {
             Action::Confirm => self.activate(ctx),
             Action::FocusInput => _ = self.form.edit(),
             Action::Delete | Action::Cut => {
+                let before = self.form.texts();
                 let empty = Self::new().form.rows.swap_remove(self.form.focused);
                 *self.form.focused() = empty;
-                self.search(ctx);
+                if self.form.texts() != before {
+                    self.search(ctx);
+                }
             }
             Action::ShowInfo if self.results.items.is_empty() => {
                 ctx.warn("Select a search result to view song info");

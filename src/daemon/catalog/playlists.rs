@@ -96,16 +96,10 @@ impl Catalog {
             PlaylistEdit::Add(_) if is_local => match self.playlist_tracks(name).await {
                 Ok(songs) => songs,
                 // Adding to a local playlist in MPD creates it if it does not exist yet.
-                Err(error) => {
-                    let exists = self
-                        .local
-                        .playlists()
-                        .await
-                        .ok()
-                        .is_some_and(|list| list.iter().any(|item| item == name));
-                    ensure!(!exists, error);
-                    Vec::new()
-                }
+                Err(error) => match self.local.playlists().await {
+                    Ok(list) if !list.iter().any(|item| item == name) => Vec::new(),
+                    _ => return Err(error),
+                },
             },
             _ => self.playlist_tracks(name).await?,
         };
@@ -197,7 +191,8 @@ impl Catalog {
             }
             PlaylistEdit::Rename(new) => {
                 let names = self.playlist_names().await?;
-                ensure!(!names.contains_key(&new), "playlist already exists");
+                let clean = new.replace(['/', '\n', '\r', '\0'], " ");
+                ensure!(!names.contains_key(&clean), "playlist already exists");
                 PlaylistChange::Rename(new)
             }
             PlaylistEdit::Delete => {

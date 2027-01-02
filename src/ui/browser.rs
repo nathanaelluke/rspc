@@ -506,6 +506,7 @@ impl Browser {
             return;
         };
         change_sort(&context, by, reverse, self.has_dates(), ctx);
+        self.sort_level(&self.path.clone(), ctx);
     }
 
     fn has_dates(&mut self) -> bool {
@@ -1002,8 +1003,9 @@ impl View for Browser {
                     || actions::act(ctx, action, |all| self.chosen(all), |all| self.name(all));
                 if !done && action == Action::Close && self.kind == Kind::Catalog {
                     ctx.close();
+                    return true;
                 }
-                return done || self.kind == Kind::Catalog;
+                return done;
             }
         }
         true

@@ -111,7 +111,7 @@ fn copy_to_clipboard(entries: &[Entry]) {
         return;
     }
     let mut text = String::new();
-    for entry in entries {
+    'outer: for entry in entries {
         let lines = match entry {
             Entry::Song(song) => vec![link(song).unwrap_or_else(|| song.file.clone())],
             Entry::Folder(folder) => folder.paths.clone(),
@@ -119,7 +119,7 @@ fn copy_to_clipboard(entries: &[Entry]) {
         for line in lines {
             let sep = usize::from(!text.is_empty());
             if text.len() + sep + line.len() > MAX_CLIPBOARD_BYTES {
-                break;
+                break 'outer;
             }
             if sep > 0 {
                 text.push('\n');

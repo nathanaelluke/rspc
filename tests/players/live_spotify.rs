@@ -27,10 +27,12 @@ fn private_playlist_round_trip() -> Result<()> {
     let mut h = catalog_harness()?;
     h.start()?;
     let name = "rspc verification";
+    let renamed = "rspc verification renamed";
+    let existing = h.raw("listplaylists")?;
     ensure!(
-        !h.raw("listplaylists")?
-            .lines()
-            .any(|line| line == format!("playlist: {name}")),
+        !existing.lines().any(|line| {
+            line == format!("playlist: {name}") || line == format!("playlist: {renamed}")
+        }),
         "Verification playlist already exists; refusing to modify it"
     );
     let mut client = support::Protocol::connect(&h.socket)?;
@@ -47,12 +49,23 @@ fn private_playlist_round_trip() -> Result<()> {
         .collect();
     ensure!(uris.len() == 2, "Two saved tracks are required");
     h.raw(&format!("save {}", quote(name)))?;
-    let renamed = "rspc verification renamed";
     struct Cleanup<'a>(&'a Harness, &'a [&'a str]);
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
+            let Ok(existing) = self.0.raw("listplaylists") else {
+                eprintln!("Could not verify cleanup of temporary Spotify playlist");
+                return;
+            };
             for name in self.1 {
-                let _ = self.0.raw(&format!("rm {}", quote(name)));
+                if existing
+                    .lines()
+                    .any(|line| line == format!("playlist: {name}"))
+                    && let Err(error) = self.0.raw(&format!("rm {}", quote(name)))
+                {
+                    eprintln!(
+                        "Remove the private verification playlist '{name}' manually: {error}"
+                    );
+                }
             }
         }
     }
@@ -132,14 +145,27 @@ fn private_playlist_round_trip() -> Result<()> {
     h.raw(&format!("playlistdelete {} 0:2", quote(name)))?;
     ensure!(read()?.is_empty(), "The songs are still there");
 
-    // Verify play counts endpoint returns valid JSON for real Spotify tracks.
+    // Verify play counts endpoint returns valid JSON for both real Spotify tracks.
     let plays = h.raw(&format!(
         "rspc_plays {} {}",
         quote(&uris[0]),
         quote(&uris[1])
     ))?;
-    ensure!(plays.contains("plays: "), "Missing plays response: {plays}");
-    ensure!(plays.contains(&uris[0]), "Missing track in plays: {plays}");
+    let json_str = plays
+        .lines()
+        .find_map(|line| line.strip_prefix("plays: "))
+        .ok_or_else(|| anyhow::anyhow!("Missing plays response: {plays}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(json_str)?;
+    ensure!(
+        parsed.get(&uris[0]).is_some(),
+        "Missing {} in {parsed}",
+        uris[0]
+    );
+    ensure!(
+        parsed.get(&uris[1]).is_some(),
+        "Missing {} in {parsed}",
+        uris[1]
+    );
 
     // Remove the verification playlist cleanly.
     h.raw(&format!("rm {}", quote(name)))?;

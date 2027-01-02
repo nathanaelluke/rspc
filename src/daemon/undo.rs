@@ -83,7 +83,8 @@ fn ids(entries: &[Entry]) -> Vec<u32> {
 
 impl Engine {
     /// Forget playlist undo history, e.g. when switching Spotify accounts.
-    pub fn clear_playlist_undo(&self) {
+    pub async fn clear_playlist_undo(&self) {
+        let _lock = self.playlist_undo.lock().await;
         self.undo.lock().playlists = Steps::default();
     }
 
@@ -116,23 +117,56 @@ impl Engine {
     }
 
     /// Remember what these commands have changed as one step.
-    pub async fn after_edits(&self, before: Option<QueueBefore>, batch: PlaylistBatch) {
+    pub async fn after_edits(&self, before: Option<QueueBefore>, mut batch: PlaylistBatch) {
         if batch.changed {
             self.changed([Subsystem::StoredPlaylist]);
         }
+        let has_playlist_undo = !batch.deleted.is_empty() || !batch.inverse.is_empty();
+        let _playlist_lock = if has_playlist_undo {
+            Some(self.playlist_undo.lock().await)
+        } else {
+            None
+        };
+        let _queue_lock = if before.is_some() {
+            Some(self.queue_undo.lock().await)
+        } else {
+            None
+        };
         let after = match &before {
             Some(_) => ids(&self.player.lock().await.queue.entries),
             None => Vec::new(),
         };
         let mut undo = self.undo.lock();
         if !batch.deleted.is_empty() {
+            // Follow rename chains so edits from before a rename are pruned too.
+            let mut deleted: HashSet<String> = batch.deleted.iter().cloned().collect();
+            for step in batch
+                .inverse
+                .iter()
+                .map(std::slice::from_ref)
+                .chain(undo.playlists.past.iter().rev().map(Vec::as_slice))
+                .chain(undo.playlists.future.iter().map(Vec::as_slice))
+            {
+                for (name, edit, _) in step {
+                    if let PlaylistEdit::Rename(old) = edit
+                        && deleted.contains(name)
+                    {
+                        deleted.insert(old.clone());
+                    }
+                }
+            }
             let touches = |edits: &PlaylistEdits| {
-                edits
-                    .iter()
-                    .any(|(name, _, _)| batch.deleted.iter().any(|del| del == name))
+                edits.iter().any(|(name, edit, _)| {
+                    deleted.contains(name)
+                        || matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
+                })
             };
             undo.playlists.past.retain(|edits| !touches(edits));
             undo.playlists.future.retain(|edits| !touches(edits));
+            batch.inverse.retain(|(name, edit, _)| {
+                !deleted.contains(name)
+                    && !matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
+            });
         }
         if !batch.inverse.is_empty() {
             undo.playlists.add(batch.inverse);
@@ -310,6 +344,21 @@ mod tests {
         );
         // The rejected step remains on the stack for retry.
         assert!(!engine.undo.lock().playlists.past.is_empty());
+
+        // Rename then delete must also prune pre-rename steps for that playlist.
+        protocol::execute(&engine, "save PreRename").await.unwrap();
+        protocol::execute(&engine, "playlistdelete PreRename 0")
+            .await
+            .unwrap();
+        protocol::execute(&engine, "rename PreRename PostRename")
+            .await
+            .unwrap();
+        protocol::execute(&engine, "rm PostRename").await.unwrap();
+        assert!(!engine.undo.lock().playlists.past.iter().any(|edits| {
+            edits
+                .iter()
+                .any(|(name, _, _)| name == "PreRename" || name == "PostRename")
+        }));
     }
 
     #[tokio::test]

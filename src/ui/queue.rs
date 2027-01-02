@@ -321,6 +321,7 @@ impl View for Queue {
         self.art.poll();
         for moved in &mut self.moves {
             if let Some(Err(error)) = Pending::take(moved) {
+                self.stale = true;
                 ctx.warn(format!("Cannot move songs: {error:#}"));
             }
         }

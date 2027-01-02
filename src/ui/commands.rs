@@ -357,6 +357,9 @@ impl App {
             ),
         };
         if motions.contains(&Action::GoToMark) {
+            if !self.modals.is_empty() {
+                return;
+            }
             self.typing.letter = Some(Step {
                 action: Action::GoToMark,
                 register: None,
@@ -889,6 +892,13 @@ impl App {
                     }
                 }
                 self.typing.nested = false;
+                if self.keys.deadline.is_some() {
+                    let scopes = self.scopes();
+                    for press in self.keys.finish(&scopes) {
+                        self.act(press);
+                    }
+                    self.flush_popups();
+                }
                 self.keys.clear();
                 self.typing.operator = None;
                 self.typing.letter = None;
