@@ -121,57 +121,55 @@ impl Engine {
         if batch.changed {
             self.changed([Subsystem::StoredPlaylist]);
         }
-        let has_playlist_undo = !batch.deleted.is_empty() || !batch.inverse.is_empty();
-        let _playlist_lock = if has_playlist_undo {
-            Some(self.playlist_undo.lock().await)
-        } else {
-            None
-        };
-        let _queue_lock = if before.is_some() {
-            Some(self.queue_undo.lock().await)
-        } else {
-            None
-        };
-        let after = match &before {
-            Some(_) => ids(&self.player.lock().await.queue.entries),
-            None => Vec::new(),
-        };
-        let mut undo = self.undo.lock();
-        if !batch.deleted.is_empty() {
-            // Follow rename chains so edits from before a rename are pruned too.
-            let mut deleted: HashSet<String> = batch.deleted.iter().cloned().collect();
-            for step in batch
-                .inverse
-                .iter()
-                .map(std::slice::from_ref)
-                .chain(undo.playlists.past.iter().rev().map(Vec::as_slice))
-                .chain(undo.playlists.future.iter().map(Vec::as_slice))
-            {
-                for (name, edit, _) in step {
-                    if let PlaylistEdit::Rename(old) = edit
-                        && deleted.contains(name)
+        if !batch.deleted.is_empty() || !batch.inverse.is_empty() {
+            let _playlist_lock = self.playlist_undo.lock().await;
+            let mut undo = self.undo.lock();
+            if !batch.deleted.is_empty() {
+                // Follow rename chains in any direction so edits from before/after renames
+                // are all pruned.
+                let mut deleted: HashSet<String> = batch.deleted.iter().cloned().collect();
+                loop {
+                    let before_len = deleted.len();
+                    for step in batch
+                        .inverse
+                        .iter()
+                        .map(std::slice::from_ref)
+                        .chain(undo.playlists.past.iter().map(Vec::as_slice))
+                        .chain(undo.playlists.future.iter().map(Vec::as_slice))
                     {
-                        deleted.insert(old.clone());
+                        for (name, edit, _) in step {
+                            if let PlaylistEdit::Rename(old) = edit
+                                && deleted.contains(name)
+                            {
+                                deleted.insert(old.clone());
+                            }
+                        }
+                    }
+                    if deleted.len() == before_len {
+                        break;
                     }
                 }
+                let touches = |edits: &PlaylistEdits| {
+                    edits.iter().any(|(name, edit, _)| {
+                        deleted.contains(name)
+                            || matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
+                    })
+                };
+                undo.playlists.past.retain(|edits| !touches(edits));
+                undo.playlists.future.retain(|edits| !touches(edits));
+                batch.inverse.retain(|(name, edit, _)| {
+                    !deleted.contains(name)
+                        && !matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
+                });
             }
-            let touches = |edits: &PlaylistEdits| {
-                edits.iter().any(|(name, edit, _)| {
-                    deleted.contains(name)
-                        || matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
-                })
-            };
-            undo.playlists.past.retain(|edits| !touches(edits));
-            undo.playlists.future.retain(|edits| !touches(edits));
-            batch.inverse.retain(|(name, edit, _)| {
-                !deleted.contains(name)
-                    && !matches!(edit, PlaylistEdit::Rename(old) if deleted.contains(old))
-            });
-        }
-        if !batch.inverse.is_empty() {
-            undo.playlists.add(batch.inverse);
+            if !batch.inverse.is_empty() {
+                undo.playlists.add(batch.inverse);
+            }
         }
         let Some(before) = before else { return };
+        let _queue_lock = self.queue_undo.lock().await;
+        let after = ids(&self.player.lock().await.queue.entries);
+        let mut undo = self.undo.lock();
         let step = QueueStep {
             before: ids(&before.entries),
             after,
@@ -359,6 +357,23 @@ mod tests {
                 .iter()
                 .any(|(name, _, _)| name == "PreRename" || name == "PostRename")
         }));
+
+        // Multi-hop undone rename chain in future is also pruned completely on delete.
+        protocol::execute(&engine, "save ChainA").await.unwrap();
+        protocol::execute(&engine, "rename ChainA ChainB")
+            .await
+            .unwrap();
+        protocol::execute(&engine, "rename ChainB ChainC")
+            .await
+            .unwrap();
+        protocol::execute(&engine, "playlistdelete ChainC 0")
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            engine.step_playlists(true).await.unwrap();
+        }
+        protocol::execute(&engine, "rm ChainA").await.unwrap();
+        assert!(engine.undo.lock().playlists.future.is_empty());
     }
 
     #[tokio::test]

@@ -849,7 +849,7 @@ fn concurrent_playlist_deletes_and_reads_keep_atomic_undo() -> Result<()> {
         }
         Ok(())
     });
-    while !started.load(Ordering::Acquire) {
+    while !started.load(Ordering::Acquire) && !reader.is_finished() {
         thread::sleep(Duration::from_millis(2));
     }
 
