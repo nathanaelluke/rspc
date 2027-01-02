@@ -1,5 +1,7 @@
 //! Undo and redo for the forms.
 
+const MAX_STEPS: usize = 200;
+
 /// The current state with those before it, and those that were undone.
 #[derive(Default)]
 pub struct History<T> {
@@ -26,6 +28,9 @@ impl<T: Clone + PartialEq> History<T> {
     pub fn record(&mut self, state: T) {
         if state != self.now {
             self.past.push(std::mem::replace(&mut self.now, state));
+            if self.past.len() > MAX_STEPS {
+                self.past.remove(0);
+            }
             self.future.clear();
         }
     }

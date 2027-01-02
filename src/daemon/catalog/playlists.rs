@@ -61,27 +61,66 @@ impl Catalog {
         self.songs(SongList::Playlist(self.playlist_id(name).await?))
             .await
     }
+    /// Read the playlist straight from Spotify or MPD, skipping cached tracks.
+    pub async fn playlist_tracks_fresh(self: &Arc<Self>, name: &str) -> Result<Vec<TrackInfo>> {
+        if let Some(name) = name.strip_prefix(local::PLAYLISTS) {
+            return Ok(self.remember(self.local.playlist(name).await?));
+        }
+        let id = self.playlist_id(name).await?;
+        self.store
+            .forget(&Resource::Songs(SongList::Playlist(id.clone())));
+        self.songs(SongList::Playlist(id)).await
+    }
 
     /// What undoes an edit that is about to be made, and which songs a
-    /// removal has to find. Nothing brings back a deleted playlist.
+    /// removal or move has to find. Nothing brings back a deleted playlist.
     pub async fn inverse(
         self: &Arc<Self>,
         name: &str,
         edit: &PlaylistEdit,
     ) -> Result<Vec<(String, PlaylistEdit, Vec<String>)>> {
+        let is_local = name.starts_with(local::PLAYLISTS);
         let songs = match edit {
             PlaylistEdit::Rename(new) => {
+                ensure!(!new.is_empty(), "empty playlist name");
+                let target = if is_local {
+                    let bare = new.strip_prefix(local::PLAYLISTS).unwrap_or(new);
+                    format!("{}{bare}", local::PLAYLISTS)
+                } else {
+                    new.replace(['/', '\n', '\r', '\0'], " ")
+                };
                 let old = PlaylistEdit::Rename(name.to_owned());
-                return Ok(vec![(new.clone(), old, Vec::new())]);
+                return Ok(vec![(target, old, Vec::new())]);
             }
             PlaylistEdit::Delete => return Ok(Vec::new()),
+            PlaylistEdit::Add(_) if is_local => match self.playlist_tracks(name).await {
+                Ok(songs) => songs,
+                // Adding to a local playlist in MPD creates it if it does not exist yet.
+                Err(error) => {
+                    let exists = self
+                        .local
+                        .playlists()
+                        .await
+                        .ok()
+                        .is_some_and(|list| list.iter().any(|item| item == name));
+                    ensure!(!exists, error);
+                    Vec::new()
+                }
+            },
             _ => self.playlist_tracks(name).await?,
         };
         let mut edits = Vec::new();
-        let mut added = Vec::new();
+        let mut expected = Vec::new();
         match edit {
             PlaylistEdit::Add(uris) => {
-                added.clone_from(uris);
+                if is_local {
+                    expected = uris
+                        .iter()
+                        .map(|uri| local::playlists::canonical_uri(uri))
+                        .collect::<Result<Vec<_>>>()?;
+                } else {
+                    expected.clone_from(uris);
+                }
                 edits.push(PlaylistEdit::Remove(songs.len()..songs.len() + uris.len()));
             }
             PlaylistEdit::Remove(range) => {
@@ -100,8 +139,16 @@ impl Catalog {
             }
             PlaylistEdit::Move { songs: range, to } => {
                 let range = within(range.clone(), songs.len())?;
+                ensure!(
+                    *to <= songs.len() - range.len(),
+                    "there is no such position"
+                );
+                expected = songs[range.clone()]
+                    .iter()
+                    .filter_map(|song| song.uri.clone())
+                    .collect();
                 edits.push(PlaylistEdit::Move {
-                    songs: *to..to + range.len(),
+                    songs: *to..*to + range.len(),
                     to: range.start,
                 });
             }
@@ -109,7 +156,7 @@ impl Catalog {
         }
         Ok(edits
             .into_iter()
-            .map(|edit| (name.to_owned(), edit, added.clone()))
+            .map(|edit| (name.to_owned(), edit, expected.clone()))
             .collect())
     }
 
@@ -137,6 +184,7 @@ impl Catalog {
             PlaylistEdit::Move { songs, to } => {
                 let mut rows = self.rows(&id).await?;
                 let songs = within(songs, rows.len())?;
+                ensure!(to <= rows.len() - songs.len(), "there is no such position");
                 let end = rows.last().map_or(0, |(position, _)| position + 1);
                 let moved: Vec<_> = rows.drain(songs).collect();
                 // Spotify counts the position after taking the songs out.

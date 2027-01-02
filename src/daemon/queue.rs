@@ -216,8 +216,11 @@ impl Queue {
             self.entries.extend(entry.or_else(removed));
         }
         self.entries.extend(others);
-        self.current = self.current.or(current);
-        self.current = self.current.filter(|id| self.index(*id).is_ok());
+        self.current = self
+            .current
+            .filter(|id| self.index(*id).is_ok())
+            .or(current)
+            .filter(|id| self.index(*id).is_ok());
         self.changed();
         known.into_values().collect()
     }

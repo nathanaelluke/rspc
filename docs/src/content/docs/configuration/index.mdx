@@ -32,7 +32,7 @@ An upgrade never changes your config file.
 
 ## Applying changes
 
-The daemon watches the file and applies changes to `spotify`, `mpd`, `gx.songs` and `gx.listening_history` right away. If it cannot parse the file, it keeps the previous settings until you fix it. `volume_step`, `keybinds`, `vim`, `gx.view` and `gx.rotation_speed` belong to the interface, so open rspc again after you change them.
+The daemon watches the file and applies changes to `spotify`, `mpd`, `gx.songs` and `gx.listening_history` right away (the `<5>` placeholder in the GX form updates when you reopen the interface). If it cannot parse the file, it keeps the previous settings until you fix it. `volume_step`, `keybinds`, `vim`, `gx.view` and `gx.rotation_speed` belong to the interface, so open rspc again after you change them.
 
 ## `volume_step`
 
@@ -56,17 +56,17 @@ vim: (
 
 | Option | Default | In `:set` | Info |
 | --- | --- | --- | --- |
-| `number` | `false` | `nu` | Show the number of each row |
-| `relative_number` | `false` | `rnu` | Show how far each row is from the cursor. With `number`, the row of the cursor has its own number. |
-| `scroll_off` | `0` | `so` | How many rows stay visible above and below the cursor |
-| `wrap_scan` | `true` | `ws` | Whether `n` starts again at the top after the last match |
-| `ignore_case` | `true` | `ic` | Upper and lower case do not matter to `/` |
-| `smart_case` | `false` | `scs` | They do matter if you search for something with an uppercase letter |
-| `incremental_search` | `true` | `is` | Go to the first match while you type |
-| `highlight_search` | `true` | `hls` | Highlight the matches |
-| `timeout` | `500` | `tm` | How many milliseconds `z` waits for another key, as in `zz` |
-| `clipboard` | `false` | `cb` | Also copy links to the clipboard with `y` and `d`. Your terminal has to support OSC 52. |
-| `ruler` | `false` | `ru` | Show the row of the cursor in the corner instead of the number of tracks |
+| `number` | `false` | `number` / `nu` | Show the number of each row |
+| `relative_number` | `false` | `relativenumber` / `rnu` | Show how far each row is from the cursor. With `number`, the row of the cursor has its own number. |
+| `scroll_off` | `0` | `scrolloff` / `so` | How many rows stay visible above and below the cursor |
+| `wrap_scan` | `true` | `wrapscan` / `ws` | Whether `n` starts again at the top after the last match |
+| `ignore_case` | `true` | `ignorecase` / `ic` | Upper and lower case do not matter to `/` |
+| `smart_case` | `false` | `smartcase` / `scs` | They do matter if you search for something with an uppercase letter |
+| `incremental_search` | `true` | `incsearch` / `is` | Go to the first match while you type |
+| `highlight_search` | `true` | `hlsearch` / `hls` | Highlight the matches |
+| `timeout` | `500` | `timeoutlen` / `tm` | How many milliseconds `z` waits for another key, as in `zz` |
+| `clipboard` | `false` | `clipboard` / `cb` | Also copy links to the clipboard with `y` and `d`. Your terminal has to support OSC 52. |
+| `ruler` | `false` | `ruler` / `ru` | Show the row of the cursor in the corner instead of the number of tracks |
 
 `:set` changes them until you close rspc, for example `:set rnu`, `:set nornu`, `:set rnu!` or `:set so=5`. `:set` alone shows all of them.
 
@@ -109,7 +109,7 @@ gx: (
 | --- | --- | --- |
 | `songs` | `5` | How many songs are added at once while `Songs` is empty, from `1` to `500` |
 | `view` | `Genre` | How the galaxy is arranged at first: `Genre`, `Released`, `Plays` or `Listeners` |
-| `rotation_speed` | `1.0` | How fast the galaxy turns, from `0` to `10`. `0` keeps it still, which also uses the least CPU. |
+| `rotation_speed` | `1.0` | How fast the galaxy turns. `0` keeps it still, which also uses the least CPU. |
 | `listening_history` | `true` | Whether rspc writes down what you play, so that GX knows what is new to you. What is already there is kept. |
 
 ## Environment variables

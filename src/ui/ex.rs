@@ -40,8 +40,9 @@ const NAMES: [(&str, usize); 34] = [
 ];
 
 /// Commands of the player that are worth typing.
-const PLAYER: [&str; 20] = [
+const PLAYER: [&str; 21] = [
     "add",
+    "addyt",
     "clear",
     "consume",
     "next",
@@ -85,17 +86,23 @@ pub struct Command<'a> {
     pub args: &'a str,
 }
 
-fn split_number(text: &str) -> (Option<usize>, &str) {
+fn split_number(text: &str) -> Result<(Option<usize>, &str), String> {
     let end = text.find(|ch: char| !ch.is_ascii_digit());
     let (digits, rest) = text.split_at(end.unwrap_or(text.len()));
-    (digits.parse().ok(), rest)
+    if digits.is_empty() {
+        return Ok((None, rest));
+    }
+    let number = digits
+        .parse()
+        .map_err(|_| "There are not that many rows".to_owned())?;
+    Ok((Some(number), rest))
 }
 
 impl Place<'_> {
     /// Read a row such as `5`, `.`, `$`, `'a` or `.+3`. Returns what follows.
     pub fn row<'b>(&self, text: &'b str) -> Result<(Option<usize>, &'b str), String> {
         let text = text.trim_start();
-        let (mut row, mut rest) = split_number(text);
+        let (mut row, mut rest) = split_number(text)?;
         if let Some(after) = text.strip_prefix('.') {
             (row, rest) = (Some(self.cursor), after);
         } else if let Some(after) = text.strip_prefix('$') {
@@ -109,7 +116,7 @@ impl Place<'_> {
             );
         }
         while let Some(sign) = rest.chars().next().filter(|ch| matches!(ch, '+' | '-')) {
-            let (number, after) = split_number(&rest[1..]);
+            let (number, after) = split_number(&rest[1..])?;
             let (from, by) = (row.unwrap_or(self.cursor), number.unwrap_or(1));
             row = Some(if sign == '+' {
                 from.saturating_add(by)
@@ -125,51 +132,72 @@ impl Place<'_> {
     pub fn parse<'b>(&self, line: &'b str) -> Result<Option<Command<'b>>, String> {
         let line = line.trim_start_matches(|ch: char| ch == ':' || ch.is_whitespace());
         let (range, rest) = if let Some(rest) = line.strip_prefix('%') {
+            if self.last == 0 {
+                return Err("The list is empty".into());
+            }
             (Some(1..=self.last), rest)
         } else {
             let (first, rest) = self.row(line)?;
-            match rest.trim_start().strip_prefix([',', ';']) {
-                Some(rest) => {
-                    let (last, rest) = self.row(rest)?;
-                    let ends = [first, last].map(|row| row.unwrap_or(self.cursor));
-                    (Some(ends[0].min(ends[1])..=ends[0].max(ends[1])), rest)
-                }
-                None => (first.map(|row| row..=row), rest),
+            let trimmed = rest.trim_start();
+            if let Some(after) = trimmed.strip_prefix([',', ';']) {
+                let cursor = if trimmed.starts_with(';') {
+                    first.unwrap_or(self.cursor)
+                } else {
+                    self.cursor
+                };
+                let next_place = Place { cursor, ..*self };
+                let (last, rest) = next_place.row(after)?;
+                let a = first.unwrap_or(self.cursor);
+                let b = last.unwrap_or(cursor);
+                (Some(a.min(b)..=a.max(b)), rest)
+            } else {
+                (first.map(|row| row..=row), rest)
             }
         };
-        let rest = rest.trim();
-        let end = rest.find(|ch: char| !ch.is_ascii_alphabetic());
+        let rest = rest.trim_start();
+        let end = rest.find(|ch: char| !ch.is_ascii_alphabetic() && ch != '_');
         let (name, mut args) = rest.split_at(end.unwrap_or(rest.len()));
-        if rest.is_empty() {
+        if rest.trim().is_empty() {
             let row = range.map(|range| self.last.min(*range.end()));
             return Ok(row.map(|row| Command {
                 range: Some(row..=row),
                 name: "",
                 bang: false,
-                args,
+                args: "",
             }));
         }
         if range.as_ref().is_some_and(|range| *range.end() > self.last) {
             return Err("There are not that many rows".into());
         }
         let bang = args.strip_prefix('!');
-        args = bang.unwrap_or(args).trim();
+        let raw_args = bang.unwrap_or(args);
+        args = raw_args.trim();
         // The player also deletes and moves songs, but by their place.
         let words = args.split_whitespace().count();
-        let is_player = range.is_none()
-            && (args.starts_with('_')
-                || name == "delete" && words > 0
-                || name == "move" && words > 1);
+        let delete_place =
+            name == "delete" && args.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+        let is_player = range.is_none() && (delete_place || name == "move" && words > 1);
         let found = NAMES
             .iter()
             .find(|(full, least)| name.len() >= *least && full.starts_with(name) && !is_player);
         match found {
-            Some((name, _)) => Ok(Some(Command {
-                range,
-                name,
-                bang: bang.is_some(),
-                args,
-            })),
+            Some((name, _)) => {
+                let allows_zero = matches!(*name, "put" | "read");
+                if !allows_zero && range.as_ref().is_some_and(|range| *range.start() == 0) {
+                    return Err("There is no row 0".into());
+                }
+                let args = if *name == "normal" {
+                    raw_args.strip_prefix(' ').unwrap_or(raw_args.trim_start())
+                } else {
+                    args
+                };
+                Ok(Some(Command {
+                    range,
+                    name,
+                    bang: bang.is_some(),
+                    args,
+                }))
+            }
             None if range.is_some() => Err(format!("Not a command for rows: {name}")),
             None => Ok(None),
         }
@@ -212,6 +240,12 @@ mod tests {
             ("noh", None, "nohlsearch", ""),
             ("ma x", None, "mark", "x"),
             ("marks", None, "marks", ""),
+            ("5;+2d", Some(5..=7), "delete", ""),
+            ("d _", None, "delete", "_"),
+            ("delete a", None, "delete", "a"),
+            ("w _mix", None, "write", "_mix"),
+            ("0put", Some(0..=0), "put", ""),
+            ("norm j ", None, "normal", "j "),
         ] {
             let found = place.parse(line).unwrap().unwrap();
             assert_eq!(
@@ -223,7 +257,14 @@ mod tests {
         for line in ["delete 3", "move 1 2", "volume +5", "rspc_gx", "stop", ""] {
             assert_eq!(place.parse(line), Ok(None), "{line}");
         }
-        for line in ["1,99d", "'b", "2fly"] {
+        for line in [
+            "1,99d",
+            "'b",
+            "2fly",
+            "0d",
+            "99999999999999999999999999d",
+            "1,99999999999999999999999999d",
+        ] {
             assert!(place.parse(line).is_err(), "{line}");
         }
         assert_eq!(words(":add \"a b\"").unwrap(), ["add", "a b"]);

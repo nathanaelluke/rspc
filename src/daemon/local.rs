@@ -1,5 +1,5 @@
 //! The user's own music, from an MPD server. Its player is not used.
-mod playlists;
+pub(super) mod playlists;
 #[cfg(test)]
 mod tests;
 mod wire;

@@ -193,7 +193,8 @@ fn paged_artist_index_and_whole_artist_queue_actions() -> Result<()> {
     h.raw(&format!("add {}", quote(uri)))?;
     assert_eq!(h.count("playlistinfo")?, 3);
     let output = h.tui("3gt | l | l | oi | \x1b")?;
-    assert!(!output.contains("timed out"));
+    assert!(!output.contains("rspc does not answer"));
+    assert!(!output.contains("The connection was closed"));
     assert!(output.contains("Morning Light"));
     assert_eq!(h.count("playlistinfo")?, 3);
     Ok(())
@@ -276,7 +277,7 @@ fn like_menus_follow_the_library() -> Result<()> {
         \r | +Remove 2 songs from Spotify Liked Songs? | \r | \
         -Remove 2 songs from Spotify Liked Songs? | +Removed 2 songs from Liked Songs",
     )?;
-    assert!(!mixed_menu.contains("music database has been updated"));
+    assert!(!mixed_menu.contains("rspc does not answer"));
     let liked = h.raw("lsinfo \"Liked Songs\"")?;
     assert_eq!(liked.matches("file: ").count(), 1);
     assert!(liked.contains("spotify:track:demo3"));
@@ -318,7 +319,7 @@ fn album_and_artist_menus_follow_saved_state() -> Result<()> {
         +Example Sessions | \x1a | +Remove album: Example Sessions | \x1b | 3gt | \
         +The Example Ensemble | \x1a | +Unfollow artist: The Example Ensemble | \x1b",
     )?;
-    assert!(!output.contains("music database has been updated"));
+    assert!(!output.contains("rspc does not answer"));
     assert_eq!(h.raw("playlistinfo")?, queue);
     assert_eq!(h.count("lsinfo \"Liked Songs\"")?, 3);
     Ok(())
@@ -485,11 +486,12 @@ fn repeated_seeks_and_updates_keep_tui_connected() -> Result<()> {
     worker.join().unwrap()?;
     let output = output?.to_lowercase();
     for error in [
-        "lost connection",
-        "reconnected to mpd",
-        "response from mpd timed out",
+        "lost the connection",
+        "connected to rspc again",
+        "rspc does not answer",
+        "the connection was closed",
     ] {
-        assert!(!output.contains(error));
+        assert!(!output.contains(error), "{error}");
     }
     assert_eq!(h.status()?["songid"], id);
     assert!(state_is(&h.status()?, "pause"));
@@ -626,6 +628,9 @@ fn vim_keys_repeat_and_move() -> Result<()> {
         ("VjJd", "3"),
         ("majd'a", "3"),
         ("2J | u", "123"),
+        ("d2j | u | 3.", ""),
+        ("d2\x1b | jdd", "13"),
+        ("daqdd", "23"),
     ])
 }
 
@@ -638,9 +643,16 @@ fn colon_commands_change_the_queue() -> Result<()> {
         (":1t.\r", "1123"),
         (":g/Window/d\r", "13"),
         (":v/Window/d\r", "2"),
+        (":1,2g/After/d\r", "123"),
+        (":g//d\r", "123"),
+        (":sort title\r", "312"),
+        (":sort! title\r", "213"),
         (":sort title\r | u", "123"),
         (":norm jdd\r", "13"),
         (":delete 0\r", "23"),
+        ("Gyy | :0put\r", "3123"),
+        (":1d\r | @:", "3"),
+        (":map w Cut\r | w | :unmap w\r | w", "23"),
     ])
 }
 
@@ -700,7 +712,9 @@ fn the_cursor_moves_as_in_vim() -> Result<()> {
         :set nonu rnu\r | :set nu?\r | +nonumber | :b sea\r | +Any Tag | :tabfir\r | \
         :set noru\r | +3 tracks | :reg\r | +nothing to show | yy | +Copied 1 item | :reg\r | \
         +Registers | +Second Window | \x1b | :h undo\r | +Keybinds /undo | \x1b | :fly\r | \
-        +does not understand | /after\r | gg | n | :set ru\r | \x07 | +After Hours",
+        +does not understand | /after\r | gg | n | :set ru\r | \x07 | +After Hours | \
+        gg | Vj | \x1b | G | '< | +1/3 | '> | +2/3 | :1mark z\r | +2/3 | 'z | +1/3 | \
+        :delm z\r | 'z | +no such mark",
     )?;
     Ok(())
 }

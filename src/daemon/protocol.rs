@@ -104,15 +104,21 @@ pub async fn serve(stream: UnixStream, engine: Arc<Engine>) -> Result<()> {
 /// Run commands until one fails.
 async fn run(engine: &Arc<Engine>, commands: &[String], separate: bool) -> Vec<u8> {
     let before = engine.before_edits(commands).await;
-    let reply = run_all(engine, commands, separate).await;
-    engine.after_edits(before).await;
+    let mut batch = super::undo::PlaylistBatch::default();
+    let reply = run_all(engine, commands, separate, &mut batch).await;
+    engine.after_edits(before, batch).await;
     reply
 }
 
-async fn run_all(engine: &Arc<Engine>, commands: &[String], separate: bool) -> Vec<u8> {
+async fn run_all(
+    engine: &Arc<Engine>,
+    commands: &[String],
+    separate: bool,
+    batch: &mut super::undo::PlaylistBatch,
+) -> Vec<u8> {
     let mut replies = Vec::new();
     for (index, command) in commands.iter().enumerate() {
-        match execute(engine, command).await {
+        match execute_with(engine, command, batch).await {
             Ok(reply) => replies.extend(reply),
             Err(error) => {
                 let name = command.split_whitespace().next().unwrap_or_default();
@@ -129,7 +135,19 @@ async fn run_all(engine: &Arc<Engine>, commands: &[String], separate: bool) -> V
     replies
 }
 
+#[cfg(test)]
 pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
+    let mut batch = super::undo::PlaylistBatch::default();
+    let result = execute_with(engine, command, &mut batch).await;
+    engine.after_edits(None, batch).await;
+    result
+}
+
+async fn execute_with(
+    engine: &Arc<Engine>,
+    command: &str,
+    batch: &mut super::undo::PlaylistBatch,
+) -> Result<Vec<u8>> {
     let words = words(command)?;
     let words: Vec<_> = words.iter().map(String::as_str).collect();
     let catalog = &engine.catalog;
@@ -171,9 +189,8 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
                 add_place(&mut reply, index, entry);
             }
         }
-        ["add", uri, position @ ..] => {
-            let position = position.first().map(|position| position.parse());
-            let position = position.transpose()?;
+        ["add", uri] | ["add", uri, _] => {
+            let position = words.get(2).map(|position| position.parse()).transpose()?;
             let tracks = catalog.resolve(uri).await?;
             let add = |queue: &mut super::queue::Queue| {
                 queue.add(tracks, position.unwrap_or(queue.entries.len()))
@@ -277,28 +294,32 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
         }
         ["playlistadd", name, uri] => {
             engine
-                .edit_playlist(name, vec![PlaylistEdit::Add(vec![(*uri).to_owned()])])
+                .edit_playlist(
+                    name,
+                    vec![PlaylistEdit::Add(vec![(*uri).to_owned()])],
+                    batch,
+                )
                 .await?;
         }
         ["playlistdelete", name, songs] => {
             engine
-                .edit_playlist(name, vec![PlaylistEdit::Remove(range(songs)?)])
+                .edit_playlist(name, vec![PlaylistEdit::Remove(range(songs)?)], batch)
                 .await?;
         }
         ["playlistmove", name, songs, to] => {
             let (songs, to) = (range(songs)?, to.parse()?);
             engine
-                .edit_playlist(name, vec![PlaylistEdit::Move { songs, to }])
+                .edit_playlist(name, vec![PlaylistEdit::Move { songs, to }], batch)
                 .await?;
         }
         ["rename", name, new] => {
             engine
-                .edit_playlist(name, vec![PlaylistEdit::Rename((*new).to_owned())])
+                .edit_playlist(name, vec![PlaylistEdit::Rename((*new).to_owned())], batch)
                 .await?;
         }
         ["rm", name] => {
             engine
-                .edit_playlist(name, vec![PlaylistEdit::Delete])
+                .edit_playlist(name, vec![PlaylistEdit::Delete], batch)
                 .await?
         }
         ["save", name] => {
@@ -309,7 +330,7 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
         }
         ["rspc_playlist_insert", name, position, uris @ ..] => {
             let to: usize = position.parse()?;
-            let length = catalog.playlist_tracks(name).await?.len();
+            let length = catalog.playlist_tracks_fresh(name).await?.len();
             ensure!(
                 to <= length && !uris.is_empty(),
                 "there is no such position"
@@ -320,13 +341,14 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
             if to < length {
                 edits.push(PlaylistEdit::Move { songs, to });
             }
-            engine.edit_playlist(name, edits).await?;
+            engine.edit_playlist(name, edits, batch).await?;
         }
         [name @ ("rspc_undo" | "rspc_redo"), what] => {
             let back = *name == "rspc_undo";
             match *what {
                 "queue" => engine.step_queue(back).await?,
-                _ => engine.step_playlists(back).await?,
+                "playlists" => engine.step_playlists(back).await?,
+                _ => bail!("unknown undo target: {what}"),
             }
         }
         ["rspc_playlist_create", name, uris @ ..] => {
@@ -356,8 +378,16 @@ pub async fn execute(engine: &Arc<Engine>, command: &str) -> Result<Vec<u8>> {
         }
         ["rspc_plays", uris @ ..] => {
             let total = catalog.total_plays(uris).await;
+            let queued: HashMap<_, _> = {
+                let queue = &engine.player.lock().await.queue;
+                queue
+                    .entries
+                    .iter()
+                    .filter_map(|e| Some((e.track.uri.clone()?, e.track.clone())))
+                    .collect()
+            };
             let plays = |uri: &&str| {
-                let song = catalog.known(uri);
+                let song = catalog.known(uri).or_else(|| queued.get(*uri).cloned());
                 let plays = Plays {
                     total: total.get(*uri).copied(),
                     own: song.map_or(0, |song| engine.gx.plays(&song)),

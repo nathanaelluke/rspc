@@ -125,6 +125,9 @@ pub enum Action {
     MoveTo(usize),
     #[serde(skip)]
     CopyTo(usize),
+    /// Reverse-sort by a key directly, for `:sort! <key>`.
+    #[serde(skip)]
+    SortDescending(SortKey),
 }
 
 fn tab_with_name<'de, D: Deserializer<'de>>(from: D) -> Result<usize, D::Error> {
@@ -208,7 +211,6 @@ pub const SECTIONS: &[Section] = &[
             ),
             ("f", SeekForward, "Seek the current song forwards"),
             ("b", SeekBack, "Seek the current song backwards"),
-            ("<C-u>", Update, "Update the music library"),
             (
                 "<C-U>",
                 Rescan,
@@ -384,7 +386,7 @@ pub const SECTIONS: &[Section] = &[
             (
                 "D",
                 Delete,
-                "Delete the item, or remove them from Spotify Liked Songs",
+                "Delete the item, or remove it from Spotify Liked Songs",
             ),
             ("R", Rename, "Rename a playlist"),
             ("oi", ShowInfo, "Show info about the item"),
@@ -459,7 +461,7 @@ pub const SECTIONS: &[Section] = &[
                 GxPreviousView,
                 "Arrange the galaxy by the previous thing",
             ),
-            ("D", GxReset, "Clear all GX boxes"),
+            ("D", GxReset, "Clear GX boxes (except Songs)"),
         ],
     },
     Section {
@@ -492,28 +494,44 @@ fn parse(text: &str) -> Option<Vec<Key>> {
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
         let named = rest.strip_prefix('<').and_then(|rest| rest.split_once('>'));
-        let Some((mut name, after)) = named else {
+        let Some((mut name, after)) = named.filter(|(name, _)| !name.is_empty()) else {
             keys.push((KeyCode::Char(first), KeyModifiers::NONE));
             rest = &rest[first.len_utf8()..];
             continue;
         };
         let mut modifiers = KeyModifiers::NONE;
-        for (prefix, modifier) in [
-            ("C-", KeyModifiers::CONTROL),
-            ("A-", KeyModifiers::ALT),
-            ("S-", KeyModifiers::SHIFT),
-        ] {
-            if let Some(rest) = name.strip_prefix(prefix) {
-                name = rest;
-                modifiers |= modifier;
+        loop {
+            if let Some(next) = name.strip_prefix("C-") {
+                name = next;
+                modifiers |= KeyModifiers::CONTROL;
+            } else if let Some(next) = name.strip_prefix("A-") {
+                name = next;
+                modifiers |= KeyModifiers::ALT;
+            } else if let Some(next) = name.strip_prefix("S-") {
+                name = next;
+                modifiers |= KeyModifiers::SHIFT;
+            } else {
+                break;
             }
         }
+        // Unmodified `<j>` is three literal characters `<`, `j`, `>`, not a named key.
+        if modifiers.is_empty() && name.chars().count() == 1 {
+            keys.push((KeyCode::Char('<'), KeyModifiers::NONE));
+            rest = &rest[1..];
+            continue;
+        }
         let code = match name {
-            "Tab" if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+            "Tab" if modifiers.contains(KeyModifiers::SHIFT) => {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::BackTab
+            }
             "Tab" => KeyCode::Tab,
             "Esc" => KeyCode::Esc,
             "CR" | "Enter" => KeyCode::Enter,
             "Space" => KeyCode::Char(' '),
+            "lt" => KeyCode::Char('<'),
+            "gt" => KeyCode::Char('>'),
+            "Bar" | "bar" => KeyCode::Char('|'),
             "BS" => KeyCode::Backspace,
             "Del" => KeyCode::Delete,
             "Insert" => KeyCode::Insert,
@@ -528,13 +546,21 @@ fn parse(text: &str) -> Option<Vec<Key>> {
             _ => {
                 let mut letters = name.chars();
                 match (letters.next()?, letters.as_str()) {
-                    (letter, "") => KeyCode::Char(letter),
+                    (letter, "") => {
+                        let letter = if modifiers.contains(KeyModifiers::SHIFT) {
+                            modifiers.remove(KeyModifiers::SHIFT);
+                            letter.to_uppercase().next().unwrap_or(letter)
+                        } else {
+                            letter
+                        };
+                        KeyCode::Char(letter)
+                    }
                     ('F', number) => KeyCode::F(number.parse().ok()?),
                     _ => return None,
                 }
             }
         };
-        keys.push((code, modifiers - KeyModifiers::SHIFT));
+        keys.push((code, modifiers));
         rest = after;
     }
     (!keys.is_empty()).then_some(keys)
@@ -552,7 +578,13 @@ pub fn normalize(event: KeyEvent) -> Key {
             modifiers |= KeyModifiers::CONTROL;
             KeyCode::Char(' ')
         }
-        code => code,
+        KeyCode::BackTab => KeyCode::BackTab,
+        code => {
+            if !matches!(code, KeyCode::Char(_)) && event.modifiers.contains(KeyModifiers::SHIFT) {
+                modifiers |= KeyModifiers::SHIFT;
+            }
+            code
+        }
     };
     (code, modifiers)
 }
@@ -577,7 +609,7 @@ pub struct Press {
 }
 
 /// The largest number that can be typed in front of a shortcut.
-const MAX_COUNT: usize = 99_999;
+pub const MAX_COUNT: usize = 99_999;
 
 impl Keys {
     pub fn new() -> Self {
@@ -635,8 +667,44 @@ impl Keys {
                 });
             }
         }
-        self.shortcuts.sort_by_key(|shortcut| shortcut.section);
+        self.shortcuts
+            .sort_by_key(|shortcut| SECTIONS[shortcut.section].scope != Scope::Everywhere);
         result
+    }
+
+    /// Map one key sequence to a list of actions, without re-parsing a full map.
+    pub fn set_binding(&mut self, text: &str, actions: Vec<Action>) -> Result<(), String> {
+        let keys = parse(text).ok_or_else(|| format!("Unknown keybind: {text:?}"))?;
+        self.shortcuts.retain(|shortcut| shortcut.keys != keys);
+        for action in actions.into_iter().rev() {
+            let usual = SECTIONS.iter().enumerate().find_map(|(section, of)| {
+                let found = of.keys.iter().find(|(_, other, _)| *other == action)?;
+                Some((section, found.2))
+            });
+            let (section, description) = usual.unwrap_or((0, "Switch to a certain tab"));
+            self.shortcuts.push(Shortcut {
+                section,
+                text: text.to_owned(),
+                keys: keys.clone(),
+                action,
+                description,
+            });
+        }
+        self.shortcuts
+            .sort_by_key(|shortcut| SECTIONS[shortcut.section].scope != Scope::Everywhere);
+        Ok(())
+    }
+
+    /// Discard any half-typed count or prefix keys.
+    pub fn clear(&mut self) {
+        self.count = None;
+        self.pending.clear();
+        self.deadline = None;
+    }
+
+    /// Restore a count that was typed before a register prefix such as `2"ap`.
+    pub fn set_count(&mut self, count: Option<usize>) {
+        self.count = count.map(|count| count.min(MAX_COUNT));
     }
 
     fn active<'a>(&'a self, scopes: &'a [Scope]) -> impl DoubleEndedIterator<Item = &'a Shortcut> {
@@ -697,8 +765,24 @@ impl Keys {
         self.deadline = None;
         let keys = std::mem::take(&mut self.pending);
         let count = self.count.take();
-        if count.is_some() && matches!(keys[..], [key] if is_cancel(key)) {
+        if (count.is_some() || keys.len() > 1) && keys.last().is_some_and(|key| is_cancel(*key)) {
             return Vec::new();
+        }
+        let object_prefix = scopes.contains(&Scope::Object)
+            || (scopes.contains(&Scope::Visual)
+                && keys.len() > 1
+                && self.shortcuts.iter().any(|shortcut| {
+                    SECTIONS[shortcut.section].scope == Scope::Visual
+                        && shortcut.keys.len() > 1
+                        && shortcut.keys[0] == keys[0]
+                }));
+        if object_prefix {
+            let actions = self.meanings(&keys, scopes);
+            return if actions.is_empty() {
+                vec![Press::default()]
+            } else {
+                vec![Press { actions, count }]
+            };
         }
         for length in (1..=keys.len()).rev() {
             let actions = self.meanings(&keys[..length], scopes);
@@ -736,10 +820,18 @@ pub fn is_cancel(key: Key) -> bool {
 }
 
 /// The key presses that such a text stands for.
+pub fn parse_events(text: &str) -> Result<Vec<KeyEvent>, String> {
+    let keys = parse(text).ok_or_else(|| format!("Unknown keys: {text}"))?;
+    Ok(keys
+        .into_iter()
+        .map(|(code, modifiers)| KeyEvent::new(code, modifiers))
+        .collect())
+}
+
+/// The key presses that such a text stands for, ignoring invalid specs.
+#[cfg(test)]
 pub fn events(text: &str) -> Vec<KeyEvent> {
-    let keys = parse(text).unwrap_or_default().into_iter();
-    keys.map(|(code, modifiers)| KeyEvent::new(code, modifiers))
-        .collect()
+    parse_events(text).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -800,6 +892,19 @@ mod tests {
         assert_eq!(keys("o", &[Scope::Visual]), [(vec![OtherEnd], None)]);
         assert_eq!(keys("ap", &[Scope::Object]), [(vec![WholeAlbum], None)]);
         assert_eq!(keys("ap", &[]), [(vec![Add], None), (vec![Put], None)]);
+        // Esc cancels pending prefix keys instead of running `z`.
+        assert_eq!(keys("z<Esc>", &[]), []);
+        // Aborting an object/visual prefix must not execute trailing keys.
+        assert_eq!(keys("aq", &[Scope::Object]), [(vec![], None)]);
+        assert_eq!(keys("iq", &[Scope::Visual]), [(vec![], None)]);
+        // Modifier order, shifted letters/special keys, and literal `<>` / `<lt>`.
+        assert_eq!(parse("<S-a>"), parse("A"));
+        assert_eq!(parse("<C-S-u>"), parse("<C-U>"));
+        assert_eq!(parse("<A-C-x>"), parse("<C-A-x>"));
+        assert_ne!(parse("<S-Up>"), parse("<Up>"));
+        assert_eq!(parse("<>").unwrap().len(), 2);
+        assert_eq!(parse("<lt>"), parse("<"));
+        assert!(parse_events("<BadKey>").is_err());
     }
 
     #[test]
@@ -812,9 +917,10 @@ mod tests {
         let (mut keys, result) = customized(
             r#"{"w": TogglePause, "D": QueueShuffle, "<Del>": [QueueDelete, Delete],
                 "q": [], "<A-l>": SwitchToTab("Liked Songs"), "<F5>": Sort(Title),
-                "2": SwitchToTab("GX")}"#,
+                "2": SwitchToTab("GX"), "x": [ToggleRandom, Cut]}"#,
         );
         assert_eq!(result, Ok(()));
+        assert_eq!(actions(&mut keys, "x", &[]), [ToggleRandom, Cut]);
         let queue = &[Scope::Queue];
         assert_eq!(actions(&mut keys, "w", &[Scope::Gx]), [TogglePause]);
         assert_eq!(actions(&mut keys, "<Space>", queue), [TogglePause]);

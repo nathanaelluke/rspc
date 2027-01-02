@@ -90,5 +90,13 @@ pub fn open_browser(url: &str) -> bool {
     let mut command = Command::new(opener);
     command.arg(url).process_group(0);
     command.stdin(Stdio::null()).stdout(Stdio::null());
-    command.stderr(Stdio::null()).spawn().is_ok()
+    match command.stderr(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
 }

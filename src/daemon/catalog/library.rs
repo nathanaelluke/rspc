@@ -126,27 +126,44 @@ impl Catalog {
 
     /// How often everyone on Spotify played these songs, as far as that is known.
     pub async fn total_plays(&self, uris: &[&str]) -> HashMap<String, u64> {
-        let is_fresh = |(_, at): &(u64, Instant)| at.elapsed().as_secs() < DAY;
+        let is_fresh = |(_, at): &(Option<u64>, Instant)| at.elapsed().as_secs() < DAY;
         let missing: Vec<_> = {
             let known = self.plays.lock();
-            let is_missing = |uri: &&&str| {
-                uri.starts_with("spotify:track:") && !known.get(**uri).is_some_and(is_fresh)
-            };
-            let missing = uris.iter().filter(is_missing);
-            missing.map(|uri| (*uri).to_owned()).collect()
+            let mut seen = HashSet::new();
+            uris.iter()
+                .filter(|uri| {
+                    uri.starts_with("spotify:track:")
+                        && !known.get(**uri).is_some_and(is_fresh)
+                        && seen.insert(**uri)
+                })
+                .map(|uri| (*uri).to_owned())
+                .collect()
         };
-        for uris in missing.chunks(PAGE_SIZE).map(<[_]>::to_vec) {
-            match self.discover(|client| discovery::plays(client, uris)).await {
+        for chunk in missing.chunks(PAGE_SIZE).map(<[_]>::to_vec) {
+            let requested = chunk.clone();
+            match self
+                .discover(|client| discovery::plays(client, chunk))
+                .await
+            {
                 Ok(found) => {
-                    let found = found.into_iter();
-                    let found = found.map(|(uri, plays)| (uri, (plays, Instant::now())));
-                    self.plays.lock().extend(found);
+                    let now = Instant::now();
+                    let mut known = self.plays.lock();
+                    if known.len() > super::MAX_KNOWN_SONGS {
+                        known.clear();
+                    }
+                    for uri in requested {
+                        let count = found.get(&uri).copied();
+                        known.insert(uri, (count, now));
+                    }
                 }
-                Err(error) => log::debug!("loading play counts: {error:#}"),
+                Err(error) => {
+                    log::debug!("loading play counts: {error:#}");
+                    break;
+                }
             }
         }
         let known = self.plays.lock();
-        let plays = |uri: &&str| Some(((*uri).to_owned(), known.get(*uri)?.0));
+        let plays = |uri: &&str| Some(((*uri).to_owned(), known.get(*uri)?.0?));
         uris.iter().filter_map(plays).collect()
     }
 

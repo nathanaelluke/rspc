@@ -13,6 +13,9 @@ const BATCH: usize = 100;
 const AROUND: usize = 50;
 /// When to ask again, because a song may have been played meanwhile.
 const FRESH_FOR: Duration = Duration::from_secs(60);
+/// Wait briefly before retrying after a failed request.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+const MAX_KNOWN: usize = 2_000;
 
 type Reply = HashMap<String, Plays>;
 
@@ -21,6 +24,7 @@ pub struct PlayCounts {
     /// By file.
     known: HashMap<String, (Plays, Instant)>,
     pending: Option<(Vec<String>, Option<Pending<Reply>>)>,
+    retry_after: Option<Instant>,
 }
 
 /// The items near the cursor, starting with the one under it.
@@ -31,6 +35,16 @@ pub fn around<T>(items: &[T], cursor: usize) -> impl Iterator<Item = &T> {
 }
 
 impl PlayCounts {
+    pub fn clear(&mut self) {
+        self.known.clear();
+        self.pending = None;
+        self.retry_after = None;
+    }
+
+    pub fn forget(&mut self, file: &str) {
+        self.known.remove(file);
+    }
+
     fn receive(&mut self) {
         let Some((files, pending)) = &mut self.pending else {
             return;
@@ -38,14 +52,23 @@ impl PlayCounts {
         let Some(reply) = Pending::take(pending) else {
             return;
         };
-        let mut found = reply.unwrap_or_else(|error| {
-            log::debug!("loading play counts: {error:#}");
-            Reply::new()
-        });
-        for file in std::mem::take(files) {
-            let old = self.known.get(&file).map(|(plays, _)| *plays);
-            let plays = found.remove(&file).or(old).unwrap_or_default();
-            self.known.insert(file, (plays, Instant::now()));
+        match reply {
+            Ok(mut found) => {
+                if self.known.len() > MAX_KNOWN {
+                    self.known.clear();
+                }
+                let now = Instant::now();
+                for file in std::mem::take(files) {
+                    let old = self.known.get(&file).map(|(plays, _)| *plays);
+                    let plays = found.remove(&file).or(old).unwrap_or_default();
+                    self.known.insert(file, (plays, now));
+                }
+                self.retry_after = None;
+            }
+            Err(error) => {
+                log::debug!("loading play counts: {error:#}");
+                self.retry_after = Some(Instant::now() + RETRY_AFTER);
+            }
         }
         self.pending = None;
     }
@@ -53,7 +76,7 @@ impl PlayCounts {
     /// Load what is missing for these songs, most important first.
     pub fn load<'a>(&mut self, songs: impl IntoIterator<Item = &'a Song>, worker: &Worker) {
         self.receive();
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.retry_after.is_some_and(|at| Instant::now() < at) {
             return;
         }
         let is_fresh = |(_, at): &(Plays, Instant)| at.elapsed() < FRESH_FOR;

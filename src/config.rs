@@ -126,6 +126,11 @@ impl Default for GxSettings {
     }
 }
 
+/// Longest key-sequence timeout, in milliseconds.
+pub const MAX_VIM_TIMEOUT: u64 = 60_000;
+/// Largest scroll margin, in rows.
+pub const MAX_SCROLL_OFF: usize = 1_000;
+
 /// Options with the names and meanings that Vim has for them.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -145,11 +150,19 @@ pub struct VimSettings {
     pub incremental_search: bool,
     pub highlight_search: bool,
     /// Milliseconds to wait for another key if there is a longer shortcut.
+    #[serde(alias = "timeoutlen", alias = "timeout_len")]
     pub timeout: u64,
     /// Whether copied songs also go to the clipboard, as links.
     pub clipboard: bool,
     /// Show the row of the cursor in the corner.
     pub ruler: bool,
+}
+impl VimSettings {
+    pub fn clamped(mut self) -> Self {
+        self.timeout = self.timeout.min(MAX_VIM_TIMEOUT);
+        self.scroll_off = self.scroll_off.min(MAX_SCROLL_OFF);
+        self
+    }
 }
 impl Default for VimSettings {
     fn default() -> Self {
@@ -192,7 +205,10 @@ impl Default for UiSettings {
 impl UiSettings {
     pub fn read(path: &std::path::Path) -> Result<Self> {
         let error = || format!("read the config {}", path.display());
-        parse(&std::fs::read_to_string(path).with_context(error)?).with_context(error)
+        let mut settings: Self =
+            parse(&std::fs::read_to_string(path).with_context(error)?).with_context(error)?;
+        settings.vim = settings.vim.clamped();
+        Ok(settings)
     }
 }
 
@@ -396,5 +412,19 @@ mod tests {
             settings.refresh().unwrap();
             assert_eq!(settings.crossfade, expected, "{text}");
         }
+    }
+    #[test]
+    fn vim_settings_load_aliases_and_clamp_extremes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ron");
+        std::fs::write(
+            &path,
+            "(vim: (number: true, timeoutlen: 999999999, scroll_off: 50000))",
+        )
+        .unwrap();
+        let ui = UiSettings::read(&path).unwrap();
+        assert!(ui.vim.number);
+        assert_eq!(ui.vim.timeout, MAX_VIM_TIMEOUT);
+        assert_eq!(ui.vim.scroll_off, MAX_SCROLL_OFF);
     }
 }

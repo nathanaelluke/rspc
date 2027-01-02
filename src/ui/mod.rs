@@ -404,6 +404,7 @@ impl App {
                 if std::mem::take(&mut self.lost) {
                     self.ctx.info("Connected to rspc again");
                 }
+                self.ctx.plays.clear();
                 self.refresh_status();
                 self.queue = Some(self.state.request(Some("queue"), read_queue));
                 self.changed(Change::Connected);
@@ -426,13 +427,18 @@ impl App {
             },
             Event::Done => self.poll(),
         }
+        self.flush_popups();
+        if let Some(before) = before {
+            self.note_jump(before);
+        }
+    }
+
+    pub(super) fn flush_popups(&mut self) {
         // Popups that were opened or closed meanwhile.
         if std::mem::take(&mut self.ctx.closed) {
             self.modals.pop();
             // A menu was about the selection.
-            if self.modals.is_empty()
-                && let Some(rows) = self.tabs[self.tab].rows()
-            {
+            if let Some(rows) = self.rows() {
                 rows.unpick();
             }
         }
@@ -440,9 +446,6 @@ impl App {
         if let Some((tab, name)) = self.ctx.goto.take() {
             self.change_tab(tab);
             self.tabs[tab].changed(Change::Open(&name), &mut self.ctx);
-        }
-        if let Some(before) = before {
-            self.note_jump(before);
         }
     }
 
@@ -461,6 +464,12 @@ impl App {
         }
         let song = self.ctx.song().map(|(_, song)| song.file.clone());
         if song != self.song && self.queue.is_none() {
+            if let Some(previous) = &self.song {
+                self.ctx.plays.forget(previous);
+            }
+            if let Some(current) = &song {
+                self.ctx.plays.forget(current);
+            }
             self.song = song;
             self.changed(Change::Song);
         }
@@ -508,6 +517,9 @@ impl App {
             MouseEventKind::ScrollUp => Click::Scroll(false),
             _ => return,
         };
+        if !matches!(click, Click::Scroll(_)) {
+            self.keys.clear();
+        }
         if !self.modals.is_empty() || self.content.contains(at) {
             let (view, ctx) = self.top();
             view.mouse(at, click, ctx);
@@ -526,10 +538,13 @@ impl App {
         let now = Instant::now();
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if due(self.keys.deadline) {
+            let before = self.here();
             let scopes = self.scopes();
             for press in self.keys.finish(&scopes) {
                 self.act(press);
             }
+            self.flush_popups();
+            self.note_jump(before);
         }
         if due(self.ctx.message.as_ref().map(|message| message.until)) {
             self.ctx.message = None;
@@ -613,8 +628,8 @@ impl App {
     fn render_tabs(&mut self, buf: &mut Buffer, area: Rect) {
         let width = |name: &str| name.width() as u16 + 2;
         let widths = |tabs: &[&str]| tabs.iter().map(|name| width(name)).sum::<u16>();
-        // Leave out the first ones if the current one would not fit.
-        let shown = TABS[..=self.tab].iter().enumerate();
+        // Leave out the first ones if the current one would not fit, but never hide self.tab.
+        let shown = TABS[..self.tab].iter().enumerate();
         let hidden = shown.take_while(|(index, _)| widths(&TABS[*index..=self.tab]) > area.width);
         let hidden = hidden.count();
         let mut x = area.x + (area.width / 2).saturating_sub(widths(&TABS[hidden..]) / 2);
@@ -635,6 +650,10 @@ impl App {
     }
 
     fn render_bottom(&mut self, buf: &mut Buffer, area: Rect) {
+        if area.height == 0 {
+            self.progress = Rect::default();
+            return;
+        }
         widgets::draw_rule(buf, area, 0);
         let inner = Rect {
             y: area.bottom() - 1,

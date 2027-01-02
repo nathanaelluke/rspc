@@ -53,7 +53,15 @@ impl CommandLine {
             _ => {
                 self.completions = None;
                 match self.input.press(key) {
-                    Typed::Confirm => return Entered::Run(self.input.text().trim().to_owned()),
+                    Typed::Confirm => {
+                        let line = self.input.text();
+                        let line = if line.trim().is_empty() {
+                            String::new()
+                        } else {
+                            line.to_owned()
+                        };
+                        return Entered::Run(line);
+                    }
                     Typed::Cancel => return Entered::Cancel,
                     Typed::Added | Typed::Removed => self.older = None,
                     Typed::Nothing => {}
@@ -114,23 +122,40 @@ impl CommandLine {
 
 /// Whole lines that begin like this one.
 fn completions(text: &str) -> Vec<String> {
-    let start = text.rfind(' ').map_or(0, |space| space + 1);
-    let (before, word) = text.split_at(start);
-    let word = word.to_lowercase();
-    let fitting = |names: &mut dyn Iterator<Item = &'static str>| {
-        let names = names.filter(|name| name.to_lowercase().starts_with(&word));
-        names.map(|name| format!("{before}{name}")).collect()
-    };
-    match before.trim() {
-        "" => fitting(&mut ex::names()),
-        "b" | "buffer" => fitting(&mut TABS.into_iter()),
-        "se" | "set" => match word.strip_prefix("no") {
-            Some(name) if !name.is_empty() => {
-                let names = options::names().filter(|option| option.starts_with(name));
-                names.map(|name| format!("{before}no{name}")).collect()
+    let first_end = text.find(' ').unwrap_or(text.len());
+    let (command, rest) = text.split_at(first_end);
+    if rest.is_empty() {
+        let word = command.to_lowercase();
+        return ex::names()
+            .filter(|name| name.to_lowercase().starts_with(&word))
+            .map(str::to_owned)
+            .collect();
+    }
+    match command {
+        "b" | "buffer" => {
+            let prefix_len = rest.len() - rest.trim_start().len();
+            let (before, arg) = text.split_at(first_end + prefix_len);
+            let word = arg.to_lowercase();
+            TABS.into_iter()
+                .filter(|name| name.to_lowercase().starts_with(&word))
+                .map(|name| format!("{before}{name}"))
+                .collect()
+        }
+        "se" | "set" => {
+            let start = text.rfind(' ').map_or(0, |space| space + 1);
+            let (before, word) = text.split_at(start);
+            let word = word.to_lowercase();
+            match word.strip_prefix("no") {
+                Some(name) if !name.is_empty() => options::switch_names()
+                    .filter(|option| option.starts_with(name))
+                    .map(|name| format!("{before}no{name}"))
+                    .collect(),
+                _ => options::names()
+                    .filter(|name| name.starts_with(&word))
+                    .map(|name| format!("{before}{name}"))
+                    .collect(),
             }
-            _ => fitting(&mut options::names()),
-        },
+        }
         _ => Vec::new(),
     }
 }
@@ -160,7 +185,12 @@ mod tests {
         assert_eq!(press(KeyCode::Tab), "set noruler");
         assert_eq!(press(KeyCode::BackTab), "set norelativenumber");
         assert_eq!(completions("b li"), ["b Liked Songs"]);
+        assert_eq!(completions("b liked s"), ["b Liked Songs"]);
+        assert_eq!(completions("set nu rel"), ["set nu relativenumber"]);
+        assert!(!completions("set nos").contains(&"set noscrolloff".to_owned()));
+        assert!(!completions("set not").contains(&"set notimeoutlen".to_owned()));
         assert!(completions("vol").contains(&"volume".to_owned()));
+        assert!(completions("add").contains(&"addyt".to_owned()));
         let empty = CommandLine::new("").press(KeyCode::Backspace.into(), &[]);
         assert!(matches!(empty, Entered::Cancel));
     }

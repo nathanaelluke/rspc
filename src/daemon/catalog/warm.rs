@@ -1,7 +1,7 @@
 //! Loads the library before the user opens it.
 use super::{
     Catalog, TrackInfo,
-    requests::{DAY, in_advance},
+    requests::{DAY, MAX_ITEMS, in_advance},
 };
 use crate::spotify::{
     reads::{PAGE_SIZE, Resource, SongList},
@@ -105,11 +105,14 @@ impl Catalog {
                 let (releases, mut offset) = (Resource::ArtistAlbums(id), 0);
                 loop {
                     let page: Page<Album> = self.read(&releases, offset).await?;
+                    if page.items.is_empty() {
+                        break;
+                    }
                     self.keep_albums(&page.items);
                     // All at once, which takes far fewer requests than each album.
                     later.add_covers(self.songs_on(page.items).await?);
                     offset += PAGE_SIZE;
-                    if offset >= page.total {
+                    if offset >= page.total || offset >= MAX_ITEMS {
                         break;
                     }
                 }

@@ -8,7 +8,7 @@ use super::{
     client::{Entry, Folder, command},
     command::{CommandLine, Entered},
     ex::{self, Place as Rowed},
-    keys::{Action, Press, Scope, events, is_cancel, normalize},
+    keys::{Action, MAX_COUNT, Press, Scope, is_cancel, normalize, parse_events},
     list::Rows,
     modal::{Help, Info},
     options,
@@ -17,6 +17,7 @@ use super::{
 };
 
 const MAX_JUMPS: usize = 100;
+const MAX_HISTORY: usize = 200;
 
 /// An action that was typed, with what it needs.
 #[derive(Clone, Copy)]
@@ -59,6 +60,8 @@ pub struct Typing {
     traveled: bool,
     /// The keys of `:normal` are being pressed.
     nested: bool,
+    /// Inside `:global` or `:vglobal`.
+    in_global: bool,
 }
 
 /// Actions after which `''` goes back.
@@ -119,12 +122,12 @@ fn ends_selection(action: Action) -> bool {
 }
 
 impl App {
-    fn rows(&mut self) -> Option<&mut dyn Rows> {
-        self.tabs[self.tab].rows()
+    pub(super) fn rows(&mut self) -> Option<&mut dyn Rows> {
+        self.top().0.rows()
     }
 
     fn is_selecting(&mut self) -> bool {
-        self.modals.is_empty() && self.rows().is_some_and(|rows| rows.is_selecting())
+        self.rows().is_some_and(|rows| rows.is_selecting())
     }
 
     /// Which shortcuts apply now.
@@ -185,6 +188,9 @@ impl App {
                 Entered::Run(line) if !line.is_empty() => {
                     self.typing.history.retain(|other| *other != line);
                     self.typing.history.push(line.clone());
+                    if self.typing.history.len() > MAX_HISTORY {
+                        self.typing.history.remove(0);
+                    }
                     self.execute(&line);
                 }
                 Entered::Cancel | Entered::Run(_) => {}
@@ -210,6 +216,7 @@ impl App {
         if waiting && is_cancel(normalize(key)) {
             self.typing.operator = None;
             self.typing.register = None;
+            self.keys.clear();
             return;
         }
         let scopes = self.scopes();
@@ -241,14 +248,12 @@ impl App {
     /// Returns false if the key can mean something else.
     fn perform(&mut self, step: Step) -> bool {
         let Step { action, count, .. } = step;
-        if !self.modals.is_empty() {
+        let in_modal = !self.modals.is_empty();
+        if in_modal && self.rows().is_none() {
             self.ctx.count = count;
+            self.ctx.register = None;
             let (view, ctx) = self.top();
-            let handled = view.action(action, ctx);
-            if let Some(rows) = view.rows().filter(|_| ends_selection(action)) {
-                rows.unpick();
-            }
-            return handled;
+            return view.action(action, ctx);
         }
         match action {
             Action::CutMotion | Action::CopyMotion => {
@@ -262,14 +267,19 @@ impl App {
                 let action = immediate(action);
                 return self.perform(Step { action, ..step });
             }
-            Action::Register | Action::SetMark | Action::GoToMark | Action::RepeatCommand => {
+            Action::Register => {
                 self.typing.letter = Some(step);
                 return true;
             }
-            Action::RepeatChange => {
+            Action::SetMark | Action::GoToMark | Action::RepeatCommand if !in_modal => {
+                self.typing.letter = Some(step);
+                return true;
+            }
+            Action::RepeatChange if !in_modal => {
                 match self.typing.last_change {
                     Some(change) => self.repeat(Step {
                         count: count.or(change.count),
+                        register: step.register.or(change.register),
                         ..change
                     }),
                     None => self.ctx.info("There is no change to repeat"),
@@ -281,8 +291,12 @@ impl App {
         let mut done = step;
         let times = count.unwrap_or(1).max(1);
         if let Some(rows) = self.rows().filter(|_| takes_rows(action)) {
-            if rows.picked() == 0 && times > 1 {
-                rows.pick(rows.cursor()..=rows.cursor() + times - 1);
+            if rows.picked() == 0 && times > 1 && rows.count() > 0 {
+                let last = rows
+                    .cursor()
+                    .saturating_add(times - 1)
+                    .min(rows.count() - 1);
+                rows.pick(rows.cursor()..=last);
             } else if rows.is_selecting()
                 && let Some(range) = rows.selection()
                 && matches!(action, Action::Cut | Action::Copy)
@@ -292,16 +306,25 @@ impl App {
             }
             done.count = Some(rows.picked()).filter(|count| *count > 1);
         }
-        let place = is_change(action).then(|| self.here());
+        let place = (!in_modal && is_change(action)).then(|| self.here());
         self.ctx.count = count;
         self.ctx.register = step.register;
         let (view, ctx) = self.top();
-        let handled = view.action(action, ctx) || self.global(action, times);
+        let handled = view.action(action, ctx)
+            || (!in_modal
+                || matches!(
+                    action,
+                    Action::ShowPosition | Action::SearchArtist | Action::SearchArtistBack
+                ))
+                && self.global(action, times);
+        self.ctx.register = None;
         if handled {
-            self.typing.jumped |= is_jump(action);
-            if let Some(place) = place {
-                self.typing.last_change = Some(done);
-                self.typing.marks.insert('.', place);
+            if !in_modal {
+                self.typing.jumped |= is_jump(action);
+                if let Some(place) = place {
+                    self.typing.last_change = Some(done);
+                    self.typing.marks.insert('.', place);
+                }
             }
             if let Some(rows) = self.rows().filter(|_| ends_selection(action)) {
                 rows.unpick();
@@ -327,7 +350,11 @@ impl App {
     fn operate(&mut self, operator: Step, motions: &[Action], count: Option<usize>) {
         let times = match (operator.count, count) {
             (None, None) => None,
-            (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1)).max(1)),
+            (a, b) => Some(
+                a.unwrap_or(1)
+                    .saturating_mul(b.unwrap_or(1))
+                    .clamp(1, MAX_COUNT),
+            ),
         };
         if motions.contains(&Action::GoToMark) {
             self.typing.letter = Some(Step {
@@ -342,16 +369,17 @@ impl App {
         let Some(rows) = self.rows() else { return };
         for &motion in motions {
             let range = if motion == operator.action {
-                let last = rows.cursor() + times.unwrap_or(1) - 1;
+                let last = rows.cursor().saturating_add(times.unwrap_or(1) - 1);
                 Some(rows.cursor()..=last.min(rows.count().saturating_sub(1)))
             } else {
                 rows.span(motion, times)
             };
             if let Some(range) = range {
                 self.cover(operator, range);
-                if operator.action == Action::CutMotion {
+                if self.modals.is_empty() && operator.action == Action::CutMotion {
                     self.typing.last_change = Some(Step {
-                        motion: Some((motion, count)),
+                        count: times,
+                        motion: Some((motion, None)),
                         ..operator
                     });
                 }
@@ -375,10 +403,15 @@ impl App {
     /// Finish an action that waited for a letter.
     fn with_letter(&mut self, step: Step, letter: char) {
         match step.action {
-            Action::Register if exists(letter) => self.typing.register = Some(letter),
+            Action::Register if exists(letter) => {
+                self.typing.register = Some(letter);
+                if step.count.is_some() {
+                    self.keys.set_count(step.count);
+                }
+            }
             Action::Register => {}
             Action::SetMark => {
-                if let Err(problem) = self.set_mark(letter) {
+                if let Err(problem) = self.set_mark(letter, None) {
                     self.ctx.warn(problem);
                 }
             }
@@ -407,18 +440,25 @@ impl App {
                     self.ctx.warn("The mark is in another list");
                     return;
                 }
-                let (from, to) = (here.row.min(place.row), here.row.max(place.row));
+                let Some(target) = self.resolve_row(&place) else {
+                    return;
+                };
+                let (from, to) = (here.row.min(target), here.row.max(target));
                 self.cover(operator, from..=to);
             }
         }
     }
 
-    fn set_mark(&mut self, name: char) -> Result<(), String> {
+    fn set_mark(&mut self, name: char, row: Option<usize>) -> Result<(), String> {
         if !name.is_ascii_alphabetic() {
             return Err("Marks have letters as names".into());
         }
-        let here = self.here();
-        self.typing.marks.insert(name, here);
+        let mut place = self.here();
+        if let Some(row) = row {
+            place.row = row;
+            place.text = self.rows().and_then(|rows| rows.text(row));
+        }
+        self.typing.marks.insert(name, place);
         Ok(())
     }
 
@@ -431,17 +471,29 @@ impl App {
             } else {
                 *range.end()
             };
+            let text = self.rows().and_then(|rows| rows.text(row));
             let here = self.here();
-            return Some(Place { row, ..here });
+            return Some(Place { row, text, ..here });
         }
         let name = if name == '`' { '\'' } else { name };
         self.typing.marks.get(&name).cloned()
     }
 
+    fn resolve_row(&mut self, place: &Place) -> Option<usize> {
+        let rows = self.rows()?;
+        let count = rows.count();
+        if count == 0 {
+            return None;
+        }
+        let same = (0..count).filter(|row| rows.text(*row) == place.text);
+        let nearest = same.min_by_key(|row| row.abs_diff(place.row));
+        Some(nearest.unwrap_or(place.row.min(count - 1)))
+    }
+
     /// Where the cursor is.
     pub fn here(&mut self) -> Place {
         let path = self.tabs[self.tab].path();
-        let rows = self.rows();
+        let rows = self.tabs[self.tab].rows();
         let row = rows.as_ref().map_or(0, |rows| rows.cursor());
         let text = rows.and_then(|rows| rows.text(row));
         Place {
@@ -455,11 +507,12 @@ impl App {
     fn go(&mut self, place: &Place) {
         self.change_tab(place.tab);
         self.tabs[self.tab].open_path(&place.path);
-        let Some(rows) = self.rows() else { return };
-        // The row can have moved.
-        let same = (0..rows.count()).filter(|row| rows.text(*row) == place.text);
-        let nearest = same.min_by_key(|row| row.abs_diff(place.row));
-        rows.select(nearest.unwrap_or(place.row));
+        let Some(row) = self.resolve_row(place) else {
+            return;
+        };
+        if let Some(rows) = self.rows() {
+            rows.select(row);
+        }
     }
 
     /// Remember where the cursor was before it went far away.
@@ -483,18 +536,26 @@ impl App {
 
     fn travel(&mut self, back: bool, times: usize) {
         self.typing.traveled = true;
+        if self.typing.jumps.is_empty() {
+            self.ctx.info("There is nowhere else to jump to");
+            return;
+        }
         let here = self.here();
         let typing = &mut self.typing;
         if back && typing.jump == typing.jumps.len() {
             // To come back here with Ctrl-I.
             typing.jumps.retain(|other| *other != here);
             typing.jumps.push(here);
+            if typing.jumps.len() > MAX_JUMPS {
+                typing.jumps.remove(0);
+            }
             typing.jump = typing.jumps.len() - 1;
         }
         let to = if back {
-            typing.jump.checked_sub(times)
+            (typing.jump > 0).then(|| typing.jump.saturating_sub(times))
         } else {
-            typing.jump.checked_add(times)
+            let last = typing.jumps.len() - 1;
+            (typing.jump < last).then(|| typing.jump.saturating_add(times).min(last))
         };
         match to.and_then(|to| Some((to, typing.jumps.get(to)?.clone()))) {
             Some((to, place)) => {
@@ -603,7 +664,7 @@ impl App {
                     return false;
                 };
                 if let Some(artist) = rows.artist() {
-                    rows.search(&artist, action == Action::SearchArtist);
+                    rows.search(&artist, action == Action::SearchArtist, times);
                 }
             }
             Action::Cut => ctx.warn("Nothing can be removed here"),
@@ -631,15 +692,21 @@ impl App {
         let here = self.here();
         let count = self.rows().map_or(0, |rows| rows.count());
         let selection = self.rows().and_then(|rows| rows.selection());
-        let marks = &self.typing.marks;
+        let resolved_marks: BTreeMap<char, usize> = self
+            .typing
+            .marks
+            .iter()
+            .filter(|(_, place)| place.tab == here.tab && place.path == here.path)
+            .map(|(name, place)| (*name, place.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|(name, place)| Some((name, self.resolve_row(&place)? + 1)))
+            .collect();
         let mark = |name| match name {
             '<' => Some(selection.as_ref()?.start() + 1),
             '>' => Some(selection.as_ref()?.end() + 1),
-            name => {
-                let place = marks.get(&name)?;
-                let same = place.tab == here.tab && place.path == here.path;
-                same.then_some(place.row + 1)
-            }
+            '`' => resolved_marks.get(&'\'').copied(),
+            name => resolved_marks.get(&name).copied(),
         };
         let place = Rowed {
             cursor: (here.row + 1).min(count),
@@ -668,10 +735,26 @@ impl App {
             register: None,
             motion: None,
         };
-        let number = args.parse::<usize>().ok();
-        let numbered = |action| Step {
-            count: number,
-            ..step(action)
+        let parse_count = |args: &str| -> Result<Option<usize>, String> {
+            if args.is_empty() {
+                return Ok(None);
+            }
+            let n: usize = args
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("Expected a positive number: {args}"))?;
+            Ok(Some(n.min(MAX_COUNT)))
+        };
+        let parse_register = |args: &str| -> Result<Option<char>, String> {
+            if args.is_empty() {
+                return Ok(None);
+            }
+            let mut chars = args.chars();
+            match (chars.next(), chars.next()) {
+                (Some(name), None) if exists(name) => Ok(Some(name)),
+                _ => Err(format!("Unknown register: {args}")),
+            }
         };
         match ex.name {
             "" => {
@@ -699,9 +782,16 @@ impl App {
                 if args.is_empty() {
                     return Err("Name the playlist to put here, such as :r Mix".into());
                 }
+                let before_first = range.as_ref().is_some_and(|range| *range.end() == 0);
                 self.select_end(range);
                 self.ctx.given = Some(vec![playlist(args)]);
-                self.perform(step(Action::Put));
+                let action = if before_first {
+                    Action::PutBefore
+                } else {
+                    Action::Put
+                };
+                self.perform(step(action));
+                self.ctx.given = None;
             }
             "edit" => {
                 self.change_tab(PLAYLISTS);
@@ -710,7 +800,7 @@ impl App {
                 }
             }
             "delete" | "yank" => {
-                let register = args.chars().next().filter(|name| exists(*name));
+                let register = parse_register(args)?;
                 self.pick(range);
                 let action = if ex.name == "delete" {
                     Action::Cut
@@ -723,9 +813,14 @@ impl App {
                 });
             }
             "put" => {
+                let register = parse_register(args)?;
+                let before_first = range.as_ref().is_some_and(|range| *range.end() == 0);
                 self.select_end(range);
-                let register = args.chars().next().filter(|name| exists(*name));
-                let action = if bang { Action::PutBefore } else { Action::Put };
+                let action = if bang || before_first {
+                    Action::PutBefore
+                } else {
+                    Action::Put
+                };
                 self.perform(Step {
                     register,
                     ..step(action)
@@ -740,9 +835,21 @@ impl App {
                     Action::CopyTo(row)
                 }));
             }
-            "undo" => _ = self.perform(numbered(Action::Undo)),
-            "redo" => _ = self.perform(numbered(Action::Redo)),
-            "sort" if bang => _ = self.perform(step(Action::ReverseSort)),
+            "undo" => {
+                let count = parse_count(args)?;
+                self.perform(Step {
+                    count,
+                    ..step(Action::Undo)
+                });
+            }
+            "redo" => {
+                let count = parse_count(args)?;
+                self.perform(Step {
+                    count,
+                    ..step(Action::Redo)
+                });
+            }
+            "sort" if bang && args.is_empty() => _ = self.perform(step(Action::ReverseSort)),
             "sort" => {
                 let by = match args.to_lowercase().as_str() {
                     "" | "artist" => SortKey::Artist,
@@ -753,20 +860,39 @@ impl App {
                     "original" => SortKey::Original,
                     _ => return Err(format!("Songs cannot be sorted by {args}")),
                 };
-                self.perform(step(Action::Sort(by)));
+                let action = if bang {
+                    Action::SortDescending(by)
+                } else {
+                    Action::Sort(by)
+                };
+                self.perform(step(action));
             }
             "global" | "vglobal" => {
-                self.global_command(args, bang != (ex.name == "vglobal"))?;
+                self.global_command(range, args, bang != (ex.name == "vglobal"))?;
             }
             "normal" => {
                 // The keys could repeat this command.
                 if std::mem::replace(&mut self.typing.nested, true) {
                     return Err(":normal cannot run itself".into());
                 }
-                for key in events(args) {
-                    self.key(key);
+                let keys = parse_events(args);
+                match keys {
+                    Ok(keys) => {
+                        for key in keys {
+                            self.key(key);
+                            self.flush_popups();
+                        }
+                    }
+                    Err(error) => {
+                        self.typing.nested = false;
+                        return Err(error);
+                    }
                 }
                 self.typing.nested = false;
+                self.keys.clear();
+                self.typing.operator = None;
+                self.typing.letter = None;
+                self.typing.register = None;
             }
             "nohlsearch" => {
                 if let Some(rows) = self.rows() {
@@ -783,12 +909,16 @@ impl App {
                 let (Some(name), None) = (letters.next(), letters.next()) else {
                     return Err("Name the mark with one letter, such as :mark a".into());
                 };
-                self.select_end(range);
-                self.set_mark(name)?;
+                let row = range.map(|range| range.end().saturating_sub(1));
+                self.set_mark(name, row)?;
             }
             "delmarks" => {
                 let marks = &mut self.typing.marks;
-                marks.retain(|name, _| !(bang || args.contains(*name)));
+                if bang {
+                    marks.retain(|name, _| !name.is_ascii_alphabetic());
+                } else {
+                    marks.retain(|name, _| !args.contains(*name));
+                }
             }
             "marks" => {
                 let marks = self.typing.marks.iter();
@@ -796,26 +926,45 @@ impl App {
                 let rows = rows.collect();
                 self.show("Marks", ["Name", "Place"], rows);
             }
-            "map" | "unmap" if !args.is_empty() => {
-                let (keys, action) = args.split_once(' ').unwrap_or((args, "[]"));
-                if ex.name == "map" && action == "[]" {
-                    return Err("Name an action, such as :map w TogglePause".into());
+            "unmap" if !args.is_empty() => {
+                if args.contains(char::is_whitespace) {
+                    return Err("Give only the key to unmap, such as :unmap w".into());
                 }
-                let map = format!("{{{keys:?}: {action}}}");
-                let map =
-                    ron::value::RawValue::from_ron(&map).map_err(|error| error.to_string())?;
-                self.keys.customize(map)?;
+                self.keys.set_binding(args, Vec::new())?;
+            }
+            "map" if !args.is_empty() => {
+                let Some((keys, action)) = args.split_once(char::is_whitespace) else {
+                    return Err("Name an action, such as :map w TogglePause".into());
+                };
+                let action = action.trim();
+                let raw =
+                    ron::value::RawValue::from_ron(action).map_err(|error| error.to_string())?;
+                let actions = raw
+                    .into_rust::<Vec<Action>>()
+                    .or_else(|_| raw.into_rust::<Action>().map(|action| vec![action]))
+                    .map_err(|_| format!("Unknown action: {action}"))?;
+                if actions.is_empty() {
+                    return Err("Use :unmap to remove a keybind".into());
+                }
+                self.keys.set_binding(keys, actions)?;
             }
             "help" | "map" | "unmap" => {
                 let help = Help::new(self.keys.shortcuts.clone());
                 self.ctx.open(help.about(args));
             }
-            "tabnext" => self.global_with(Action::NextTab, number),
-            "tabprevious" => self.global_with(Action::PreviousTab, number),
+            "tabnext" => {
+                let count = parse_count(args)?.or_else(|| range.map(|range| *range.end()));
+                self.global_with(Action::NextTab, count);
+            }
+            "tabprevious" => {
+                let count = parse_count(args)?.or_else(|| range.map(|range| *range.end()));
+                self.global_with(Action::PreviousTab, count);
+            }
             "tabfirst" => self.change_tab(0),
             "tablast" => self.change_tab(TABS.len() - 1),
             "buffer" => {
                 let name = args.to_lowercase();
+                let number = args.parse::<usize>().ok();
                 let found = match number {
                     Some(number) => number.checked_sub(1).filter(|tab| *tab < TABS.len()),
                     None => (TABS.iter()).position(|tab| tab.to_lowercase().starts_with(&name)),
@@ -851,29 +1000,46 @@ impl App {
     }
 
     /// Run a command for all rows with a text, as in `:g/text/d`.
-    fn global_command(&mut self, args: &str, others: bool) -> Result<(), String> {
+    fn global_command(
+        &mut self,
+        range: Option<RangeInclusive<usize>>,
+        args: &str,
+        others: bool,
+    ) -> Result<(), String> {
+        if self.typing.in_global {
+            return Err(":global cannot run inside :global".into());
+        }
         let mut letters = args.chars();
         let separator = letters
             .next()
             .ok_or("Search for something, as in :g/text/d")?;
         let rest = letters.as_str();
-        let (text, command) = rest.split_once(separator).unwrap_or((rest, ""));
-        let text = if text.is_empty() {
-            options::last_search()
+        let (pattern, command) = split_delimited(rest, separator);
+        let text = if pattern.is_empty() {
+            let last = options::last_search();
+            if last.is_empty() {
+                return Err("No previous search pattern".into());
+            }
+            last
         } else {
-            text.to_owned()
+            pattern
         };
         let command = command.trim().to_owned();
         if command.is_empty() {
             return Err("Say what to do with the rows, as in :g/text/d".into());
         }
+        let within =
+            range.map(|range| range.start().saturating_sub(1)..=range.end().saturating_sub(1));
         let rows = self.rows().ok_or("There is no list here")?;
-        let found = rows.pick_matching(&text, others);
+        let found = rows.pick_matching(&text, others, within);
         if found == 0 {
             return Err(format!("Nothing found: {text}"));
         }
         // Commands without a range work with these rows.
-        self.try_execute(&command)
+        self.typing.in_global = true;
+        let result = self.try_execute(&command);
+        self.typing.in_global = false;
+        result
     }
 
     fn set(&mut self, args: &str) -> Result<(), String> {
@@ -881,10 +1047,14 @@ impl App {
             self.show("Options", ["Name", "Value"], options::list());
             return Ok(());
         }
+        let mut shown = Vec::new();
         for option in args.split_whitespace() {
             if let Some(value) = options::set(option)? {
-                self.ctx.info(value);
+                shown.push(value);
             }
+        }
+        if !shown.is_empty() {
+            self.ctx.info(shown.join(", "));
         }
         Ok(())
     }
@@ -919,6 +1089,27 @@ fn immediate(action: Action) -> Action {
 
 fn change_volume(ctx: &mut Ctx, sign: char, step: usize, times: usize) {
     ctx.send(format!("volume {sign}{}", (step * times).min(100)));
+}
+
+/// Split `text` at the first unescaped `separator`, unescaping `\<separator>`.
+fn split_delimited(text: &str, separator: char) -> (String, &str) {
+    let mut pattern = String::new();
+    let mut chars = text.char_indices();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '\\'
+            && let Some((_, next)) = chars.next()
+        {
+            if next != separator {
+                pattern.push('\\');
+            }
+            pattern.push(next);
+        } else if ch == separator {
+            return (pattern, chars.as_str());
+        } else {
+            pattern.push(ch);
+        }
+    }
+    (pattern, "")
 }
 
 fn playlist(name: &str) -> Entry {

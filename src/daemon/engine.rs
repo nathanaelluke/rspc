@@ -61,6 +61,9 @@ pub struct Engine {
     overlap: parking_lot::Mutex<Option<(bool, Instant)>>,
     /// Held while something starts, stops or edits, so that this never overlaps.
     pub(super) control: Mutex<()>,
+    /// Serializes queue and playlist undo/redo steps.
+    pub(super) queue_undo: Mutex<()>,
+    pub(super) playlist_undo: Mutex<()>,
 }
 
 /// A new value, or a step from the current one.
@@ -114,6 +117,8 @@ impl Engine {
             requests: AtomicU64::new(0),
             overlap: parking_lot::Mutex::default(),
             control: Mutex::new(()),
+            queue_undo: Mutex::new(()),
+            playlist_undo: Mutex::new(()),
         }))
     }
 
@@ -375,6 +380,7 @@ impl Engine {
             return;
         }
         let _control = self.control.lock().await;
+        self.clear_playlist_undo();
         if self.player.lock().await.backend() == Some(Backend::Spotify) {
             self.stop_playing().await;
         }

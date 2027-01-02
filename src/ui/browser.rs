@@ -80,9 +80,6 @@ impl Level {
         if !self.entered {
             self.list.select(0);
         }
-        if let Some(row) = self.follow.take() {
-            self.list.select(row);
-        }
     }
 
     fn sort(&mut self, sort: SongSort) {
@@ -403,8 +400,13 @@ impl Browser {
         };
         let depth = path.len();
         let is_open = self.path.starts_with(&path);
-        let level = self.levels.entry(path).or_default();
+        let level = self.levels.entry(path.clone()).or_default();
         level.load(entries, paths);
+        self.sort_level(&path, ctx);
+        let level = self.levels.get_mut(&path).expect("level exists");
+        if let Some(row) = level.follow.take() {
+            level.list.select(row);
+        }
         if let Some(name) = self.goto.take_if(|_| depth == 0) {
             let mut items = level.list.items.iter();
             let found = items.position(
@@ -498,12 +500,12 @@ impl Browser {
         }
     }
 
-    fn change_sort(&mut self, by: Option<SortKey>, ctx: &mut Ctx) {
+    fn change_sort(&mut self, by: Option<SortKey>, reverse: bool, ctx: &mut Ctx) {
         let Some(context) = self.sort_context(&self.path) else {
             ctx.warn("Open a playlist or album to sort its songs");
             return;
         };
-        change_sort(&context, by, self.has_dates(), ctx);
+        change_sort(&context, by, reverse, self.has_dates(), ctx);
     }
 
     fn has_dates(&mut self) -> bool {
@@ -612,6 +614,7 @@ impl Browser {
         let playlist = self.path[0].clone();
         ctx.change(move |client| {
             let files = actions::files_of(client, &entries)?;
+            anyhow::ensure!(!files.is_empty(), "No songs to put");
             let number = count(files.len(), "song");
             let args = [playlist.clone(), row.to_string()].into_iter().chain(files);
             client.run(&command("rspc_playlist_insert", args))?;
@@ -655,7 +658,6 @@ impl Browser {
     fn delete(&mut self, ctx: &mut Ctx) -> bool {
         if self.kind == Kind::Liked {
             let songs = self.chosen(false);
-            ctx.removed(songs.clone());
             actions::unlike(ctx, songs);
             return true;
         }
@@ -676,6 +678,7 @@ impl Browser {
         if commands.is_empty() {
             return false;
         }
+        self.queued = false;
         let number = commands.len();
         let question = format!(
             "Are you sure you want to delete {}?\nThis action cannot be undone.",
@@ -775,13 +778,13 @@ impl Browser {
                 let items = SortKey::ALL.iter().map(|&(key, label)| {
                     let context = by.clone();
                     Item::new(label, move |ctx| {
-                        change_sort(&context, Some(key), has_dates, ctx)
+                        change_sort(&context, Some(key), false, has_dates, ctx)
                     })
                 });
                 ctx.open(Menu::new(vec![items.collect()]));
             }));
             sort.push(Item::new("Reverse sort", move |ctx| {
-                change_sort(&context, None, has_dates, ctx)
+                change_sort(&context, None, false, has_dates, ctx)
             }));
         }
         // The library knows folders better than all of their songs.
@@ -807,7 +810,7 @@ fn rename(playlist: String, ctx: &mut Ctx) {
 }
 
 /// Sort by something else, or reverse the order.
-fn change_sort(context: &str, by: Option<SortKey>, has_dates: bool, ctx: &mut Ctx) {
+fn change_sort(context: &str, by: Option<SortKey>, reverse: bool, has_dates: bool, ctx: &mut Ctx) {
     if by == Some(SortKey::Recent) && !has_dates {
         ctx.warn("Addition dates are unavailable for these songs");
         return;
@@ -815,6 +818,9 @@ fn change_sort(context: &str, by: Option<SortKey>, has_dates: bool, ctx: &mut Ct
     let mut sort = ctx.sorts.get(context);
     if let Some(by) = by {
         sort = SongSort::new(by);
+        if reverse {
+            sort.reverse = !sort.reverse;
+        }
         ctx.info(format!("Songs sorted by {}", by.name()));
     } else {
         sort.reverse = !sort.reverse;
@@ -936,6 +942,7 @@ impl View for Browser {
     }
 
     fn open_path(&mut self, path: &[String]) {
+        self.list().unpick();
         let mut parents = (0..=path.len()).rev().map(|depth| &path[..depth]);
         let known = parents.find(|path| self.levels.contains_key(*path));
         self.path = known.unwrap_or_default().to_vec();
@@ -952,7 +959,10 @@ impl View for Browser {
                 self.list().unpick();
                 self.path.pop();
             }
-            Action::MoveDown | Action::MoveUp => self.move_songs(action, ctx),
+            Action::MoveDown | Action::MoveUp if self.in_playlist() => {
+                self.move_songs(action, ctx);
+            }
+            Action::MoveDown | Action::MoveUp => return false,
             Action::MoveTo(_) if self.in_playlist() => self.move_songs(action, ctx),
             Action::CopyTo(row) if self.in_playlist() => {
                 let entries = self.list().entries(false);
@@ -970,18 +980,24 @@ impl View for Browser {
             }
             Action::Rename => {
                 if let Some(playlist) = self.playlist() {
+                    self.queued = false;
                     rename(playlist, ctx);
                 }
             }
-            Action::Sort(by) => self.change_sort(Some(by), ctx),
-            Action::ReverseSort => self.change_sort(None, ctx),
+            Action::Sort(by) => self.change_sort(Some(by), false, ctx),
+            Action::SortDescending(by) => self.change_sort(Some(by), true, ctx),
+            Action::ReverseSort => self.change_sort(None, false, ctx),
             Action::ContextMenu => self.open_menu(ctx),
             Action::ShowInfo => {
                 let entries = self.list().entries(false);
                 return actions::act(ctx, action, |_| entries.clone(), |_| String::new());
             }
             _ => {
-                self.queued |= matches!(action, Action::Add | Action::AddAll);
+                if matches!(action, Action::Add | Action::AddAll) {
+                    self.queued = true;
+                } else if matches!(action, Action::Save | Action::SaveAll) {
+                    self.queued = false;
+                }
                 let done = self.list().navigate(action, ctx.count)
                     || actions::act(ctx, action, |all| self.chosen(all), |all| self.name(all));
                 if !done && action == Action::Close && self.kind == Kind::Catalog {
@@ -997,6 +1013,11 @@ impl View for Browser {
         self.failed = None;
         let [parent, current, preview] = self.columns;
         if parent.contains(at) && matches!(click, Click::Left | Click::Double) {
+            self.list().unpick();
+            if self.kind == Kind::Catalog && self.path.len() <= 1 {
+                ctx.close();
+                return;
+            }
             self.path.pop();
             if let Some(row) = self.list().row_at(parent, at.y) {
                 self.list().select(row);

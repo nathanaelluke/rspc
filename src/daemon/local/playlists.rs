@@ -4,15 +4,21 @@ use crate::{daemon::catalog::PlaylistEdit, model::TrackInfo};
 use anyhow::{Result, ensure};
 use std::ops::Range;
 
-/// How a playlist names a song.
-fn quoted_file(uri: &str) -> Result<String> {
+/// How a playlist names a song, in the canonical `mpd:` form that `listplaylistinfo` returns.
+pub(crate) fn canonical_uri(uri: &str) -> Result<String> {
     ensure!(
         !uri.starts_with("spotify:"),
         "local playlists cannot contain songs from Spotify"
     );
     let file = uri.strip_prefix("mpd:").unwrap_or(uri);
     let scheme = if file.starts_with('/') { "file://" } else { "" };
-    quote(&format!("{scheme}{file}"))
+    Ok(format!("mpd:{scheme}{file}"))
+}
+
+/// How a playlist names a song.
+fn quoted_file(uri: &str) -> Result<String> {
+    let canonical = canonical_uri(uri)?;
+    quote(canonical.strip_prefix("mpd:").unwrap_or(&canonical))
 }
 /// Older servers only know single positions here.
 fn positions(songs: &Range<usize>) -> String {

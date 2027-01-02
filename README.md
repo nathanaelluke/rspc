@@ -37,17 +37,16 @@ rspc                          # open the interface
 rspc --demo                   # try offline without an account
 rspc -- add /path/to/song.flac
 rspc -- add https://example.org/stream
-rspc --local                  # use your existing MPD queue directly
 rspc doctor                   # inspect player state and errors
 rspc stop                     # stop the daemon and playback
 ```
 
 The GX tab finds new songs that are similar to the ones you play.
 
-Spotify tracks, local files, and HTTP/HTTPS streams share one queue. Crossfade
-works between tracks that use rspc's mixer, including Spotify via `Librespot`.
-Soloist uses its own output, so transitions to or from Soloist wait for the
-current track to finish.
+Spotify tracks, local files, and HTTP/HTTPS streams share one queue. Local
+files crossfade in rspc's mixer, and Spotify tracks crossfade in Soloist;
+transitions between Soloist and local files wait for the current track to
+finish.
 
 Optionally connect MPD `0.24` or newer under `mpd` in `config.ron` (or with
 `RSPC_MPD_ADDRESS` and `RSPC_MPD_PASSWORD`) to browse local music and `Local Playlists/`.
@@ -58,11 +57,11 @@ MPD's queue and audio outputs alone.
 
 ## configuration
 
-Config lives in `~/.config/rspc/config.ron`, with themes in `themes/`. Themes,
-layouts and keybindings use rmpc 0.11's RON format. See the
-[shipped defaults](config/) and
-[rmpc documentation](https://rmpc.mierak.dev/configuration/). Use `--config` for
-an existing config. Spotify and playback options live under `spotify`.
+Config lives in `~/.config/rspc/config.ron` in RON format. See the
+[shipped defaults](config/) and the
+[configuration docs](https://nathanaelluke.github.io/rspc/configuration/). Use
+`--config` for an existing config. Spotify and playback options live under
+`spotify`, and Vim options under `vim`.
 
 Caches live in `~/.cache/rspc`, and state, queue and logs live in
 `~/.local/state/rspc` (XDG overrides supported). Stale caches and old logs are
@@ -75,8 +74,8 @@ From a checkout, use `nix develop` for build dependencies, `make build install`
 to build and install, and `make check` for tests, formatting and Clippy. Live
 Spotify tests require `--ignored` and a saved login.
 
-Release and maintenance tools live in `crates/xtask`
-(`cargo run --locked -p xtask -- --help`). Version tags create draft releases.
+Release automation lives in `scripts/release.sh`. Version tags create draft
+releases.
 
 The frontend derives from [rmpc](https://github.com/mierak/rmpc). Spotify
 protocol and playback libraries come from

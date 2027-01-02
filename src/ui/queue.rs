@@ -6,10 +6,12 @@ use ratatui::{
     widgets::Widget,
 };
 
+use std::time::{Duration, Instant};
+
 use super::{
     Change, Click, Ctx, View, actions,
     art::Art,
-    client::{Entry, Song, command},
+    client::{Entry, Pending, Song, command},
     input::{TextInput, Typed},
     keys::Action,
     list::{List, Row, Rows},
@@ -63,9 +65,13 @@ pub struct Queue {
     rows: Rect,
     /// Show the current song in the middle as soon as there is a queue.
     started: bool,
-    follow: Option<Follow>,
+    follow: Option<(Follow, Instant)>,
     /// What the songs were sorted by last.
     sorted: SongSort,
+    /// Moves that are still on their way to the player.
+    moves: Vec<Option<Pending<()>>>,
+    /// Whether a queue update arrived while moves were in flight.
+    stale: bool,
 }
 
 fn table_columns(area: Rect) -> [Rect; 4] {
@@ -107,11 +113,14 @@ impl Queue {
             self.list.picked.insert(self.list.cursor);
         }
         self.change_ranges("delete", ctx);
-        self.follow = Some(Follow::Row(self.list.row_after_removal()));
+        self.follow = Some((Follow::Row(self.list.row_after_removal()), Instant::now()));
         ctx.info(format!("Removed {}", count(number, "song")));
     }
 
     fn clear(&self, ctx: &mut Ctx) {
+        if self.list.items.is_empty() {
+            return;
+        }
         ctx.removed(self.entries(true));
         ctx.send("clear");
         ctx.info("Cleared the queue");
@@ -132,7 +141,7 @@ impl Queue {
         let paths = entries.iter().flat_map(Entry::paths).rev();
         commands.extend(paths.map(|path| command("add", [path, &row.to_string()])));
         ctx.send_all(commands);
-        self.follow = Some(Follow::Row(row));
+        self.follow = Some((Follow::Row(row), Instant::now()));
         ctx.info(format!(
             "Put {} into the queue",
             count(entries.len(), "item")
@@ -177,10 +186,36 @@ impl Queue {
                 }
             }
         }
-        let moves = moves.into_iter();
-        ctx.send_all(
-            moves.map(|(range, to)| format!("move {}:{} {to}", range.start(), range.end() + 1)),
-        );
+        let commands: Vec<_> = moves
+            .into_iter()
+            .map(|(range, to)| format!("move {}:{} {to}", range.start(), range.end() + 1))
+            .collect();
+        if !commands.is_empty() {
+            let pending = ctx
+                .changes
+                .request(None, move |client| client.run_list(commands));
+            self.moves.push(Some(pending));
+        }
+    }
+
+    fn sync_queue(&mut self, ctx: &Ctx) {
+        let follow = self
+            .follow
+            .take()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2));
+        let row = match follow.map(|(follow, _)| follow) {
+            Some(Follow::Row(row)) => Some(row),
+            Some(Follow::Change) => {
+                let songs = self.list.items.iter().zip(&ctx.queue);
+                let same = songs.take_while(|(a, b)| a.id == b.id).count();
+                (ctx.queue.len() != self.list.items.len() || same < ctx.queue.len()).then_some(same)
+            }
+            None => None,
+        };
+        self.list.replace(ctx.queue.clone(), |a, b| a.id == b.id);
+        if let Some(row) = row {
+            self.list.select(row);
+        }
     }
 
     fn open_menu(&self, ctx: &mut Ctx) {
@@ -282,27 +317,27 @@ impl View for Queue {
         }
     }
 
-    fn poll(&mut self, _ctx: &mut Ctx) {
+    fn poll(&mut self, ctx: &mut Ctx) {
         self.art.poll();
+        for moved in &mut self.moves {
+            if let Some(Err(error)) = Pending::take(moved) {
+                ctx.warn(format!("Cannot move songs: {error:#}"));
+            }
+        }
+        self.moves.retain(Option::is_some);
+        if self.moves.is_empty() && std::mem::take(&mut self.stale) {
+            self.sync_queue(ctx);
+        }
     }
 
     fn changed(&mut self, change: Change<'_>, ctx: &mut Ctx) {
         match change {
             Change::Queue => {
-                let row = match self.follow.take() {
-                    Some(Follow::Row(row)) => Some(row),
-                    Some(Follow::Change) => {
-                        let songs = self.list.items.iter().zip(&ctx.queue);
-                        let same = songs.take_while(|(a, b)| a.id == b.id).count();
-                        (ctx.queue.len() != self.list.items.len() || same < ctx.queue.len())
-                            .then_some(same)
-                    }
-                    None => None,
-                };
-                self.list.replace(ctx.queue.clone(), |a, b| a.id == b.id);
-                if let Some(row) = row {
-                    self.list.select(row);
+                if !self.moves.is_empty() {
+                    self.stale = true;
+                    return;
                 }
+                self.sync_queue(ctx);
             }
             Change::Song => {
                 let song = ctx.song().map(|(_, song)| song.file.clone());
@@ -343,13 +378,19 @@ impl View for Queue {
             }
             Action::CopyTo(row) => self.put(&self.entries(false), row, false, ctx),
             Action::Undo | Action::Redo => {
-                self.follow = Some(Follow::Change);
+                self.follow = Some((Follow::Change, Instant::now()));
                 actions::undo(ctx, "queue", action == Action::Undo);
             }
-            Action::Sort(SortKey::Original | SortKey::Recent) => {
+            Action::Sort(SortKey::Original | SortKey::Recent)
+            | Action::SortDescending(SortKey::Original | SortKey::Recent) => {
                 ctx.warn("The queue can be sorted by title, artist, album or duration");
             }
             Action::Sort(by) => self.sort(SongSort::new(by), ctx),
+            Action::SortDescending(by) => {
+                let mut sort = SongSort::new(by);
+                sort.reverse = true;
+                self.sort(sort, ctx);
+            }
             Action::ReverseSort => {
                 let mut sort = self.sorted;
                 if sort.by == SortKey::Original {

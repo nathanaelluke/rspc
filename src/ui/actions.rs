@@ -38,7 +38,7 @@ pub fn act(
                 _ => ctx.warn("Go to a song first"),
             }
         }
-        Action::Sort(_) | Action::ReverseSort => {
+        Action::Sort(_) | Action::SortDescending(_) | Action::ReverseSort => {
             ctx.warn("Open a playlist or album to sort its songs");
         }
         _ => return false,
@@ -212,6 +212,7 @@ pub fn unlike(ctx: &mut Ctx, songs: Vec<Entry>) {
         count(songs.len(), "song")
     );
     let confirm = Confirm::ask(&question, "Remove", |ctx| {
+        ctx.removed(songs.clone());
         edit_liked(ctx, CollectionEdit::Remove, songs)
     });
     ctx.open(confirm.size(60, 6));

@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 /// The time between two requests that nobody waits for.
 const BACKGROUND_INTERVAL: Duration = Duration::from_millis(200);
 /// More items than this are a broken reply, not a library.
-const MAX_ITEMS: usize = 100_000;
+pub(super) const MAX_ITEMS: usize = 100_000;
 /// Age in seconds at which a reply is refreshed.
 const FRESH_FOR: u64 = 300;
 pub(super) const DAY: u64 = 24 * 60 * 60;

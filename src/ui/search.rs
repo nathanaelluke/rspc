@@ -138,8 +138,15 @@ impl Search {
     }
 
     /// Undo or redo a change of the form, and search again.
-    fn step(&mut self, back: bool, ctx: &mut Ctx) {
-        let Some(texts) = self.history.step(back) else {
+    fn step(&mut self, back: bool, times: usize, ctx: &mut Ctx) {
+        let mut target = None;
+        for _ in 0..times.clamp(1, 100) {
+            match self.history.step(back) {
+                Some(texts) => target = Some(texts),
+                None => break,
+            }
+        }
+        let Some(texts) = target else {
             ctx.info(if back {
                 "Nothing to undo"
             } else {
@@ -200,8 +207,7 @@ impl Search {
             Action::Delete | Action::Cut => {
                 let empty = Self::new().form.rows.swap_remove(self.form.focused);
                 *self.form.focused() = empty;
-                self.pending = None;
-                self.results = List::default();
+                self.search(ctx);
             }
             Action::ShowInfo if self.results.items.is_empty() => {
                 ctx.warn("Select a search result to view song info");
@@ -294,22 +300,24 @@ impl View for Search {
     }
 
     fn open_path(&mut self, path: &[String]) {
+        self.results.unpick();
         self.browsing = !path.is_empty() && !self.results.items.is_empty();
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
         self.record();
         if matches!(action, Action::Undo | Action::Redo) {
-            for _ in 0..ctx.times().min(100) {
-                self.step(action == Action::Undo, ctx);
-            }
+            self.step(action == Action::Undo, ctx.times(), ctx);
             return true;
         }
         if !self.browsing {
             return self.act_on_form(action, ctx);
         }
         match action {
-            Action::Left => self.browsing = false,
+            Action::Left => {
+                self.results.unpick();
+                self.browsing = false;
+            }
             Action::Right => {
                 let entry = self.results.selected().map(|item| item.entry.clone());
                 actions::enqueue(ctx, entry.as_slice(), false, None);
@@ -366,6 +374,7 @@ impl View for Search {
         match click {
             Click::Scroll(down) => self.results.scroll(down),
             Click::Left | Click::Double if left.contains(at) => {
+                self.results.unpick();
                 self.browsing = false;
                 self.form.focus_at(at);
             }

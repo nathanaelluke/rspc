@@ -2,7 +2,7 @@
 # Install a completed build without tying the installation to this checkout.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-prefix="${PREFIX:-$HOME/.local}"
+prefix="${PREFIX:-}"
 build_dir="$root/target/release"
 while (($#)); do
   case "$1" in
@@ -14,6 +14,9 @@ while (($#)); do
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
+if [[ -z "$prefix" ]]; then
+  prefix="${HOME:?HOME must be set when PREFIX and --prefix are not given}/.local"
+fi
 case "$prefix" in
   /*) ;;
   *) printf 'The installation prefix must be absolute.\n' >&2; exit 1 ;;

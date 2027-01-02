@@ -39,9 +39,14 @@ pub trait Rows {
     /// The selected range, or else the last one.
     fn selection(&self) -> Option<RangeInclusive<usize>>;
     /// Choose all rows that contain a text, or all others. Returns how many there are.
-    fn pick_matching(&mut self, text: &str, others: bool) -> usize;
+    fn pick_matching(
+        &mut self,
+        text: &str,
+        others: bool,
+        within: Option<RangeInclusive<usize>>,
+    ) -> usize;
     /// Search for a text from outside of the list.
-    fn search(&mut self, text: &str, forward: bool);
+    fn search(&mut self, text: &str, forward: bool, count: usize);
     fn forget_search(&mut self);
 }
 
@@ -278,13 +283,14 @@ impl<T> List<T> {
             ranges.into_iter().partition(|range| *range.start() < to);
         let mut moves = Vec::new();
         let mut end = to;
+        let mut start = to;
         for range in before.into_iter().rev() {
             // The end can be inside of the range, which stays where it is then.
+            start = start.max(range.end() + 1);
             end = end.max(range.end() + 1) - range.clone().count();
             moves.push((range, end));
         }
         let first = end;
-        let mut start = to;
         for range in after {
             let length = range.clone().count();
             moves.push((range, start));
@@ -349,7 +355,7 @@ impl<T: Row> List<T> {
         let last = self.items.len().saturating_sub(1);
         let down = |by: usize| (self.cursor + by).min(last);
         let up = |by: usize| self.cursor.saturating_sub(by);
-        let half = count.unwrap_or(self.height / 2);
+        let half = count.unwrap_or((self.height / 2).max(1));
         let rows = self.inner_rows();
         let target = match action {
             Action::Down => down(times),
@@ -416,6 +422,7 @@ impl<T: Row> List<T> {
             Action::WholeArtist => T::artist,
             _ => return None,
         };
+        key(self.items.get(self.cursor)?)?;
         let end = self.group_edge(self.cursor, true, key);
         let first = self.group_edge(self.cursor, false, key);
         (first < end).then(|| first..=end - 1)
@@ -633,8 +640,14 @@ impl<T: Row> Rows for List<T> {
     }
     fn pick(&mut self, range: RangeInclusive<usize>) {
         self.unpick();
-        let end = self.items.len();
-        self.picked = range.filter(|index| *index < end).collect();
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        let start = *range.start();
+        let end = (*range.end()).min(last);
+        if start <= end {
+            self.picked = (start..=end).collect();
+        }
     }
     fn unpick(&mut self) {
         List::unpick(self);
@@ -646,27 +659,38 @@ impl<T: Row> Rows for List<T> {
         self.anchor.is_some()
     }
     fn selection(&self) -> Option<RangeInclusive<usize>> {
+        let last = self.items.len().checked_sub(1)?;
         let now = self.anchor.map(|anchor| (anchor, self.cursor));
         let (from, to) = now.or(self.last_range)?;
+        let (from, to) = (from.min(last), to.min(last));
         Some(from.min(to)..=from.max(to))
     }
-    fn pick_matching(&mut self, text: &str, others: bool) -> usize {
+    fn pick_matching(
+        &mut self,
+        text: &str,
+        others: bool,
+        within: Option<RangeInclusive<usize>>,
+    ) -> usize {
         self.unpick();
         let found = finder(text);
         let items = self.items.iter().enumerate();
-        let items = items.filter(|(_, item)| found(&item.text()) != others);
+        let items = items.filter(|(index, item)| {
+            within.as_ref().is_none_or(|range| range.contains(index))
+                && (found(&item.text()) != others)
+        });
         self.picked = items.map(|(index, _)| index).collect();
         self.picked.len()
     }
-    fn search(&mut self, text: &str, forward: bool) {
-        options::remember_search(text);
-        self.filter = Some(TextInput::new(text));
+    fn search(&mut self, text: &str, forward: bool, count: usize) {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        options::remember_search(&text);
+        self.filter = Some(TextInput::new(&text));
         let action = if forward {
             Action::NextResult
         } else {
             Action::PreviousResult
         };
-        self.navigate(action, None);
+        self.navigate(action, Some(count.max(1)));
     }
     fn forget_search(&mut self) {
         self.filter = None;
@@ -847,7 +871,14 @@ mod tests {
         list.navigate(Action::Bottom, None);
         list.navigate(Action::SelectAgain, None);
         assert_eq!((list.cursor, list.picked.len()), (0, 3));
-        assert_eq!(list.pick_matching("c", true), 7);
+        assert_eq!(list.pick_matching("c", true, None), 7);
+        assert_eq!(list.pick_matching("c", false, Some(0..=1)), 0);
+        assert_eq!(list.pick_matching("c", false, Some(0..=3)), 1);
+        // move_to preserves stationary block when target is inside it.
+        let mut block = List::new(vec!["0", "1", "2", "3", "4", "5"]);
+        block.picked = [1, 2, 4].into_iter().collect();
+        block.move_to(2);
+        assert_eq!(block.items, ["0", "1", "2", "4", "3", "5"]);
     }
 
     #[test]

@@ -25,9 +25,11 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn new(text: &str) -> Self {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        let cursor = text.len();
         Self {
-            text: text.to_owned(),
-            cursor: text.len(),
+            text,
+            cursor,
             ..Self::default()
         }
     }
@@ -94,7 +96,7 @@ impl TextInput {
                 self.typing = false;
                 return Typed::Cancel;
             }
-            KeyCode::Char('c') if control => {
+            KeyCode::Char('c' | '[') if control => {
                 self.typing = false;
                 return Typed::Cancel;
             }

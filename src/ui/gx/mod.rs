@@ -31,6 +31,8 @@ pub struct Gx {
     form: Form,
     /// Texts that the player has not confirmed, so older replies do not revert them.
     unconfirmed: HashMap<&'static str, String>,
+    /// Endless setting that the player has not confirmed yet.
+    unconfirmed_endless: Option<bool>,
     history: History<Choices>,
     form_area: Rect,
     visible: bool,
@@ -96,6 +98,7 @@ impl Gx {
             view,
             form,
             unconfirmed: HashMap::new(),
+            unconfirmed_endless: None,
             history: History::new((view, Inputs::default(), false)),
             form_area: Rect::default(),
             visible: false,
@@ -160,12 +163,20 @@ impl Gx {
     fn set_endless(&mut self, on: bool, ctx: &mut Ctx) {
         if on != self.session.endless {
             self.session.endless = on;
+            self.unconfirmed_endless = Some(on);
             ctx.send(format!("rspc_gx_endless {}", u8::from(on)));
         }
     }
 
-    fn step(&mut self, back: bool, ctx: &mut Ctx) {
-        let Some((view, inputs, endless)) = self.history.step(back) else {
+    fn step(&mut self, back: bool, times: usize, ctx: &mut Ctx) {
+        let mut target = None;
+        for _ in 0..times.clamp(1, 100) {
+            match self.history.step(back) {
+                Some(state) => target = Some(state),
+                None => break,
+            }
+        }
+        let Some((view, inputs, endless)) = target else {
             ctx.info(if back {
                 "Nothing to undo"
             } else {
@@ -297,6 +308,13 @@ impl Gx {
                 true
             }
         });
+        if let Some(expected) = self.unconfirmed_endless {
+            if session.endless == expected {
+                self.unconfirmed_endless = None;
+            } else {
+                session.endless = expected;
+            }
+        }
         // Changes of the user are recorded with the frame after them.
         self.history.record(self.choices());
         self.session = session;
@@ -375,6 +393,7 @@ impl View for Gx {
                 // The version numbers of another player process start again.
                 self.map.version = None;
                 self.unconfirmed.clear();
+                self.unconfirmed_endless = None;
             }
             Change::Gx => {}
             _ => return,
@@ -402,9 +421,7 @@ impl View for Gx {
         match action {
             Action::GxReset => self.reset(ctx),
             Action::Undo | Action::Redo => {
-                for _ in 0..ctx.times().min(100) {
-                    self.step(action == Action::Undo, ctx);
-                }
+                self.step(action == Action::Undo, ctx.times(), ctx);
             }
             Action::Increase | Action::Decrease => {
                 let up = action == Action::Increase;

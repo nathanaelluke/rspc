@@ -102,6 +102,9 @@ pub fn count(number: usize, name: &str) -> String {
 
 /// Draw a line that moves to the left if it is too long.
 pub fn draw_moving_line(buf: &mut Buffer, area: Rect, line: &Line<'_>, elapsed: Duration) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     if line.width() <= area.width.into() {
         draw_centered(buf, area, line);
         return;
@@ -119,9 +122,7 @@ pub fn draw_moving_line(buf: &mut Buffer, area: Rect, line: &Line<'_>, elapsed: 
         } else if x + width as u16 > area.right() {
             break;
         } else if width > 0 {
-            buf[(x, area.y)]
-                .set_symbol(grapheme.symbol)
-                .set_style(grapheme.style);
+            buf.set_stringn(x, area.y, grapheme.symbol, width, grapheme.style);
             x += width as u16;
         }
     }
@@ -194,6 +195,22 @@ mod tests {
             .chunks(5)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
         assert_eq!(rows.collect::<Vec<_>>(), ["─────", "━━╸──", "gh | "]);
+        // Wide characters and empty areas render without garbling or panicking.
+        let mut wide = Buffer::empty(Rect::new(0, 0, 6, 1));
+        draw_moving_line(
+            &mut wide,
+            Rect::new(0, 0, 6, 1),
+            &"音楽音楽音楽".into(),
+            Duration::from_secs(0),
+        );
+        assert_eq!(wide[(0, 0)].symbol(), "音");
+        assert_eq!(wide[(2, 0)].symbol(), "楽");
+        draw_moving_line(
+            &mut wide,
+            Rect::new(0, 0, 0, 0),
+            &"音楽".into(),
+            Duration::from_secs(0),
+        );
         assert_eq!(clock(Duration::from_secs(3725)), "1:02:05");
     }
 }

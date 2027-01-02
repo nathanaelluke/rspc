@@ -188,12 +188,12 @@ impl View for Menu {
                 };
                 if let Item::Input(label, input, _) = &mut self.items.items[index] {
                     let label_area = Rect {
-                        width: label.width() as u16 + 2,
+                        width: (label.width() as u16 + 2).min(row.width),
                         ..row
                     };
                     draw_text(buf, label_area, 0, label, style);
                     let text_area = Rect {
-                        x: label_area.right() + 1,
+                        x: label_area.right().saturating_add(1).min(row.right()),
                         width: row.width.saturating_sub(label_area.width + 1),
                         ..row
                     };
@@ -235,15 +235,16 @@ impl View for Menu {
     }
 
     fn typed(&mut self, typed: Typed, ctx: &mut Ctx) {
-        match self.items.items.get_mut(self.items.cursor) {
-            Some(Item::Input(_, input, _)) if self.items.filter.is_none() => {
-                if typed == Typed::Confirm {
-                    input.typing = true;
-                    self.run(ctx);
-                }
+        if self.items.input().is_none()
+            && let Some(Item::Input(_, input, _)) = self.items.items.get_mut(self.items.cursor)
+        {
+            if typed == Typed::Confirm {
+                input.typing = true;
+                self.run(ctx);
             }
-            _ => self.items.typed(typed),
+            return;
         }
+        self.items.typed(typed);
     }
 
     fn action(&mut self, action: Action, ctx: &mut Ctx) -> bool {
@@ -298,6 +299,10 @@ impl Buttons {
     }
     /// Draw the buttons at the bottom of a popup, and a line above them.
     fn render(&mut self, buf: &mut Buffer, popup: Rect, active: Style) {
+        if popup.width < 2 || popup.height < 3 {
+            self.areas.clear();
+            return;
+        }
         let area = Rect {
             y: popup.bottom() - 3,
             ..popup

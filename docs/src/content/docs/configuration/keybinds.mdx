@@ -50,7 +50,7 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `q` / `ZZ` | `Quit` | Close the interface, the music keeps playing |
 | `?` | `ShowHelp` | Show the keybinds |
 | `:` | `CommandMode` | Enter a command, see [command mode](/rspc/reference/cli/#command-mode) |
-| `@:` / `@@` | `RepeatCommand` | Run the last command again |
+| `@` (`@:` / `@@`) | `RepeatCommand` | Run the last command again (press `:` or `@` after `@`) |
 | `<Space>` | `TogglePause` | Pause or continue playback |
 | `S` | `Stop` | Stop playback |
 | `>` / `<` | `NextTrack` / `PreviousTrack` | Next or previous song in the queue. `<` goes to the start of the song first if more than 5 seconds have played. |
@@ -63,20 +63,20 @@ Your keys replace whatever was on the same key. The usual keys of an action stay
 | `v` | `ToggleSingle` | Single: stop after the current song, or repeat it if repeat is on. Goes through oneshot, on and off. |
 | `<Tab>` / `gt` / `<C-PageDown>` | `NextTab` | Next tab, or `3gt` for the third |
 | `<S-Tab>` / `gT` / `<C-PageUp>` | `PreviousTab` | Previous tab |
-| `g<Tab>` / `<C-^>` | `LastTab` | The tab you were on before |
+| `g<Tab>` / `<C-^>` / `<C-6>` | `LastTab` | The tab you were on before |
 | | `SwitchToTab("Queue")` | Go to a tab. This has no key unless you give it one. |
 | `<C-o>` / `<C-i>` | `JumpBack` / `JumpForward` | Go back to where you were, also in another tab, and forward again. Many terminals cannot tell `<C-i>` from `<Tab>`. |
 | `m` | `SetMark` | Mark the row with a letter, as in `ma`. On the GX tab, use `:mark a`. |
 | `'` or `` ` `` | `GoToMark` | Go to a mark: `'a` after `ma`, `''` where you jumped from, `'.` the last change, `'<` and `'>` the ends of the selection |
 | `<C-l>` | `Redraw` | Draw the screen again |
 | `oI` | `ShowCurrentSongInfo` | Show info about the current song |
-| `<C-u>` / `<C-U>` | `Update` / `Rescan` | Look for new music, or let MPD read all files again. In a list `<C-u>` jumps half a screen up instead, use `:update` there. |
+| `<C-U>` | `Update` / `Rescan` | Rescan the music library (`<C-U>`). Use `:update` to update without rescanning, or bind `Update` to a key of your choice. |
 
 ## Navigation
 
 | Key | Action | Info |
 | --- | --- | --- |
-| `j` / `k` / `h` / `l`, the arrow keys and `<C-n>` / `<C-p>` | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue. |
+| `j` / `k` / `h` / `l`, the arrow keys and `<C-n>` / `<C-p>` | `Down` / `Up` / `Left` / `Right` | Move the cursor, or go into and out of a folder. `l` on a song adds all songs in the list to the queue (in Search, only the song under the cursor). |
 | `gg` / `G`, `<Home>` / `<End>` | `Top` / `Bottom` | Jump to the top or bottom, or to a row with a number |
 | `%` | `Percent` | `50%` jumps to the middle of the list |
 | `H` / `M` / `L` | `ScreenTop` / `ScreenMiddle` / `ScreenBottom` | Jump to the top, middle or bottom of the screen |

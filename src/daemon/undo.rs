@@ -62,8 +62,14 @@ pub struct Undo {
     /// Songs that a step may bring back, by ID.
     gone: HashMap<u32, Entry>,
     playlists: Steps<PlaylistEdits>,
-    /// What undoes the commands that run now.
-    unfinished: PlaylistEdits,
+}
+
+/// Playlist inverses gathered during one command or command list on a connection.
+#[derive(Default)]
+pub struct PlaylistBatch {
+    inverse: PlaylistEdits,
+    deleted: Vec<String>,
+    changed: bool,
 }
 
 pub struct QueueBefore {
@@ -76,14 +82,28 @@ fn ids(entries: &[Entry]) -> Vec<u32> {
 }
 
 impl Engine {
+    /// Forget playlist undo history, e.g. when switching Spotify accounts.
+    pub fn clear_playlist_undo(&self) {
+        self.undo.lock().playlists = Steps::default();
+    }
+
     /// The queue before commands that may change it.
     pub async fn before_edits(&self, commands: &[String]) -> Option<QueueBefore> {
-        const EDITS: [&str; 7] = [
-            "add", "clear", "delete", "deleteid", "move", "moveid", "shuffle",
+        const EDITS: [&str; 8] = [
+            "add",
+            "clear",
+            "delete",
+            "deleteid",
+            "move",
+            "moveid",
+            "shuffle",
+            "rspc_gx_play",
         ];
         let edits = |command: &String| {
-            let name = command.split_whitespace().next();
-            name.is_some_and(|name| EDITS.contains(&name))
+            let name = super::protocol::words(command)
+                .ok()
+                .and_then(|words| words.into_iter().next());
+            name.as_deref().is_some_and(|name| EDITS.contains(&name))
         };
         if !commands.iter().any(edits) {
             return None;
@@ -96,15 +116,26 @@ impl Engine {
     }
 
     /// Remember what these commands have changed as one step.
-    pub async fn after_edits(&self, before: Option<QueueBefore>) {
+    pub async fn after_edits(&self, before: Option<QueueBefore>, batch: PlaylistBatch) {
+        if batch.changed {
+            self.changed([Subsystem::StoredPlaylist]);
+        }
         let after = match &before {
             Some(_) => ids(&self.player.lock().await.queue.entries),
             None => Vec::new(),
         };
         let mut undo = self.undo.lock();
-        let edits = std::mem::take(&mut undo.unfinished);
-        if !edits.is_empty() {
-            undo.playlists.add(edits);
+        if !batch.deleted.is_empty() {
+            let touches = |edits: &PlaylistEdits| {
+                edits
+                    .iter()
+                    .any(|(name, _, _)| batch.deleted.iter().any(|del| del == name))
+            };
+            undo.playlists.past.retain(|edits| !touches(edits));
+            undo.playlists.future.retain(|edits| !touches(edits));
+        }
+        if !batch.inverse.is_empty() {
+            undo.playlists.add(batch.inverse);
         }
         let Some(before) = before else { return };
         let step = QueueStep {
@@ -130,6 +161,7 @@ impl Engine {
     }
 
     pub async fn step_queue(&self, back: bool) -> Result<()> {
+        let _lock = self.queue_undo.lock().await;
         let (step, gone) = {
             let mut undo = self.undo.lock();
             (undo.queue.pop(back)?, undo.gone.clone())
@@ -140,34 +172,39 @@ impl Engine {
             (&step.before, &step.after)
         };
         let current = step.current.filter(|_| back);
-        let restore = |queue: &mut super::queue::Queue| Ok(queue.restore(from, to, &gone, current));
-        let removed = self.edit_queue(restore).await?;
+        let mut removed = Vec::new();
+        let mut applied = false;
+        let restore = |queue: &mut super::queue::Queue| {
+            removed = queue.restore(from, to, &gone, current);
+            applied = true;
+            Ok(())
+        };
+        let result = self.edit_queue(restore).await;
         let mut undo = self.undo.lock();
-        let removed = removed.into_iter().map(|entry| (entry.id, entry));
-        undo.gone.extend(removed);
-        undo.queue.push(back, step);
-        Ok(())
+        if applied {
+            let removed = removed.into_iter().map(|entry| (entry.id, entry));
+            undo.gone.extend(removed);
+            undo.queue.push(back, step);
+        } else {
+            undo.queue.push(!back, step);
+        }
+        result
     }
 
     /// Make edits in order, and return what undoes them.
     async fn make(&self, edits: PlaylistEdits, inverse: &mut PlaylistEdits) -> Result<()> {
         for (name, edit, expected) in edits {
-            if let PlaylistEdit::Remove(range) = &edit
-                && !expected.is_empty()
+            if !expected.is_empty()
+                && let PlaylistEdit::Remove(range) | PlaylistEdit::Move { songs: range, .. } = &edit
             {
-                let songs = self.catalog.playlist_tracks(&name).await?;
+                let songs = self.catalog.playlist_tracks_fresh(&name).await?;
                 let songs = songs.get(range.clone()).unwrap_or_default().iter();
                 let same = songs
                     .map(|song| song.uri.as_ref())
                     .eq(expected.iter().map(Some));
                 ensure!(same, "{name} was changed somewhere else in the meantime");
             }
-            let before = self.catalog.inverse(&name, &edit).await;
-            let mut before = before.unwrap_or_else(|_| {
-                // A playlist in MPD can be new. Older steps no longer fit after this.
-                self.undo.lock().playlists = Steps::default();
-                Vec::new()
-            });
+            let mut before = self.catalog.inverse(&name, &edit).await?;
             self.catalog.edit_playlist(&name, edit).await?;
             before.append(inverse);
             *inverse = before;
@@ -175,27 +212,138 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn edit_playlist(&self, name: &str, edits: Vec<PlaylistEdit>) -> Result<()> {
+    pub async fn edit_playlist(
+        &self,
+        name: &str,
+        edits: Vec<PlaylistEdit>,
+        batch: &mut PlaylistBatch,
+    ) -> Result<()> {
+        let deleted = edits
+            .iter()
+            .any(|edit| matches!(edit, PlaylistEdit::Delete));
         let edits = edits
             .into_iter()
             .map(|edit| (name.to_owned(), edit, Vec::new()));
         let mut inverse = PlaylistEdits::new();
         let result = self.make(edits.collect(), &mut inverse).await;
-        self.changed([Subsystem::StoredPlaylist]);
-        let unfinished = &mut self.undo.lock().unfinished;
-        inverse.append(unfinished);
-        *unfinished = inverse;
+        if result.is_ok() || !inverse.is_empty() {
+            batch.changed = true;
+        }
+        if result.is_ok() && deleted {
+            batch.deleted.push(name.to_owned());
+        }
+        inverse.append(&mut batch.inverse);
+        batch.inverse = inverse;
         result
     }
 
     pub async fn step_playlists(&self, back: bool) -> Result<()> {
+        let _lock = self.playlist_undo.lock().await;
         let edits = self.undo.lock().playlists.pop(back)?;
         let mut inverse = PlaylistEdits::new();
-        let result = self.make(edits, &mut inverse).await;
-        self.changed([Subsystem::StoredPlaylist]);
+        let result = self.make(edits.clone(), &mut inverse).await;
         if !inverse.is_empty() {
+            self.changed([Subsystem::StoredPlaylist]);
             self.undo.lock().playlists.push(back, inverse);
+        } else if result.is_err() {
+            self.undo.lock().playlists.push(!back, edits);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::protocol;
+    use tokio::sync::mpsc;
+
+    async fn demo_engine() -> (tempfile::TempDir, std::sync::Arc<Engine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let engine = Engine::demo(dir.path().join("queue.json"), tx)
+            .await
+            .unwrap();
+        (dir, engine)
+    }
+
+    #[tokio::test]
+    async fn playlist_undo_survives_errors_and_checks_moves() {
+        let (_dir, engine) = demo_engine().await;
+        protocol::execute(&engine, "save Copy").await.unwrap();
+        // Insert track 1 at position 0 (runs Add + Move).
+        protocol::execute(&engine, "rspc_playlist_insert Copy 0 spotify:track:demo1")
+            .await
+            .unwrap();
+        // An invalid edit must not wipe the undo history.
+        assert!(
+            protocol::execute(&engine, "playlistdelete Copy 99")
+                .await
+                .is_err()
+        );
+        // Out-of-bounds / overflowing Move must fail cleanly.
+        assert!(
+            protocol::execute(&engine, "playlistmove Copy 0 18446744073709551615")
+                .await
+                .is_err()
+        );
+        assert!(
+            protocol::execute(&engine, "playlistmove Copy 0 99")
+                .await
+                .is_err()
+        );
+        // Unknown undo target is rejected.
+        assert!(protocol::execute(&engine, "rspc_undo bogus").await.is_err());
+
+        // External edit replaces pos 0 so undo Move must reject without scrambling.
+        engine
+            .catalog
+            .edit_playlist("Copy", PlaylistEdit::Remove(0..1))
+            .await
+            .unwrap();
+        let before = engine.catalog.playlist_tracks("Copy").await.unwrap();
+        assert!(engine.step_playlists(true).await.is_err());
+        let after = engine.catalog.playlist_tracks("Copy").await.unwrap();
+        assert_eq!(
+            before.iter().map(|t| &t.uri).collect::<Vec<_>>(),
+            after.iter().map(|t| &t.uri).collect::<Vec<_>>()
+        );
+        // The rejected step remains on the stack for retry.
+        assert!(!engine.undo.lock().playlists.past.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_undo_restores_previous_current_track_after_replace() {
+        let (_dir, engine) = demo_engine().await;
+        let first_id = engine.player.lock().await.queue.entries[0].id;
+        engine.player.lock().await.queue.current = Some(first_id);
+        let commands = vec!["clear".to_owned(), "add spotify:track:demo3".to_owned()];
+        let before = engine.before_edits(&commands).await;
+        for cmd in &commands {
+            protocol::execute(&engine, cmd).await.unwrap();
+        }
+        let new_id = engine.player.lock().await.queue.entries[0].id;
+        engine.player.lock().await.queue.current = Some(new_id);
+        engine.after_edits(before, PlaylistBatch::default()).await;
+
+        engine.step_queue(true).await.unwrap();
+        assert_eq!(engine.player.lock().await.queue.current, Some(first_id));
+    }
+
+    #[tokio::test]
+    async fn before_edits_tracks_gx_play_and_quoted_commands() {
+        let (_dir, engine) = demo_engine().await;
+        assert!(
+            engine
+                .before_edits(&["rspc_gx_play 1 0".to_owned()])
+                .await
+                .is_some()
+        );
+        assert!(
+            engine
+                .before_edits(&["\"delete\" 0".to_owned()])
+                .await
+                .is_some()
+        );
     }
 }

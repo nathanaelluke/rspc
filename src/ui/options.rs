@@ -12,7 +12,7 @@ pub fn get() -> VimSettings {
     OPTIONS.get()
 }
 pub fn change(options: VimSettings) {
-    OPTIONS.set(options);
+    OPTIONS.set(options.clamped());
 }
 
 /// What was searched for last, in any list.
@@ -44,9 +44,12 @@ const SWITCHES: [Switch; 9] = [
 ];
 const NUMBERS: [(&str, &str); 2] = [("scrolloff", "so"), ("timeoutlen", "tm")];
 
+pub fn switch_names() -> impl Iterator<Item = &'static str> {
+    SWITCHES.iter().map(|(name, ..)| *name)
+}
+
 pub fn names() -> impl Iterator<Item = &'static str> {
-    let switches = SWITCHES.iter().map(|(name, ..)| *name);
-    switches.chain(NUMBERS.iter().map(|(name, _)| *name))
+    switch_names().chain(NUMBERS.iter().map(|(name, _)| *name))
 }
 
 fn number(options: &VimSettings, name: &str) -> u64 {
@@ -88,6 +91,8 @@ pub fn set(text: &str) -> Result<Option<String>, String> {
             "" => *value = true,
             "!" => *value = !*value,
             "?" => return Ok(Some(format!("{}{long}", if *value { "" } else { "no" }))),
+            "=unnamed" | "=unnamedplus" if *long == "clipboard" => *value = true,
+            "=" if *long == "clipboard" => *value = false,
             _ => return Err(unknown()),
         }
     } else if let Some((.., field)) = without_no.filter(|_| rest.is_empty()) {
@@ -104,8 +109,10 @@ pub fn set(text: &str) -> Result<Option<String>, String> {
             .and_then(|value| value.parse().ok())
             .ok_or_else(unknown)?;
         match *long {
-            "scrolloff" => options.scroll_off = new as usize,
-            _ => options.timeout = new,
+            "scrolloff" => {
+                options.scroll_off = new.min(crate::config::MAX_SCROLL_OFF as u64) as usize
+            }
+            _ => options.timeout = new.min(crate::config::MAX_VIM_TIMEOUT),
         }
     }
     change(options);
@@ -129,6 +136,12 @@ mod tests {
         assert_eq!(set("nu?"), Ok(Some("number".into())));
         assert_eq!(set("ws?"), Ok(Some("nowrapscan".into())));
         assert_eq!(set("so"), Ok(Some("scrolloff=7".into())));
+        assert_eq!(set("tm=9999999999999"), Ok(None));
+        assert_eq!(get().timeout, crate::config::MAX_VIM_TIMEOUT);
+        assert_eq!(set("cb=unnamedplus"), Ok(None));
+        assert!(get().clipboard);
+        assert_eq!(set("cb="), Ok(None));
+        assert!(!get().clipboard);
         for text in ["fly", "nonsense", "nu=3", "so=x", "noso", ""] {
             assert!(set(text).is_err(), "{text}");
         }

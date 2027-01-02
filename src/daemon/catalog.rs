@@ -52,7 +52,7 @@ pub struct Catalog {
     /// By ID.
     albums: Mutex<HashMap<String, Album>>,
     /// The total plays of songs and when they were loaded, by URI.
-    plays: Mutex<HashMap<String, (u64, std::time::Instant)>>,
+    plays: Mutex<HashMap<String, (Option<u64>, std::time::Instant)>>,
     /// When the user added songs and albums, by URI.
     added: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Counts changes that the interface has to show.
@@ -120,6 +120,7 @@ impl Catalog {
     fn forget_songs(&self) {
         self.tracks.lock().clear();
         self.albums.lock().clear();
+        self.plays.lock().clear();
         self.added.lock().clear();
     }
     /// Remove old replies and covers from the disk.
