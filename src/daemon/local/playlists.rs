@@ -11,14 +11,16 @@ pub(crate) fn canonical_uri(uri: &str) -> Result<String> {
         "local playlists cannot contain songs from Spotify"
     );
     let file = uri.strip_prefix("mpd:").unwrap_or(uri);
-    let scheme = if file.starts_with('/') { "file://" } else { "" };
-    Ok(format!("mpd:{scheme}{file}"))
+    let file = file.strip_prefix("file://").unwrap_or(file);
+    Ok(format!("mpd:{file}"))
 }
 
-/// How a playlist names a song.
+/// How a playlist names a song in an MPD `playlistadd` command.
 fn quoted_file(uri: &str) -> Result<String> {
     let canonical = canonical_uri(uri)?;
-    quote(canonical.strip_prefix("mpd:").unwrap_or(&canonical))
+    let file = canonical.strip_prefix("mpd:").unwrap_or(&canonical);
+    let scheme = if file.starts_with('/') { "file://" } else { "" };
+    quote(&format!("{scheme}{file}"))
 }
 /// Older servers only know single positions here.
 fn positions(songs: &Range<usize>) -> String {

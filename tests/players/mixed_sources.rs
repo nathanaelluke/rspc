@@ -223,3 +223,98 @@ fn mpd_database_changes_notify_unified_browser() -> Result<()> {
     wait(|| Ok(h.raw("lsinfo \"Local Files\"")?.contains("mpd:added.wav")))?;
     Ok(())
 }
+
+#[test]
+fn local_playlist_add_move_rename_and_undo_redo() -> Result<()> {
+    let h = Harness::mixed()?;
+    let read = |name: &str| -> Result<Vec<String>> {
+        Ok(h.raw(&format!("listplaylist {}", support::quote(name)))?
+            .lines()
+            .filter_map(|line| line.strip_prefix("file: ").map(str::to_owned))
+            .collect())
+    };
+    let name = "Local Playlists/UndoMix";
+    let renamed = "Local Playlists/RenamedMix";
+    let outside = h.path("outside.wav");
+    fs::copy(h.path("music/short.wav"), &outside)?;
+    let abs_uri = format!("mpd:{}", outside.display());
+    let expected_abs = abs_uri.clone();
+
+    // Add to a brand-new local playlist using mpd:, raw relative, and absolute paths.
+    h.raw(&format!(
+        "playlistadd {} \"mpd:short.wav\"",
+        support::quote(name)
+    ))?;
+    h.raw(&format!(
+        "playlistadd {} \"long.wav\"",
+        support::quote(name)
+    ))?;
+    h.raw(&format!(
+        "playlistadd {} {}",
+        support::quote(name),
+        support::quote(&abs_uri)
+    ))?;
+    assert_eq!(
+        read(name)?,
+        ["mpd:short.wav", "mpd:long.wav", &expected_abs]
+    );
+
+    // Undo and redo the absolute-path addition (verifies canonical URI matching).
+    h.raw("rspc_undo playlists")?;
+    assert_eq!(read(name)?, ["mpd:short.wav", "mpd:long.wav"]);
+    h.raw("rspc_redo playlists")?;
+    assert_eq!(
+        read(name)?,
+        ["mpd:short.wav", "mpd:long.wav", &expected_abs]
+    );
+
+    // Insert at pos 0, move, then undo both.
+    h.raw(&format!(
+        "rspc_playlist_insert {} 0 \"mpd:long.wav\"",
+        support::quote(name)
+    ))?;
+    assert_eq!(
+        read(name)?,
+        [
+            "mpd:long.wav",
+            "mpd:short.wav",
+            "mpd:long.wav",
+            &expected_abs
+        ]
+    );
+    h.raw("rspc_undo playlists")?;
+    assert_eq!(
+        read(name)?,
+        ["mpd:short.wav", "mpd:long.wav", &expected_abs]
+    );
+
+    h.raw(&format!("playlistmove {} 0 2", support::quote(name)))?;
+    assert_eq!(
+        read(name)?,
+        ["mpd:long.wav", &expected_abs, "mpd:short.wav"]
+    );
+    h.raw("rspc_undo playlists")?;
+    assert_eq!(
+        read(name)?,
+        ["mpd:short.wav", "mpd:long.wav", &expected_abs]
+    );
+
+    // Rename without Local Playlists/ prefix, then undo — must stay local, not target Spotify.
+    h.raw(&format!("rename {} \"RenamedMix\"", support::quote(name)))?;
+    assert!(
+        h.raw("listplaylists")?
+            .contains(&format!("playlist: {renamed}"))
+    );
+    h.raw("rspc_undo playlists")?;
+    assert!(
+        h.raw("listplaylists")?
+            .contains(&format!("playlist: {name}"))
+    );
+    assert_eq!(
+        read(name)?,
+        ["mpd:short.wav", "mpd:long.wav", &expected_abs]
+    );
+
+    h.raw(&format!("rm {}", support::quote(name)))?;
+    Ok(())
+}

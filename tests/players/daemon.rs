@@ -718,3 +718,150 @@ fn the_cursor_moves_as_in_vim() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn catalog_popup_supports_visual_mode_yank_and_closing() -> Result<()> {
+    let h = Harness::demo()?;
+    h.tui(
+        "gf | +Example Sessions · Spotify catalog | V | +Visual | j | y | +Copied 2 items | \
+        +Normal | V | +Visual | \x1a | +Add to queue | \x1b | +Normal | \x1b | \
+        -Example Sessions · Spotify catalog | G | p | +Put 2 items",
+    )?;
+    assert_eq!(h.count("playlistinfo")?, 5);
+    Ok(())
+}
+
+#[test]
+fn menu_new_playlist_input_works_after_search() -> Result<()> {
+    let h = Harness::demo()?;
+    h.tui(
+        "\x13s | +New playlist | / | Demo | \r | gg | \r | AfterSearch\r | \
+        +Created playlist AfterSearch",
+    )?;
+    assert!(h.raw("listplaylists")?.contains("playlist: AfterSearch"));
+    Ok(())
+}
+
+#[test]
+fn sorted_playlist_delete_keeps_cursor_and_r_e_wq_work() -> Result<()> {
+    let h = Harness::demo()?;
+    h.cli(&["save", "SortTest"])?;
+    // Open SortTest, sort by Title (After Hours, Morning Light, Second Window),
+    // delete row 2 (Morning Light), and verify cursor lands on Second Window (not row 1).
+    h.tui(
+        ":e SortTest\r | +Morning Light | st | +Songs sorted by title | gg | \
+        +Title: After Hours | j | +Title: Morning Light | dd | +Removed 1 song | \
+        -Title: Morning Light | +Title: Second Window",
+    )?;
+    // :r on a non-writable tab must not leak its playlist into a later p on Queue.
+    h.tui(
+        "3gt | +The Example Ensemble | :r SortTest\r | +Songs cannot be put here | \
+        1gt | +Morning Light | yy | G | p | +Put 1 item",
+    )?;
+    let queue = h.queue()?;
+    assert_eq!(queue.len(), 4);
+    assert_eq!(queue[3]["file"], "spotify:track:demo1");
+    // :r on Queue inserts the playlist's songs below cursor; :wq saves and quits.
+    h.tui("gg | :r SortTest\r | +Put 1 item | :wq SavedOnQuit\r")?;
+    assert_eq!(h.count("playlistinfo")?, 6);
+    assert!(h.raw("listplaylists")?.contains("playlist: SavedOnQuit"));
+    Ok(())
+}
+
+#[test]
+fn search_clear_field_and_gx_endless_map_undo() -> Result<()> {
+    let h = Harness::demo()?;
+    // Clearing one Search form field re-searches the remaining fields instead of blanking results.
+    h.tui(
+        "8gt | +Any Tag | j | i | Ensemble\r | +Found 3 matching songs | jjj | i | Window\r | \
+        +Found 1 matching songs | D | +Found 3 matching songs",
+    )?;
+    // GX undoes and redoes both Map view changes and Endless toggles.
+    h.tui(
+        "2gt | +Endless | Gk | \r | +Endless | +On | m | +Released | u | +Genre | \
+        u | +Off | \x12 | +On",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn registers_marks_counts_and_rapid_moves_regression() -> Result<()> {
+    let h = Harness::demo()?;
+    // 2"ap pastes twice; D on empty queue does not clobber "".
+    check_queue_after(&[
+        ("\"ayyG2\"ap", "12311"),
+        ("D | +Cleared the queue | D | p", "123"),
+        // Mark row 3 (demo3), delete row 1 (demo1) so demo3 shifts to row 2,
+        // then d'a from row 1 deletes rows 1..=2 (demo2 + demo3), not out-of-bounds.
+        ("Gma | ggdd | d'a", ""),
+        // Rapid Queue moves settle in the exact requested order.
+        ("J | J | K", "213"),
+    ])?;
+    // :delmarks! keeps special marks (' and .) while clearing user marks,
+    // and '< / '> stay clamped after selected rows are deleted.
+    h.raw("clear")?;
+    for song in ["demo1", "demo2", "demo3"] {
+        h.raw(&format!("add spotify:track:{song}"))?;
+    }
+    h.tui(
+        ":set ru\r | ma | G | '' | +1/3 | :delm!\r | 'a | +no such mark | '' | +3/3 | \
+        gg | Vj | d | +Removed 2 songs | '< | +1/1 | '> | +1/1",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_playlist_deletes_and_reads_keep_atomic_undo() -> Result<()> {
+    let h = Harness::demo()?;
+    h.raw("add spotify:track:demo1")?;
+    h.raw("save Atomic")?;
+    let expected = h.raw("listplaylist Atomic")?;
+    assert_eq!(expected.lines().count(), 4);
+
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&stop);
+    let socket = h.socket.clone();
+    let reader = thread::spawn(move || -> Result<()> {
+        let mut client = Protocol::connect(&socket)?;
+        while !done.load(Ordering::Relaxed) {
+            let _ = client.command("listplaylistinfo Atomic");
+        }
+        Ok(())
+    });
+
+    // Send a multi-delete command list while another connection reads constantly.
+    let mut writer = Protocol::connect(&h.socket)?;
+    writer.command(
+        "command_list_begin\nplaylistdelete Atomic 3:4\nplaylistdelete Atomic 1:2\ncommand_list_end",
+    )?;
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap()?;
+
+    assert_eq!(h.raw("listplaylist Atomic")?.lines().count(), 2);
+    // One undo must restore both deleted songs atomically.
+    h.raw("rspc_undo playlists")?;
+    assert_eq!(h.raw("listplaylist Atomic")?, expected);
+    Ok(())
+}
+
+#[test]
+fn wide_char_scrolling_title_renders_cleanly() -> Result<()> {
+    let mut h = Harness::isolated(true)?;
+    h.write_queue(&[
+        (
+            "spotify:track:wide",
+            "音楽の夜 🎵 — Long CJK and Emoji Title That Scrolls Across The Top Bar Without Garbling",
+            180_000,
+        ),
+        ("spotify:track:demo1", "Morning Light", 180_000),
+    ])?;
+    h.start()?;
+    h.cli(&["play", "0"])?;
+    let screen = h.tui("+音楽の夜 | :set ru\r | +1/2")?;
+    assert!(screen.contains("音楽の夜"));
+    Ok(())
+}
